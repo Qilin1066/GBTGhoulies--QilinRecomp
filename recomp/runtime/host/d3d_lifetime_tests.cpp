@@ -4,6 +4,7 @@
 #include "gfx.hpp"
 #include "path.hpp"
 #include <array>
+#include <bit>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -78,6 +79,31 @@ int main() {
                 read32(dev + 0xED8) != v.cw || read32(dev + 0xEDC) != v.ch ||
                 read32(dev + 0xEE0) != 0 || read32(dev + 0xEE4) != 0x3F800000) return 1;
         }
+        // Projection × Viewport uses the clipped viewport size, D3D's
+        // supersampling scale and depth range, with translation in row four.
+        const auto* get_matrix = host::xdk_symbol("D3DDevice_GetProjectionViewportMatrix");
+        const auto* set_transform = host::xdk_symbol("D3DDevice_SetTransform");
+        if (!get_matrix || !set_transform) return 1;
+        constexpr uint32_t matrix = 0x5100;
+        const std::array<float, 16> projection{2, 0, 0, 0, 0, 3, 0, 0, 0, 0, 2, 1, 0, 0, -4, 0};
+        std::memcpy(ram.get() + matrix, projection.data(), sizeof(projection));
+        host::call_guest(context, set_transform->address, {1, matrix});
+        const std::array<uint32_t, 6> view{8, 4, 32, 24, 0x3E800000, 0x3F400000};
+        std::memcpy(ram.get() + vp, view.data(), sizeof(view));
+        host::call_guest(context, viewport->address, {vp});
+        write32(dev + 0x958, std::bit_cast<uint32_t>(2.0f));
+        write32(dev + 0x95C, std::bit_cast<uint32_t>(1.0f));
+        write32(dev + 0x944, std::bit_cast<uint32_t>(16.0f));
+        write32(0x181DAC, 1);
+        auto check_projection = [&](const std::array<float, 16>& expected) {
+            host::call_guest(context, get_matrix->address, {matrix});
+            for (uint32_t i = 0; i < expected.size(); ++i)
+                if (std::bit_cast<float>(read32(matrix + 4 * i)) != expected[i]) return false;
+            return true;
+        };
+        if (!check_projection({64, 0, 0, 0, 0, -36, 0, 0, 32, 12, 20, 1, 0, 0, -32, 0})) return 1;
+        write32(0x181DAC, 2);  // The projection has far w = 4, so w scale is 16 / 4.
+        if (!check_projection({256, 0, 0, 0, 0, -144, 0, 0, 128, 48, 80, 4, 0, 0, -128, 0})) return 1;
         write32(dev + 0x19F4, saved);
         host::shutdown_d3d();
         host::shutdown_d3d(); // idempotent; a subsequent device can be created

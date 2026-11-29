@@ -3478,9 +3478,8 @@ void set_transform(rt::Context& c) {
 // VOID D3DDevice_SetViewport(CONST D3DVIEWPORT8*): X, Y, Width, Height,
 // MinZ, MaxZ. As the original: the right and bottom edges are clipped to the
 // render target, the result stored in the device (+0xED0 …) and the
-// viewport's dirty bit set. The fog, depth and projection values the
-// original then derives are the renderer's to compute; the one the game can
-// read back (GetProjectionViewportMatrix) stops the runtime until it is.
+// viewport's dirty bit set. Derived values are computed as needed by the
+// renderer and by GetProjectionViewportMatrix.
 // A surface's width and height: from Size for linear surfaces, else from
 // the log2 sizes in Format (swizzled), as D3D reads them.
 std::pair<uint32_t, uint32_t> surface_size(const rt::Context& c, uint32_t surf) {
@@ -3510,11 +3509,48 @@ void set_viewport(rt::Context& c) {
     ret(c, c.eax, 4);
 }
 
-// VOID D3DDevice_GetProjectionViewportMatrix(D3DMATRIX*): the original
-// copies the device's composite of the projection and the viewport (+0x970),
-// which D3D derives in its state code.
+// D3D's derived matrix (0x171210) is Projection × Viewport for row
+// vectors. Its translation uses the scaled half extents. The viewport
+// origin and screen-space offsets are applied separately when drawing.
 void get_projection_viewport_matrix(rt::Context& c) {
-    unmodelled("D3DDevice_GetProjectionViewportMatrix", "the derived projection-viewport matrix");
+    const uint32_t dev = kDeviceStorage;
+    const uint32_t out = arg(c, 0);
+    auto f = [&](uint32_t offset) { return std::bit_cast<float>(ld(c, dev + offset)); };
+    std::array<float, 16> projection;
+    for (uint32_t i = 0; i < projection.size(); ++i)
+        projection[i] = f(kDevTransforms + 64 * kTsProjection + 4 * i);
+
+    const float half_width = float(double(ld(c, dev + kDevViewport + 8)) * f(0x958) * 0.5);
+    const float half_height = float(double(ld(c, dev + kDevViewport + 12)) * f(0x95C) * 0.5);
+    const float depth_max = f(0x944);
+    const float min_z = f(kDevViewport + 16);
+    const float max_z = f(kDevViewport + 20);
+    const float depth_scale = float((double(max_z) - min_z) * depth_max);
+    const float depth_offset = float(double(min_z) * depth_max);
+
+    float w_scale = 1.0f;
+    if (ld(c, kRenderStateTable + 4 * kRsZEnable) == 2) {
+        const double z = projection[10], w = projection[11];
+        const float far_w = z != 0.0 && z != w
+            ? float(projection[15] + (double(projection[15]) - projection[14]) / (z - w) * w)
+            : 1.0f;
+        w_scale = float(double(depth_max) / far_w);
+    }
+    const float sx = half_width * w_scale;
+    const float sy = -half_height * w_scale;
+    const float sz = depth_scale * w_scale;
+    const float tz = depth_offset * w_scale;
+    for (uint32_t i = 0; i < projection.size(); i += 4) {
+        const float w = projection[i + 3];
+        const float row[] = {
+            projection[i] * sx + w * sx,
+            projection[i + 1] * sy - w * sy,
+            projection[i + 2] * sz + w * tz,
+            w * w_scale
+        };
+        for (uint32_t col = 0; col < 4; ++col)
+            st(c, out + 4 * (i + col), std::bit_cast<uint32_t>(row[col]));
+    }
     ret(c, c.eax, 4);
 }
 

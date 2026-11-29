@@ -11,6 +11,16 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+## [0.49.3] - 2026-11-29
+
+### Added
+
+- The launcher supports controller navigation. Use the D-pad or left stick to move and A/Cross to select Play, build options, or updates.
+
+### Fixed
+
+- Fixed the level-load crash when the game reads the combined projection and viewport matrix.
+
 ## [0.49.2] - 2026-11-29
 
 ### Fixed
