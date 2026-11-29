@@ -2983,6 +2983,14 @@ void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertic
         // Eight times the console's constant offset (32 steps of 24-bit
         // depth: under 2 micro-units, nothing in front comes that close).
         if (!cmd.depth_write) cmd.depth_bias *= kOverlayBias;
+        // Ghoulies projects character silhouettes by drawing the receivers
+        // again. On a moving camera the floor and projection can disagree
+        // by more than 32 depth steps. Keep the depth test and give only
+        // this blended PROJECT2D pass more room for the difference.
+        const bool projected_shadow = zbias == 4 && cmd.depth_test && !cmd.depth_write && cmd.blend &&
+            cmd.depth_compare == gfx::Compare::LessEqual && cs.texture_modes == 1 &&
+            cs.rgb_inputs[0] == 0xC8C40000 && cs.alpha_inputs[0] == 0xD8D41010;
+        if (projected_shadow) cmd.depth_bias = -128.0f;
     }
     // D3DRS_LINEWIDTH, as SetRenderState_LineWidth (0x171570) gives the
     // GPU: the width times the supersampling scale, in eighths of a pixel
