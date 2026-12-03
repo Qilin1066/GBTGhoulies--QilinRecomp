@@ -35,6 +35,13 @@ jobs:
       - name: Annotate compiler messages
         shell: bash
         run: echo "::add-matcher::.github/matchers/compilers.json"
+      # Game data, lifted code and build output are ignored: none of it may be tracked.
+      - name: Check for tracked local data and build files
+        if: matrix.name == 'linux-x64-gcc14'
+        shell: bash
+        run: |
+          tracked="$(git ls-files --cached --ignored --exclude-standard)"
+          if [ -n "$tracked" ]; then echo "Ignored files are tracked:"; echo "$tracked"; exit 1; fi
       # GCC 14's libstdc++ provides <print>; Clang on Linux uses it too.
       - name: Install compilers
         if: runner.os == 'Linux'
