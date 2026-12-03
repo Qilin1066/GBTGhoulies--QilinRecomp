@@ -49,6 +49,11 @@ struct Settings {
     // 1% and 0.1% lows, the worst frame and a graph of the last four seconds.
     bool performance_overlay = false;
     uint32_t anisotropy = 1;           // texture filtering: 1 (the console's), 2, 4, 8 or 16
+    // Texture packs (host/texture_packs.hpp): PNG files in textures/load in the
+    // data folder drawn in their textures' place; every texture drawn saved to
+    // textures/dump, once.
+    bool texture_packs = true;
+    bool dump_textures = false;
     // The picture's shape, width:height: 4:3 the original, wider ones show more
     // at the sides (up to 4:1); 0:0 is "auto", the screen's own shape.
     uint32_t aspect_w = 0, aspect_h = 0;

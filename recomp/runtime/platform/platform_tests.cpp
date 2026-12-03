@@ -32,6 +32,14 @@ int main() {
     CHECK(load_settings(root).sound_device == "USB interface");
     std::vector<std::string> warnings;
     CHECK(parse_settings("\xef\xbb\xbf[sound]\r\nvolume = 27\r\n", warnings).volume == 27 && warnings.empty());
+    {
+        // Texture packs: on and not dumping by default, both kept by the file.
+        auto t = default_settings();
+        CHECK(t.texture_packs && !t.dump_textures);
+        t.texture_packs = false, t.dump_textures = true;
+        const auto back = parse_settings(settings_text(t), warnings);
+        CHECK(!back.texture_packs && back.dump_textures && warnings.empty());
+    }
     const auto blocked = root / "blocked";
     fs::create_directory(blocked);
     CHECK(!atomic_write(blocked, "must fail"));

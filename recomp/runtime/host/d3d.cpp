@@ -50,6 +50,7 @@
 #include "menu.hpp"
 #include "settings.hpp"
 #include "strf.hpp"
+#include "texture_packs.hpp"
 
 namespace qilin::host {
 namespace {
@@ -195,6 +196,16 @@ struct Device {
         uint32_t dims = 2;
         bool linear = false;
         uint32_t width = 0, height = 0, depth = 1;
+        // Texture packs (texture_packs.hpp): the packs' generation it was last
+        // decoded at, its name while its replacement is being read, and
+        // whether a replacement is what the GPU has.
+        uint64_t pack_generation = 0;
+        std::string pack_waiting;
+        bool pack_replaced = false;
+        // Its texels' changes within half a second of the one before, in a
+        // row (a movie's frames): from three, not dumped until it rests
+        // (Billy Hatcher's rule).
+        uint32_t pack_churn = 0, pack_changed = 0;
     };
     std::unordered_map<uint64_t, CachedTexture> textures;
     // A vertex buffer as the write tracking (Tracking, below) knows it.
@@ -262,6 +273,7 @@ struct Device {
         uint32_t draw_thread = 0;           // the guest thread (its TIB) that made the device and draws
         bool exact = true;                  // false once another thread draws: every resource compared each frame
     } track;
+    TexturePacks packs;  // replacements and dumps (texture_packs.hpp; the settings' texture_packs and dump_textures)
 };
 Device* g_device = nullptr;
 void apply_settings(Device& d, const platform::Settings& s);
@@ -1098,6 +1110,12 @@ void apply_settings(Device& d, const platform::Settings& s) {
     p.aspect = d.aspect ? d.aspect : 16.0f / 9.0f;  // a new shape comes with the game's next frame (update_aspect)
     d.renderer->set_picture(p);
     d.renderer->set_anisotropy(s.anisotropy);
+    // Texture packs: textures/load and textures/dump in the data folder (none
+    // without one: a test program), taken up at the next frame's end.
+    if (!d.config.settings_folder.empty()) {
+        const std::filesystem::path textures = qilin::native_path(d.config.settings_folder) / "textures";
+        d.packs.configure(s.texture_packs ? textures / "load" : std::filesystem::path{}, s.dump_textures ? textures / "dump" : std::filesystem::path{});
+    }
     set_output_volume(float(s.volume) / 100.0f);
     if (platform::Input* in = d.config.input) {
         in->set_keys(s.keys);
@@ -1396,6 +1414,8 @@ void swap(rt::Context& c) {
         d.last_shown = {};
     }
     ++d.swaps;
+    if (d.menu && d.menu->take_reload_textures()) d.packs.reload();
+    d.packs.update();  // (texture packs: the settings' changes, and the replacements read since)
     // The settings menu, once the window has shown a frame (it draws with the window's images).
     if (!d.menu && d.config.window && d.config.settings) {
         auto m = std::make_unique<ui::Menu>(*d.config.window, *d.renderer, *d.config.settings, d.config.settings_folder,
@@ -2250,15 +2270,20 @@ const Device::CachedTexture* stage_texture(rt::Context& c, Device& d, const char
     // draws after the lock (D3D's Lock waits for the GPU), and the
     // renderer's upload lands between them in order.
     const Since since = texture_since(d, data, shape.bytes, e.id ? e.seen : 0);
-    if (since == Since::Same) {
+    // Texture packs: decoded again when the packs have changed since it was
+    // last (or it is a replacement and they're off now), or its replacement
+    // has been read since (texture_packs.hpp).
+    const bool packs_again = e.id && ((e.pack_generation != d.packs.generation() && (d.packs.active() || e.pack_replaced)) ||
+                                      (!e.pack_waiting.empty() && d.packs.ready(e.pack_waiting)));
+    if (!packs_again && since == Since::Same) {
         if (check_tracking() && std::memcmp(e.texels.data(), texels, shape.bytes) != 0) tracking_missed(d, "a texture", data);
         return &e;
     }
-    if (since == Since::EachFrame && e.id && e.checked == d.swaps && e.checked_lock >= d.locked_within(data, shape.bytes)) return &e;
+    if (!packs_again && since == Since::EachFrame && e.id && e.checked == d.swaps && e.checked_lock >= d.locked_within(data, shape.bytes)) return &e;
     // Texels still for kSettledSwaps frames get the quick look (above), unless one of the texture's levels was locked since.
     const bool kept = e.id && e.texels.size() == shape.bytes;
     const bool quick = kept && d.swaps - e.changed >= kSettledSwaps && e.checked_lock >= d.locked_within(data, shape.bytes) && quick_look(d, key);
-    const bool same = quick ? sample_bytes(texels, shape.bytes) == e.sample : kept && std::memcmp(e.texels.data(), texels, shape.bytes) == 0;
+    const bool same = !packs_again && (quick ? sample_bytes(texels, shape.bytes) == e.sample : kept && std::memcmp(e.texels.data(), texels, shape.bytes) == 0);
     if (check_settled() && quick && same && std::memcmp(e.texels.data(), texels, shape.bytes) != 0)
         std::fprintf(stderr, "qilin: a settled texture changed without a lock (the quick look missed it): %08X, %zu bytes, swap %u\n", data, size_t(shape.bytes), d.swaps);
     e.checked_lock = d.vertex_epoch;
@@ -2266,9 +2291,37 @@ const Device::CachedTexture* stage_texture(rt::Context& c, Device& d, const char
         e.changed = d.swaps;
         // DXT blocks go to the GPU as they are where it samples BC1-3 (a
         // quarter or an eighth of the memory, and no decoding here).
-        const gfx::TextureData t = shape.compressed && shape.depth == 1 && d.renderer->takes_blocks()
-                                       ? gfx::texture_blocks(shape, texels)
-                                       : gfx::decode_texture(shape, texels, shape.palettized ? palette : nullptr);
+        gfx::TextureData t = shape.compressed && shape.depth == 1 && d.renderer->takes_blocks()
+                                 ? gfx::texture_blocks(shape, texels)
+                                 : gfx::decode_texture(shape, texels, shape.palettized ? palette : nullptr);
+        // Texture packs: a 2D texture the hardware addresses by normalised
+        // coordinates (not a cube, volume or linear one), by the hash of its
+        // texels, header words and palette: drawn as its replacement once
+        // that is ready, else dumped (once) if dumping is on.
+        e.pack_generation = d.packs.generation(), e.pack_waiting.clear(), e.pack_replaced = false;
+        if (e.id && !packs_again) e.pack_churn = d.swaps - e.pack_changed <= 30 ? e.pack_churn + 1 : 0, e.pack_changed = d.swaps;
+        if (d.packs.active() && t.faces == 1 && t.depth == 1 && !t.linear) {
+            const std::string name =
+                pack_name(t.width, t.height, pack_key(pack_bytes_hash(texels, shape.bytes), format, size, shape.palettized ? pack_bytes_hash(palette, sizeof palette) : 0));
+            if (d.packs.has(name)) {
+                if (const PackImage* p = d.packs.replacement(name, t.levels > 1)) {
+                    // (Every level, one after the other, as TextureData lays them out.)
+                    t = gfx::TextureData{};
+                    t.width = p->width, t.height = p->height, t.levels = p->levels;
+                    t.rgba.resize(p->pixels.size() * 4);
+                    std::memcpy(t.rgba.data(), p->pixels.data(), t.rgba.size());
+                    e.pack_replaced = true;
+                } else {
+                    e.pack_waiting = name;
+                }
+            } else if (e.pack_churn < 3 && d.packs.want_dump(name)) {
+                const gfx::TextureData im = t.blocks == gfx::Blocks::None ? gfx::TextureData{} : gfx::decode_texture(shape, texels);
+                const std::vector<uint8_t>& rgba = t.blocks == gfx::Blocks::None ? t.rgba : im.rgba;
+                std::vector<uint32_t> first(size_t(t.width) * t.height);
+                std::memcpy(first.data(), rgba.data(), first.size() * 4);
+                d.packs.dump(name, t.width, t.height, std::move(first));
+            }
+        }
         // Changed texels (a video frame, say) go into the image it has.
         if (!e.id || !d.renderer->update_texture(e.id, t)) {
             if (e.id) d.renderer->destroy_texture(e.id);

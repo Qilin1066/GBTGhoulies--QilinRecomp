@@ -15,7 +15,7 @@ Plays from the attract sequence and save-slot menu through Chapter 1's story and
 | Function discovery and CFG | ✅ 8,842 functions, 556 jump tables; `qilin coverage`: 0 unknown bytes in lifted code |
 | Lifter → C++ | ✅ 6,214 functions (game, Rare libraries, C runtime, XAPI); differential test: 0 mismatches |
 | Kernel and runtime | 🔨 native kernel, file system over the extracted disc and a data folder, guest threads; see `docs/runtime.md` |
-| Graphics | 🔨 Direct3D 8 on Vulkan 1.3, shaders as generated SPIR-V, SMAA, FSR 1; see `docs/graphics.md` |
+| Graphics | 🔨 Direct3D 8 on Vulkan 1.3, shaders as generated SPIR-V, SMAA, FSR 1, texture packs and dumps (`textures/` in the data folder); see `docs/graphics.md` |
 | Audio | 🔨 DirectSound over a software mixer, XACT lifted on top, out through SDL3; see `docs/audio.md` |
 | Input | 🔨 controllers and keyboard through SDL3, settings menu (F1); see `docs/input.md` |
 

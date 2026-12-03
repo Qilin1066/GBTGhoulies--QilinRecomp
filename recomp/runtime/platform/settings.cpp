@@ -143,6 +143,12 @@ std::string settings_text(const Settings& s) {
          "performance_overlay = " << on(s.performance_overlay) << "\n"
          "# Texture filtering: 1 (the console's), 2, 4, 8 or 16.\n"
          "anisotropy = " << s.anisotropy << "\n"
+         "# texture_packs: PNG files named <width>x<height>_<hash>.png in\n"
+         "# textures/load in the data folder (or in folders in it) are drawn in\n"
+         "# their textures' place, at any size. dump_textures: every texture drawn\n"
+         "# is saved there, so named, to textures/dump, once.\n"
+         "texture_packs = " << on(s.texture_packs) << "\n"
+         "dump_textures = " << on(s.dump_textures) << "\n"
          "# The picture's shape, width:height: auto (the screen's own), 4:3 (the\n"
          "# original), 16:10, 16:9, 64:27 (21:9), 32:9, or any other from 4:3 to 4:1.\n"
          "# Wider than 4:3, the game's cameras see more at the sides.\n"
@@ -231,6 +237,8 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
             } else if (key == "low_latency") ok = read_bool(v, &s.low_latency);
             else if (key == "performance_overlay") ok = read_bool(v, &s.performance_overlay);
             else if (key == "anisotropy") ok = read_uint(v, 1, 16, &s.anisotropy);
+            else if (key == "texture_packs") ok = read_bool(v, &s.texture_packs);
+            else if (key == "dump_textures") ok = read_bool(v, &s.dump_textures);
             else if (key == "aspect") ok = aspect_given = read_aspect(v, &s.aspect_w, &s.aspect_h);
             else if (key == "hud") {
                 if (v == "edges") s.hud = Settings::Hud::Edges;

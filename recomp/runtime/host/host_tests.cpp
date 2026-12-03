@@ -24,6 +24,7 @@
 #include "strf.hpp"
 #include "host.hpp"
 #include "input.hpp"
+#include "texture_packs.hpp"
 
 using namespace qilin;
 
@@ -702,6 +703,71 @@ int main() {
         CHECK(text.find("guest memory access at 7FFE1230") != std::string::npos);
     }
 #endif
+
+    // Texture packs (texture_packs.hpp): names both ways, the hash a file
+    // format (fixed values), the mip chain, and a dump read back as a
+    // replacement through the worker.
+    {
+        CHECK(host::pack_name(64, 32, 0x0123456789abcdefull) == "64x32_0123456789abcdef.png");
+        uint32_t w = 0, h = 0;
+        uint64_t hash = 0;
+        CHECK(host::pack_hash("64x32_0123456789ABCDEF.PNG", w, h, hash) && w == 64 && h == 32 && hash == 0x0123456789abcdefull);
+        CHECK(!host::pack_hash("64x32_0123456789abcde.png", w, h, hash) && !host::pack_hash("64x32_0123456789abcdef.bmp", w, h, hash) &&
+              !host::pack_hash("frame_00001.png", w, h, hash));
+        uint8_t bytes[40];
+        for (uint8_t i = 0; i < 40; ++i) bytes[i] = uint8_t(i + 1);
+        // Names already in packs depend on these values: they must never change.
+        CHECK(host::pack_bytes_hash(bytes, sizeof bytes) == 0x4d63b54a1debcf63ull);
+        const uint64_t key = host::pack_key(host::pack_bytes_hash(bytes, sizeof bytes), 0x00062129, 0, 0);
+        CHECK(key == 0x63fdebc7a435d53dull);
+        CHECK(key != host::pack_key(host::pack_bytes_hash(bytes, sizeof bytes), 0x00062128, 0, 0));
+        CHECK(key != host::pack_key(host::pack_bytes_hash(bytes, sizeof bytes), 0x00062129, 1, 0));
+        CHECK(key != host::pack_key(host::pack_bytes_hash(bytes, sizeof bytes), 0x00062129, 0, 1));
+        CHECK(host::pack_bytes_hash(bytes, sizeof bytes) != host::pack_bytes_hash(bytes, sizeof bytes - 1));
+        std::vector<uint32_t> px = {0x000000FFu, 0x0000FF00u, 0x00FF0000u, 0xFF000000u, 0, 0, 0, 0};  // 4x2
+        host::mip_chain(px, 4, 2, 3);
+        CHECK(px.size() == 8 + 2 + 1);
+        CHECK(px[8] == 0x00004040u && px[9] == 0x40400000u && px[10] == 0x20202020u);
+
+        const std::filesystem::path dir = std::filesystem::temp_directory_path() / "qilin_texture_packs_test";
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+        const std::string name = host::pack_name(4, 2, key);
+        {
+            host::TexturePacks packs;
+            CHECK(!packs.update() && !packs.active());
+            packs.configure({}, dir / "dump");
+            CHECK(packs.update() && packs.active() && packs.dumping() && packs.generation() == 1);
+            CHECK(packs.want_dump(name));
+            packs.dump(name, 4, 2, std::vector<uint32_t>(px.begin(), px.begin() + 8));
+            CHECK(!packs.want_dump(name));
+            packs.wait_idle();
+            CHECK(std::filesystem::is_regular_file(dir / "dump" / name));
+            // The dump as a pack: in a folder in the load folder, read on the worker.
+            std::filesystem::create_directories(dir / "load" / "sub", ec);
+            std::filesystem::copy_file(dir / "dump" / name, dir / "load" / "sub" / name, ec);
+            packs.configure(dir / "load", {});
+            CHECK(packs.update() && packs.has(name) && !packs.dumping());
+            CHECK(packs.replacement(name, true) == nullptr);  // asked for
+            packs.wait_idle();
+            CHECK(!packs.update() && packs.ready(name));
+            const host::PackImage* p = packs.replacement(name, true);
+            CHECK(p && p->width == 4 && p->height == 2 && p->levels == 3 && p->pixels == px);
+            CHECK(packs.replaced() == 1);
+            // Reload: what was read is dropped, the folder read again.
+            packs.reload();
+            CHECK(packs.update() && packs.has(name) && !packs.ready(name) && packs.generation() == 3);
+            // A file that isn't a PNG: said in the log, the game's own texture stays.
+            std::filesystem::remove(dir / "load" / "sub" / name, ec);
+            std::ofstream(dir / "load" / name, std::ios::binary) << "not a picture";
+            packs.reload();
+            CHECK(packs.update() && packs.has(name));
+            CHECK(packs.replacement(name, false) == nullptr);
+            packs.wait_idle();
+            CHECK(!packs.update() && !packs.ready(name) && packs.replacement(name, false) == nullptr);
+        }
+        std::filesystem::remove_all(dir, ec);
+    }
 
     if (failures) std::fprintf(stderr, "%d check(s) failed\n", failures);
     else std::printf("all host tests passed\n");

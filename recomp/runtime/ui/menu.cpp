@@ -432,6 +432,12 @@ void Menu::display_page() {
     } else {
         ImGui::TextDisabled("Anisotropic filtering: this GPU doesn't have it.");
     }
+    if (ImGui::Checkbox("Texture packs", &s_.texture_packs)) changed();
+    ImGui::SameLine();
+    if (ImGui::Button("Reload")) reload_textures_ = true;
+    ImGui::SameLine();
+    if (ImGui::Checkbox("Save the textures drawn", &s_.dump_textures)) changed();
+    ImGui::TextDisabled("(textures/load and textures/dump in the data folder: <width>x<height>_<hash>.png)");
     ImGui::SeparatorText("Graphics device");
     ImGui::TextDisabled("In use: %s.", renderer_.device_name().c_str());
 }
