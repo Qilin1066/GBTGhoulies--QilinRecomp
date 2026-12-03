@@ -1096,7 +1096,7 @@ void VulkanRenderer::load_pipeline_cache() {
         vkGetPhysicalDeviceProperties(gpu_, &props);
         uint32_t header[4] = {};
         if (data.size() >= 32) std::memcpy(header, data.data(), sizeof header);
-        const bool ours = data.size() >= 32 && header[0] >= 32 && header[1] == VK_PIPELINE_CACHE_HEADER_VERSION_ONE &&
+        const bool ours = data.size() >= 32 && header[0] >= 32 && header[0] <= data.size() && header[1] == VK_PIPELINE_CACHE_HEADER_VERSION_ONE &&
                           header[2] == props.vendorID && header[3] == props.deviceID &&
                           std::memcmp(data.data() + 16, props.pipelineCacheUUID, VK_UUID_SIZE) == 0;
         if (!ours) data.clear();
@@ -1104,7 +1104,11 @@ void VulkanRenderer::load_pipeline_cache() {
     VkPipelineCacheCreateInfo info{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
     info.initialDataSize = data.size();
     info.pInitialData = data.empty() ? nullptr : data.data();
+    if (vkCreatePipelineCache(device_, &info, nullptr, &pipeline_cache_) == VK_SUCCESS) return;
+    // The driver refused the file (damaged, say): an empty cache, saved over it.
+    info.initialDataSize = 0, info.pInitialData = nullptr;
     if (vkCreatePipelineCache(device_, &info, nullptr, &pipeline_cache_) != VK_SUCCESS) pipeline_cache_ = VK_NULL_HANDLE;
+    else ++unsaved_pipelines_;
 }
 
 // Written to a new file and renamed over the old one, so a run stopped
@@ -1350,7 +1354,10 @@ void VulkanRenderer::show(Target& frame) {
         else dh0 = std::max<uint64_t>(1, sw0 * ah / aw);
         if (picture_.scaling == Picture::Scaling::Integer && dh0 >= fh0) {  // whole multiples of the frame's lines
             dh0 = fh0 * (dh0 / fh0);
-            dw0 = std::min<uint64_t>(sw0, std::max<uint64_t>(1, dh0 * aw / ah));
+            // From the aspect itself, rounded: 1333/1000 made twice 640x480
+            // 1279 wide, blending one column in each run of texels.
+            const double exact = double(dh0) * double(std::clamp(picture_.aspect, 0.5f, 4.0f));
+            dw0 = std::min<uint64_t>(sw0, std::max<uint64_t>(1, uint64_t(std::llround(exact))));
         }
     }
     (void)fw0;
