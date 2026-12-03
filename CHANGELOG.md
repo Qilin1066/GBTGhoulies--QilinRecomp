@@ -19,6 +19,10 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 - **Integer scaling one pixel narrow**: the picture's width came from the aspect as 1333/1000, so twice 640×480 was 1279 wide and one column in each run of texels was blended. The width is from the aspect itself, rounded. From SimpsonsRoadRage--QilinRecomp.
 - **The same sound on ARM as on x86-64**: the audio library was compiled with fused multiply-adds allowed (the switch that forbids them was on the lifted code's target, which the audio library doesn't use), so on ARM64 the resampler's and the filters' sums could be fused and the samples differed from a PC's. The library is built without them now. From SimpsonsRoadRage--QilinRecomp.
 
+### Changed
+
+- **Build and CI housekeeping, from the sibling projects**: every workflow job has a time limit (a hung download or test held a runner for six hours), a newer push replaces the run under way (never a release tag's), CI's token is read-only, and the LLVM-MinGW, MoltenVK and licence downloads are tried three times. Compiler errors and warnings show as annotations on the commit (`.github/matchers/compilers.json`). `.gitattributes` fixes line endings (LF in the repository, CRLF for `.bat`, vendored files left alone), so the shell scripts run from a Windows checkout. CMake refuses a 32-bit host with a sentence, `QILIN_MSVC_MP` (6) bounds the lifted files Visual Studio compiles at once in place of a bare `/MP` (about a gigabyte each), and `qilin_powershell_syntax_test` parses `tools/build-ghoulies.ps1` wherever PowerShell exists.
+
 ## [0.49.3] - 2026-11-29
 
 ### Added

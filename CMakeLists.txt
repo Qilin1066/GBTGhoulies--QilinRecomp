@@ -35,6 +35,9 @@ elseif(CMAKE_CXX_COMPILER_ID STREQUAL "AppleClang" AND CMAKE_CXX_COMPILER_VERSIO
 elseif(MSVC AND MSVC_VERSION LESS 1940)
     message(FATAL_ERROR "MSVC ${MSVC_VERSION} is too old: needs Visual Studio 2022 17.10 or newer")
 endif()
+if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
+    message(FATAL_ERROR "64-bit hosts only (see docs/roadmap-and-design-targets.md)")
+endif()
 
 option(QILIN_WERROR "Treat warnings in our own code as errors" OFF)
 option(QILIN_REQUIRE_LAUNCHER_TESTS "Require the launcher's build test (CI): a native build, not a cross-compile" OFF)
@@ -301,6 +304,13 @@ target_link_libraries(qilin_player_link_check PRIVATE qilin_host qilin_xbe qilin
 add_executable(qilin_platform_tests recomp/runtime/platform/platform_tests.cpp)
 target_link_libraries(qilin_platform_tests PRIVATE qilin_platform qilin_warnings)
 add_test(NAME qilin_platform_tests COMMAND qilin_platform_tests)
+# The script a player double-clicks through the .bat files, parsed on every
+# machine with PowerShell: a syntax error there is found here, not by a player.
+find_program(QILIN_POWERSHELL NAMES pwsh powershell)
+if(QILIN_POWERSHELL)
+    add_test(NAME qilin_powershell_syntax_test COMMAND ${QILIN_POWERSHELL} -NoProfile -ExecutionPolicy Bypass
+             -File ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/powershell_syntax_test.ps1)
+endif()
 
 # qilin_run: the game, from `qilin lift` output (needs your own default.xbe):
 #   qilin lift default.xbe --out gen && cmake -B build -DQILIN_GEN_DIR=$PWD/gen
@@ -318,8 +328,12 @@ if(QILIN_GEN_DIR)
         # generator, the files compiled in parallel (/MP), not one by one.
         target_compile_options(qilin_run PRIVATE /bigobj /permissive- /utf-8 /Zc:__cplusplus /Zc:preprocessor)
         target_compile_definitions(qilin_run PRIVATE _CRT_SECURE_NO_WARNINGS)
+        # Each lifted file takes up to about a gigabyte to compile, so the
+        # number compiled at once is bounded: bare /MP is one per processor,
+        # which ran a 16-thread, 32 GB machine out of memory in Simpsons'.
+        set(QILIN_MSVC_MP 6 CACHE STRING "Lifted files MSVC compiles at once (/MP<n>)")
         if(CMAKE_GENERATOR MATCHES "Visual Studio")
-            target_compile_options(qilin_run PRIVATE /MP)
+            target_compile_options(qilin_run PRIVATE /MP${QILIN_MSVC_MP})
         endif()
     endif()
 endif()
