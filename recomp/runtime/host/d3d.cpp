@@ -61,6 +61,8 @@ constexpr uint32_t kPushBufferSize = 0x1845B0, kKickOffSize = 0x1845AC;  // Dire
 
 // D3DResource.Common
 constexpr uint32_t kRefMask = 0xFFFF, kTypeMask = 0x70000, kTypeSurface = 0x50000, kTypePushBuffer = 0x20000;
+// The write tracking's pages (Device::Tracking): 4 KB, the console's.
+constexpr uint32_t kTrackPageBits = 12;
 constexpr uint32_t kIntRef1 = 0x80000, kIntRefMask = 0x780000, kD3DCreated = 0x01000000;
 
 // D3DFORMAT values (D3DPixelContainer.Format bits 8-15)
@@ -189,11 +191,17 @@ struct Device {
         uint64_t sample = 0;     // sample_bytes of them
         uint32_t changed = 0;    // the frame they last changed in
         uint32_t checked_lock = 0;  // the lock count when they were last compared
+        uint32_t seen = 0;          // track.gen when they were last found the same (0: compare)
         uint32_t dims = 2;
         bool linear = false;
         uint32_t width = 0, height = 0, depth = 1;
     };
     std::unordered_map<uint64_t, CachedTexture> textures;
+    // A vertex buffer as the write tracking (Tracking, below) knows it.
+    struct TrackedBuffer {
+        uint32_t gen = 0;  // its last lock or registration
+        bool freed = false, foreign = false;
+    };
     // Vertex streams converted once and kept in the renderer's vertex arena
     // (vertex_arrays): one stream's attributes for one run of vertices, with
     // the guest bytes they came from, compared at every draw that uses them.
@@ -208,6 +216,9 @@ struct Device {
         uint32_t changed = 0;            // the swap its bytes last changed in
         uint32_t checked_swap = UINT32_MAX, checked_epoch = 0;  // when they were last found the same
         uint64_t sample = 0;             // sample_bytes of src
+        uint32_t base = 0;               // the vertex buffer's data: its locks are what can change the bytes
+        const TrackedBuffer* buffer = nullptr;  // its tracking
+        uint32_t seen = 0;               // track.gen when they were last found the same (0: compare)
     };
     std::unordered_map<uint64_t, VertexRun> vertex_runs;
     uint32_t arena_full = 0;  // runs converted for their draw only, for want of room in the arena
@@ -238,6 +249,19 @@ struct Device {
     };
     std::map<uint32_t, DepthTarget> depth_targets;
     std::vector<std::string> said;  // notices given once
+    // Which resources' memory the CPU may have written, from the game's own
+    // use of Direct3D (track_*, "What the CPU writes" below).
+    struct Tracking {
+        uint32_t gen = 1;                   // bumped by each write event
+        std::vector<uint32_t> page_gen;     // each 4 KB page's last write event
+        uint32_t paged = 0;                 // the last event over pages (or everything)
+        uint32_t everything = 0;            // a write event whose extent isn't known: everything before it is stale
+        std::map<uint32_t, uint32_t> freed;    // [lo, hi): a destroyed resource's memory, anyone's until locked again
+        std::map<uint32_t, uint32_t> foreign;  // [lo, hi): locked by a thread that doesn't draw
+        std::unordered_map<uint32_t, TrackedBuffer> buffers;  // vertex buffers, by their data's address (never erased: runs point into it)
+        uint32_t draw_thread = 0;           // the guest thread (its TIB) that made the device and draws
+        bool exact = true;                  // false once another thread draws: every resource compared each frame
+    } track;
 };
 Device* g_device = nullptr;
 void apply_settings(Device& d, const platform::Settings& s);
@@ -615,6 +639,8 @@ void create_device(rt::Context& c) {
         unmodelled("Direct3D_CreateDevice", strf("multisample type %#x", multisample));
     st(c, kDeviceStorage + kDevRefs, 1);  // the device's reference count, which Release reads
     g_device = d.release();
+    g_device->track.page_gen.assign(size_t(c.mem_size >> kTrackPageBits), 0);
+    g_device->track.draw_thread = c.fs_base;
     st(c, kGlobalDevice, kDeviceStorage);
     mirror_device(c, *g_device);
     init_push_sink(c, *g_device);
@@ -653,6 +679,161 @@ void get_render_target2(rt::Context& c) {
     ret(c, s, 0);
 }
 
+// ---------------------------------------------------------------- what the CPU writes
+// Textures and vertex streams are uploaded once and used again while their
+// guest memory is unchanged. Rather than comparing that memory every frame,
+// the game's own use of Direct3D says when it can change (docs/graphics.md,
+// "What the CPU writes", has the reading of this game's code behind it):
+// - every lock of a texture or surface reaches D3D_BlockOnResource (the
+//   game's lock sites never pass the flag that skips it), as do destroys;
+//   vertex buffer locks are native;
+// - a resource loaded from a file (an XPR bundle) is registered
+//   (D3DResource_Register, native) after its data is read;
+// - the runtime's own writes (CopyRects' CPU copy, a render target's or a
+//   frame buffer's image handed back to guest memory) are seen here.
+// A write event stamps the memory it covers with a new generation; a
+// texture or vertex run is compared again only when its memory carries a
+// stamp newer than its last comparison. Where that can't be relied on, it
+// is compared once a frame, as it always was: memory a destroyed resource
+// had (anything may write it until a resource there is locked or
+// registered again), memory locked by a thread that doesn't draw, and
+// everything once a second thread draws. QILIN_CHECK_TRACKING=1 compares
+// everything as well and stops at the first change the tracking missed;
+// QILIN_TRACE_LOCKS=1 logs each write event with the game's return
+// addresses on the stack. From SimpsonsRoadRage--QilinRecomp (its 5f60b09),
+// with this game's events.
+// D3D_BlockOnResource's callers in this build: D3D_DestroyResource and
+// Lock2DSurface, by the return address their call leaves.
+constexpr uint32_t kReturnFromDestroy = 0x1758B2, kReturnFromLock2D = 0x17B546;
+constexpr uint32_t kTypeVertexBuffer = 0, kTypeTexture = 0x40000;
+
+bool check_tracking() {
+    static const bool on = [] { const char* e = std::getenv("QILIN_CHECK_TRACKING"); return e && *e == '1'; }();
+    return on;
+}
+bool trace_locks() {
+    static const bool on = [] { const char* e = std::getenv("QILIN_TRACE_LOCKS"); return e && *e == '1'; }();
+    return on;
+}
+
+// Interval sets of guest memory, [lo, hi) by lo, kept disjoint.
+void ranges_add(std::map<uint32_t, uint32_t>& set, uint32_t lo, uint32_t hi) {
+    auto it = set.upper_bound(lo);
+    if (it != set.begin() && std::prev(it)->second >= lo) --it;
+    while (it != set.end() && it->first <= hi) {
+        lo = std::min(lo, it->first), hi = std::max(hi, it->second);
+        it = set.erase(it);
+    }
+    set.emplace(lo, hi);
+}
+void ranges_remove(std::map<uint32_t, uint32_t>& set, uint32_t lo, uint32_t hi) {
+    auto it = set.upper_bound(lo);
+    if (it != set.begin()) --it;
+    while (it != set.end() && it->first < hi) {
+        const uint32_t a = it->first, b = it->second;
+        if (b <= lo) {
+            ++it;
+            continue;
+        }
+        it = set.erase(it);
+        if (a < lo) set.emplace(a, lo);
+        if (b > hi) it = std::next(set.emplace(hi, b).first);
+    }
+}
+bool ranges_overlap(const std::map<uint32_t, uint32_t>& set, uint32_t lo, uint32_t hi) {
+    if (set.empty()) return false;
+    auto it = set.upper_bound(lo);
+    if (it != set.end() && it->first < hi) return true;
+    return it != set.begin() && std::prev(it)->second > lo;
+}
+
+// Guest memory [lo, lo + bytes) written, or about to be, by the CPU.
+// `freed`: a destroy, after which anything may write it; `foreign`: by a
+// thread that doesn't draw, whose writes may come at any time.
+void track_write(Device& d, uint32_t lo, uint64_t bytes, bool freed, bool foreign) {
+    Device::Tracking& t = d.track;
+    const uint32_t gen = t.paged = ++t.gen;
+    lo &= 0x0FFFFFFFu;  // the contiguous memory's windows are the same pages
+    const uint64_t hi = std::min<uint64_t>(uint64_t(lo) + bytes, uint64_t(t.page_gen.size()) << kTrackPageBits);
+    if (lo >= hi) return;
+    for (uint64_t p = lo >> kTrackPageBits; p <= (hi - 1) >> kTrackPageBits; ++p) t.page_gen[size_t(p)] = gen;
+    if (foreign) ranges_add(t.foreign, lo, uint32_t(hi));
+    else if (freed) ranges_add(t.freed, lo, uint32_t(hi));
+    else ranges_remove(t.freed, lo, uint32_t(hi));  // a resource there again, locked
+}
+void track_everything(Device& d) { d.track.everything = d.track.paged = ++d.track.gen; }
+
+// How a resource's memory stands against its last comparison (`seen`, a
+// generation; 0 for none): unchanged, to compare, or to compare once a
+// frame (the old way, where the tracking can't vouch for it).
+enum class Since { Same, Compare, EachFrame };
+Since texture_since(const Device& d, uint32_t lo, uint64_t bytes, uint32_t seen) {
+    const Device::Tracking& t = d.track;
+    if (!t.exact) return Since::EachFrame;
+    // Nothing paged since (the open ranges change only with pages): as it was.
+    if (seen && seen >= t.paged) return Since::Same;
+    lo &= 0x0FFFFFFFu;
+    const uint64_t hi = std::min<uint64_t>(uint64_t(lo) + bytes, uint64_t(t.page_gen.size()) << kTrackPageBits);
+    if (lo >= hi || ranges_overlap(t.freed, lo, uint32_t(hi)) || ranges_overlap(t.foreign, lo, uint32_t(hi))) return Since::EachFrame;
+    if (!seen || t.everything > seen) return Since::Compare;
+    for (uint64_t p = lo >> kTrackPageBits; p <= (hi - 1) >> kTrackPageBits; ++p)
+        if (t.page_gen[size_t(p)] > seen) return Since::Compare;
+    return Since::Same;
+}
+Since buffer_since(const Device& d, const Device::TrackedBuffer& b, uint32_t seen) {
+    const Device::Tracking& t = d.track;
+    if (!t.exact || b.freed || b.foreign) return Since::EachFrame;
+    if (!seen || t.everything > seen) return Since::Compare;
+    return b.gen > seen ? Since::Compare : Since::Same;
+}
+// The generation a comparison made now vouches for (0 where the tracking doesn't).
+uint32_t seen_now(const Device& d, Since s) { return s == Since::EachFrame ? 0 : d.track.gen; }
+
+[[noreturn]] void tracking_missed(const Device& d, const char* what, uint32_t at) {
+    unmodelled("QILIN_CHECK_TRACKING",
+               strf("%s at %08X changed by swap %u with no lock, registration, destroy or copy seen since it was last compared", what, at, d.swaps));
+}
+
+// The game's return addresses on the guest stack (its code section's), for QILIN_TRACE_LOCKS.
+std::string stack_trail(const rt::Context& c) {
+    std::string out;
+    int n = 0;
+    for (uint32_t a = c.esp; a < c.esp + 0x600 && n < 8; a += 4) {
+        const uint32_t v = ld(c, a);
+        if (v >= 0x11000 && v < 0x1EF000) out += strf(" %X", v), ++n;
+    }
+    return out;
+}
+
+// A lock, registration or destroy of a resource (D3D_BlockOnResource, the
+// vertex buffer lock, D3DResource_Register) as a write event over its memory.
+void track_resource(rt::Context& c, Device& d, uint32_t resource, bool destroy, const char* why) {
+    Device::Tracking& t = d.track;
+    const bool foreign = c.fs_base != t.draw_thread;
+    const uint32_t common = ld(c, resource), type = common & kTypeMask, data = ld(c, resource + 4);
+    uint64_t bytes = 0;
+    if (type == kTypeVertexBuffer) {
+        Device::TrackedBuffer& b = t.buffers[data];
+        b.gen = ++t.gen;
+        if (foreign) b.foreign = true;
+        else b.freed = destroy;
+    } else if (type == kTypeTexture || type == kTypeSurface) {
+        gfx::TextureShape shape;
+        std::string error;
+        if (gfx::texture_shape(ld(c, resource + 12), ld(c, resource + 16), &shape, &error)) {
+            bytes = shape.bytes;
+            track_write(d, data, bytes, destroy, foreign);
+        } else {
+            track_everything(d);
+        }
+    }
+    // Index buffers and push buffers aren't kept (indices are read at each
+    // draw), nor palettes (a palettized texture's key has its entries).
+    if (trace_locks())
+        std::fprintf(stderr, "qilin: lock %u %s thread=%08X res=%08X common=%08X data=%08X bytes=%llu%s\n", d.swaps, why, c.fs_base,
+                     resource, common, data, static_cast<unsigned long long>(bytes), stack_trail(c).c_str());
+}
+
 // VOID D3D_BlockOnResource(D3DResource*): waits until the GPU is done with
 // the resource, before the CPU writes it. The renderer copies what it draws
 // from guest memory when it draws, so the GPU never holds guest memory.
@@ -666,6 +847,9 @@ void hand_back_target(rt::Context& c, Device& d, uint32_t data);
 Device::TargetTexture& texture_target(rt::Context& c, Device& d, uint32_t data, uint32_t w, uint32_t h, uint32_t fmt, uint32_t pitch);
 
 void block_on_resource(rt::Context& c) {
+    const uint32_t from = ld(c, c.esp);
+    if (from != kReturnFromDestroy && from != kReturnFromLock2D && trace_locks())
+        std::fprintf(stderr, "qilin: D3D_BlockOnResource from %08X\n", from);
     if (g_device) ++g_device->memory_epoch;
     if (g_device) g_device->vertex_buffer_locked(ld(c, arg(c, 0) + 4));  // should it be a vertex buffer
     // A texture the GPU drew or copied into: its texels come back to guest
@@ -674,6 +858,7 @@ void block_on_resource(rt::Context& c) {
     if (g_device)
         for (uint32_t i = 0; i < g_device->frame_buffers.size(); ++i)
             if (g_device->frame_buffers[i] == arg(c, 0)) cpu_frame_to_guest(c, *g_device, i);
+    if (g_device) track_resource(c, *g_device, arg(c, 0), from == kReturnFromDestroy, from == kReturnFromDestroy ? "destroy" : "lock");
     ret(c, c.eax, 4);
 }
 
@@ -682,6 +867,7 @@ void block_on_resource(rt::Context& c) {
 // original also puts a wait for the GPU in the command buffer; see BlockOnResource.)
 void vertex_buffer_lock2(rt::Context& c) {
     if (g_device) g_device->vertex_buffer_locked(ld(c, arg(c, 0) + 4));  // its vertices may change: compared again at their next draw
+    if (g_device) track_resource(c, *g_device, arg(c, 0), false, "lock");
     ret(c, ld(c, arg(c, 0) + 4) | rt::kRamCachedAlias, 8);
 }
 
@@ -719,6 +905,9 @@ void resource_register(rt::Context& c) {
     uint32_t data = ld(c, r + 4) + arg(c, 1);
     if ((ld(c, r) & kTypeMask) != kTypePushBuffer) data &= 0x0FFFFFFF;
     st(c, r + 4, data);
+    // Its data was just read into memory: a write event over it (what the
+    // CPU writes, above), which also ends a destroyed resource's claim there.
+    if (g_device) track_resource(c, *g_device, r, false, "register");
     ret(c, c.eax, 8);
 }
 
@@ -1383,6 +1572,7 @@ void copy_rects(rt::Context& c) {
         return;
     }
     ++d.memory_epoch;  // the destination's memory changes
+    track_write(d, to.data, to.linear ? uint64_t(to.pitch) * to.height : uint64_t(to.width) * to.height * 4, false, false);
     // Textures the GPU drew into come back to guest memory first, so the
     // copy reads and writes what the console's memory would hold.
     hand_back_target(c, d, from.data);
@@ -1731,7 +1921,7 @@ bool check_settled() {
     return on;
 }
 
-bool stream_from_arena(rt::Context& c, Device& d, const std::array<Slot, 16>& sl, uint32_t stream, uint32_t stream_at,
+bool stream_from_arena(rt::Context& c, Device& d, const std::array<Slot, 16>& sl, uint32_t stream, uint32_t base, uint32_t stream_at,
                        uint32_t stride, uint32_t count, Vertices& v) {
     static const bool off = [] { const char* e = std::getenv("QILIN_NO_VERTEX_CACHE"); return e && *e == '1'; }();
     if (off || count < kArenaMinVertices) return false;
@@ -1750,14 +1940,20 @@ bool stream_from_arena(rt::Context& c, Device& d, const std::array<Slot, 16>& sl
     const uint8_t* src = mem(c).base + src_at;
     const uint64_t key = (uint64_t(stream_at) << 32 | stride) * 0x9E3779B97F4A7C15ull ^ uint64_t(count) * 0xC2B2AE3D27D4EB4Full ^ layout;
     Device::VertexRun& r = d.vertex_runs[key];
-    const bool same_run = r.at == stream_at && r.stride == stride && r.count == count && r.layout == layout;
+    const bool same_run = r.at == stream_at && r.stride == stride && r.count == count && r.layout == layout && r.base == base;
     if (!same_run) {  // new, or another run under the same key: start over
         forget_vertex_run(d, r);
         r = Device::VertexRun{};
-        r.at = stream_at, r.stride = stride, r.count = count, r.layout = layout;
+        r.at = stream_at, r.stride = stride, r.count = count, r.layout = layout, r.base = base;
     }
+    if (!r.buffer) r.buffer = &d.track.buffers[base];
     r.used = d.swaps;
     if (r.unstable_until > d.swaps) return false;
+    // Compared again only after a lock or registration of its vertex buffer
+    // (what the CPU writes, above). Where the tracking can't say, as below.
+    const Since since = buffer_since(d, *r.buffer, r.vertices ? r.seen : 0);
+    if (since == Since::Same && check_tracking() && (r.src.size() != span || std::memcmp(r.src.data(), src, size_t(span)) != 0))
+        tracking_missed(d, "a vertex run", stream_at);
     // A run that hasn't changed for kSettledSwaps is looked at once a frame,
     // at its first draw (the game draws the same floor once more for each
     // character's shadow: comparing every draw was 30 MB a frame in a
@@ -1768,7 +1964,7 @@ bool stream_from_arena(rt::Context& c, Device& d, const std::array<Slot, 16>& sl
     const uint32_t locked = per_buffer ? d.vertex_lock_of(stream_at) : d.vertex_epoch;
     const bool kept = r.vertices && r.src.size() == span;
     const bool still = kept && d.swaps - r.changed >= kSettledSwaps && r.checked_epoch >= locked;
-    const bool seen = still && r.checked_swap == d.swaps;
+    const bool seen = (since == Since::Same && r.src.size() == span) || (since == Since::EachFrame && still && r.checked_swap == d.swaps);
     const bool quick = still && !seen && quick_look(d, key);
     const bool same = seen || (quick ? sample_bytes(src, span) == r.sample : kept && std::memcmp(r.src.data(), src, size_t(span)) == 0);
     if (check_settled() && same && (seen || quick) && std::memcmp(r.src.data(), src, size_t(span)) != 0)
@@ -1790,6 +1986,7 @@ bool stream_from_arena(rt::Context& c, Device& d, const std::array<Slot, 16>& sl
     if (same) {
         r.changes = 0;
         r.checked_swap = d.swaps, r.checked_epoch = d.vertex_epoch;
+        r.seen = seen_now(d, since);
     } else {
         r.changed = d.swaps;
         if (r.vertices && ++r.changes >= kUnstableChanges) {  // changes every time: not worth keeping
@@ -1814,6 +2011,7 @@ bool stream_from_arena(rt::Context& c, Device& d, const std::array<Slot, 16>& sl
         }
         r.src.assign(src, src + span);
         r.sample = sample_bytes(src, span);
+        r.seen = seen_now(d, since);
     }
     for (uint32_t n = 0; n < 16; ++n) {
         if (!sl[n].bytes || sl[n].stream != stream) continue;
@@ -1826,6 +2024,10 @@ bool stream_from_arena(rt::Context& c, Device& d, const std::array<Slot, 16>& sl
 Vertices vertex_arrays(rt::Context& c, const char* fn, uint32_t base, uint32_t first, uint32_t count) {
     if (ld(c, kDirtyFlags) & 0x40000000u) unmodelled(fn, "a draw from SetVertexShaderInput streams");
     Device& d = device(fn);
+    if (c.fs_base != d.track.draw_thread && d.track.exact) {  // the tracking's premise: one thread draws
+        d.track.exact = false;
+        std::printf("qilin_run: D3D: a draw from a second thread (%08X): every texture and vertex run is compared each frame from now on\n", c.fs_base);
+    }
     Vertices v = take_vertices();
     v.count = count;
     const auto sl = slots(c, fn);
@@ -1837,7 +2039,7 @@ Vertices vertex_arrays(rt::Context& c, const char* fn, uint32_t base, uint32_t f
         if (!vb) unmodelled(fn, strf("vertex attribute %u reads stream %u, which has no buffer", n, sl[n].stream));
         const uint32_t stream_at = ld(c, vb + 4) + ld(c, entry + 4) + stride * (base + first);
         if (streams_done & (1u << sl[n].stream)) continue;
-        if (stream_from_arena(c, d, sl, sl[n].stream, stream_at, stride, count, v)) {
+        if (stream_from_arena(c, d, sl, sl[n].stream, ld(c, vb + 4), stream_at, stride, count, v)) {
             streams_done |= 1u << sl[n].stream;
             continue;
         }
@@ -2041,11 +2243,18 @@ const Device::CachedTexture* stage_texture(rt::Context& c, Device& d, const char
     }
     const uint64_t key = (uint64_t(data) << 32 ^ uint64_t(format) * 0x9E3779B1u ^ size) + palette_hash * 31;
     Device::CachedTexture& e = d.textures[key];
-    // Compared once a frame, and again within it after a lock of its memory:
-    // the CPU's new texels are for the draws after the lock (D3D's Lock waits
-    // for the GPU), and the renderer's upload lands between them in order.
-    if (e.id && e.checked == d.swaps && e.checked_lock >= d.locked_within(data, shape.bytes)) return &e;
     const uint8_t* texels = c.mem + data;
+    // Compared again only after a write event over its memory (what the CPU
+    // writes, above). Where the tracking can't say, once a frame, and again
+    // within it after a lock of its memory: the CPU's new texels are for the
+    // draws after the lock (D3D's Lock waits for the GPU), and the
+    // renderer's upload lands between them in order.
+    const Since since = texture_since(d, data, shape.bytes, e.id ? e.seen : 0);
+    if (since == Since::Same) {
+        if (check_tracking() && std::memcmp(e.texels.data(), texels, shape.bytes) != 0) tracking_missed(d, "a texture", data);
+        return &e;
+    }
+    if (since == Since::EachFrame && e.id && e.checked == d.swaps && e.checked_lock >= d.locked_within(data, shape.bytes)) return &e;
     // Texels still for kSettledSwaps frames get the quick look (above), unless one of the texture's levels was locked since.
     const bool kept = e.id && e.texels.size() == shape.bytes;
     const bool quick = kept && d.swaps - e.changed >= kSettledSwaps && e.checked_lock >= d.locked_within(data, shape.bytes) && quick_look(d, key);
@@ -2070,6 +2279,7 @@ const Device::CachedTexture* stage_texture(rt::Context& c, Device& d, const char
         e.dims = t.dims(), e.linear = t.linear, e.width = t.width, e.height = t.height, e.depth = t.depth;
     }
     e.checked = d.swaps;
+    e.seen = seen_now(d, since);
     return &e;
 }
 
@@ -2143,6 +2353,7 @@ void cpu_frame_to_guest(rt::Context& c, Device& d, uint32_t index) {
             uint8_t* q = c.mem + data + size_t(y) * pitch + size_t(x) * 4;
             q[0] = p[2], q[1] = p[1], q[2] = p[0], q[3] = p[3];  // B, G, R, A in memory
         }
+    track_write(d, data, uint64_t(pitch) * im.height, false, false);
     const uint64_t h = cpu_frame_hash(c, d, index);
     for (auto& f : d.cpu_frames)
         if (f.index == index) return void(f.hash = h);
@@ -2205,6 +2416,7 @@ void hand_back_target(rt::Context& c, Device& d, uint32_t data) {
     const Device::TargetTexture& t = it->second;
     if (trace_draws(d)) trace_line(strf("handback %u rt=%08X\n", d.swaps, data));
     image_to_guest(c, data, t.texture.linear, t.pitch, d.renderer->read_render_target(t.texture.id));
+    track_write(d, data, t.texture.linear ? uint64_t(t.pitch) * t.texture.height : uint64_t(t.texture.width) * t.texture.height * 4, false, false);
     d.renderer->destroy_texture(t.texture.id);
     d.targets.erase(it);
 }

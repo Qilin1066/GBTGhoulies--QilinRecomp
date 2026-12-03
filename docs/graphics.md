@@ -166,6 +166,21 @@ The renderer (`gfx/renderer.cpp`, `gfx.hpp`, `texture.cpp`) is SimpsonsRoadRage-
 
 **In the self test** (`selftest.txt`, 372 s through the front end, the story and the mansion, about 19,800 frames and 13.1 M draws, GTX 1080 Ti): pipeline binds in 10.6% of draws, descriptor-set binds in 35%, vertex-buffer binds in 32% (Simpsons' race 3%: this game draws more streams that keep changing, and its constant attributes sit in the ring); 2.6 to 3.9 render passes a frame. From about frame 14,000 (the mansion's imps) the arena stays full, as runs of dynamic geometry at a new address each frame wait there until they go unused (1,048,576 vertices filled the same way); the runs that find no room are drawn from the slots. With Simpsons' 65,536 vertices a slot that took 8,052 extra submissions for room; with 262,144, 358.
 
+## What the CPU writes (from SimpsonsRoadRage)
+
+Textures and vertex runs are uploaded once and used again while their guest memory is unchanged. Until now each was compared with guest memory at its first use in a frame (and again after a lock), the whole of it: SimpsonsRoadRage measured that at 6.7% (textures) and 5.8% (vertex runs) of its game thread, and the quick look that was to make it cheaper here (v0.43.1, `QILIN_QUICK_COMPARE`) has been off since a player's fault. Now `d3d.cpp` compares one again only after the game could have written it, which its own use of Direct3D says (`track_resource`, `texture_since`, `buffer_since`): a write event stamps a generation on the 4 KB pages it covers (a vertex buffer's on the buffer), and a texture or vertex run is compared again only when its memory carries a stamp newer than its last comparison.
+
+**This game's write events:**
+- Texture and surface locks: `D3DTexture_LockRect` (five sites, flags 0) and `D3DSurface_LockRect` (three, flags 0x40, 0x80, 0xC0) go through `Lock2DSurface` (`0x17B530`), which calls `D3D_BlockOnResource` (native) unless the flags have 0x20; none does. Its return address there is `0x17B546`.
+- Destroys: `D3D_DestroyResource` (`0x175890`) calls `D3D_BlockOnResource` before freeing the memory (return address `0x1758B2`). Freed memory is compared once a frame until a resource there is locked or registered again.
+- Vertex buffer locks: `D3DVertexBuffer_Lock2` is native (two sites).
+- Registration: a resource loaded from an XPR bundle is read from the disc straight into memory with no lock, then `D3DResource_Register` (native) makes its data offset an address. That is the write event for it: a scene loaded over the same memory registers its resources again.
+- The runtime's own writes: `CopyRects`' CPU copy, a render target's image handed back to guest memory, a frame buffer's image copied into guest memory for a lock.
+
+Where the tracking can't vouch for memory it is compared as before: memory a destroyed resource had, memory locked by a thread that doesn't draw, and everything once a second thread draws (with a message). Render targets and depth surfaces keep their own hashes.
+
+**Checked:** `QILIN_CHECK_TRACKING=1` compares everything as well and stops, naming the address, at the first texture or vertex run whose memory changed with no write event since its last comparison. The self test ran its 372 s under it twice (the front end, the story, the mansion, eight captures) with no stop, and no draw came from a second thread. `QILIN_TRACE_LOCKS=1` logs each write event with its thread and the game's return addresses. A level or mode that draws something stale would be a writer this reading missed: run it with `QILIN_CHECK_TRACKING=1`.
+
 ## Next
 
 1. **The fixed-function pipelines**, as the game reaches them.
