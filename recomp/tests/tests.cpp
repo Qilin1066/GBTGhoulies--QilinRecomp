@@ -764,6 +764,18 @@ int main() {
         CHECK(identify(dir / "missing").code == 2);
         i = identify(dir / "Bundles");
         CHECK(i.code == 2 && i.message.starts_with("There's no default.xbe in this folder."));
+        // default.xbe by another case, as some extractors write it (told
+        // apart on Linux and macOS's case-sensitive volumes).
+        {
+            const fs::path other = dir / "any-case";
+            fs::create_directories(other / "bundles");
+            fs::create_directories(other / "demand");
+            fs::create_directories(other / "xwavebank");
+            put(other / "Default.XBE", right);
+            CHECK(identify(other).code == 0);
+            CHECK(Xbe::load(utf8_path(other / "default.xbe")).has_value());
+            CHECK(!Xbe::load(utf8_path(other / "missing.xbe")).has_value());
+        }
         const uint8_t two[] = {9, 0};
         put(dir / "game.iso", two);
         i = identify(dir / "game.iso");
