@@ -75,6 +75,9 @@ namespace smaa_tables {
 }  // namespace smaa_tables
 namespace {
 
+// How long an acquire waits for a window image before the frame goes unshown.
+constexpr uint64_t kAcquireWaitNs = 250'000'000;
+
 [[noreturn]] void fatal(const char* what, VkResult r) {
     std::fflush(stdout);
     std::fprintf(stderr, "qilin: Vulkan: %s failed (VkResult %d)\n", what, int(r));
@@ -269,6 +272,9 @@ private:
     void submit(VkSemaphore wait = VK_NULL_HANDLE, VkSemaphore signal = VK_NULL_HANDLE);
     void show(Target& frame);                        // to the window: scaled into the swapchain, then presented
     bool make_swapchain(uint32_t width, uint32_t height);
+    void recreate_surface();                         // after VK_ERROR_SURFACE_LOST_KHR
+    void presented(VkResult shown);                  // what vkQueuePresentKHR's answer asks for
+    void suboptimal();                               // the swapchain still works but no longer matches the surface
     void create_draw_objects();
     VkDeviceSize ring_alloc(VkDeviceSize bytes, VkDeviceSize align, const void* data);  // into this submission's ring
     VkShaderModule shader(uint64_t key, const std::vector<uint32_t>* code);
@@ -309,6 +315,16 @@ private:
     VkSemaphore present_wait_ = VK_NULL_HANDLE;  // what the present's submission waits on
     std::vector<VkSemaphore> rendered_;  // one for each swapchain image, which its presentation waits for
     bool swap_stale_ = false;            // out of date or suboptimal: made again before the next frame
+    // A lost surface (a display driver restarted, the window moved to a
+    // display another adapter drives) is made again from the window before
+    // the next frame, five times in a row at most. A swapchain that stays
+    // suboptimal is made again three times, then used as it is: each remake
+    // waits for the device to idle, a stall every frame on a compositor
+    // that always says so.
+    bool surface_lost_ = false;
+    uint32_t surface_losses_ = 0;        // in a row
+    uint32_t suboptimal_remakes_ = 0;    // in a row
+    bool acquired_suboptimal_ = false;   // the image to present came with VK_SUBOPTIMAL_KHR
 
     std::vector<Target> color_;  // the flip chain: back_ is drawn to, front_ was presented last
     uint32_t back_ = 0, front_ = 0;
@@ -1150,6 +1166,60 @@ void VulkanRenderer::drop_early_image() {
     early_signal_ = VK_NULL_HANDLE;
 }
 
+// A present's answer. Its wait on the frame's semaphore has run whatever
+// the answer (the specification's rule for out of date and a lost surface
+// too), so nothing is left signalled.
+void VulkanRenderer::presented(VkResult shown) {
+    if (shown == VK_ERROR_SURFACE_LOST_KHR) {
+        surface_lost_ = swap_stale_ = true;
+    } else if (shown == VK_ERROR_OUT_OF_DATE_KHR) {
+        swap_stale_ = true;
+    } else if (shown == VK_SUBOPTIMAL_KHR) {
+        surface_losses_ = 0;
+        suboptimal();
+    } else {
+        check(shown, "vkQueuePresentKHR");
+        surface_losses_ = 0;
+        if (!acquired_suboptimal_) suboptimal_remakes_ = 0;
+    }
+}
+
+void VulkanRenderer::suboptimal() {
+    if (suboptimal_remakes_ >= 3) return;  // it stays so: used as it is
+    ++suboptimal_remakes_;
+    swap_stale_ = true;
+}
+
+// The window's surface is gone: the swapchain on it is destroyed and both
+// are made again from the window (make_swapchain follows). An image taken
+// early is given up first; its acquire succeeded, so its semaphore is still
+// signalled and waited on.
+void VulkanRenderer::recreate_surface() {
+    if (++surface_losses_ > 5) fatal("the window's surface (lost five times in a row)", VK_ERROR_SURFACE_LOST_KHR);
+    std::fprintf(stderr, "qilin: Vulkan: the window's surface was lost; making it again\n");
+    drop_early_image();
+    check(vkDeviceWaitIdle(device_), "vkDeviceWaitIdle");
+    for (VkImageView v : swap_views_) vkDestroyImageView(device_, v, nullptr);
+    swap_views_.clear();
+    swap_images_.clear();
+    if (swapchain_) vkDestroySwapchainKHR(device_, swapchain_, nullptr);
+    swapchain_ = VK_NULL_HANDLE;
+    swap_extent_ = {};
+    vkDestroySurfaceKHR(instance_, surface_, nullptr);
+    std::string error;
+    surface_ = VkSurfaceKHR(config_.surface.create(instance_, &error));
+    VkBool32 presents = VK_FALSE;
+    if (surface_) vkGetPhysicalDeviceSurfaceSupportKHR(gpu_, queue_family_, surface_, &presents);
+    if (!surface_ || !presents) {
+        std::fflush(stdout);
+        std::fprintf(stderr, "qilin: Vulkan: the window's surface was lost and can't be made again on %s%s%s\n", device_name_.c_str(),
+                     error.empty() ? "" : ": ", error.c_str());
+        std::exit(3);
+    }
+    surface_lost_ = false;
+    swap_stale_ = true;
+}
+
 VkSemaphore VulkanRenderer::take_acquire_semaphore() {
     if (!acquire_free_.empty()) {
         const VkSemaphore sem = acquire_free_.back();
@@ -1169,13 +1239,15 @@ bool VulkanRenderer::acquire_early() {
     if (w != swap_extent_.width || h != swap_extent_.height) return false;  // the next present makes the swapchain again
     uint32_t index = 0;
     const VkSemaphore sem = take_acquire_semaphore();
-    const VkResult got = vkAcquireNextImageKHR(device_, swapchain_, UINT64_MAX, sem, VK_NULL_HANDLE, &index);
-    if (got == VK_ERROR_OUT_OF_DATE_KHR) {
+    const VkResult got = vkAcquireNextImageKHR(device_, swapchain_, kAcquireWaitNs, sem, VK_NULL_HANDLE, &index);
+    if (got == VK_ERROR_OUT_OF_DATE_KHR || got == VK_ERROR_SURFACE_LOST_KHR || got == VK_TIMEOUT || got == VK_NOT_READY) {
         acquire_free_.push_back(sem);  // nothing was acquired: it won't be signalled
-        swap_stale_ = true;
-        return false;
+        if (got == VK_ERROR_SURFACE_LOST_KHR) surface_lost_ = true;
+        if (got == VK_ERROR_OUT_OF_DATE_KHR || got == VK_ERROR_SURFACE_LOST_KHR) swap_stale_ = true;
+        return false;  // (no image in time: the present asks again)
     }
-    if (got == VK_SUBOPTIMAL_KHR) swap_stale_ = true;
+    acquired_suboptimal_ = got == VK_SUBOPTIMAL_KHR;
+    if (got == VK_SUBOPTIMAL_KHR) suboptimal();
     else check(got, "vkAcquireNextImageKHR");
     early_index_ = index;
     early_signal_ = sem;
@@ -1198,8 +1270,14 @@ void VulkanRenderer::present() {
 // MAILBOX where there is one, FIFO (always there) otherwise. The game paces
 // itself, as on the console (Swap waits for its vblank), so either works.
 bool VulkanRenderer::make_swapchain(uint32_t width, uint32_t height) {
+    if (surface_lost_) recreate_surface();
     VkSurfaceCapabilitiesKHR caps{};
-    check(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(gpu_, surface_, &caps), "vkGetPhysicalDeviceSurfaceCapabilitiesKHR");
+    if (const VkResult asked = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(gpu_, surface_, &caps); asked == VK_ERROR_SURFACE_LOST_KHR) {
+        surface_lost_ = true;  // made again at the next frame; this one isn't shown
+        return false;
+    } else {
+        check(asked, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR");
+    }
     VkExtent2D extent = caps.currentExtent;
     if (extent.width == UINT32_MAX) {  // the window takes its size from the swapchain (Wayland)
         extent.width = std::clamp(width, caps.minImageExtent.width, caps.maxImageExtent.width);
@@ -1283,7 +1361,12 @@ bool VulkanRenderer::make_swapchain(uint32_t width, uint32_t height) {
     info.clipped = VK_TRUE;
     info.oldSwapchain = swapchain_;
     VkSwapchainKHR made = VK_NULL_HANDLE;
-    check(vkCreateSwapchainKHR(device_, &info, nullptr, &made), "vkCreateSwapchainKHR");
+    if (const VkResult created = vkCreateSwapchainKHR(device_, &info, nullptr, &made); created == VK_ERROR_SURFACE_LOST_KHR) {
+        surface_lost_ = true;  // (the old swapchain is retired either way: recreate_surface destroys it)
+        return false;
+    } else {
+        check(created, "vkCreateSwapchainKHR");
+    }
     if (swapchain_) vkDestroySwapchainKHR(device_, swapchain_, nullptr);
     swapchain_ = made;
     swap_extent_ = extent;
@@ -1323,7 +1406,8 @@ void VulkanRenderer::show(Target& frame) {
     uint32_t w = 0, h = 0;
     if (config_.surface.size) config_.surface.size(&w, &h);
     if (w == 0 || h == 0) return submit();  // minimised: nothing to show
-    if (!swapchain_ || swap_stale_ || (w != swap_extent_.width || h != swap_extent_.height))
+    if (w != swap_extent_.width || h != swap_extent_.height) suboptimal_remakes_ = 0;  // a new size: a new count
+    if (!swapchain_ || swap_stale_ || surface_lost_ || (w != swap_extent_.width || h != swap_extent_.height))
         if (!make_swapchain(w, h)) return submit();
     uint32_t index = 0;
     if (early_index_ >= 0) {  // taken already (acquire_early)
@@ -1332,14 +1416,20 @@ void VulkanRenderer::show(Target& frame) {
         early_index_ = -1;
         early_signal_ = VK_NULL_HANDLE;
     } else {
+        // A bounded wait: a compositor that hands no image back (a window
+        // covered or on another desktop, on some) costs this frame's
+        // picture, not the game. Nothing was acquired in each of these
+        // cases, so the semaphore won't be signalled and goes back.
         const VkSemaphore sem = take_acquire_semaphore();
-        const VkResult got = vkAcquireNextImageKHR(device_, swapchain_, UINT64_MAX, sem, VK_NULL_HANDLE, &index);
-        if (got == VK_ERROR_OUT_OF_DATE_KHR) {
+        const VkResult got = vkAcquireNextImageKHR(device_, swapchain_, kAcquireWaitNs, sem, VK_NULL_HANDLE, &index);
+        if (got == VK_ERROR_OUT_OF_DATE_KHR || got == VK_ERROR_SURFACE_LOST_KHR || got == VK_TIMEOUT || got == VK_NOT_READY) {
             acquire_free_.push_back(sem);
-            swap_stale_ = true;
+            if (got == VK_ERROR_SURFACE_LOST_KHR) surface_lost_ = true;
+            if (got == VK_ERROR_OUT_OF_DATE_KHR || got == VK_ERROR_SURFACE_LOST_KHR) swap_stale_ = true;
             return submit();
         }
-        if (got == VK_SUBOPTIMAL_KHR) swap_stale_ = true;
+        acquired_suboptimal_ = got == VK_SUBOPTIMAL_KHR;
+        if (got == VK_SUBOPTIMAL_KHR) suboptimal();
         else check(got, "vkAcquireNextImageKHR");
         present_wait_ = sem;
     }
@@ -1412,9 +1502,7 @@ void VulkanRenderer::show(Target& frame) {
     info.swapchainCount = 1;
     info.pSwapchains = &swapchain_;
     info.pImageIndices = &index;
-    const VkResult shown = vkQueuePresentKHR(queue_, &info);
-    if (shown == VK_ERROR_OUT_OF_DATE_KHR || shown == VK_SUBOPTIMAL_KHR) swap_stale_ = true;
-    else check(shown, "vkQueuePresentKHR");
+    presented(vkQueuePresentKHR(queue_, &info));
 }
 
 // ---- Presenting through the gamma ramp
@@ -1728,9 +1816,7 @@ void VulkanRenderer::present_through_pass(Target& frame, uint32_t index, int32_t
     pi.swapchainCount = 1;
     pi.pSwapchains = &swapchain_;
     pi.pImageIndices = &index;
-    const VkResult shown = vkQueuePresentKHR(queue_, &pi);
-    if (shown == VK_ERROR_OUT_OF_DATE_KHR || shown == VK_SUBOPTIMAL_KHR) swap_stale_ = true;
-    else check(shown, "vkQueuePresentKHR");
+    presented(vkQueuePresentKHR(queue_, &pi));
 }
 
 void VulkanRenderer::fsr_objects(uint32_t width, uint32_t height) {
