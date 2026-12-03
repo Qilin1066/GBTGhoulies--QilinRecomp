@@ -167,6 +167,12 @@ int main(int argc, char** argv) {
             dump_audio = argv[++k];
         } else if (a == "--frames" && k + 1 < argc) {
             d3d.max_frames = std::strtoull(argv[++k], nullptr, 10);
+        } else if (a == "--press" && k + 1 < argc) {
+            std::string why;
+            if (!host::set_input_script(argv[++k], &why)) {
+                std::fprintf(stderr, "qilin_run: --press: %s\n", why.c_str());
+                return 2;
+            }
         } else if (a == "--headless") {
             headless = true;
         } else if (a == "--mute") {
@@ -190,13 +196,14 @@ int main(int argc, char** argv) {
     }
     if (!path) {
         std::fprintf(stderr,
-                     "usage: qilin_run [--ram-mb N] [--game-dir DIR] [--data-dir DIR] [--dump-frames DIR] [--dump-audio FILE.wav] [--frames N] [--gpu N] [--headless] [--fullscreen] [--mute] [--audio-channels 2|6] <default.xbe>\n"
+                     "usage: qilin_run [--ram-mb N] [--game-dir DIR] [--data-dir DIR] [--dump-frames DIR] [--dump-audio FILE.wav] [--frames N] [--press SCRIPT] [--gpu N] [--headless] [--fullscreen] [--mute] [--audio-channels 2|6] <default.xbe>\n"
                      "  --ram-mb N       guest RAM in MB (%u by default, as the retail Xbox)\n"
                      "  --game-dir DIR   the extracted disc (default: default.xbe's directory)\n"
                      "  --data-dir DIR   the hard disk: saves and caches (default: %s)\n"
                      "  --dump-frames DIR  write every frame shown there as a PNG\n"
                      "  --dump-audio FILE.wav  write everything the mixer plays there\n"
                      "  --frames N       stop after N frames\n"
+                     "  --press SCRIPT   controller presses on port 1 by frame: FRAME:BUTTONS[/FRAMES],... (e.g. 2100:start/8,2400:lu/60)\n"
                      "  --gpu N          the Vulkan device to use, by index (default: the best one)\n"
                      "  --headless       no window (frames are still drawn, for --dump-frames)\n"
                      "  --fullscreen     start fullscreen (F11 or Alt+Enter switches)\n"

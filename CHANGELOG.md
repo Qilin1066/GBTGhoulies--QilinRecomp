@@ -30,6 +30,10 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 - **Build and CI housekeeping, from the sibling projects**: every workflow job has a time limit (a hung download or test held a runner for six hours), a newer push replaces the run under way (never a release tag's), CI's token is read-only, and the LLVM-MinGW, MoltenVK and licence downloads are tried three times. Compiler errors and warnings show as annotations on the commit (`.github/matchers/compilers.json`). `.gitattributes` fixes line endings (LF in the repository, CRLF for `.bat`, vendored files left alone), so the shell scripts run from a Windows checkout. CMake refuses a 32-bit host with a sentence, `QILIN_MSVC_MP` (6) bounds the lifted files Visual Studio compiles at once in place of a bare `/MP` (about a gigabyte each), and `qilin_powershell_syntax_test` parses `tools/build-ghoulies.ps1` wherever PowerShell exists.
 - **Controllers are the game's only while its window has the focus**: with another window in front the pads read as idle and their motors rest, so a controller used in another program no longer plays (and rumbles) this game too. The keyboard was already so. A run without a window is unaffected. As the GameCube, Wii and Dreamcast projects do (PunchOutWii-QilinRecomp's 8103309).
 
+### Added
+
+- **`qilin_run --press SCRIPT`**: controller presses on port 1 at the frames named (`FRAME:BUTTONS[/FRAMES]`, comma-separated, such as `2100:start/8,2400:lu/60`; buttons a b x y black white lt rt up down left right start back ls rs, and a stick pushed fully, lu ld ll lr ru rd rl rr), for headless and test runs with no one at the controls. By frame, so a script lands where it did whatever the host's speed, which `selftest.txt`'s seconds don't. From BarbieWildHorseRescue-QilinRecomp (`recomp/runtime/host/input_script.cpp`); its `--virtual-time`, which makes whole runs repeat frame for frame, is not here yet.
+
 ## [0.49.3] - 2026-11-29
 
 ### Added
