@@ -8,6 +8,14 @@
 
 #include "audio.hpp"
 
+// The mix is the same sample for sample on every platform: no multiply-add
+// contraction (Clang contracts within a statement by default, and on AArch64
+// would fuse the resampler's and the filters' sums; MSVC doesn't contract
+// under /fp:precise; GCC takes -ffp-contract=off only on its command line).
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
+#endif
+
 namespace qilin::audio {
 
 uint32_t Format::block_bytes() const {
