@@ -217,8 +217,8 @@ add_test(NAME qilin_gfx_tests COMMAND qilin_gfx_tests)
 set_tests_properties(qilin_gfx_tests PROPERTIES SKIP_RETURN_CODE 77)
 
 # ---- Audio engine: voices and the software mixer ----
-add_library(qilin_audio STATIC recomp/runtime/audio/voice.cpp recomp/runtime/audio/reverb.cpp)
-target_include_directories(qilin_audio PUBLIC recomp/runtime/audio)
+add_library(qilin_audio STATIC recomp/runtime/audio/voice.cpp recomp/runtime/audio/reverb.cpp recomp/runtime/audio/audio_math.cpp)
+target_include_directories(qilin_audio PUBLIC recomp/runtime/audio PRIVATE recomp/runtime)
 target_link_libraries(qilin_audio PRIVATE qilin_warnings)
 # The mix is exact on every processor only without fused multiply-adds (GCC
 # fuses by default in GNU mode; Clang is also held by voice.cpp's pragma).

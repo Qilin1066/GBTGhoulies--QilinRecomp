@@ -228,6 +228,9 @@ private:
     std::vector<float> scratch_;     // process(): channel rows
     std::vector<float> hrtf_history_;  // the last 30 + itd frames of a 3D voice's signal, for its filter
     std::vector<float> hrtf_out_;      // process(): the left and right ears' rows
+    std::vector<float> hrtf_ext_;      // process(): the history and the block, in a row
+    std::vector<float> inter_;         // process(): the resampled source, interleaved
+    std::vector<float> window_;        // render(): the source frames around the cursor, left and right
 
     void decode_frame(const uint8_t* mem, size_t mem_size, uint64_t frame, float* lr);
     // The last frames decoded, by index (direct-mapped): the resampler
@@ -322,6 +325,7 @@ private:
     static constexpr uint32_t kLookahead = 72;  // 1.5 ms
     std::vector<float> delay_ = std::vector<float>(2 * kLookahead, 0.0f);
     std::vector<float> need_ = std::vector<float>(kLookahead, 1.0f);  // the gain each delayed frame needs
+    uint32_t below_ = 0;  // how many of need_ are under 1: none, at unity gain, and the frame passes as it is
     uint32_t pos_ = 0;
     double gain_ = 1.0;  // double: the release's last steps are smaller than a float's near 1
 };
@@ -339,9 +343,9 @@ public:
     WavWriter& operator=(const WavWriter&) = delete;
     bool ok() const { return file_ && healthy_; }
     const std::string& error() const { return error_; }
+    // False (and nothing more written) once anything fails: the error says what.
     bool write(const float* stereo, uint32_t frames);
-    bool close(); // finalise, flush and check fclose; idempotent
-
+    bool close();  // finalise, flush and check fclose; idempotent
 
 private:
     bool finish();

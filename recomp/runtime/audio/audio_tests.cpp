@@ -1,15 +1,16 @@
-#include "../path.hpp"
-#include <filesystem>
-#include <fstream>
-#include <limits>
 // Audio engine tests: voices over a fake guest memory, no device needed.
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <limits>
 #include <vector>
 
 #include "audio.hpp"
+#include "audio_math.hpp"
+#include "../path.hpp"
 
 using namespace qilin;
 
@@ -51,6 +52,7 @@ int main() {
         target.make_submix(2);
         source.mix_into(mem.data(), mem.size(), target, 0);
     }
+
     // A 16-bit mono PCM voice at 48 kHz: plays sample for sample to both
     // sides (default mix bins), then stops at the end of its data.
     const int16_t pcm[4] = {16384, -16384, 8192, 0};
@@ -446,6 +448,148 @@ int main() {
         }
 #endif
         fs::remove_all(dir);
+    }
+
+    // The maths (audio_math.hpp), the same bits on every platform: exact
+    // values (mpmath's, correctly rounded) and, loosely, the C library's.
+    {
+        namespace am = audio::math;
+        CHECK(am::exp2(0.5) == 0x1.6a09e667f3bcdp+0 && am::exp2(-3.0) == 0.125 && am::exp2(10.0) == 1024.0 && am::exp2(0.0) == 1.0);
+        CHECK(std::isinf(am::exp2(1024.0)) && am::exp2(-2000.0) == 0.0 && std::isnan(am::exp2(std::nan(""))));
+        CHECK(am::exp(-1.0f) == 0x1.78b564p-2f && am::exp(-7.34f) == 0x1.544a12p-11f && am::exp(0.0f) == 1.0f);
+        CHECK(am::pow10(-0.5f) == 0x1.43d136p-2f && am::pow10(1.0f) == 10.0f);
+        CHECK(am::pow10_millibels(-1000) == 0x1.43d136248490fp-2 && am::pow10_millibels(2000) == 10.0 && am::pow10_millibels(-6000) == 0.001);
+        CHECK(am::cos(1.0) == 0x1.14a280fb5068cp-1 && am::cos(3.0) == -0x1.fae04be85e5d2p-1 && am::cos(0.0) == 1.0);
+        CHECK(am::ylog2(4096.0, 0.5) == -4096.0 && am::ylog2(4096.0, 1.0) == 0.0);
+        // 4096 log2(rate / 48000): -4596.76, -500.76, -8692.76.
+        CHECK(audio::pitch_for_rate(22050) == -4597 && audio::pitch_for_rate(44100) == -501 && audio::pitch_for_rate(11025) == -8693);
+        // 2^(−1907/1024) · 65536 = 18024.80; the top of the range is 0xFFFF/65536.
+        CHECK(audio::Svf::frequency(0xE234) == 18025.0 / 65536.0 && audio::Svf::frequency(0x1234) == 65535.0 / 65536.0);
+        // The attenuation table is floor(4095 · 10^(−k/20)).
+        bool table = true;
+        for (uint32_t k = 1; k <= 48; ++k)
+            table &= audio::attenuation_gain(64 * k) == 4 * uint32_t(std::floor(4095.0 * am::pow10_millibels(-100 * int32_t(k))));
+        CHECK(table);
+        // Within a few ulp of the C library's (which are within one of the true values).
+        double worst = 0;
+        for (int i = -4000; i <= 4000; ++i) {
+            const double x = double(i) / 97.0;
+            worst = std::max(worst, std::fabs(am::exp2(x) / std::exp2(x) - 1.0));
+            worst = std::max(worst, std::fabs(double(am::exp(float(x) / 4.0f)) / std::exp(double(float(x) / 4.0f)) - 1.0) * 0x1p-29);
+            worst = std::max(worst, std::fabs(am::cos(x) - std::cos(x)));
+            if (i > 0) worst = std::max(worst, std::fabs(am::ylog2(1.0, x) - std::log2(x)));
+        }
+        CHECK(worst < 1e-15);
+    }
+
+    // The reverb, bit for bit on every platform: a second of noise into the
+    // I3DL2 bin and four of silence (the tail decays to exactly zero: the
+    // feedback is flushed below 2^-48, so no subnormal is ever kept), hashed.
+    {
+        audio::I3dl2Reverb rv;
+        audio::I3dl2Params rp;
+        rp.room = -1000, rp.room_hf = -300, rp.decay_time = 0.5f, rp.decay_hf_ratio = 0.6f, rp.reflections = -1500;
+        rp.reflections_delay = 0.02f, rp.reverb = 500, rp.reverb_delay = 0.03f, rp.diffusion = 80, rp.density = 60, rp.hf_reference = 4000;
+        rv.set(rp);
+        uint64_t rhash = 0xCBF29CE484222325ull;
+        uint32_t seed = 777;
+        bool silent_end = true;
+        for (uint32_t blk = 0; blk < 5 * 48000 / 480; ++blk) {
+            audio::Bins rb;
+            rb.clear(480);
+            if (blk < 100)
+                for (uint32_t i = 0; i < 480; ++i) seed = seed * 1103515245u + 12345u, rb.bin(audio::kI3dl2)[i] = float(int32_t(seed >> 8) - (1 << 23)) / 8388608.0f;
+            rv.process(rb);
+            for (uint32_t k : {audio::kFrontLeft, audio::kFrontRight, audio::kBackLeft, audio::kBackRight})
+                for (uint32_t i = 0; i < 480; ++i) {
+                    uint32_t u;
+                    std::memcpy(&u, &rb.bin(k)[i], 4);
+                    for (int byte = 0; byte < 4; ++byte) rhash = (rhash ^ (u >> (8 * byte) & 0xFF)) * 0x100000001B3ull;
+                    if (blk + 1 == 5 * 48000 / 480) silent_end &= u == 0;
+                }
+        }
+        CHECK(silent_end);
+        const uint64_t expected = 0x7cea62d3c0cd5482ull;
+        if (rhash != expected) std::printf("reverb hash %016llx\n", (unsigned long long)rhash);
+        CHECK(rhash == expected);
+    }
+
+    // The voices' output, bit for bit as it was before the resampler was
+    // made block-based (round 10), and the same on every platform (made on
+    // Windows; macOS's maths library gave other bits until audio_math.hpp
+    // replaced it): every bin of every block of a battery of
+    // voices (ADPCM and PCM, mono and stereo, pitches down and up, looping
+    // regions that wrap inside a block, play regions, odd block sizes, an
+    // envelope, the filters and a 3D voice's head-related filter), hashed.
+    {
+        std::vector<uint8_t> noise(0x8000);
+        uint32_t seed = 12345;
+        for (uint8_t& x : noise) seed = seed * 1103515245u + 12345u, x = uint8_t(seed >> 16);
+        uint64_t hash = 0xCBF29CE484222325ull;
+        auto add = [&](const audio::Bins& bins) {
+            for (float x : bins.data) {
+                uint32_t u;
+                std::memcpy(&u, &x, 4);
+                for (int k = 0; k < 4; ++k) hash = (hash ^ (u >> (8 * k) & 0xFF)) * 0x100000001B3ull;
+            }
+        };
+        struct Kind {
+            audio::Format::Codec codec;
+            uint32_t channels, bits;
+        };
+        const Kind kinds[] = {{audio::Format::Codec::XboxAdpcm, 1, 4}, {audio::Format::Codec::XboxAdpcm, 2, 4}, {audio::Format::Codec::Pcm, 1, 16},
+                              {audio::Format::Codec::Pcm, 2, 16},       {audio::Format::Codec::Pcm, 1, 8}};
+        const int32_t pitches[] = {audio::pitch_for_rate(22050), 0, -8000, 8191, 1000, -1};
+        const uint32_t sizes[] = {256, 37, 1, 100, 255, 3};
+        uint32_t config = 0;
+        for (const Kind& kind : kinds)
+            for (int32_t pitch : pitches)
+                for (int loop = 0; loop < 4; ++loop, ++config) {
+                    audio::Voice voice;
+                    audio::Format fmt;
+                    fmt.codec = kind.codec, fmt.channels = kind.channels, fmt.bits = kind.bits;
+                    voice.set_format(fmt);
+                    const uint32_t bytes = fmt.codec == audio::Format::Codec::XboxAdpcm ? 40 * fmt.block_bytes() : 2600 * fmt.block_bytes();
+                    std::memcpy(mem.data() + 0x1000, noise.data() + 64 * (config % 32), bytes);
+                    voice.set_data(0x1000, bytes);
+                    voice.pitch = pitch;
+                    const uint64_t frames = fmt.bytes_to_frames(bytes);
+                    if (loop >= 2) voice.set_loop_region(uint32_t(fmt.frames_to_bytes(frames / 3)), uint32_t(fmt.frames_to_bytes(loop == 2 ? 640 : 64)));
+                    if (loop == 3) voice.set_play_region(uint32_t(fmt.frames_to_bytes(64)), 0);
+                    voice.set_position(uint32_t(fmt.frames_to_bytes(loop == 1 ? 1000 : 64)));
+                    if (config % 7 == 3) {
+                        audio::Envelope e;
+                        e.mode = 2, e.attack = 3, e.hold = 1, e.decay = 4, e.release = 2, e.sustain = 100;
+                        voice.set_envelope(e);
+                    }
+                    if (config % 5 == 1) {
+                        audio::Filter flt;
+                        flt.mode = 1 + config % 3, flt.q = config % 8;
+                        flt.coefficients[0] = 0x1234, flt.coefficients[1] = 0x2345, flt.coefficients[2] = 0xF000, flt.coefficients[3] = 0x1800;
+                        voice.set_filter(flt);
+                    }
+                    if (config % 11 == 4 && kind.channels == 1) {
+                        voice.three_d.active = voice.three_d.hrtf = true;
+                        voice.three_d.itd = config % 2 ? 9 : -40;
+                        for (uint32_t e = 0; e < 2; ++e)
+                            for (uint32_t t = 0; t < 31; ++t) voice.three_d.taps[e][t] = noise[e * 31 + t + config];
+                        voice.mix_bins = {{6, 0}, {7, -300}, {8, 0}, {9, -600}, {10, -100}};
+                    }
+                    voice.volume = -100 * int32_t(config % 4);
+                    voice.play(loop != 0);
+                    for (uint32_t b = 0, done = 0; done < 9000 && voice.playing(); ++b) {
+                        const uint32_t n = sizes[(b + config) % 6];
+                        audio::Bins bins;
+                        bins.clear(n);
+                        voice.mix(mem.data(), mem.size(), bins, n);
+                        add(bins);
+                        done += n;
+                    }
+                    hash = (hash ^ voice.position_bytes()) * 0x100000001B3ull;
+                }
+        const uint64_t expected = 0x337697b021dfd053ull;
+        if (hash != expected) std::printf("voice battery hash %016llx\n", (unsigned long long)hash);
+        CHECK(hash == expected);
     }
 
     if (failures) std::fprintf(stderr, "%d check(s) failed\n", failures);

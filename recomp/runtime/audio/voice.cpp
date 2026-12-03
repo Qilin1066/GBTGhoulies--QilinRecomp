@@ -1,14 +1,17 @@
-#include "../path.hpp"
 // Voices: decoding PCM and Xbox ADPCM, resampling, gain and mix bins.
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <cstdint>
 #include <cstring>
 
 #include "audio.hpp"
+#include "audio_math.hpp"
+#include "path.hpp"
 
-// The mix is the same sample for sample on every platform: no multiply-add
+// The mix is the same sample for sample on every platform: no maths
+// library function reaches a sample (audio_math.hpp), and no multiply-add
 // contraction (Clang contracts within a statement by default, and on AArch64
 // would fuse the resampler's and the filters' sums; MSVC doesn't contract
 // under /fp:precise; GCC takes -ffp-contract=off only on its command line).
@@ -24,7 +27,7 @@ uint32_t Format::block_bytes() const {
 }
 
 int32_t pitch_for_rate(uint32_t rate) {
-    return rate == 0 ? 0 : int32_t(std::lround(4096.0 * std::log2(double(rate) / kOutputRate)));
+    return rate == 0 ? 0 : int32_t(std::lround(math::ylog2(4096.0, double(rate) / kOutputRate)));
 }
 
 namespace {
@@ -42,15 +45,15 @@ constexpr int8_t kIndexAdjust[8] = {-1, -1, -1, -1, 2, 4, 6, 8};
 
 float gain(int32_t millibels) {
     if (millibels <= kVolumeMin) return 0.0f;
-    return float(std::pow(10.0, double(std::min(millibels, 0)) / 2000.0));
+    return float(math::pow10_millibels(std::min(millibels, 0)));
 }
 
 uint32_t attenuation_gain(uint32_t att) {
-    static const auto table = [] {
-        std::array<uint32_t, 49> t{};
-        for (uint32_t k = 0; k <= 48; ++k) t[k] = uint32_t(std::floor(4095.0 * std::pow(10.0, -double(k) / 20.0)));
-        return t;
-    }();
+    // floor(4095 · 10^(−k/20)), k = 0 … 48 (mpmath; none is within 0.009 of an integer).
+    static constexpr uint32_t table[49] = {4095, 3649, 3252, 2899, 2583, 2302, 2052, 1829, 1630, 1452, 1294, 1154, 1028,
+                                           916,  817,  728,  649,  578,  515,  459,  409,  364,  325,  289,  258,
+                                           230,  205,  182,  163,  145,  129,  115,  102,  91,   81,   72,   64,
+                                           57,   51,   45,   40,   36,   32,   28,   25,   23,   20,   18,   16};
     if (att == 0) return 16384;
     if (att >= 0xFC0) return 0;
     const uint32_t k = att / 64, frac = att % 64;
@@ -77,7 +80,7 @@ inline double round_step(double x) { return std::floor(x * 134217728.0 + 0.5) / 
 
 double Svf::frequency(uint32_t fc) {
     const double octaves = std::round(double(int16_t(uint16_t(fc))) / 4.0) / 1024.0;
-    return std::min(65535.0, std::round(std::pow(2.0, octaves) * 65536.0)) / 65536.0;
+    return std::min(65535.0, std::round(math::exp2(octaves) * 65536.0)) / 65536.0;
 }
 
 // The filter is unstable at the top of its range with heavy damping (f
@@ -223,7 +226,7 @@ float Voice::envelope_step() {
                 const float sustain = float(eg_.sustain & 0xFF) / 255.0f;
                 const uint64_t t = eg_.decay * kUnit;
                 if (n >= t) { next(Stage::Sustain); continue; }
-                level_ = std::max(sustain, std::exp(-7.34f * float(n + 1) / float(t)));
+                level_ = std::max(sustain, math::exp(-7.34f * float(n + 1) / float(t)));
                 if (level_ <= sustain) { next(Stage::Sustain); continue; }
                 break;
             }
@@ -305,14 +308,15 @@ bool right_side(uint32_t bin) { return bin == kFrontRight || bin == kBackRight |
 
 bool Voice::process(const uint8_t* mem, size_t mem_size, uint32_t frames) {
     if (!playing_ || (bytes_ == 0 && !submix_ && !stream_)) return false;
-    if (!frames) return true; // gain priming must not index empty sample buffers
+    if (!frames) return true;  // zero-frame gain priming has no samples
     const uint32_t ch = format_.channels;
     // The source, resampled (a 3D voice's Doppler offset on its pitch).
-    std::vector<float> inter(size_t(frames) * ch, 0.0f);
+    inter_.assign(size_t(frames) * ch, 0.0f);  // (kept from block to block: no allocation for each)
+    const std::vector<float>& inter = inter_;
     const float identity[2][2] = {{1, 0}, {0, 1}};
     const int32_t own_pitch = pitch;
     if (three_d.active) pitch += three_d.pitch_offset;
-    render(mem, mem_size, inter.data(), ch, identity, frames);
+    render(mem, mem_size, inter_.data(), ch, identity, frames);
     pitch = own_pitch;
     scratch_.assign(size_t(frames) * ch, 0.0f);
     // The envelope.
@@ -380,7 +384,8 @@ bool Voice::process(const uint8_t* mem, size_t mem_size, uint32_t frames) {
         const uint32_t itd = uint32_t(std::min(std::abs(three_d.itd), 63));
         const size_t hist = 30 + 63;
         if (hrtf_history_.size() != hist) hrtf_history_.assign(hist, 0.0f);
-        std::vector<float> ext(hist + frames);
+        std::vector<float>& ext = hrtf_ext_;
+        ext.resize(hist + frames);
         std::copy(hrtf_history_.begin(), hrtf_history_.end(), ext.begin());
         std::copy(scratch_.begin(), scratch_.begin() + frames, ext.begin() + hist);
         float taps[2][31];
@@ -421,8 +426,8 @@ void Voice::mix(const uint8_t* mem, size_t mem_size, Bins& out, uint32_t frames,
     // signal on 4-7 (DirectSound orders its bins so: the crosstalk
     // canceller's left inputs, then its right); the room path (I3DL2) on 5 and 7.
     const uint32_t ch = format_.channels;
-    std::vector<MixBinVolume> bins = mix_bins;
-    if (bins.empty()) bins = {{kFrontLeft, 0}, {kFrontRight, 0}};
+    static const std::vector<MixBinVolume> kFront = {{kFrontLeft, 0}, {kFrontRight, 0}};
+    const std::vector<MixBinVolume>& bins = mix_bins.empty() ? kFront : mix_bins;
     const bool hrtf = three_d.active && three_d.hrtf && ch == 1 && !hrtf_out_.empty();
     const bool by_route = hrtf && bins.size() >= 4;
     if (route_gain_.size() != bins.size()) route_gain_.assign(bins.size(), -1.0f);  // -1: no ramp (unless fresh)
@@ -496,7 +501,7 @@ void lagrange8(double t, float w[8]) {
     for (int j = 7; j >= 0; --j) suffix[j] = suffix[j + 1] * (t - double(j - 3));
     for (int j = 0; j < 8; ++j) w[j] = float(std::round(prefix[j] * suffix[j + 1] / kDenominator[j] * 65536.0) / 65536.0);
 }
-double cursor_step(int32_t pitch) { return std::round(std::pow(2.0, double(pitch) / 4096.0) * 65536.0) / 65536.0; }
+double cursor_step(int32_t pitch) { return std::round(math::exp2(double(pitch) / 4096.0) * 65536.0) / 65536.0; }
 // One output frame at frame f0 + t (t in [0, 1)): frame_at(n, lr) gives frame n.
 template <class FrameAt>
 void resample(uint64_t f0, double t, FrameAt&& frame_at, float s[2]) {
@@ -531,13 +536,27 @@ void Voice::render(const uint8_t* mem, size_t mem_size, float* out, uint32_t dst
         return;
     }
     if (stream_) return render_stream(mem, mem_size, out, dst, to, frames);
-    forget_recent();
     const double step = cursor_step(pitch);
     const uint64_t end = region_end();
     const uint64_t loop_start = looping_ ? std::max(loop_start_, play_start_) : 0;
     const uint64_t loop_end = looping_ ? (loop_len_ ? std::min(end, loop_start + loop_len_) : end) : end;
+    const uint64_t limit = looping_ ? loop_end : end;
+    // The frames around the cursor: past the end a loop wraps, else
+    // silence; before the play region's start, silence.
+    auto frame_at = [&](int64_t n, float* lr) {
+        if (n >= int64_t(limit) && looping_) n = int64_t(loop_start) + (n - int64_t(loop_start)) % int64_t(loop_end - loop_start);
+        if (n < int64_t(play_start_) || n >= int64_t(limit)) lr[0] = lr[1] = 0;
+        else decode_frame(mem, mem_size, uint64_t(n), lr);
+    };
+    // The block's source frames, left and right, each decoded once into a
+    // window that follows the cursor (window_[0] is frame wlo), so the
+    // interpolation is a plain sum over eight of them. Started again where
+    // the cursor wraps to the loop's start. (Until round 10 each output
+    // frame looked its eight up one by one in a small cache.)
+    int64_t wlo = 0, whi = 0;
+    bool started = false;
+    window_.clear();
     for (uint32_t i = 0; i < frames; ++i) {
-        const uint64_t limit = looping_ ? loop_end : end;
         if (pos_ >= double(limit)) {
             if (!looping_ || loop_end <= loop_start) {
                 playing_ = false;
@@ -546,16 +565,28 @@ void Voice::render(const uint8_t* mem, size_t mem_size, float* out, uint32_t dst
             }
             pos_ = double(loop_start) + std::fmod(pos_ - double(loop_start), double(loop_end - loop_start));
         }
-        // The frames around the cursor: past the end a loop wraps, else
-        // silence; before the play region's start, silence.
-        auto frame_at = [&](int64_t n, float* lr) {
-            if (n >= int64_t(limit) && looping_) n = int64_t(loop_start) + (n - int64_t(loop_start)) % int64_t(loop_end - loop_start);
-            if (n < int64_t(play_start_) || n >= int64_t(limit)) lr[0] = lr[1] = 0;
-            else recent_frame(mem, mem_size, uint64_t(n), lr);
-        };
         const uint64_t f0 = uint64_t(pos_);
+        const double t = pos_ - double(f0);
+        const int64_t from = int64_t(f0) - 3;
+        if (!started || from < wlo) wlo = whi = from, window_.clear(), started = true;
+        for (; whi < from + 8; ++whi) {
+            float lr[2];
+            frame_at(whi, lr);
+            window_.push_back(lr[0]), window_.push_back(lr[1]);
+        }
+        const float* x = &window_[size_t(from - wlo) * 2];  // frames f0 - 3 … f0 + 4
         float s[2];
-        resample(f0, pos_ - double(f0), frame_at, s);
+        if (t == 0.0) {
+            s[0] = x[6], s[1] = x[7];
+        } else {
+            // Every weight, a zero one too: a zero weight's term is ±0 and
+            // the sum (from +0, of finite samples) is never −0, so adding it
+            // changes nothing, and the loop has no branch.
+            float w[8];
+            lagrange8(t, w);
+            s[0] = s[1] = 0;
+            for (int j = 0; j < 8; ++j) s[0] += w[j] * x[2 * j], s[1] += w[j] * x[2 * j + 1];
+        }
         for (uint32_t c = 0; c < ch; ++c)
             for (uint32_t d = 0; d < dst; ++d) out[dst * i + d] += s[c] * to[c][d];
         pos_ += step;
@@ -643,7 +674,11 @@ void saturate(Bins& bins, uint32_t first_bin, uint32_t count) {
     constexpr float kTop = 1.0f - 1.0f / 8388608.0f;
     for (uint32_t b = first_bin; b < first_bin + count && b < kMixBinCount; ++b) {
         float* x = bins.bin(b);
-        for (uint32_t i = 0; i < bins.frames; ++i) x[i] = std::isfinite(x[i]) ? std::clamp(x[i], -1.0f, kTop) : 0.0f;  // never pass on a NaN
+        for (uint32_t i = 0; i < bins.frames; ++i) {  // never pass on a NaN or an infinity (told by the exponent: a loop that vectorises)
+            uint32_t u;
+            std::memcpy(&u, &x[i], 4);
+            x[i] = (u & 0x7F800000u) != 0x7F800000u ? std::clamp(x[i], -1.0f, kTop) : 0.0f;
+        }
     }
 }
 
@@ -662,10 +697,15 @@ void Limiter::process(float* io, uint32_t frames) {
         const float incoming = peak > 1.0f ? 1.0f / peak : 1.0f;  // goes out kLookahead frames from now
         double next = incoming < gain_ ? gain_ - (gain_ - incoming) / double(kLookahead + 1) : gain_;
         double lowest = incoming;
-        for (uint32_t k = 0; k < kLookahead; ++k) {
-            const float n = need_[(pos_ + k) % kLookahead];
-            lowest = std::min(lowest, double(n));
-            if (n < gain_) next = std::min(next, gain_ - (gain_ - n) / double(k + 1));
+        // At unity with nothing in the window or coming in needing less, the
+        // search below finds nothing (next and lowest stay 1): skipped.
+        if (below_ || incoming < 1.0f || gain_ != 1.0) {
+            for (uint32_t k = 0; k < kLookahead; ++k) {
+                const uint32_t at = pos_ + k < kLookahead ? pos_ + k : pos_ + k - kLookahead;
+                const float n = need_[at];
+                lowest = std::min(lowest, double(n));
+                if (n < gain_) next = std::min(next, gain_ - (gain_ - n) / double(k + 1));
+            }
         }
         if (next < gain_) {
             gain_ = next;
@@ -675,6 +715,7 @@ void Limiter::process(float* io, uint32_t frames) {
         }
         const float out_l = delay_[2 * pos_], out_r = delay_[2 * pos_ + 1];
         delay_[2 * pos_] = l, delay_[2 * pos_ + 1] = r;
+        below_ += uint32_t(incoming < 1.0f) - uint32_t(need_[pos_] < 1.0f);
         need_[pos_] = incoming;
         pos_ = (pos_ + 1) % kLookahead;
         io[2 * i] = gain_ >= 1.0 ? out_l : float(out_l * gain_);
@@ -692,11 +733,11 @@ bool wav_seek(std::FILE* file, uint64_t offset) {
     return fseeko(file, static_cast<off_t>(offset), SEEK_SET) == 0;
 #endif
 }
-} // namespace
+}  // namespace
 
 WavWriter::WavWriter(const std::string& path) {
 #ifdef _WIN32
-    file_ = _wfopen(qilin::native_path(path).c_str(), L"wb");
+    file_ = _wfopen(qilin::native_path(path).c_str(), L"wb");  // a UTF-8 name
 #else
     file_ = std::fopen(path.c_str(), "wb");
 #endif
@@ -722,9 +763,9 @@ bool WavWriter::finish() {
     std::memcpy(header.data(), "RIFF", 4);
     word(4, uint32_t(36 + frames_ * 4), 4);
     std::memcpy(header.data() + 8, "WAVEfmt ", 8);
-    word(16, 16, 4); word(20, 1, 2); word(22, 2, 2);
-    word(24, kOutputRate, 4); word(28, kOutputRate * 4, 4);
-    word(32, 4, 2); word(34, 16, 2);
+    word(16, 16, 4), word(20, 1, 2), word(22, 2, 2);
+    word(24, kOutputRate, 4), word(28, kOutputRate * 4, 4);
+    word(32, 4, 2), word(34, 16, 2);
     std::memcpy(header.data() + 36, "data", 4);
     word(40, uint32_t(frames_ * 4), 4);
     if (!wav_seek(file_, 0) || std::fwrite(header.data(), 1, header.size(), file_) != header.size() ||
@@ -763,8 +804,8 @@ bool WavWriter::write(const float* stereo, uint32_t frames) {
         if (written != count) return fail("cannot write WAV capture samples");
         offset += count;
     }
-    if (frames_ / (kOutputRate / 2) != before / (kOutputRate / 2)) return finish();
+    if (frames_ / (kOutputRate / 2) != before / (kOutputRate / 2)) return finish();  // every half second, keep the header current
     return true;
 }
 
-} // namespace qilin::audio
+}  // namespace qilin::audio

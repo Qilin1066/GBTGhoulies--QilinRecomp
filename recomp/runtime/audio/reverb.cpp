@@ -10,6 +10,7 @@
 #include <cmath>
 
 #include "audio.hpp"
+#include "audio_math.hpp"
 
 namespace qilin::audio {
 
@@ -22,7 +23,7 @@ constexpr float kRate = float(kOutputRate);
 float one_pole_for(float g, float f) {
     g = std::clamp(g, 0.0001f, 1.0f);
     if (g >= 0.9999f) return 0.0f;
-    const float c = std::cos(2.0f * kPi * std::min(f, kRate * 0.49f) / kRate);
+    const float c = float(math::cos(double(2.0f * kPi * std::min(f, kRate * 0.49f) / kRate)));
     const float g2 = g * g;
     const float b = 1.0f - g2 * c, d = 1.0f - g2;
     const float disc = std::max(0.0f, b * b - d * d);
@@ -31,11 +32,20 @@ float one_pole_for(float g, float f) {
 
 uint32_t frames_for(float seconds) { return uint32_t(std::max(0.0f, seconds) * kRate + 0.5f); }
 
+// A level decaying in the feedback below 2^-48 (-289 dB) is silence, and
+// every value the reverb keeps is flushed there. A subnormal can then only
+// come from a kept value times a tiny coefficient, and it either vanishes
+// when added to a kept value (far below that one's last bit) or is flushed
+// itself; the outputs (kept values times gains of at least 10^-5) are
+// normal. So a processor that flushes subnormals to zero (some do, or are
+// set to) gives the same samples as one that keeps them.
+float flush(float x) { return std::fabs(x) < 0x1p-48f ? 0.0f : x; }
+
 }  // namespace
 
 float I3dl2Reverb::Allpass::run(float x) {
     const float delayed = buf[pos];
-    const float v = x + g * delayed;
+    const float v = flush(x + g * delayed);
     buf[pos] = v;
     pos = pos + 1 == buf.size() ? 0 : pos + 1;
     return delayed - g * v;
@@ -56,8 +66,8 @@ void I3dl2Reverb::set(const I3dl2Params& p) {
     in_gain_ = gain(p.room);
     in_lp_ = one_pole_for(gain(std::min(p.room_hf, 0)), p.hf_reference);
     // Reflections to +10 dB and reverb to +20 dB, as I3DL2 allows.
-    reflections_gain_ = p.reflections <= kVolumeMin ? 0.0f : float(std::pow(10.0, double(std::min(p.reflections, 1000)) / 2000.0));
-    late_gain_ = p.reverb <= kVolumeMin ? 0.0f : float(std::pow(10.0, double(std::min(p.reverb, 2000)) / 2000.0));
+    reflections_gain_ = p.reflections <= kVolumeMin ? 0.0f : float(math::pow10_millibels(std::min(p.reflections, 1000)));
+    late_gain_ = p.reverb <= kVolumeMin ? 0.0f : float(math::pow10_millibels(std::min(p.reverb, 2000)));
     // The reflections: four taps spread over 1-10 ms after the delay
     // (wider with less density); the late reverb from the delay after them.
     const float spread = 0.001f + 0.009f * (1.0f - std::clamp(p.density, 0.0f, 100.0f) / 100.0f * 0.5f);
@@ -71,8 +81,8 @@ void I3dl2Reverb::set(const I3dl2Params& p) {
     const float t60 = std::clamp(p.decay_time, 0.1f, 20.0f), t60_hf = t60 * std::clamp(p.decay_hf_ratio, 0.1f, 2.0f);
     for (Line& l : lines_) {
         const float seconds = float(l.buf.size()) / kRate;
-        l.gain = std::pow(10.0f, -3.0f * seconds / t60);
-        const float hf = std::pow(10.0f, -3.0f * seconds / t60_hf);
+        l.gain = math::pow10(-3.0f * seconds / t60);
+        const float hf = math::pow10(-3.0f * seconds / t60_hf);
         l.lp = hf < l.gain ? one_pole_for(hf / l.gain, p.hf_reference) : 0.0f;
     }
 }
@@ -88,7 +98,7 @@ void I3dl2Reverb::process(Bins& bins) {
     const float late = late_gain_ * 0.35f;
     for (uint32_t i = 0; i < n; ++i) {
         // The room: level, then the high frequencies' roll-off.
-        in_lp_state_ = (1.0f - in_lp_) * in[i] * in_gain_ + in_lp_ * in_lp_state_;
+        in_lp_state_ = flush((1.0f - in_lp_) * in[i] * in_gain_ + in_lp_ * in_lp_state_);
         pre_[pre_pos_] = in_lp_state_;
         // Early reflections, one tap to each output.
         float o[4];
@@ -101,8 +111,8 @@ void I3dl2Reverb::process(Bins& bins) {
         for (uint32_t k = 0; k < kLines; ++k) {
             Line& l = lines_[k];
             float v = (y[k] - sum * (2.0f / kLines)) * l.gain;
-            l.state = (1.0f - l.lp) * v + l.lp * l.state;  // the high frequencies decay faster
-            l.buf[l.pos] = l.state + x;
+            l.state = flush((1.0f - l.lp) * v + l.lp * l.state);  // the high frequencies decay faster
+            l.buf[l.pos] = flush(l.state + x);
             l.pos = l.pos + 1 == l.buf.size() ? 0 : l.pos + 1;
         }
         o[0] += (y[0] + y[4]) * late;
