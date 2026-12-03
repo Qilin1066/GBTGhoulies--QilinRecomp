@@ -2404,7 +2404,11 @@ struct FixedFunction {
     uint64_t key = 0;
 };
 
-FixedFunction fixed_function_program(rt::Context& c, const char* fn, bool points) {
+// `mask_bits`: the vertex inputs' part of the shader key. Where the device
+// has a program of the key made already, only the key is returned: the
+// program was built afresh for every draw and thrown away (7% of the game
+// thread in SimpsonsRoadRage--QilinRecomp's race, which this is from).
+FixedFunction fixed_function_program(rt::Context& c, const Device& dv, const char* fn, bool points, uint64_t mask_bits) {
     using namespace gfx::vsh;
     const uint32_t fvf = ld(c, kDeviceStorage + kDevVertexShader + 4);
     auto rs = [&](uint32_t i) { return ld(c, kRenderStateTable + 4 * i); };
@@ -2430,6 +2434,7 @@ FixedFunction fixed_function_program(rt::Context& c, const char* fn, bool points
     FixedFunction f;
     const bool point_scale = points && rs(kRsPointScaleEnable);
     f.key = 0xF1F0000000000000ull | uint64_t(fvf) | uint64_t(fog_gen) << 32 | uint64_t(points) << 36 | uint64_t(point_scale) << 37;
+    if (const auto it = dv.shaders.find(f.key ^ mask_bits); it != dv.shaders.end() && !it->second.empty()) return f;
     auto input = [](uint8_t i) { Operand o; o.kind = Src::Input; o.index = i; return o; };
     auto temp = [](uint8_t i) { Operand o; o.kind = Src::Temp; o.index = i; return o; };
     auto konst = [] { Operand o; o.kind = Src::Const; return o; };
@@ -2765,9 +2770,9 @@ void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertic
         }
         passthrough_constants(c, d);
     } else if (fixed_function) {
-        FixedFunction f = fixed_function_program(c, fn, prim == 1);
+        FixedFunction f = fixed_function_program(c, d, fn, prim == 1, uint64_t(v.mask) << 40);
         vs_key = f.key ^ (uint64_t(v.mask) << 40);
-        prog = std::move(f.program);
+        if (d.shaders[vs_key].empty()) prog = std::move(f.program);
     } else {
         const uint32_t start = ld(c, dev + kDevVertexShader + 8);
         if (start >= 136) unmodelled(fn, strf("a vertex program at slot %u", start));
