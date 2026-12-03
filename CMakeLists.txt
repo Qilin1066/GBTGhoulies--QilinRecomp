@@ -178,6 +178,15 @@ set_tests_properties(qilin_gfx_tests PROPERTIES SKIP_RETURN_CODE 77)
 add_library(qilin_audio STATIC recomp/runtime/audio/voice.cpp recomp/runtime/audio/reverb.cpp)
 target_include_directories(qilin_audio PUBLIC recomp/runtime/audio)
 target_link_libraries(qilin_audio PRIVATE qilin_warnings)
+# The mix is exact on every processor only without fused multiply-adds (GCC
+# fuses by default in GNU mode; Clang is also held by voice.cpp's pragma).
+# qilin_runtime's -ffp-contract=off is an INTERFACE option this library
+# doesn't link, so it is given here.
+if(MSVC)
+    target_compile_options(qilin_audio PRIVATE /fp:precise)
+else()
+    target_compile_options(qilin_audio PRIVATE -ffp-contract=off -fno-fast-math)
+endif()
 add_executable(qilin_audio_tests recomp/runtime/audio/audio_tests.cpp)
 target_link_libraries(qilin_audio_tests PRIVATE qilin_audio qilin_warnings)
 add_test(NAME qilin_audio_tests COMMAND qilin_audio_tests)
