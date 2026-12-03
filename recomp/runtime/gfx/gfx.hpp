@@ -27,11 +27,14 @@ struct Config {
     uint32_t scale_x = 1, scale_y = 1;
     bool depth_stencil = true;           // a 24-bit depth, 8-bit stencil buffer
     int gpu = -1;                        // index among the Vulkan devices; -1 picks the best one
-    uint32_t descriptor_sets = 8192;  // per-submission pool capacity, at least 16; small for rollover tests
     bool validation = false;             // Vulkan validation layers, if installed (also QILIN_VK_VALIDATION=1)
     // Where compiled pipelines are kept between runs (Vulkan's pipeline
     // cache, saved as the driver gives it); empty for none.
     std::string pipeline_cache;
+    // The texture descriptor sets: kept for up to half this many combinations
+    // of textures and samplers, made in pools of an eighth of it (16 to
+    // 1024); small for the tests, so the map is emptied and its sets reused.
+    uint32_t descriptor_sets = 8192;
 
     // A window to show frames in; without one (create empty) frames are
     // only kept, to read back. The renderer stays free of any windowing
@@ -107,7 +110,7 @@ struct SamplerDesc {
     Address u = Address::Wrap, v = Address::Wrap, w = Address::Wrap;
     uint32_t border = 0;  // A8R8G8B8
     float lod_bias = 0;
-    uint32_t min_level = 0, max_level = 0, anisotropy = 1;  // min_level: D3DTSS_MAXMIPLEVEL
+    uint32_t min_level = 0, max_level = 0, anisotropy = 1;  // min_level: D3DTSS_MAXMIPLEVEL, the most detailed level sampled
     bool operator==(const SamplerDesc&) const = default;
 };
 
@@ -151,16 +154,20 @@ struct DrawCmd {
 
     uint32_t vertex_count = 0;
     const float* attributes[16] = {};
-    // An attribute already in the vertex arena (arena_alloc), at this byte
-    // offset, instead of `attributes`: kNoArena for none.
-    static constexpr uint64_t kNoArena = ~0ull;
+    // An attribute already in the vertex arena (arena_alloc), its first
+    // vertex at this vertex index, instead of `attributes`: kNoArena for none.
+    static constexpr uint32_t kNoArena = ~0u;
     // Attributes the same for every vertex (bit n: attributes[n] is one
     // vec4, not one per vertex): read once per draw, not copied per vertex.
     uint32_t constant_inputs = 0;
-    uint64_t arena[16] = {kNoArena, kNoArena, kNoArena, kNoArena, kNoArena, kNoArena, kNoArena, kNoArena,
+    uint32_t arena[16] = {kNoArena, kNoArena, kNoArena, kNoArena, kNoArena, kNoArena, kNoArena, kNoArena,
                           kNoArena, kNoArena, kNoArena, kNoArena, kNoArena, kNoArena, kNoArena, kNoArena};
     const uint32_t* indices = nullptr;
     uint32_t index_count = 0;
+    // Or 16-bit indices as they are in guest memory (no alignment assumed),
+    // index_count of them, each naming vertex index + base_vertex.
+    const void* indices_u16 = nullptr;
+    int32_t base_vertex = 0;
     const float* vs_uniforms = nullptr;
     const float* fs_uniforms = nullptr;
     uint32_t textures[4] = {};  // from create_texture; 0 none
@@ -227,15 +234,28 @@ public:
     // Reads a frame buffer back: the front buffer (the last frame presented)
     // or the back buffer as drawn so far.
     virtual Image read_front_buffer() = 0;
+    virtual Image read_back_buffer() = 0;
     // The front buffer as rendered, at the render resolution (read_front_buffer gives it at the game's size).
     virtual Image read_front_buffer_full() { return read_front_buffer(); }
-    virtual Image read_back_buffer() = 0;
+    // The front buffer as it would be shown at width × height pixels, with
+    // the picture's SMAA and FSR (no window needed): the frame dumps' check
+    // of them (QILIN_DUMP_SHOWN).
+    virtual Image read_shown(uint32_t width, uint32_t height) = 0;
+    // The front buffer as the present pass shows it in a window of width ×
+    // height, without one: read_shown's SMAA and FSR, then the scaling, the
+    // CRT look and the gamma ramp, with the bars around it.
+    virtual Image read_presented(uint32_t width, uint32_t height) { return read_shown(width, height); }
     // Frame buffer `index` (0 … back_buffers, as back_index and front_index
     // number them), read back or written from the CPU: on the Xbox they're
     // memory the title can lock and write. show_front shows the front
     // buffer again after such a write.
     virtual Image read_frame_buffer(uint32_t index) = 0;
     virtual void write_frame_buffer(uint32_t index, const Image& image) = 0;
+    // Part of one written: `image` (in the game's pixels, as
+    // write_frame_buffer's) at x, y of the game's pixels, each pixel the
+    // render scale's block; the rest of the frame stays as it was drawn, at
+    // the render resolution. Nothing for a rectangle not inside the frame.
+    virtual void write_frame_buffer_rect(uint32_t index, uint32_t x, uint32_t y, const Image& image) = 0;
     virtual void show_front() = 0;
     // The display's gamma ramp (D3D's SetGammaRamp): red, green and blue
     // tables every frame shown goes through on its way to the window.
@@ -257,12 +277,17 @@ public:
     // The vertex arena: GPU-visible memory for vertex data that stays the
     // same from frame to frame, written once by the CPU and drawn from as
     // often as wanted (DrawCmd::arena), instead of copied in with every
-    // draw. arena_alloc gives `bytes` (16-byte aligned) and where to write
-    // them, or false when there's no room; arena_free gives them back once
-    // the GPU is done with what was submitted so far. Memory just allocated
-    // isn't in use by the GPU.
-    virtual bool arena_alloc(uint64_t bytes, uint64_t* offset, void** write) = 0;
-    virtual void arena_free(uint64_t offset, uint64_t bytes) = 0;
+    // draw. It is counted in vertices: each attribute has a plane of its
+    // own, a vec4 of floats for every vertex index, so the draws of
+    // different runs differ only in their first vertex (docs/graphics.md,
+    // "Vertex planes"). arena_alloc gives `vertices` indices in a row, from
+    // *first, or false when there's no room; arena_attribute is where
+    // attribute n (0-15) of vertex `first` is written, the run's others
+    // after it; arena_free gives them back once the GPU is done with what
+    // was submitted so far. Vertices just allocated aren't in use by the GPU.
+    virtual bool arena_alloc(uint32_t vertices, uint32_t* first) = 0;
+    virtual float* arena_attribute(uint32_t attribute, uint32_t first) = 0;
+    virtual void arena_free(uint32_t first, uint32_t vertices) = 0;
 
     // Draws into the back buffer.
     virtual void draw(const DrawCmd& cmd) = 0;
@@ -299,6 +324,17 @@ public:
     };
     virtual void copy_frame_to_target(uint32_t frame_index, uint32_t target_id, const std::vector<CopyRegion>& regions) = 0;
 
+    // What the draws have bound so far, for measuring (QILIN_DRAW_STATS=1
+    // prints them): the draws recorded, the pipeline and descriptor-set
+    // binds among them, the vertex-buffer bind calls and the draws that made
+    // any, the most arena vertices in use at once and the attributes' planes
+    // made.
+    struct Counts {
+        uint64_t draws = 0, pipeline_binds = 0, set_binds = 0, vertex_binds = 0, vertex_bind_draws = 0;
+        uint32_t arena_peak = 0, planes = 0;
+        uint32_t own_in_arena = 0, room_submissions = 0;
+    };
+    virtual Counts counts() const = 0;
     // Validation messages of error severity so far (0 without the layers).
     virtual uint32_t validation_errors() const = 0;
     // What the renderer spent since the last call on work a frame can't

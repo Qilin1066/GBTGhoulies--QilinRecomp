@@ -201,8 +201,7 @@ struct Device {
         uint32_t at = 0, stride = 0, count = 0;
         uint64_t layout = 0;
         std::vector<uint8_t> src;
-        uint64_t offset = 0, bytes = 0;  // in the arena; bytes 0 for none
-        uint32_t attr_offset[16] = {};
+        uint32_t first = 0, vertices = 0;  // in the arena (each attribute in its plane); vertices 0 for none
         uint32_t used = 0;               // the swap it was last drawn in
         uint32_t changes = 0;            // its bytes changed this many draws in a row
         uint32_t unstable_until = 0;     // a stream that keeps changing goes the old way until this swap
@@ -211,6 +210,7 @@ struct Device {
         uint64_t sample = 0;             // sample_bytes of src
     };
     std::unordered_map<uint64_t, VertexRun> vertex_runs;
+    uint32_t arena_full = 0;  // runs converted for their draw only, for want of room in the arena
     // Textures the game renders into: the renderer's image for each, by the
     // guest address of its texels. Their texels live on the GPU; guest
     // memory keeps what the CPU last put there, hashed, so a CPU write (the
@@ -1267,6 +1267,20 @@ void swap(rt::Context& c) {
             since = now, from = d.swaps, lo = 1e9f, hi = 0.0f;
         }
     }
+    // QILIN_DRAW_STATS=1: what the draws have bound so far, every 300 frames
+    // (gfx::Renderer::Counts; docs/graphics.md, "Binding").
+    static const bool draw_stats = std::getenv("QILIN_DRAW_STATS") != nullptr;
+    if (draw_stats && d.swaps % 300 == 0) {
+        const gfx::Renderer::Counts k = d.renderer->counts();
+        const double per = k.draws ? 100.0 / double(k.draws) : 0.0;
+        std::fprintf(stderr,
+                     "qilin: frame %u: %llu draws; pipeline binds %.1f%%, descriptor-set binds %.1f%%, vertex-buffer binds in %.1f%% (%llu calls); "
+                     "arena at most %u vertices (full %u times), %u attribute planes; draws' own vertices in the arena %u times; "
+                     "submissions for room %u\n",
+                     d.swaps, static_cast<unsigned long long>(k.draws), double(k.pipeline_binds) * per, double(k.set_binds) * per,
+                     double(k.vertex_bind_draws) * per, static_cast<unsigned long long>(k.vertex_binds), k.arena_peak, d.arena_full, k.planes,
+                     k.own_in_arena, k.room_submissions);
+    }
     deliver_frame(d);
     test_run(d);
     capture_step(c, d);
@@ -1527,7 +1541,7 @@ void notice_once(Device& d, const std::string& what) {
 struct Vertices {
     uint32_t count = 0, mask = 0;
     std::vector<float> attr[16];
-    uint64_t arena[16];  // an attribute in the vertex arena instead of `attr` (gfx::DrawCmd::arena)
+    uint32_t arena[16];  // an attribute in the vertex arena instead of `attr`: its first vertex (gfx::DrawCmd::arena)
     uint32_t constant = 0;  // bit n: attr[n] is one vec4 for every vertex (gfx::DrawCmd::constant_inputs)
     Vertices() { std::fill_n(arena, 16, gfx::DrawCmd::kNoArena); }
 };
@@ -1656,8 +1670,8 @@ constexpr uint32_t kArenaMinVertices = 16;
 // way (converted into the ring each time, no comparison) for a while.
 constexpr uint32_t kUnstableChanges = 3, kUnstableSwaps = 300;
 void forget_vertex_run(Device& d, Device::VertexRun& r) {
-    if (r.bytes) d.renderer->arena_free(r.offset, r.bytes);
-    r.bytes = 0;
+    if (r.vertices) d.renderer->arena_free(r.first, r.vertices);
+    r.vertices = 0;
 }
 
 // Runs not drawn lately leave the arena (once a swap).
@@ -1723,12 +1737,11 @@ bool stream_from_arena(rt::Context& c, Device& d, const std::array<Slot, 16>& sl
     if (off || count < kArenaMinVertices) return false;
     // The attributes it feeds, and the bytes they read.
     uint64_t layout = 0x9E3779B97F4A7C15ull;
-    uint32_t lo = UINT32_MAX, hi = 0, n_attrs = 0;
+    uint32_t lo = UINT32_MAX, hi = 0;
     for (uint32_t n = 0; n < 16; ++n) {
         if (!sl[n].bytes || sl[n].stream != stream) continue;
         layout = (layout ^ (uint64_t(n) << 56 | uint64_t(sl[n].offset) << 24 | sl[n].format)) * 0xFF51AFD7ED558CCDull;
         lo = std::min(lo, sl[n].offset), hi = std::max(hi, sl[n].offset + sl[n].bytes);
-        ++n_attrs;
     }
     const uint32_t src_at = stream_at + lo;
     const uint64_t span = uint64_t(stride) * (count - 1) + (hi - lo);
@@ -1753,7 +1766,7 @@ bool stream_from_arena(rt::Context& c, Device& d, const std::array<Slot, 16>& sl
     // Any lock has a run compared again, as before v0.43.1 (only its own buffer's with QILIN_QUICK_COMPARE).
     static const bool per_buffer = std::getenv("QILIN_QUICK_COMPARE") != nullptr;
     const uint32_t locked = per_buffer ? d.vertex_lock_of(stream_at) : d.vertex_epoch;
-    const bool kept = r.bytes && r.src.size() == span;
+    const bool kept = r.vertices && r.src.size() == span;
     const bool still = kept && d.swaps - r.changed >= kSettledSwaps && r.checked_epoch >= locked;
     const bool seen = still && r.checked_swap == d.swaps;
     const bool quick = still && !seen && quick_look(d, key);
@@ -1779,7 +1792,7 @@ bool stream_from_arena(rt::Context& c, Device& d, const std::array<Slot, 16>& sl
         r.checked_swap = d.swaps, r.checked_epoch = d.vertex_epoch;
     } else {
         r.changed = d.swaps;
-        if (r.bytes && ++r.changes >= kUnstableChanges) {  // changes every time: not worth keeping
+        if (r.vertices && ++r.changes >= kUnstableChanges) {  // changes every time: not worth keeping
             forget_vertex_run(d, r);
             r.src.clear();
             r.src.shrink_to_fit();
@@ -1787,22 +1800,17 @@ bool stream_from_arena(rt::Context& c, Device& d, const std::array<Slot, 16>& sl
             r.unstable_until = d.swaps + kUnstableSwaps;
             return false;
         }
-        // Converted afresh into new space (the old may still be read by draws in flight).
+        // Converted afresh into new vertices (the old may still be read by
+        // draws in flight), each attribute into its plane at the same index.
         forget_vertex_run(d, r);
-        const uint64_t bytes = uint64_t(n_attrs) * count * 16;
-        void* write = nullptr;
-        if (!d.renderer->arena_alloc(bytes, &r.offset, &write)) {
+        if (!d.renderer->arena_alloc(count, &r.first)) {
             sweep_vertex_runs(d, 2);
-            if (!d.renderer->arena_alloc(bytes, &r.offset, &write)) return false;
+            if (!d.renderer->arena_alloc(count, &r.first)) return ++d.arena_full, false;
         }
-        r.bytes = bytes;
-        float* out = static_cast<float*>(write);
-        uint32_t k = 0;
+        r.vertices = count;
         for (uint32_t n = 0; n < 16; ++n) {
             if (!sl[n].bytes || sl[n].stream != stream) continue;
-            r.attr_offset[n] = k * count * 16;
-            convert_attribute_run(mem(c).base + stream_at + sl[n].offset, stride, count, sl[n].format, out + size_t(k) * count * 4);
-            ++k;
+            convert_attribute_run(mem(c).base + stream_at + sl[n].offset, stride, count, sl[n].format, d.renderer->arena_attribute(n, r.first));
         }
         r.src.assign(src, src + span);
         r.sample = sample_bytes(src, span);
@@ -1810,7 +1818,7 @@ bool stream_from_arena(rt::Context& c, Device& d, const std::array<Slot, 16>& sl
     for (uint32_t n = 0; n < 16; ++n) {
         if (!sl[n].bytes || sl[n].stream != stream) continue;
         v.mask |= 1u << n;
-        v.arena[n] = r.offset + r.attr_offset[n];
+        v.arena[n] = r.first;
     }
     return true;
 }
@@ -2720,7 +2728,15 @@ void fixed_function_combiners(rt::Context& c, const char* fn, gfx::nv2a::Combine
 }
 
 // A draw, as the original's state flush leaves the GPU, into the renderer.
-void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertices&& v, std::vector<uint32_t> seq, bool indexed) {
+// `raw`: an indexed draw's 16-bit indices where they are in guest memory,
+// for primitives Vulkan draws as they are (seq is then unused).
+struct RawIndices {
+    const uint8_t* at = nullptr;
+    uint32_t count = 0;
+    int32_t base_vertex = 0;  // added to each
+};
+void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertices&& v, std::vector<uint32_t> seq, bool indexed,
+                const RawIndices& raw = {}) {
     st(c, kDeviceStorage + 8, ld(c, kDeviceStorage + 8) | 0x800u);
     if (!v.count) {
         t_spare_vertices = std::move(v), t_spare_sequence = std::move(seq);
@@ -3075,7 +3091,8 @@ void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertic
             cmd.arena[n] = v.arena[n];
             if (v.constant & (1u << n)) cmd.constant_inputs |= 1u << n;
         }
-    if (indexed) cmd.indices = seq.data(), cmd.index_count = uint32_t(seq.size());
+    if (raw.at) cmd.indices_u16 = raw.at, cmd.index_count = raw.count, cmd.base_vertex = raw.base_vertex;
+    else if (indexed) cmd.indices = seq.data(), cmd.index_count = uint32_t(seq.size());
     cmd.vs_uniforms = vsu.data();
     cmd.fs_uniforms = fsu.data();
     if (trace_draws(d)) {
@@ -3178,7 +3195,9 @@ void draw_vertices(rt::Context& c) {
     Device& d = device(fn);
     const uint32_t primitive = arg(c, 0), start = arg(c, 1), count = arg(c, 2);
     consume_dirty_state(c, 0);
-    issue_draw(c, d, fn, primitive, vertex_arrays(c, fn, 0, start, count), identity_sequence(count), false);
+    // (The sequence only for the primitives convert_primitive makes lists of.)
+    const bool as_they_are = primitive == 1 || primitive == 2 || primitive == 4 || primitive == 5 || primitive == 6;
+    issue_draw(c, d, fn, primitive, vertex_arrays(c, fn, 0, start, count), identity_sequence(as_they_are ? 0 : count), false);
     ret(c, c.eax, 12);
 }
 
@@ -3228,16 +3247,35 @@ void draw_indexed_vertices(rt::Context& c) {
     const uint32_t primitive = arg(c, 0), count = arg(c, 1), index_data = arg(c, 2);
     const uint32_t base = ld(c, kDeviceStorage + 0x1C);
     consume_dirty_state(c, base);
-    std::vector<uint32_t> indices = take_sequence(count);
+    // The whole list checked once, then read in place for its bounds (a
+    // plain loop the compiler vectorises).
+    rt::check(mem(c), index_data, uint64_t(count) * 2, 0);
+    const uint8_t* src = mem(c).base + index_data;
     uint32_t lo = 0xFFFF, hi = 0;
     for (uint32_t k = 0; k < count; ++k) {
-        indices[k] = rt::ld16(mem(c), index_data + 2 * k, 0);
-        lo = std::min(lo, indices[k]);
-        hi = std::max(hi, indices[k]);
+        uint16_t i;
+        std::memcpy(&i, src + 2 * k, 2);
+        lo = std::min<uint32_t>(lo, i);
+        hi = std::max<uint32_t>(hi, i);
     }
     if (!count) lo = hi = 0;
-    for (auto& i : indices) i -= lo;
-    issue_draw(c, d, fn, primitive, vertex_arrays(c, fn, base, lo, count ? hi - lo + 1 : 0), std::move(indices), true);
+    // The vertices from the lowest index on. Points, lines, line strips,
+    // triangle lists and strips take the game's indices as they are, the
+    // lowest taken off by the draw's base vertex (half the bytes into the
+    // renderer's ring, and no pass over them here); the rest are made lists
+    // (convert_primitive) from the indices less the lowest.
+    const bool as_they_are = primitive == 1 || primitive == 2 || primitive == 4 || primitive == 5 || primitive == 6;
+    std::vector<uint32_t> indices = take_sequence(as_they_are ? 0 : count);
+    if (!as_they_are) {
+        for (uint32_t k = 0; k < count; ++k) {
+            uint16_t i;
+            std::memcpy(&i, src + 2 * k, 2);
+            indices[k] = uint32_t(i) - lo;
+        }
+    }
+    RawIndices raw;
+    if (as_they_are && count) raw = {src, count, -int32_t(lo)};
+    issue_draw(c, d, fn, primitive, vertex_arrays(c, fn, base, lo, count ? hi - lo + 1 : 0), std::move(indices), true, raw);
     ret(c, c.eax, 12);
 }
 

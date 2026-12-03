@@ -65,7 +65,7 @@ struct CombinerSetup {
 };
 
 // The register combiners, the final combiner and the alpha test, with the
-// textures the setup's texture modes sample (set 0, bindings 2-5).
+// textures the setup's texture modes sample (set 1, bindings 0-3).
 std::vector<uint32_t> combiners(const CombinerSetup& s);
 
 // Unsupported settings, named, for the caller to report; empty if supported.

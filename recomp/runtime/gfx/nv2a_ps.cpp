@@ -236,7 +236,7 @@ std::vector<uint32_t> combiners(const CombinerSetup& s) {
     auto sample = [&](uint32_t i, uint32_t dims, Id coords) {  // coords: vec2, vec3 or (cube) vec3; 0 with no texture
         if (!s.texture_dims[i]) return p.zero4;
         const Id sampler_type = dims == 6 ? b.t_sampler_cube() : dims == 3 ? b.t_sampler3d() : b.t_sampler2d();
-        const Id smp = b.load(sampler_type, b.sampler(sampler_type, 0, 2 + i));
+        const Id smp = b.load(sampler_type, b.sampler(sampler_type, 1, i));
         if (dims == 2) {
             const Id scale = p.uniform(kFsTexScale + i);
             coords = b.op(op::FMul, b.t_vec(2), {coords, b.shuffle(b.t_vec(2), scale, scale, {0, 1})});
@@ -324,7 +324,7 @@ std::vector<uint32_t> combiners(const CombinerSetup& s) {
         } else if ((m == kProject2d || m == kProject3d || m == kCubemap) && s.texture_dims[i]) {
             const uint32_t dims = s.texture_dims[i];
             const Id sampler_type = dims == 6 ? b.t_sampler_cube() : dims == 3 ? b.t_sampler3d() : b.t_sampler2d();
-            const Id sampler = b.sampler(sampler_type, 0, 2 + i);
+            const Id sampler = b.sampler(sampler_type, 1, i);
             const Id smp = b.load(sampler_type, sampler);
             if (m == kCubemap) {
                 result = b.op(op::ImageSampleImplicitLod, p.v4, {smp, b.shuffle(p.v3, t[i], t[i], {0, 1, 2})});

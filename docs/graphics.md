@@ -153,6 +153,19 @@ F9 starts a capture: for the next 12 frames the draw trace runs with every detai
 
 **Long frames** (v0.41.2, finer in v0.42.0) go to the log: every frame over 50 ms, and frames over 10 ms that took two and a half times the running average (at most 40 a second, 2000 a run), each with the game's share (and within it file reads, pipelines made for draws, textures made or written) and presenting's. `QILIN_NO_DRAW=1` skips every draw (clears and presents stay), which lets a software renderer reach 150 frames a second headless: how the sound and the game's logic are tried at a fast machine's rates.
 
+## Binding, vertex planes and pipelines (from SimpsonsRoadRage)
+
+The renderer (`gfx/renderer.cpp`, `gfx.hpp`, `texture.cpp`) is SimpsonsRoadRage--QilinRecomp's of 2026-12-03, which grew from this one: its rounds 6 to 10 of speed work, each measured there (its `docs/graphics.md` has the measurements and the reasons). This game keeps its own cull and front-face rule (the pipeline's front stays clockwise, so two-sided colours need no second mode) and the iPad's `park`.
+
+- **Two descriptor sets:** set 0 the uniforms (the vertex block, the combiners' block), bound again only when an offset changes; set 1 the textures, one set for each combination of views and samplers, kept from frame to frame, so a draw allocates and writes no set. Each block goes into the ring only when it differs where it matters (the vertex block only in the vec4s the draw's program reads).
+- **Topology at the draw** (`vkCmdSetPrimitiveTopology`, core in Vulkan 1.3): strips and lists of the same shaders share a pipeline.
+- **Vertex planes:** each vertex attribute has a buffer of its own, a vec4 for every vertex index; a draw's attributes sit at one index, so the bindings stay and the draw names its vertices by `firstVertex` or `vertexOffset`. The arena (`d3d.cpp`'s `stream_from_arena`) counts vertices, not bytes: 524,288, then 262,144 a submission slot for draws' own vertices (Simpsons has 65,536: too few for this game's mansion, below). Planes are 16 MB each, 14 of them in this game. Indexed draws hand over the game's 16-bit indices where they are, the lowest index taken off by the base vertex.
+- **Pipelines on a thread of their own:** a pipeline no draw has needed before is made on the builder thread; the draws are kept and recorded in order once it is ready, so the pictures are the same (`QILIN_SYNC_PIPELINES=1` makes them on the draw). The pipeline cache is saved on a thread of its own and at exit.
+- **The GPU's work:** textures that are grey, grey with alpha, alpha alone, or red and green alone are kept in one or two channels; SMAA's edges are two channels; the present pass is made for the picture's settings. Texture decoding is a row at a time with a converter chosen once a level (2 to 9 times faster in Simpsons, the same bytes).
+- **Counts:** `QILIN_DRAW_STATS=1` prints draws and binds every 300 frames; `QILIN_GPU_STATS=1` the passes, the bytes loaded and stored, why passes end, uploads and the textures fewer channels would hold.
+
+**In the self test** (`selftest.txt`, 372 s through the front end, the story and the mansion, about 19,800 frames and 13.1 M draws, GTX 1080 Ti): pipeline binds in 10.6% of draws, descriptor-set binds in 35%, vertex-buffer binds in 32% (Simpsons' race 3%: this game draws more streams that keep changing, and its constant attributes sit in the ring); 2.6 to 3.9 render passes a frame. From about frame 14,000 (the mansion's imps) the arena stays full, as runs of dynamic geometry at a new address each frame wait there until they go unused (1,048,576 vertices filled the same way); the runs that find no room are drawn from the slots. With Simpsons' 65,536 vertices a slot that took 8,052 extra submissions for room; with 262,144, 358.
+
 ## Next
 
 1. **The fixed-function pipelines**, as the game reaches them.
