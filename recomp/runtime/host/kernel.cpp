@@ -78,7 +78,7 @@ void rtl_leave_critical_section(rt::Context& c) {
     st(c, cs + kCsLock, lock);
     if (rec == 0) {
         st(c, cs + kCsOwner, 0);
-        if (int32_t(lock) >= 0) sched::set_event(cs);  // a waiter takes it
+        if (int32_t(lock) >= 0) sched::set_event(cs, 1);  // a waiter takes it, boosted as by NT's hand-over
     }
     ret(c, c.eax, 4);
 }

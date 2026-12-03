@@ -97,7 +97,9 @@ struct ThreadExit {};  // unwinds a terminated thread's host stack
 
 struct Thread {
     uint32_t kthread = 0, id = 0;
-    int priority = 8, increment = 0;
+    int priority = 8, increment = 0;  // the current priority; the base's increment over 8
+    // The quantum whose end last lowered a boosted priority (each ends one step).
+    Clock::time_point decayed_at{};
     bool running = false, terminated = false, ready = false;
     int suspend = 0;
     std::condition_variable cv;
@@ -244,8 +246,34 @@ std::optional<uint32_t> try_satisfy(Thread* t) {
         if (signalled(t->objects[i], t)) return acquire(t->objects[i], t) + uint32_t(i);
     return std::nullopt;
 }
-// Something was signalled: waits it satisfies end, in the order they began.
-void signalled_changed() {
+int priority_for(int increment);
+// The kernel's priority boost: a thread whose wait something satisfies runs
+// at its base priority plus the signaller's increment (KeSetEvent's, 1 for
+// NtSetEvent's EVENT_INCREMENT), up to 15, if that's higher than it has;
+// each quantum it then ends running takes one step off, down to its base
+// (decay). So a thread woken by another of its own priority runs at once,
+// as on the console, instead of after the waker's quantum (a loader that
+// wakes its file thread for each read and then polls for the result
+// without waiting got one read per quantum).
+void boost(Thread* t, int increment) {
+    const int base = priority_for(t->increment);
+    const int p = std::min(base + increment, 15);
+    if (increment <= 0 || base >= 16 || p <= t->priority) return;
+    t->priority = p;
+    rt::st8(mem(mc()), t->kthread + kThreadPriority, uint8_t(p), 0);
+}
+// A boosted thread's quantum ends: one step back towards its base.
+void decay(Thread* t) {
+    if (t->decayed_at == s().quantum_end) return;
+    t->decayed_at = s().quantum_end;
+    if (t->priority <= priority_for(t->increment)) return;
+    --t->priority;
+    rt::st8(mem(mc()), t->kthread + kThreadPriority, uint8_t(t->priority), 0);
+}
+
+// Something was signalled (with the signaller's priority increment): waits
+// it satisfies end, in the order they began.
+void signalled_changed(int increment = 0) {
     for (bool again = true; again;) {
         again = false;
         for (auto it = s().waiting.begin(); it != s().waiting.end(); ++it) {
@@ -254,6 +282,7 @@ void signalled_changed() {
                 t->result = *r;
                 t->waiting = false;
                 s().waiting.erase(it);
+                boost(t, increment);
                 make_ready(t);
                 again = true;
                 break;
@@ -369,6 +398,7 @@ void clock_thread() {
         }
         // The quantum: another thread of the running one's priority goes next.
         if (Thread* cur = s().current; cur && now >= s().quantum_end) {
+            decay(cur);
             if (Thread* r = best_ready(); r && r->priority >= cur->priority) rt::g_preempt.store(true, std::memory_order_relaxed);
             else s().quantum_end = now + kQuantum;
         }
@@ -597,7 +627,7 @@ uint32_t release_mutant(uint32_t o, int32_t* prev) {
     set_state(o, *prev + 1);
     if (*prev + 1 == 1) {
         st(mc(), o + kMutantOwner, 0);
-        signalled_changed();
+        signalled_changed(1);  // MUTANT_INCREMENT
     }
     return kStatusSuccess;
 }
@@ -612,22 +642,22 @@ void nt_release_mutant(rt::Context& c) {
 }
 
 // LONG KeSetEvent(PRKEVENT, KPRIORITY Increment, BOOLEAN Wait) (145)
-int32_t set_event_locked(uint32_t o) {
+int32_t set_event_locked(uint32_t o, int increment) {
     const int32_t prev = state_of(o);
     set_state(o, 1);
-    signalled_changed();
+    signalled_changed(increment);
     return prev;
 }
 void ke_set_event(rt::Context& c) {
     std::lock_guard lk(s().mu);
-    ret(c, uint32_t(set_event_locked(arg(c, 0))), 12);
+    ret(c, uint32_t(set_event_locked(arg(c, 0), int32_t(arg(c, 1)))), 12);
 }
 // NTSTATUS NtSetEvent(HANDLE, PLONG PreviousState) (225)
 void nt_set_event(rt::Context& c) {
     const uint32_t o = object_of(arg(c, 0)), pp = arg(c, 1);
     if (!o) return ret(c, kStatusInvalidHandle, 8);
     std::lock_guard lk(s().mu);
-    const int32_t prev = set_event_locked(o);
+    const int32_t prev = set_event_locked(o, 1);  // EVENT_INCREMENT
     if (pp) st(c, pp, uint32_t(prev));
     ret(c, kStatusSuccess, 8);
 }
@@ -905,9 +935,9 @@ void sleep_until(Clock::time_point t) {
     wait({}, false, t);
 }
 
-void set_event(uint32_t event) {
+void set_event(uint32_t event, int increment) {
     std::lock_guard lk(s().mu);
-    set_event_locked(event);
+    set_event_locked(event, increment);
 }
 
 void wait_object(uint32_t object) { wait({object}, false, std::nullopt); }
@@ -991,10 +1021,11 @@ void preempt() {
         run_dpcs(lk);
         S.dpc_running = false;
     }
+    if (S.current == me && Clock::now() >= S.quantum_end) decay(me);
     Thread* r = best_ready();
     if (!r || S.current != me) return;
     const bool higher = r->priority > me->priority;
-    const bool turn = r->priority == me->priority && Clock::now() >= S.quantum_end;
+    const bool turn = r->priority >= me->priority && Clock::now() >= S.quantum_end;
     if (!higher && !turn) return;
     me->running = false;
     S.current = nullptr;
