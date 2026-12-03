@@ -14,6 +14,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 ### Fixed
 
 - **Zero normals in vertex programs**: RCP and RSQ of 0 are infinite, and the NV2A's vertex unit takes 0 × ∞ as 0 where a PC's GPU makes it NaN, so a zero normal normalised (dp3, rsq, mul) came out as NaN and whatever was lit by it could turn black or vanish. Their results are now kept finite (the largest float in place of infinity). From BarbieWildHorseRescue-QilinRecomp (its 0.9.1), with its renderer test.
+- **fsin, fcos, fsincos and fptan of a NaN or an infinity**: the range test took them for an operand too large (C2 set, the operand left as it was), and fsincos and fptan then didn't push, leaving the x87 stack one short of the hardware's. Only a finite operand of 2^63 or more is out of range now. From SimpsonsRoadRage--QilinRecomp, whose difftest found it; the difftest's reference here gets the matching correction (Unicorn makes the same mistake for an infinity).
 
 ## [0.49.3] - 2026-11-29
 
