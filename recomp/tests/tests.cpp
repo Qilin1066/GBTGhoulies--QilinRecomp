@@ -674,6 +674,13 @@ int main() {
     }
 
     // ---------------------------------------------------------------- runtime helpers
+    // fsin, fcos, fsincos, fptan: out of range is a finite |x| >= 2^63; a NaN or an infinity is in range
+    // (an invalid operation: NaN results, written and pushed).
+    CHECK(rt::x87_trig_in_range(1.0) && rt::x87_trig_in_range(-0x1.fffffffffffffp62) && !rt::x87_trig_in_range(0x1p63) &&
+          !rt::x87_trig_in_range(-0x1p100) && !rt::x87_trig_in_range(0x1.fffffffffffffp1023));
+    CHECK(rt::x87_trig_in_range(rt::dfrom(0x7FF8000000000000ull)) && rt::x87_trig_in_range(rt::dfrom(0xFFF0000000000000ull)) &&
+          rt::x87_trig_in_range(rt::dfrom(0x7FF0000000000000ull)));
+    CHECK(rt::fsin(rt::dfrom(0x7FF0000000000000ull)) != rt::fsin(rt::dfrom(0x7FF0000000000000ull)));  // NaN
     CHECK(rt::parity8(0) && !rt::parity8(1) && rt::parity8(3) && rt::parity8(0x100));
     CHECK(rt::cvtt_f32_i32(-1.9f) == uint32_t(-1));
     CHECK(rt::cvtt_f32_i32(std::numeric_limits<float>::quiet_NaN()) == 0x80000000u);
