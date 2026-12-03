@@ -19,3 +19,9 @@ platform. Only `CMakeLists.txt`, `cmake/`, `include/`, `src/`, `LICENSE` and
 To update: fetch the new tag with `--recurse-submodules`, copy the same
 directories over, update this table, rebuild, and rerun the LLVM decoder
 cross-check (`tools/check/check_xbe.sh`).
+
+Not vendored, fetched by CMake at pinned SHA-256s: SDL3 (`release-3.4.20`, zlib licence) where no
+installed SDL3 is used; and, for iPadOS and iOS builds only (`QILIN_IOS`, the iOS kit), volk and
+Vulkan-Headers at `vulkan-sdk-1.4.363.0` (the same licences as the vendored ones), since that volk has
+`VOLK_NAMESPACE`, which a statically linked MoltenVK needs. MoltenVK itself (`v1.4.2`, Apache-2.0) is
+taken by the macOS workflow from its release, pinned too (`docs/platforms.md`).
