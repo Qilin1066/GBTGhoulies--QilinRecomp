@@ -36,4 +36,7 @@ compile_commands.json
 *.swp
 .DS_Store
 Thumbs.db
+# A run's output kept beside the checkout, and an assistant's local settings.
+*.log
+
 __pycache__/
