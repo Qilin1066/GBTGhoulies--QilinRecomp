@@ -194,6 +194,13 @@ void Menu::close() {
 }
 
 void Menu::tick() {
+    // Full screen as last left with F11 or Alt+Enter, kept for the next
+    // start (it was saved only when this menu was closed afterwards).
+    if (bool full = false; window_.take_fullscreen_switch(&full) && full != s_.fullscreen) {
+        s_.fullscreen = full;
+        if (!open_ && !platform::save_settings(folder_, s_))
+            std::printf("qilin_run: the settings can't be saved to %s\n", qilin::utf8_path(platform::settings_file(folder_)).c_str());
+    }
     if (!ok_) return;
     const uint64_t now = SDL_GetTicks();
     if (capture_ >= 0 && now >= capture_until_) capture_ = -1, note_ = "Nothing was pressed: unchanged.";

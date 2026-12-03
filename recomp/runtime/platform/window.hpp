@@ -54,6 +54,10 @@ public:
     void pump(Input* input = nullptr, const std::function<bool(const SDL_Event&)>& hook = {});
     bool fullscreen() const;
     void set_fullscreen(bool on);
+    // F11 or Alt+Enter switched full screen since the last call: true once,
+    // with *on what was asked for (the window may still be on its way), so
+    // the setting can follow it.
+    bool take_fullscreen_switch(bool* on);
     ::SDL_Window* sdl() const { return window_; }
     bool quit_requested() const { return quit_; }
 
@@ -61,6 +65,7 @@ private:
     Window() = default;
     ::SDL_Window* window_ = nullptr;
     bool quit_ = false;
+    bool fullscreen_switched_ = false, fullscreen_asked_ = false;  // (take_fullscreen_switch)
 };
 
 }  // namespace qilin::platform

@@ -12,6 +12,11 @@
 // they're removed. The keyboard also drives port 1 (index 0): merged with
 // the controller there, and on its own when no controller is connected, so
 // the game can be played without one.
+//
+// While the game's window lacks the keyboard focus the controllers read as
+// idle and their motors rest: a pad used in another program would otherwise
+// play the game too (SDL reports controllers in the background, which
+// hot-plugging needs). A run with no window never loses the focus.
 #pragma once
 
 #include <array>
@@ -54,7 +59,7 @@ public:
     bool start();
     ~Input();
 
-    void on_event(const SDL_Event& e);  // connections and removals; the window forwards every event
+    void on_event(const SDL_Event& e);  // connections, removals and the window's focus; the window forwards every event
 
     PadState state(uint32_t port) const;  // as of the last events handled
     uint32_t connected_ports() const;     // bit n: port n has a controller (or the keyboard)
@@ -76,6 +81,7 @@ private:
     std::array<Port, kPorts> ports_{};
     bool started_ = false;
     bool rumble_on_ = true;
+    bool focused_ = true;  // the window has the keyboard focus (true with no window)
     std::array<std::vector<int>, kControlCount> keys_;  // SDL scancodes
     void attach(uint32_t id);
     void detach(uint32_t id);
