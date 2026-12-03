@@ -60,12 +60,16 @@ public:
     bool take_fullscreen_switch(bool* on);
     ::SDL_Window* sdl() const { return window_; }
     bool quit_requested() const { return quit_; }
+    // iPadOS: the app isn't in front (from SDL's "will enter background" to
+    // its "did enter foreground"), where it may do no GPU work. Never on the desktops.
+    bool background() const { return background_; }
 
 private:
     Window() = default;
     ::SDL_Window* window_ = nullptr;
     bool quit_ = false;
     bool fullscreen_switched_ = false, fullscreen_asked_ = false;  // (take_fullscreen_switch)
+    bool background_ = false;
 };
 
 }  // namespace qilin::platform

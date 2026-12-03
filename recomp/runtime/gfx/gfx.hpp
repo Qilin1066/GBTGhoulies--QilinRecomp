@@ -193,6 +193,11 @@ public:
     // Shows the front buffer again, with the overlay (a paused game's
     // frame under the menu); no flip.
     virtual void present_again() = 0;
+    // The app going to the background (iPadOS: no GPU work is allowed
+    // there), parked true: what's drawn so far submitted, and the GPU's work
+    // finished; and back, parked false: the window's swapchain made again at
+    // the next present. Nothing is drawn or presented in between.
+    virtual void park(bool parked) { (void)parked; }
     // Takes the window's next image now, for the next present: with vsync
     // that waits until the display has a free one (its refresh), so the game
     // reads its input for the next frame just after it. False where there's

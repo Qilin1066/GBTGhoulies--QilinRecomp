@@ -12,6 +12,10 @@
 
 #include <cstdlib>
 
+#if defined(QILIN_IOS)
+#include "ios.hpp"
+#endif
+
 namespace qilin::platform {
 namespace {
 
@@ -37,6 +41,20 @@ bool start_video(std::string* error) {
 std::unique_ptr<Window> Window::create(const std::string& title, uint32_t width, uint32_t height, bool fullscreen,
                                        std::string* error) {
     if (!start_video(error)) return nullptr;
+#if defined(QILIN_IOS)
+    // The whole screen, always: a Metal window, whose layer the Vulkan
+    // surface is made from (ios.cpp), so SDL never looks for a Vulkan library.
+    (void)width, (void)height, (void)fullscreen;
+    SDL_Rect screen{0, 0, 1024, 768};
+    SDL_GetDisplayBounds(SDL_GetPrimaryDisplay(), &screen);
+    std::unique_ptr<Window> w(new Window);
+    w->window_ = SDL_CreateWindow(title.c_str(), screen.w, screen.h, SDL_WINDOW_METAL | SDL_WINDOW_FULLSCREEN | SDL_WINDOW_BORDERLESS | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+    if (!w->window_) {
+        *error = std::string("can't open a window: ") + SDL_GetError();
+        return nullptr;
+    }
+    return w;
+#else
     SDL_WindowFlags flags = SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
     if (fullscreen) flags |= SDL_WINDOW_FULLSCREEN;  // borderless, at the desktop's mode
     // As large as fits nine tenths of the main display's usable area, at the
@@ -56,6 +74,7 @@ std::unique_ptr<Window> Window::create(const std::string& title, uint32_t width,
     }
     SDL_SetWindowMinimumSize(w->window_, 160, 120);
     return w;
+#endif
 }
 
 Window::~Window() {
@@ -63,20 +82,32 @@ Window::~Window() {
 }
 
 std::vector<const char*> Window::vulkan_instance_extensions() const {
+#if defined(QILIN_IOS)
+    return ios::vulkan_instance_extensions();
+#else
     Uint32 n = 0;
     const char* const* names = SDL_Vulkan_GetInstanceExtensions(&n);
     return names ? std::vector<const char*>(names, names + n) : std::vector<const char*>{};
+#endif
 }
 
+#if defined(QILIN_IOS)
+void* Window::vulkan_loader() const { return ios::moltenvk_loader(); }  // linked in: SDL's Vulkan loading is never used
+#else
 void* Window::vulkan_loader() const { return reinterpret_cast<void*>(SDL_Vulkan_GetVkGetInstanceProcAddr()); }
+#endif
 
 uint64_t Window::create_surface(void* instance, std::string* error) const {
+#if defined(QILIN_IOS)
+    return ios::create_metal_surface(window_, instance, error);
+#else
     VkSurfaceKHR surface{};
     if (!SDL_Vulkan_CreateSurface(window_, static_cast<VkInstance>(instance), nullptr, &surface)) {
         *error = std::string("can't make a Vulkan surface for the window: ") + SDL_GetError();
         return 0;
     }
     return uint64_t(surface);
+#endif
 }
 
 namespace {
@@ -107,10 +138,15 @@ void Window::pixel_size(uint32_t* width, uint32_t* height) const {
 
 bool Window::minimized() const { return (SDL_GetWindowFlags(window_) & SDL_WINDOW_MINIMIZED) != 0; }
 
+#if defined(QILIN_IOS)
+bool Window::fullscreen() const { return true; }  // always, on iPadOS
+void Window::set_fullscreen(bool) {}
+#else
 bool Window::fullscreen() const { return (SDL_GetWindowFlags(window_) & SDL_WINDOW_FULLSCREEN) != 0; }
 void Window::set_fullscreen(bool on) {
     if (on != fullscreen()) SDL_SetWindowFullscreen(window_, on);
 }
+#endif
 bool Window::take_fullscreen_switch(bool* on) {
     if (!fullscreen_switched_) return false;
     fullscreen_switched_ = false;
@@ -141,6 +177,19 @@ void Window::pump(Input* input, const std::function<bool(const SDL_Event&)>& hoo
             break;
         case SDL_EVENT_QUIT:
         case SDL_EVENT_WINDOW_CLOSE_REQUESTED: quit_ = true; break;
+#if defined(QILIN_IOS)
+        // The app leaving the front (the home screen, the app switcher, a
+        // call) and coming back: the game parks in between (d3d.cpp).
+        case SDL_EVENT_WILL_ENTER_BACKGROUND:
+        case SDL_EVENT_DID_ENTER_BACKGROUND:
+            if (!background_) std::printf("qilin_run: the app went to the background\n");
+            background_ = true;
+            break;
+        case SDL_EVENT_DID_ENTER_FOREGROUND:
+            if (background_) std::printf("qilin_run: the app is in front again\n");
+            background_ = false;
+            break;
+#else
         case SDL_EVENT_KEY_DOWN:
             if (!e.key.repeat && (e.key.key == SDLK_F11 || (e.key.key == SDLK_RETURN && (e.key.mod & SDL_KMOD_ALT)))) {
                 fullscreen_asked_ = !(SDL_GetWindowFlags(window_) & SDL_WINDOW_FULLSCREEN);
@@ -148,6 +197,7 @@ void Window::pump(Input* input, const std::function<bool(const SDL_Event&)>& hoo
                 SDL_SetWindowFullscreen(window_, fullscreen_asked_);
             }
             break;
+#endif
         default: break;
         }
     }

@@ -35,6 +35,11 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
+#if defined(QILIN_IOS)
+#include <mach/mach.h>
+#include <mach/mach_error.h>
+#include <mach/vm_map.h>
+#endif
 
 namespace qilin::host {
 namespace {
@@ -115,6 +120,50 @@ void host_take_back(uint8_t* p, size_t n) {
 }
 size_t host_page() { return 0x1000; }
 #else
+#if defined(QILIN_IOS)
+// iPadOS and iOS: an app's sandbox allows no POSIX shared memory (shm_open),
+// so RAM is one Mach memory object, mapped at each view's place over the
+// reservation (vm_map, VM_FLAGS_OVERWRITE), as Dolphin's iOS memory arena
+// does. The 4 GB reservation itself is the same; a device that doesn't give
+// an app that much address space says so here (the fix is the extended
+// virtual addressing entitlement, docs/platforms.md).
+uint8_t* map(uint32_t ram, std::string* error) {
+    void* r = mmap(nullptr, kReservation, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (r == MAP_FAILED) {
+        *error = std::string("can't reserve 4 GB of address space: ") + std::strerror(errno) +
+                 " (this iPad gives the app less: it needs the extended virtual addressing entitlement)";
+        return nullptr;
+    }
+    auto* base = static_cast<uint8_t*>(r);
+    const mach_port_t task = mach_task_self();
+    vm_address_t block = 0;
+    kern_return_t kr = vm_allocate(task, &block, ram, VM_FLAGS_ANYWHERE);
+    if (kr != KERN_SUCCESS) {
+        *error = std::string("can't create guest RAM: ") + mach_error_string(kr);
+        return nullptr;
+    }
+    memory_object_size_t size = ram;
+    mach_port_t entry = MACH_PORT_NULL;
+    kr = mach_make_memory_entry_64(task, &size, block, VM_PROT_READ | VM_PROT_WRITE, &entry, MACH_PORT_NULL);
+    vm_deallocate(task, block, ram);  // the entry keeps the memory
+    if (kr != KERN_SUCCESS || size < ram) {
+        *error = std::string("can't create guest RAM: ") + mach_error_string(kr);
+        return nullptr;
+    }
+    for (const View& v : views(ram)) {
+        vm_address_t at = vm_address_t(base + v.at);
+        kr = vm_map(task, &at, vm_size_t(v.size), 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, entry, 0, FALSE,
+                    VM_PROT_READ | VM_PROT_WRITE, VM_PROT_READ | VM_PROT_WRITE, VM_INHERIT_NONE);
+        if (kr != KERN_SUCCESS) {
+            *error = std::string("can't map guest RAM: ") + mach_error_string(kr);
+            mach_port_deallocate(task, entry);
+            return nullptr;
+        }
+    }
+    mach_port_deallocate(task, entry);  // the mappings keep it
+    return base;  // the virtual memory is the reservation's own pages: no access until committed
+}
+#else
 uint8_t* map(uint32_t ram, std::string* error) {
     int fd = -1;
 #if defined(__linux__)
@@ -147,6 +196,7 @@ uint8_t* map(uint32_t ram, std::string* error) {
     close(fd);  // the mappings keep it
     return base;  // the virtual memory is the reservation's own pages: no access until committed
 }
+#endif  // the map
 
 size_t host_page() {
     static const size_t page = size_t(sysconf(_SC_PAGESIZE));

@@ -30,12 +30,45 @@
 #include "host.hpp"
 #include "strf.hpp"
 
+#if defined(QILIN_IOS)
+#include <pthread.h>
+#include <cstdlib>
+#endif
+
 namespace qilin::rt {
 void preempt();
 }
 
 namespace qilin::host::sched {
 namespace {
+
+#if defined(QILIN_IOS)
+// A guest thread's host thread. iOS gives a new thread 512 KB of stack, too
+// little for lifted code, which nests as deeply as the guest's calls: 16 MB,
+// as Windows' game threads get (and the main thread, platform/ios.cpp).
+template <class Body>
+void start_host_thread(Body body) {
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, size_t(16) << 20);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    auto* held = new Body(std::move(body));
+    pthread_t thread;
+    const int failed = pthread_create(&thread, &attr, [](void* p) -> void* {
+        std::unique_ptr<Body> b(static_cast<Body*>(p));
+        (*b)();
+        return nullptr;
+    }, held);
+    pthread_attr_destroy(&attr);
+    if (failed) {
+        std::fprintf(stderr, "qilin: can't start a guest thread: %s\n", std::strerror(failed));
+        std::abort();
+    }
+}
+#else
+template <class Body>
+void start_host_thread(Body body) { std::thread(std::move(body)).detach(); }
+#endif
 
 rt::Mem mem(const rt::Context& c) { return rt::Mem{c.mem, c.mem_size}; }
 uint32_t ld(const rt::Context& c, uint32_t a) { return rt::ld32(mem(c), a, 0); }
@@ -488,7 +521,7 @@ void ps_create_system_thread_ex(rt::Context& c) {
     t->ctx.esp = (top - tls) & ~15u;
     Thread* tp = t.get();
     const uint32_t routine = system ? system : start;
-    std::thread([tp, routine, system, start, context] {
+    start_host_thread([tp, routine, system, start, context] {
         t_self = tp;
         {
             std::unique_lock lk(s().mu);
@@ -502,7 +535,7 @@ void ps_create_system_thread_ex(rt::Context& c) {
         }
         std::unique_lock lk(s().mu);
         if (!tp->terminated) terminate(tp, lk);
-    }).detach();
+    });
     {
         std::lock_guard lk(s().mu);
         s().threads.push_back(std::move(t));

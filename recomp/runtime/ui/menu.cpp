@@ -14,6 +14,9 @@
 #include "imgui_impl_vulkan.h"
 #include "input.hpp"
 #include "window.hpp"
+#if defined(QILIN_IOS)
+#include "ios.hpp"
+#endif
 
 #ifndef QILIN_VERSION
 #define QILIN_VERSION "?"
@@ -219,6 +222,15 @@ void Menu::tick() {
     ImGui_ImplVulkan_NewFrame();
     ImGui_ImplSDL3_NewFrame();
     ImGui::NewFrame();
+#if defined(QILIN_IOS)
+    // Clear of the screen's rounded corners and the home indicator's strip:
+    // everything here is placed in the main viewport's work area.
+    if (float x, y, w, h; platform::ios::safe_area(window_.sdl(), &x, &y, &w, &h)) {
+        ImGuiViewport* vp = ImGui::GetMainViewport();
+        vp->WorkPos = ImVec2(x, y);
+        vp->WorkSize = ImVec2(w, h);
+    }
+#endif
     if (counter) draw_frame_times();
     if (hint) draw_hint();
     else if (open_ && !peek_) draw_menu();
@@ -355,12 +367,14 @@ void Menu::aspect_combo() {
 }
 
 void Menu::display_page() {
+#if !defined(QILIN_IOS)  // iPadOS: always the whole screen
     ImGui::SeparatorText("Window");
     bool full = window_.fullscreen();
     if (ImGui::Checkbox("Full screen (F11 or Alt+Enter)", &full)) {
         window_.set_fullscreen(full);
         s_.fullscreen = full;
     }
+#endif
     ImGui::SeparatorText("Picture");
     aspect_combo();
     int scaling = int(s_.scaling);

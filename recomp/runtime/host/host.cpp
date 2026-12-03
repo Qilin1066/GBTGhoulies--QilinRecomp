@@ -1,4 +1,5 @@
 #include "host.hpp"
+#include "fatal.hpp"
 #include "strf.hpp"
 
 #include <atomic>
@@ -354,6 +355,7 @@ void mmio_write32(uint32_t addr, uint32_t value, uint32_t at) {
         std::fprintf(stderr, "  eax %08X ecx %08X edx %08X ebx %08X esp %08X ebp %08X esi %08X edi %08X\n", c->eax,
                      c->ecx, c->edx, c->ebx, c->esp, c->ebp, c->esi, c->edi);
     std::fflush(stderr);
+    qilin::report_fatal(strf("Stopped at %08X: %s", guest_addr, why).c_str());  // shown on iPadOS (fatal.hpp)
     std::_Exit(3);  // other guest threads may be blocked: no static destructors
 }
 

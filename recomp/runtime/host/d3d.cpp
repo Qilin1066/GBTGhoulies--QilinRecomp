@@ -1,4 +1,5 @@
 #include "path.hpp"
+#include "fatal.hpp"
 // Direct3D 8 (the XDK's D3D8 library), replaced natively over the Vulkan
 // renderer (recomp/runtime/gfx). docs/graphics.md describes the design.
 //
@@ -588,6 +589,7 @@ void create_device(rt::Context& c) {
     if (!d->renderer) {
         std::fflush(stdout);
         std::fprintf(stderr, "qilin: can't start the renderer: %s\n", error.c_str());
+        qilin::report_fatal(("Can't start the renderer: " + error).c_str());  // shown on iPadOS (fatal.hpp)
         if (d->config.input) d->config.input->stop_rumble();
         host::shutdown_dsound();
         host::shutdown_d3d();
@@ -943,9 +945,13 @@ void update_aspect(rt::Context& c, Device& d, bool settings_changed) {
     d.renderer->set_resolution_scale(sx, sy);  // nothing if it's the same
 }
 
+#if defined(QILIN_IOS)
+void park_in_background(Device& d);
+#endif
+
 // The window's events (the settings menu's first); closing the window, or
 // the menu's Quit, stops the runtime.
-void pump_window(const Device& d) {
+void pump_window(Device& d) {
     platform::Window* w = d.config.window;
     if (!w || !host::sched::on_main_thread()) return;  // SDL's events belong to the first thread (macOS)
     if (ui::Menu* m = d.menu.get()) w->pump(d.config.input, [m](const SDL_Event& e) { return m->handle(e); });
@@ -959,7 +965,51 @@ void pump_window(const Device& d) {
         host::shutdown_d3d();
         std::exit(0);
     }
+#if defined(QILIN_IOS)
+    if (w->background()) park_in_background(d);
+#endif
 }
+
+#if defined(QILIN_IOS)
+// iPadOS: the app out of the front (the home screen, the app switcher, a
+// call: window.hpp's background), where no GPU work is allowed. At once,
+// wherever the events were pumped (in a frame too), the game parks until
+// it's back, as it stands still under the settings menu: what's drawn so far
+// finished on the GPU and nothing more drawn, the sound paused, and the time
+// away taken off the game's clock (its vblanks) and the sound's. Under the
+// menu, which keeps its own pause, only the drawing stops. On return the
+// window's swapchain is made again at the next present.
+void park_in_background(Device& d) {
+    static bool parked = false;  // pump_window below comes back here
+    platform::Window* w = d.config.window;
+    if (parked || !w || !d.renderer) return;
+    parked = true;
+    const bool under_menu = d.menu && d.menu->open();
+    if (d.config.input) d.config.input->stop_rumble();
+    const auto from = std::chrono::steady_clock::now();
+    d.renderer->park(true);
+    if (!under_menu) pause_audio(true);
+    std::printf("qilin_run: parked in the background after %u frames\n", d.swaps);
+    std::fflush(stdout);
+    while (w->background()) {
+        pump_window(d);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    d.renderer->park(false);
+    if (!under_menu) {
+        pause_audio(false);
+        const auto away = std::chrono::steady_clock::now() - from;
+        d.epoch += away;
+        d.clock_last += away;  // the unlocked clock too
+        d.last_shown = {};
+        if (d.menu) d.menu->restart_frame_times();
+        d.frame_began = {};
+    }
+    std::printf("qilin_run: back from the background after %.1f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - from).count());
+    std::fflush(stdout);
+    parked = false;
+}
+#endif
 
 // Long frames are logged (stderr, which the player kit keeps in run.log),
 // with where their time went: the game's own work up to Swap (and, within

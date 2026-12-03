@@ -22,6 +22,7 @@
 #include <string_view>
 
 #include "regions.hpp"
+#include "fatal.hpp"
 #include "host.hpp"
 #include "settings.hpp"
 #include "sched.hpp"
@@ -138,7 +139,13 @@ void crt_startup(rt::Context& c) {
 
 }  // namespace
 
+#if defined(QILIN_IOS)
+// iPadOS: main is host/ios_main.cpp's (SDL's UIKit start, the game's folder
+// found in Documents), which calls this with the command line it makes.
+int qilin_game_main(int argc, char** argv) {
+#else
 int main(int argc, char** argv) {
+#endif
     const qilin::CommandLine command_line(argc, argv);
     argc = command_line.count(); argv = command_line.values();
     const char* path = nullptr;
@@ -232,6 +239,7 @@ int main(int argc, char** argv) {
     uint8_t* const ram_base = host::map_guest_ram(mm.ram_size, &ram_error);
     if (!ram_base) {
         std::fprintf(stderr, "qilin_run: can't set up %u MB of guest RAM: %s\n", ram_mb, ram_error.c_str());
+        qilin::report_fatal(("Can't set up the guest's memory: " + ram_error).c_str());  // shown on iPadOS (fatal.hpp)
         return 2;
     }
     struct {

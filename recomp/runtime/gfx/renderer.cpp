@@ -1,4 +1,5 @@
 #include "path.hpp"
+#include "fatal.hpp"
 #include "file_store.hpp"
 // The Vulkan 1.3 renderer (gfx.hpp). The Vulkan library is loaded at run time
 // through volk, so there's nothing to link against and a machine without
@@ -81,6 +82,8 @@ constexpr uint64_t kAcquireWaitNs = 250'000'000;
 [[noreturn]] void fatal(const char* what, VkResult r) {
     std::fflush(stdout);
     std::fprintf(stderr, "qilin: Vulkan: %s failed (VkResult %d)\n", what, int(r));
+    const std::string text = std::string("Vulkan: ") + what + " failed (VkResult " + std::to_string(int(r)) + ")";
+    qilin::report_fatal(text.c_str());  // shown on iPadOS (fatal.hpp)
     std::exit(3);
 }
 void check(VkResult r, const char* what) {
@@ -163,6 +166,15 @@ public:
     void flush() override {
         end_pass();
         submit();
+    }
+    void park(bool parked) override {
+        if (!parked) {
+            swap_stale_ = true;  // the layer may have changed while away
+            return;
+        }
+        flush();
+        drop_early_image();
+        vkDeviceWaitIdle(device_);
     }
     uint32_t create_texture(const TextureData& data) override;
     void destroy_texture(uint32_t id) override;
