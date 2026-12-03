@@ -1233,7 +1233,7 @@ VkSemaphore VulkanRenderer::take_acquire_semaphore() {
 }
 
 bool VulkanRenderer::acquire_early() {
-    if (!surface_ || !swapchain_ || swap_stale_ || early_index_ >= 0) return false;
+    if (!surface_ || !swapchain_ || swap_stale_ || surface_lost_ || early_index_ >= 0) return false;
     uint32_t w = 0, h = 0;
     if (config_.surface.size) config_.surface.size(&w, &h);
     if (w != swap_extent_.width || h != swap_extent_.height) return false;  // the next present makes the swapchain again
