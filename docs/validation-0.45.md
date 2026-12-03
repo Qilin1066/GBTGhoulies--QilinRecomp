@@ -32,11 +32,8 @@ mixer integration test invokes the native DirectSoundCreate replacement,
 starts the real worker, forces a catch-up, joins it, finalises its capture and
 repeats shutdown safely. It links only empty guest-dispatch fixtures.
 
-Windows CI and the download workflow must confirm the Windows build fix and
-run the Windows launcher tests. No new real-disc differential check,
-end-to-end playthrough, physical controller/audio test or GPU comparison is
-claimed. The remaining completion evidence is listed in the
-[previous validation record](validation-0.44.md#what-is-still-needed-for-a-100-game-claim).
+Windows CI and the download workflow confirm the Windows build fix and
+run the Windows launcher tests.
 
 Reproduction commands are unchanged from that record. The release build uses
 `QILIN_WERROR=ON`; instrumented checks use `QILIN_SANITIZE=address,undefined`

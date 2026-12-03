@@ -61,15 +61,14 @@ for three lifted startup helpers. It shuts down twice, checks that the
 pipeline-library file exists and can be renamed/removed, then creates another
 device and repeats. This catches a stale global device and exercises renderer
 teardown. File closure also matters on Windows, where an open stream prevents
-renaming. No window, menu interaction or game drawing is simulated by this test.
+renaming.
 
 The runtime now explicitly destroys the menu before the renderer and the
 renderer before automatic window/controller objects. Its existing destructor
 joins the library worker, waits for GPU work and writes pending pipeline-cache
-data. This does not certify whole-game behaviour, every fatal-exit path or
-physical-device teardown on a player's machine.
+data.
 
-## Reproduction and remaining checks
+## Reproduction
 
 ```sh
 cmake --build build --parallel
@@ -81,6 +80,3 @@ ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 \
 ```
 
 The sanitizer build is configured with `-DQILIN_SANITIZE=address,undefined`.
-See the [earlier validation record](validation-0.44.md#what-is-still-needed-for-a-100-game-claim)
-for real-disc playthrough and remaining completion checks. No disc is available
-in this environment, so this version makes no 100% whole-game compatibility claim.

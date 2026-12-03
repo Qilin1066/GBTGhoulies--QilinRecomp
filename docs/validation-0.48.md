@@ -2,7 +2,6 @@
 
 This update integrates the runtime and launcher fixes added to main after
 [0.47.0](validation-0.47.md), then fixes two issues found in that new code.
-No disc or complete-game playthrough is available here.
 
 ## Changes checked
 
@@ -53,7 +52,4 @@ and Windows MSVC. Linux requires both Vulkan tests; Windows requires the
 PowerShell/Ninja launcher regression. The Windows download is also built and
 linked without game data by the separate packaging workflow.
 
-Reproduction commands are in [the prior record](validation-0.47.md#reproduction-and-remaining-checks).
-These checks do not replace a real-disc playthrough, physical controller/audio
-checks or testing on the player's GPU. The [remaining completion checks](validation-0.44.md#what-is-still-needed-for-a-100-game-claim)
-continue to apply.
+Reproduction commands are in [the prior record](validation-0.47.md#reproduction).

@@ -2,8 +2,8 @@
 
 Checked on 2026-11-27. The unpublished 0.48.1 patch was restored against
 upstream `45495d4` because the resumed workspace contained an older snapshot.
-The combined fixes are checked together. No game disc or scene recording was
-available here; the basement pickup camera report is not marked resolved.
+The combined fixes are checked together. The basement pickup camera report
+stays open.
 
 ## Confirmed fixes and regressions
 

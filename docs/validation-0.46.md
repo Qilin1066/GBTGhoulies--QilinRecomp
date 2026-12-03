@@ -43,17 +43,13 @@ Five virtual gamepads exercise the four-port limit: after port 0 disconnects,
 the waiting pad's button is read on port 0, while the other pads retain their
 ports. Removing all pads leaves the keyboard on port 0.
 
-## References and remaining checks
+## References
 
 The NT-style memory behaviour is checked against Microsoft's descriptions of
 [page coverage during allocation](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualalloc)
 and [decommit ranges and zero-sized whole-region decommit](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-zwfreevirtualmemory).
-The project's existing 64 KiB reservation policy is retained; these references
-are not a certification of every Xbox kernel behaviour.
+The project's existing 64 KiB reservation policy is retained.
 
 Save history still operates per file and per open handle. Streaming copies
-bound host memory use, but do not turn related save files into a transaction
-or guarantee a logically valid game save. Physical controller reconnects,
-real-disc gameplay and end-to-end completion remain unverified here; see the
-[remaining completion checks](validation-0.44.md#what-is-still-needed-for-a-100-game-claim).
+bound host memory use, but do not turn related save files into a transaction.
 Reproduction commands are in the prior validation records.

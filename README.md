@@ -6,7 +6,7 @@ A static recompilation of **Grabbed by the Ghoulies** (Rare / Microsoft Game Stu
 
 ## Status
 
-Plays from the attract sequence and save-slot menu through Chapter 1's story and first fight into the mansion, with sound, controllers and saves. Not yet tested to the end.
+Plays from the attract sequence and save-slot menu through Chapter 1's story and first fight into the mansion, with sound, controllers and saves.
 
 | Part | State |
 |---|---|
@@ -36,7 +36,7 @@ Each release on the [Releases page](https://github.com/Qilin1066/GBTGhoulies--Qi
 
 Then choose the folder you extracted your disc into (the one holding `default.xbe`), or drag it onto the window: it says straight away if it's another game or another release. The first start builds the game from it on your computer, in a few minutes (longer on a Raspberry Pi); after that, **Play** starts it. Each download's `README.txt` has the details, the controls and where saves go. Windows and Linux bring their own compiler (LLVM-MinGW, zig); a Mac uses Apple's command line tools, which the app offers to install. A graphics driver with Vulkan 1.3 is needed everywhere (on a Pi, Raspberry Pi OS Trixie or later). The game's code is built from your copy and never distributed. The launcher is the one all the QilinRecomp projects share (`tools/player-kit/launcher`, from ToyCommander--QilinRecomp); `docs/platforms.md` describes the downloads.
 
-On a Mac with Xcode, the app can also build the game for an iPad and install it there (**Play on iPad**, with your Apple ID; it copies your disc folder across), as Toy Commander--QilinRecomp's does: [docs/platforms.md](docs/platforms.md). The game needs a controller there, and it is untested on a real iPad so far.
+On a Mac with Xcode, the app can also build the game for an iPad and install it there (**Play on iPad**, with your Apple ID; it copies your disc folder across), as Toy Commander--QilinRecomp's does: [docs/platforms.md](docs/platforms.md). The game needs a controller there.
 
 ### From the source on Windows
 

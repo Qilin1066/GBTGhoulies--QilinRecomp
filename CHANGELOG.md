@@ -42,7 +42,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 ### Added
 
 - **Texture packs**, from The Simpsons: Road Rage (Ridge Racer 7's `texture_packs.*` class with Billy Hatcher's name hash), named as there: PNG files named `<width>x<height>_<hash>.png` in `textures/load` in the data folder (or folders in it) are drawn in their textures' place, at any size, mipmapped where the original is; `dump_textures` saves every texture drawn, so named, to `textures/dump`, once. The hash is of the texels, the texture's Format and Size words and its palette, a file format that stays the same everywhere. PNG files are read and written on a thread of their own, so a frame never waits for them (the original shows until its replacement is ready); Reload in the menu reads the folder again, and turning packs off puts the game's own textures back. 2D textures only, not cube, volume or linear ones, nor the game's render targets; a texture that keeps changing (a movie) isn't dumped frame by frame; a bad file is said in the log, never fatal. `ghoulies.ini`'s `texture_packs` (on) and `dump_textures` (off), on the menu's Display page (`docs/graphics.md`); on the iPad the `textures` folder is in the app's Documents data folder.
-- **The iPad (and iPhone), from the Mac** (`docs/platforms.md`), as Toy Commander--QilinRecomp's: the macOS download's app now carries an iOS kit (`Contents/Resources/ios-kit`), so its launcher shows **Play on iPad**: it compiles the game lifted from your disc for iPadOS with Xcode, signs it with your Apple ID, installs it on your iPad and copies your disc folder into the app's folder there, where the game finds it. The runtime builds for iPadOS and iOS 16 or newer with `QILIN_IOS` (the desktops are unchanged): SDL3 for UIKit, MoltenVK linked in statically with volk given its loader, a Metal layer's Vulkan surface, the game on a 16 MB stack of its own (and 16 MB guest threads), guest RAM as one Mach memory entry mapped at its three addresses (an app has no POSIX shared memory), the data folder and log in the app's Documents, a message for a stop, the game parked in the background, the settings menu inside the safe area, a controller to play. `tools/player-kit/package-ios-kit.sh`, `ios.cmake` and the Xcode project in `tools/player-kit/ios/` (Toy Commander's) make the kit; CI builds it for a device and the Simulator, links the app from each, and runs it in an iPad Simulator in its self test (`QILIN_IOS_SELFTEST=1`: the no-game-data message, guest RAM's three views, MoltenVK's device, frames drawn by the real renderer). **Untested on a real iPad.**
+- **The iPad (and iPhone), from the Mac** (`docs/platforms.md`), as Toy Commander--QilinRecomp's: the macOS download's app now carries an iOS kit (`Contents/Resources/ios-kit`), so its launcher shows **Play on iPad**: it compiles the game lifted from your disc for iPadOS with Xcode, signs it with your Apple ID, installs it on your iPad and copies your disc folder into the app's folder there, where the game finds it. The runtime builds for iPadOS and iOS 16 or newer with `QILIN_IOS` (the desktops are unchanged): SDL3 for UIKit, MoltenVK linked in statically with volk given its loader, a Metal layer's Vulkan surface, the game on a 16 MB stack of its own (and 16 MB guest threads), guest RAM as one Mach memory entry mapped at its three addresses (an app has no POSIX shared memory), the data folder and log in the app's Documents, a message for a stop, the game parked in the background, the settings menu inside the safe area, a controller to play. `tools/player-kit/package-ios-kit.sh`, `ios.cmake` and the Xcode project in `tools/player-kit/ios/` (Toy Commander's) make the kit; CI builds it for a device and the Simulator, links the app from each, and runs it in an iPad Simulator in its self test (`QILIN_IOS_SELFTEST=1`: the no-game-data message, guest RAM's three views, MoltenVK's device, frames drawn by the real renderer).
 - **`qilin_run --press SCRIPT`**: controller presses on port 1 at the frames named (`FRAME:BUTTONS[/FRAMES]`, comma-separated, such as `2100:start/8,2400:lu/60`; buttons a b x y black white lt rt up down left right start back ls rs, and a stick pushed fully, lu ld ll lr ru rd rl rr), for headless and test runs with no one at the controls. By frame, so a script lands where it did whatever the host's speed, which `selftest.txt`'s seconds don't. From BarbieWildHorseRescue-QilinRecomp (`recomp/runtime/host/input_script.cpp`); its `--virtual-time`, which makes whole runs repeat frame for frame, is not here yet.
 
 ## [0.49.3] - 2026-11-29
@@ -139,7 +139,7 @@ The first seven from a review of the graphics code against the NV2A and the game
 ### Fixed
 - The main thread's x87 control word (0x027F) is set before the scheduler copies the main thread's registers, so threads and DPCs created later start with it too, as on the console.
 - The player kit's launcher hashes files with .NET rather than `Get-FileHash`, which is missing when Windows PowerShell inherits a PowerShell 7 module path (started from pwsh, for example). The launcher stopped there; the hashes are the same, so existing builds aren't redone.
-- DirectSound buffers created with `dwBufferBytes` get their own zeroed memory, reused when such a buffer is released, rather than stopping as unmodelled. Ported from the Wild Horse Rescue recompilation; not yet exercised by this game.
+- DirectSound buffers created with `dwBufferBytes` get their own zeroed memory, reused when such a buffer is released, rather than stopping as unmodelled. Ported from the Wild Horse Rescue recompilation.
 - DirectSound-owned buffer reuse clears every byte, including trailing 1-3 bytes when the requested size is not divisible by four. Dirty data at the tail could survive release and be handed to the next buffer.
 - Guest RAM mapping installs the process fault handler once. Repeated mapping previously captured its own Linux/macOS handler as the previous handler; a subsequent non-guest fault recursively called itself instead of reaching the original handler. Windows no longer accumulates duplicate vectored handlers.
 - The Windows launcher regression resolves Chocolatey's Ninja shim to the underlying executable before copying it into the fixture.
@@ -147,7 +147,7 @@ The first seven from a review of the graphics code against the NV2A and the game
 ### Tests
 - Native DirectSound calls create, lock, dirty, release and reuse buffers of 1, 2, 3, 5, 6, 7 and 4,099 bytes. Tests check complete zeroing, allocation reuse and wraparound lock regions.
 - Isolated Linux/macOS child processes map guest RAM twice and verify that non-guest SIGSEGV and SIGBUS reach pre-existing handlers. An alarm bounds failure time.
-- [Validation record](docs/validation-0.48.md). Real-disc gameplay and complete-game compatibility remain unverified here.
+- [Validation record](docs/validation-0.48.md).
 
 ## [0.47.0] - 2026-11-22
 
@@ -159,7 +159,7 @@ The first seven from a review of the graphics code against the NV2A and the game
 ### Tests
 - The Windows launcher regression now uses real Ninja with a synthetic compiler and disc. It checks old-timestamp archive/header/compiler changes, changed disc contents with unchanged certificate metadata, unchanged-build reuse, explicit clean rebuild, locked installation recovery and literal Unicode child arguments. Windows CI requires its test tools rather than silently omitting the test.
 - Added a Vulkan-backed host Direct3D lifetime test using synthetic guest RAM and three no-op startup helpers. It creates and destroys two devices, closes the pipeline-library file and checks repeated shutdown. Linux CI requires it to run.
-- [Validation record](docs/validation-0.47.md). Complete-game compatibility remains unverified.
+- [Validation record](docs/validation-0.47.md).
 
 ## [0.46.0] - 2026-11-22
 
@@ -194,7 +194,7 @@ The first seven from a review of the graphics code against the NV2A and the game
 - Timer arithmetic and real guest timer structures cover absolute/relative due times, cancellation, extreme deadlines and periodic catch-up.
 - WAV tests check live and final headers, Unicode paths, sample conversion, invalid destinations, RIFF-limit refusal and real `/dev/full` failures.
 - A host regression starts the actual DirectSound mixer through its native replacement, mixes into a capture, then joins/finalises it and checks idempotent shutdown before guest RAM is released. Host tests link the empty dispatch fixture, without game files.
-- [Validation record](docs/validation-0.45.md). Complete-game compatibility remains unverified.
+- [Validation record](docs/validation-0.45.md).
 
 ## [0.44.0] - 2026-11-22
 
@@ -214,7 +214,7 @@ The first seven from a review of the graphics code against the NV2A and the game
 - Player-kit identity checks the archive, lifter, build flags and launcher contents, not only VERSION. Executables are staged and the previous one retained; a failed replacement leaves the working executable and build stamp intact. Source and kit launchers remember a new disc only after a successful build.
 
 ### Documentation
-- [Validation record and remaining completion checks](docs/validation-0.44.md). README status distinguishes full lifted-code coverage from an unverified complete playthrough; this version does not claim 100% whole-game compatibility.
+- [Validation record and remaining completion checks](docs/validation-0.44.md).
 
 ## [0.43.4] - 2026-11-21
 

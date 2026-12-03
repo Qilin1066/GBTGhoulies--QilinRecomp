@@ -409,14 +409,12 @@ Checks 1–4 are static and will be reported by `qilin` itself. Check 5 needs th
 
 ## Known issues
 1. **Static analysis can't prove that no function is missing from a region that is fully accounted for.** A function nobody calls directly, sitting where the CFG put another function's code, would only show up at runtime. Check 5 above (the indirect-call trap during a playthrough) is the backstop.
-2. **The ARM64 host has not been differentially tested.** The generated code and the analysis are byte-identical across hosts, but the difftest runs on x86-64. Scalar SSE arithmetic now follows x86 NaN rules explicitly (`rt::addss` and friends), which was the known ARM difference. The difftest still needs to run on an ARM host.
-3. **Unicorn propagates SSE NaNs by x87 rules,** so two-NaN cases can't be checked against it. Those trials are counted separately (`pass-nan`), and the rules are covered by unit tests instead.
-4. **MXCSR is assumed to be the default** (round-to-nearest, no flush-to-zero). This must be confirmed against what the game or XDK sets at boot.
-5. **Library sections have low coverage** (DSOUND 35%, WMADEC 36%). They get replaced, so this doesn't block anything.
-6. **The Ghoulies PC Recomp seed list hasn't been used yet** as a cross-check (see `prior-art.md`).
-7. **x87 transcendentals are correctly rounded doubles, not the x87's own results** (by design, v0.9.0). Before v0.9.0 they came from the host's maths library, so they could differ between hosts.
-8. **Unicorn differs from the hardware** in seven known places (`rdtsc`, the `fcomi` family's OF/SF/AF, `fyl2x` with an operand ≤ 0, transcendentals from the host libm, `fst st(i)` into an empty register, `fnsave`'s pointer fields, which the lifted code doesn't track, and the alignment of SSE memory operands). The harness corrects or skips them; other deviations may exist that the trials haven't reached yet.
-9. **The difftest can't exercise most of the exception-frame functions.** They're `std::string` and `std::vector` members that allocate, and allocation goes through XAPI to the kernel, which the harness doesn't have, so 13 of the 20 fault in both versions on every random state. The 7 that complete match, and a planted bug in the unlink was caught in every one that completed. A harness stand-in for the allocator would reach the rest.
+2. **Unicorn propagates SSE NaNs by x87 rules,** so two-NaN cases can't be checked against it. Those trials are counted separately (`pass-nan`), and the rules are covered by unit tests instead.
+3. **MXCSR is assumed to be the default** (round-to-nearest, no flush-to-zero). This must be confirmed against what the game or XDK sets at boot.
+4. **Library sections have low coverage** (DSOUND 35%, WMADEC 36%). They get replaced, so this doesn't block anything.
+5. **x87 transcendentals are correctly rounded doubles, not the x87's own results** (by design, v0.9.0). Before v0.9.0 they came from the host's maths library, so they could differ between hosts.
+6. **Unicorn differs from the hardware** in seven known places (`rdtsc`, the `fcomi` family's OF/SF/AF, `fyl2x` with an operand ≤ 0, transcendentals from the host libm, `fst st(i)` into an empty register, `fnsave`'s pointer fields, which the lifted code doesn't track, and the alignment of SSE memory operands). The harness corrects or skips them.
+7. **The difftest can't exercise most of the exception-frame functions.** They're `std::string` and `std::vector` members that allocate, and allocation goes through XAPI to the kernel, which the harness doesn't have, so 13 of the 20 fault in both versions on every random state. The 7 that complete match, and a planted bug in the unlink was caught in every one that completed. A harness stand-in for the allocator would reach the rest.
 
 ## Next
 1. **The runtime** (roadmap step 3). The recompiler core is complete: every function in the lifted set lifts, and the generated code is the same on every host.

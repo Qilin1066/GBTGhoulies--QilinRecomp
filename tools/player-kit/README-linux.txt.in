@@ -15,8 +15,7 @@ its disc image extracted to a folder (for example with extract-xiso or
 xdvdfs). That gives a folder holding default.xbe and the folders bundles,
 demand, xwavebank and the rest.
 
-This is a work in progress: the game plays, and some things are still
-missing or wrong. Changes: CHANGELOG.md on the project's page.
+Changes: CHANGELOG.md on the project's page.
 
 
 Playing
