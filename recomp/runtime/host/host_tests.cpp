@@ -376,6 +376,13 @@ int main() {
             CHECK(g.call("NtOpenFile", {handle, 0x80100000, g.attributes(std::string(with_nul, sizeof with_nul - 1), kDos), iosb, 1, 0x60}) == 0xC0000033);
         }
 
+        // RtlNtStatusToDosError has an answer for every failure the kernel
+        // returns (a status outside its table stops the runtime).
+        for (const auto& [status, error] : std::initializer_list<std::pair<uint32_t, uint32_t>>{
+                 {0xC0000033, 123}, {0xC0000004, 24}, {0xC0000005, 998}, {0xC0000010, 1}, {0xC0000024, 6},
+                 {0xC0000046, 288}, {0xC000004A, 156}, {0xC00000A2, 19}})
+            CHECK(g.call("RtlNtStatusToDosError", {status}) == error);
+
         // A directory, enumerated through a mask, one entry per call.
         CHECK(g.call("NtOpenFile", {handle, 0x80100001, g.attributes("\\Device\\CdRom0\\bundles"), iosb, 3, 0x21}) == 0);
         const uint32_t dir = g.u32(handle), mask = g.object_string("*.BNL");
