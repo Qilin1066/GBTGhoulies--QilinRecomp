@@ -308,6 +308,11 @@ class EmuFixups:
       - fst/fstp st(i) into an empty register leaves it tagged empty: Intel
         tags it valid (C runtime maths ends with `fstp st1` on a one-value stack);
       - fyl2x with an operand <= 0 doesn't pop: the trial is skipped;
+      - fsin, fcos and fsincos of an infinity set C2 and leave the stack as
+        it is, as for a finite operand out of range; the hardware raises an
+        invalid operation, masked: the indefinite NaN in ST(0), fsincos
+        pushing a second, C2 clear. That is written instead (fptan, whose
+        masked response for an infinity isn't documented, is left alone);
       - fsin, fcos, fptan, fpatan, fyl2x and f2xm1 return the host libm's answer
         (fyl2x even rounds three times). The hardware's 64-bit results aren't
         available, and the lifted code is specified to return the correctly
@@ -320,6 +325,7 @@ class EmuFixups:
         self.sse_aligned = []  # (address, operand text) of SSE instructions that need a 16-byte aligned m128
         self.sse_arith = []  # (address, next address, lanes, destination, source text) of add/sub/mul/div ss/ps
         self.fnstsw = []  # where the status word is read
+        self.trig_inf = []  # (address, next, mnemonic) of fsin, fcos and fsincos
         for line in open(insns_path):
             parts = line.split(None, 3)
             a, n, m = int(parts[0], 16), int(parts[1]), parts[3].split("\t")[0]
@@ -340,6 +346,8 @@ class EmuFixups:
                 self.sse_aligned.append((a, text[text.index("xmmword ptr [") + 13:text.index("]", text.index("xmmword ptr ["))]))
             if m in ("fnstsw", "fstsw"):
                 self.fnstsw.append(a)
+            if m in ("fsin", "fcos", "fsincos"):
+                self.trig_inf.append((a, a + n, m))
             if m == "fnsave":
                 self.fnsave.append((a, a + n))
             if m in ("fst", "fstp"):
@@ -533,6 +541,36 @@ class EmuFixups:
         for a, nxt, m in self.trans:
             uc.hook_add(UC_HOOK_CODE, on_trans, m, a, a)
             uc.hook_add(UC_HOOK_CODE, after_trans, None, nxt, nxt)
+
+        # An infinity is an invalid operation for fsin, fcos and fsincos;
+        # masked, the result is the indefinite NaN (fsincos pushes a second
+        # one) and C2 is clear. Unicorn takes it for out of range: C2 set,
+        # the stack unchanged.
+        INDEFINITE = (0xC000000000000000, 0xFFFF)
+
+        def on_trig(u, a, size, mnem):
+            top = (u.reg_read(UC_X86_REG_FPSW) >> 11) & 7
+            mant, se = u.reg_read(UC_X86_REG_FP0 + top)
+            inf = se & 0x7FFF == 0x7FFF and mant & ((1 << 63) - 1) == 0
+            state["trig"] = (a + size, top, mnem) if inf else None
+
+        def after_trig(u, a, size, ud):
+            t = state.get("trig")
+            if not (t and t[0] == a):
+                return
+            state["trig"] = None
+            top = t[1]
+            u.reg_write(UC_X86_REG_FP0 + top, INDEFINITE)
+            sw = u.reg_read(UC_X86_REG_FPSW) & ~0x0400
+            if t[2] == "fsincos":
+                top = (top - 1) & 7
+                u.reg_write(UC_X86_REG_FP0 + top, INDEFINITE)
+                u.reg_write(UC_X86_REG_FPTAG, u.reg_read(UC_X86_REG_FPTAG) & ~(3 << (2 * top)))
+                sw = (sw & ~0x3800) | (top << 11)
+            u.reg_write(UC_X86_REG_FPSW, sw)
+        for a, nxt, m in self.trig_inf:
+            uc.hook_add(UC_HOOK_CODE, on_trig, m, a, a)
+            uc.hook_add(UC_HOOK_CODE, after_trig, None, nxt, nxt)
         return state
 
 
@@ -778,7 +816,7 @@ class Runner:
         x87_write(uc, self.fpcw, 0, ftop, fvalid, fst)
         self.wide_from_unlifted = self.wide_reg = False
         for st in (self.fix_uc, self.fix_uc2):
-            st["tsc"], st["fix_at"], st["trans"], st["sse_nan"] = 0, None, None, None
+            st["tsc"], st["fix_at"], st["trans"], st["sse_nan"], st["trig"] = 0, None, None, None, None
         self.fixups.quirk = ""
         self.uc_writes = []
         self.uc2_writes = []

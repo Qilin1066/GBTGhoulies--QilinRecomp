@@ -267,6 +267,24 @@ void mm_query_statistics(rt::Context& c) {
 // the runtime never shuts the console down, so the routines never run.
 void hal_register_shutdown_notification(rt::Context& c) { ret(c, c.eax, 8); }
 
+// VOID HalReturnToFirmware(FIRMWARE_REENTRY Routine) (49): the console
+// restarts, into the dashboard or the title XLaunchNewImage named (XAPI
+// passes HalQuickRebootRoutine, 2, after the game's main returns). The
+// runtime has nothing to restart into, so the run ends here, cleanly: the
+// mixer joined, the device destroyed (shutdown_d3d also stops the
+// controllers' motors) and the process left as the other ways out leave it,
+// through std::exit.
+void hal_return_to_firmware(rt::Context& c) {
+    static constexpr const char* kRoutines[] = {"halt", "reboot", "quick reboot", "debugger reboot", "fatal error reboot"};
+    const uint32_t routine = arg(c, 0);
+    std::printf("qilin_run: the game left (HalReturnToFirmware: %s); the console would restart now\n",
+                routine < std::size(kRoutines) ? kRoutines[routine] : "unknown routine");
+    std::fflush(stdout);
+    shutdown_dsound();
+    shutdown_d3d();
+    std::exit(routine == 4 ? 1 : 0);
+}
+
 // ---------------------------------------------------------------- dispatcher objects
 // VOID KeInitializeDpc(PKDPC, PKDEFERRED_ROUTINE, PVOID DeferredContext) (107):
 // Type (DpcObject 19), Inserted, DpcListEntry, DeferredRoutine (+0x0C),
@@ -353,6 +371,13 @@ constexpr StatusMap kDosErrors[] = {
     {0xC0000033, 123}, {0xC0000034, 2},   {0xC0000035, 183}, {0xC000003A, 3},   {0xC0000043, 32},
     {0xC000007F, 112}, {0xC00000A0, 487}, {0xC00000BA, 5},   {0xC0000101, 145}, {0xC0000103, 267},
     {0xC0000120, 995},
+    // Statuses the runtime returns only to a call made wrongly (too short a
+    // buffer, a buffer outside guest memory, a handle of another type, a
+    // mutant released by a thread that doesn't own it, a thread resumed past
+    // its limit, a write to the disc): XAPI turns them into its last error
+    // like any other.
+    {0xC0000004, 24},  {0xC0000005, 998}, {0xC0000024, 6},   {0xC0000046, 288}, {0xC000004A, 156},
+    {0xC00000A2, 19},
 };
 void rtl_nt_status_to_dos_error(rt::Context& c) {
     const uint32_t status = arg(c, 0);
@@ -583,6 +608,7 @@ constexpr KernelFn kKernel[] = {
     {"MmPersistContiguousMemory", 12, mm_persist_contiguous_memory},
     {"MmQueryStatistics", 4, mm_query_statistics},
     {"HalRegisterShutdownNotification", 8, hal_register_shutdown_notification},
+    {"HalReturnToFirmware", 4, hal_return_to_firmware},
     {"KeInitializeDpc", 12, ke_initialize_dpc},
     {"KeInitializeTimerEx", 8, ke_initialize_timer_ex},
     {"ExQueryNonVolatileSetting", 20, ex_query_non_volatile_setting},

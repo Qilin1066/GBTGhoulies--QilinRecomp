@@ -4,6 +4,14 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
+# A newer push to the same branch replaces the run under way; a release tag's run is never cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')) && github.run_id || 'latest' }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
 jobs:
   build:
     strategy:
@@ -19,8 +27,21 @@ jobs:
           - { name: windows-x64,       os: windows-2022 }
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 90   # a hung download or test, not six hours of a runner
     steps:
       - uses: actions/checkout@v5
+      # Compiler errors and warnings become annotations on the commit (file,
+      # line and message), readable on GitHub without opening the log.
+      - name: Annotate compiler messages
+        shell: bash
+        run: echo "::add-matcher::.github/matchers/compilers.json"
+      # Game data, lifted code and build output are ignored: none of it may be tracked.
+      - name: Check for tracked local data and build files
+        if: matrix.name == 'linux-x64-gcc14'
+        shell: bash
+        run: |
+          tracked="$(git ls-files --cached --ignored --exclude-standard)"
+          if [ -n "$tracked" ]; then echo "Ignored files are tracked:"; echo "$tracked"; exit 1; fi
       # GCC 14's libstdc++ provides <print>; Clang on Linux uses it too.
       - name: Install compilers
         if: runner.os == 'Linux'

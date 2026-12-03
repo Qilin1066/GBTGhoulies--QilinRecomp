@@ -1,6 +1,7 @@
 #include "host.hpp"
 #include "strf.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <initializer_list>
 #include <algorithm>
@@ -292,6 +293,12 @@ std::string describe(uint32_t a) {
         if (a >= r.lo && a < r.hi) return strf("%s code at %08X", r.name.c_str(), a);
     return strf("%08X", a);
 }
+
+namespace {
+std::atomic<uint64_t> g_frames_shown{0};
+}
+uint64_t frames_shown() { return g_frames_shown.load(std::memory_order_relaxed); }
+void frame_shown() { g_frames_shown.fetch_add(1, std::memory_order_relaxed); }
 
 }  // namespace qilin::host
 

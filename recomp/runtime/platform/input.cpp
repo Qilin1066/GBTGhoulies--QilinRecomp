@@ -212,6 +212,14 @@ void Input::on_event(const SDL_Event& e) {
     if (e.type == SDL_EVENT_GAMEPAD_ADDED) attach(uint32_t(e.gdevice.which));
     else if (e.type == SDL_EVENT_JOYSTICK_ADDED && SDL_IsGamepad(e.jdevice.which)) attach(uint32_t(e.jdevice.which));
     else if (e.type == SDL_EVENT_GAMEPAD_REMOVED) detach(uint32_t(e.gdevice.which));
+    else if (e.type == SDL_EVENT_WINDOW_FOCUS_GAINED) focused_ = true;
+    else if (e.type == SDL_EVENT_WINDOW_FOCUS_LOST) {
+        // Another program has the keyboard: the controllers are its too
+        // (state() reads them idle), and the motors rest until the game
+        // asks again with the focus back.
+        stop_rumble();
+        focused_ = false;
+    }
 }
 
 bool Input::any_sdl_pad() const {
@@ -286,6 +294,11 @@ PadState Input::state(uint32_t port) const {
         s.thumbs[0] = xi.pad.lx, s.thumbs[1] = xi.pad.ly, s.thumbs[2] = xi.pad.rx, s.thumbs[3] = xi.pad.ry;
     }
 #endif
+    if (!focused_) {  // connected, with nothing held (the keyboard's keys SDL has already let go)
+        const bool connected = s.connected;
+        s = PadState{};
+        s.connected = connected;
+    }
     if (port == 0) {
         const PadState k = keyboard(keys_);
         s.connected = true;
@@ -324,7 +337,7 @@ void Input::set_rumble(bool on) {
 }
 
 void Input::rumble(uint32_t port, uint16_t left, uint16_t right) {
-    if (!rumble_on_) left = right = 0;
+    if (!rumble_on_ || !focused_) left = right = 0;
 #ifdef _WIN32
     if (port < kPorts && !any_sdl_pad() && xinput().set_state && xinput().present[port]) {
         XiVibration v{left, right};

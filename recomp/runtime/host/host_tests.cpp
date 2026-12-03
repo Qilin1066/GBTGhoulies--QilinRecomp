@@ -23,6 +23,7 @@
 #include "crypto.hpp"
 #include "strf.hpp"
 #include "host.hpp"
+#include "input.hpp"
 
 using namespace qilin;
 
@@ -155,6 +156,28 @@ int main() {
     CHECK(e && std::string(e->name) == "KfRaiseIrql" && e->fastcall);
     CHECK(host::kernel_export(0) == nullptr && host::kernel_export(4000) == nullptr);
     CHECK(host::describe(host::kernel_addr(190)) == "kernel NtCreateFile (ordinal 190)");
+    // qilin_run --press: scripted controller presses.
+    {
+        std::string why;
+        CHECK(host::set_input_script("2300:start/10,2700:a+up,10:rt/1,20:lu+rl/30", &why));
+        CHECK(!host::set_input_script("2300:jump", &why) && why.find("jump") != std::string::npos);
+        CHECK(!host::set_input_script("start", &why));
+        CHECK(!host::set_input_script("5:a/0", &why));
+        CHECK(!host::set_input_script("5:", &why));
+        // Held for the frames named, on port 1 only, over what the controller does.
+        const unsigned f = unsigned(host::frames_shown());
+        CHECK(host::set_input_script(strf("%u:a+up/2,%u:lu/3", f, f + 1), &why) && host::scripted_ports() == 1);
+        platform::PadState pad;
+        pad.analog[platform::kPadB] = 200;
+        platform::PadState s = host::with_script(0, pad);  // the script's first frame
+        CHECK(s.connected && s.analog[platform::kPadA] == 255 && s.analog[platform::kPadB] == 200 && (s.buttons & platform::kPadUp) && s.thumbs[1] == 0);
+        CHECK(!host::with_script(1, pad).connected && host::with_script(1, pad).analog[platform::kPadA] == 0);
+        host::frame_shown();
+        host::frame_shown();
+        s = host::with_script(0, pad);  // its third
+        CHECK(s.analog[platform::kPadA] == 0 && !(s.buttons & platform::kPadUp) && s.thumbs[1] == 32767);
+        CHECK(host::set_input_script("", &why) && host::scripted_ports() == 0);  // none: no scripted controller
+    }
     host::set_regions({{0x11000, 0x14A840, "game"}});
     CHECK(host::describe(0x12345) == "game code at 00012345");
 
@@ -375,6 +398,13 @@ int main() {
             const char with_nul[] = "D:\\bundles\\common.bnl\0.txt";
             CHECK(g.call("NtOpenFile", {handle, 0x80100000, g.attributes(std::string(with_nul, sizeof with_nul - 1), kDos), iosb, 1, 0x60}) == 0xC0000033);
         }
+
+        // RtlNtStatusToDosError has an answer for every failure the kernel
+        // returns (a status outside its table stops the runtime).
+        for (const auto& [status, error] : std::initializer_list<std::pair<uint32_t, uint32_t>>{
+                 {0xC0000033, 123}, {0xC0000004, 24}, {0xC0000005, 998}, {0xC0000010, 1}, {0xC0000024, 6},
+                 {0xC0000046, 288}, {0xC000004A, 156}, {0xC00000A2, 19}})
+            CHECK(g.call("RtlNtStatusToDosError", {status}) == error);
 
         // A directory, enumerated through a mask, one entry per call.
         CHECK(g.call("NtOpenFile", {handle, 0x80100001, g.attributes("\\Device\\CdRom0\\bundles"), iosb, 3, 0x21}) == 0);

@@ -111,6 +111,12 @@ bool Window::fullscreen() const { return (SDL_GetWindowFlags(window_) & SDL_WIND
 void Window::set_fullscreen(bool on) {
     if (on != fullscreen()) SDL_SetWindowFullscreen(window_, on);
 }
+bool Window::take_fullscreen_switch(bool* on) {
+    if (!fullscreen_switched_) return false;
+    fullscreen_switched_ = false;
+    *on = fullscreen_asked_;
+    return true;
+}
 
 void Window::pump(Input* input, const std::function<bool(const SDL_Event&)>& hook) {
     SDL_Event e;
@@ -136,8 +142,11 @@ void Window::pump(Input* input, const std::function<bool(const SDL_Event&)>& hoo
         case SDL_EVENT_QUIT:
         case SDL_EVENT_WINDOW_CLOSE_REQUESTED: quit_ = true; break;
         case SDL_EVENT_KEY_DOWN:
-            if (!e.key.repeat && (e.key.key == SDLK_F11 || (e.key.key == SDLK_RETURN && (e.key.mod & SDL_KMOD_ALT))))
-                SDL_SetWindowFullscreen(window_, !(SDL_GetWindowFlags(window_) & SDL_WINDOW_FULLSCREEN));
+            if (!e.key.repeat && (e.key.key == SDLK_F11 || (e.key.key == SDLK_RETURN && (e.key.mod & SDL_KMOD_ALT)))) {
+                fullscreen_asked_ = !(SDL_GetWindowFlags(window_) & SDL_WINDOW_FULLSCREEN);
+                fullscreen_switched_ = true;
+                SDL_SetWindowFullscreen(window_, fullscreen_asked_);
+            }
             break;
         default: break;
         }

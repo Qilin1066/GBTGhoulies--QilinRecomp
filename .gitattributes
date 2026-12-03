@@ -1,0 +1,6 @@
+* text=auto eol=lf
+*.bat text eol=crlf
+*.ps1 text
+*.sh text eol=lf
+# Vendored files stay as their upstreams have them (SMAA is stored with CRLF).
+third_party/** -text

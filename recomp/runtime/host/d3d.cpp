@@ -472,6 +472,7 @@ void frame_pacing(rt::Context& c, Device& d) {
 
 // ---------------------------------------------------------------- frames out
 void deliver_frame(Device& d) {
+    host::frame_shown();  // (--press counts them)
     const uint64_t n = d.renderer->frames_presented();
     static const char* trace_dir = std::getenv("QILIN_TRACE_DUMP");
     if (!d.config.dump_dir.empty() || g_capture.log || (trace_dir && trace_draws(d) && std::exchange(g_trace_matched, false))) {

@@ -674,6 +674,13 @@ int main() {
     }
 
     // ---------------------------------------------------------------- runtime helpers
+    // fsin, fcos, fsincos, fptan: out of range is a finite |x| >= 2^63; a NaN or an infinity is in range
+    // (an invalid operation: NaN results, written and pushed).
+    CHECK(rt::x87_trig_in_range(1.0) && rt::x87_trig_in_range(-0x1.fffffffffffffp62) && !rt::x87_trig_in_range(0x1p63) &&
+          !rt::x87_trig_in_range(-0x1p100) && !rt::x87_trig_in_range(0x1.fffffffffffffp1023));
+    CHECK(rt::x87_trig_in_range(rt::dfrom(0x7FF8000000000000ull)) && rt::x87_trig_in_range(rt::dfrom(0xFFF0000000000000ull)) &&
+          rt::x87_trig_in_range(rt::dfrom(0x7FF0000000000000ull)));
+    CHECK(rt::fsin(rt::dfrom(0x7FF0000000000000ull)) != rt::fsin(rt::dfrom(0x7FF0000000000000ull)));  // NaN
     CHECK(rt::parity8(0) && !rt::parity8(1) && rt::parity8(3) && rt::parity8(0x100));
     CHECK(rt::cvtt_f32_i32(-1.9f) == uint32_t(-1));
     CHECK(rt::cvtt_f32_i32(std::numeric_limits<float>::quiet_NaN()) == 0x80000000u);
@@ -757,6 +764,18 @@ int main() {
         CHECK(identify(dir / "missing").code == 2);
         i = identify(dir / "Bundles");
         CHECK(i.code == 2 && i.message.starts_with("There's no default.xbe in this folder."));
+        // default.xbe by another case, as some extractors write it (told
+        // apart on Linux and macOS's case-sensitive volumes).
+        {
+            const fs::path other = dir / "any-case";
+            fs::create_directories(other / "bundles");
+            fs::create_directories(other / "demand");
+            fs::create_directories(other / "xwavebank");
+            put(other / "Default.XBE", right);
+            CHECK(identify(other).code == 0);
+            CHECK(Xbe::load(utf8_path(other / "default.xbe")).has_value());
+            CHECK(!Xbe::load(utf8_path(other / "missing.xbe")).has_value());
+        }
         const uint8_t two[] = {9, 0};
         put(dir / "game.iso", two);
         i = identify(dir / "game.iso");

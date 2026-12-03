@@ -109,6 +109,25 @@ int main() {
             SDL_UpdateJoysticks(); pump();
             CHECK(input.state(0).analog[kPadA] == 255);
             CHECK(input.state(1).analog[kPadA] == 0);
+            // Without the window's focus the pad reads idle (still connected)
+            // and its motors rest; a scripted key still counts; with the
+            // focus back both work again.
+            SDL_Event focus{};
+            focus.type = SDL_EVENT_WINDOW_FOCUS_LOST;
+            input.rumble(0, 100, 200);
+            CHECK(motors.left == 100 && motors.right == 200);
+            input.on_event(focus);
+            CHECK(!motors.left && !motors.right);
+            CHECK(input.state(0).connected && input.state(0).analog[kPadA] == 0);
+            input.rumble(0, 100, 200);
+            CHECK(!motors.left && !motors.right);
+            const auto defaults = default_settings();
+            input.set_keys(defaults.keys);
+            CHECK(hold_key("Space", true) && input.state(0).analog[kPadA] == 255 && hold_key("Space", false));
+            CHECK(input.state(0).analog[kPadA] == 0);
+            focus.type = SDL_EVENT_WINDOW_FOCUS_GAINED;
+            input.on_event(focus);
+            CHECK(input.state(0).analog[kPadA] == 255);
             SDL_CloseJoystick(fifth);
         }
         for (auto joystick : extra) CHECK(SDL_DetachVirtualJoystick(joystick));
