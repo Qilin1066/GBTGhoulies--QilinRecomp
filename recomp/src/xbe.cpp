@@ -90,7 +90,8 @@ std::string utf16le_to_utf8(std::span<const uint8_t> p, size_t max_units) {
 }  // namespace
 
 std::expected<Xbe, std::string> Xbe::load(const std::string& path) {
-    std::ifstream f(qilin::native_path(path), std::ios::binary);
+    // By its name in any case: extractors write Default.xbe or DEFAULT.XBE too.
+    std::ifstream f(qilin::existing_any_case(qilin::native_path(path)), std::ios::binary);
     if (!f) return std::unexpected("cannot open " + path);
     std::vector<uint8_t> data((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
     return parse(data);

@@ -159,9 +159,10 @@ Identity identify(const fs::path& input, std::string_view want, const SupportedB
     fs::path folder, xbe_path;
     if (fs::is_directory(status)) {
         folder = input;
-        // By this name, as the launcher's steps and the game's start read it
-        // (the disc's own folders may have any case: the runtime finds them).
-        xbe_path = folder / "default.xbe";
+        // By this name in any case, as an extractor may have written it (the
+        // launcher's steps and the game's start find it the same way:
+        // Xbe::load, existing_any_case).
+        xbe_path = existing_any_case(folder / "default.xbe");
         if (!fs::is_regular_file(xbe_path, ec)) return answer(2, "There's no default.xbe in this folder. " + std::string(kExtract));
     } else {
         // A file: default.xbe itself (its folder is the disc's), else something
