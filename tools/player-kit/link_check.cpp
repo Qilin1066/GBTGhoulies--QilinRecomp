@@ -7,4 +7,5 @@
 namespace qilin::gen {
 extern const Entry kFunctions[] = {{0u, nullptr}};
 extern const size_t kFunctionCount = 0;
+const Entry* lookup(uint32_t) { return nullptr; }
 }  // namespace qilin::gen

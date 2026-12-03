@@ -51,6 +51,18 @@
 #pragma float_control(precise, on)
 #endif
 
+// The small helpers lifted code calls at nearly every instruction are
+// always inlined: in a function of thousands of lines MSVC's inliner runs
+// out of budget and calls even a three-instruction helper. Their rare cases
+// are kept out of line instead (QILIN_COLD).
+#if defined(_MSC_VER) && !defined(__clang__)
+#define QILIN_HOT __forceinline
+#define QILIN_COLD __declspec(noinline)
+#else
+#define QILIN_HOT [[gnu::always_inline]] inline
+#define QILIN_COLD [[gnu::noinline, gnu::cold]]
+#endif
+
 static_assert(std::endian::native == std::endian::little, "guest memory access assumes a little-endian host");
 
 namespace qilin::rt {
@@ -934,4 +946,20 @@ struct Entry {
 };
 extern const Entry kFunctions[];  // terminated by {0, nullptr}
 extern const size_t kFunctionCount;
+// The lifted function at addr, or nullptr: the hash table beside kFunctions
+// (table.cpp).
+const Entry* lookup(uint32_t addr);
+// An indirect call or jump's own cache (a static at each site in the lifted
+// code): the table entry of the last target it went to. Most sites call one
+// target, or one at a time, so the call is a load, a compare and the call;
+// otherwise dispatch_miss (table.cpp) looks the target up and remembers it.
+// An entry is in a constant table and the pointer is one word, so a site
+// run by two threads at once reads one entry or the other.
+using DispatchCache = std::atomic<const Entry*>;
+void dispatch_miss(qilin::rt::Context& c, uint32_t target, DispatchCache& cache);
+QILIN_HOT void dispatch(qilin::rt::Context& c, uint32_t target, DispatchCache& cache) {
+    const Entry* e = cache.load(std::memory_order_relaxed);
+    if (e && e->addr == target) [[likely]] e->fn(c);
+    else dispatch_miss(c, target, cache);
+}
 }  // namespace qilin::gen

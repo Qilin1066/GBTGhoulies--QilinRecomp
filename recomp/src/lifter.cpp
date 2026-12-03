@@ -732,7 +732,7 @@ void FnEmitter::emit(const Insn& i, uint8_t live_out) {
             if (!t) code += std::format("const uint32_t t = {}; ", target);
             code += std::format("esp -= 4u; rt::st32(m, esp, 0x{:X}u, 0x{:X}u); writeback(); ", ret, i.addr);
             if (t && flags_in(*t)) code += pack_flags(flags_in(*t)) + " ";
-            code += t ? std::format("{}(c); ", Lifter::name(*t)) : std::string("rt::call(c, t); ");
+            code += t ? std::format("{}(c); ", Lifter::name(*t)) : std::string("static DispatchCache dc_; dispatch(c, t, dc_); ");
             if (t && flags_out(*t)) code += unpack_flags(flags_out(*t)) + " ";
             if (idx_.contains(ret)) code += std::format("reload(); rt::check_return(c, 0x{:X}u, 0x{:X}u); }}", ret, i.addr);
             else code += std::format("rt::trap(0x{:X}u, \"returned from a call the CFG took as no-return\"); }}", i.addr);
@@ -758,7 +758,7 @@ void FnEmitter::emit(const Insn& i, uint8_t live_out) {
             if (jt == f_.jtabs.end()) {
                 // Indirect tail call (jmp eax, jmp [eax+0x14], jmp [0x304EC4]).
                 if (width(i, d) != 32) unsupported(i, "16-bit indirect jump");
-                line(std::format("{{ const uint32_t t = {}; QILIN_TAIL(); writeback(); rt::call(c, t); return; }}  // indirect tail call",
+                line(std::format("{{ const uint32_t t = {}; QILIN_TAIL(); writeback(); static DispatchCache dc_; dispatch(c, t, dc_); return; }}  // indirect tail call",
                                  read(i, d, 32)));
                 return;
             }
