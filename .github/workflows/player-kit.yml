@@ -52,7 +52,11 @@ jobs:
           echo "LLVM_MINGW_WINDOWS=$PWD/windows/llvm-mingw-$LLVM_MINGW-ucrt-x86_64" >> "$GITHUB_ENV"
       - name: Package
         run: |
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then version="${GITHUB_REF_NAME#v}"
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            version="${GITHUB_REF_NAME#v}"
+            # A release's tag is the version CMake builds in (qilin --version), which the launcher's updater compares.
+            cmake_version="$(sed -nE 's/^project\([^ ]+ VERSION ([0-9]+\.[0-9]+\.[0-9]+) .*/\1/p' CMakeLists.txt)"
+            [[ "$version" == "$cmake_version" ]] || { echo "Tag $GITHUB_REF_NAME and CMakeLists.txt's version ($cmake_version) disagree" >&2; exit 1; }
           else version="$(git describe --tags --always --match 'v*')"; version="${version#v}"; fi
           echo "VERSION=$version" >> "$GITHUB_ENV"
           tools/player-kit/package.sh "$version" "$PWD/$PACKAGE-$version-windows-x64.zip"
@@ -72,6 +76,9 @@ jobs:
           diff listed.txt present.txt
           tr -d '\r' < "$top/kit/game.txt"
           tr -d '\r' < "$top/kit/build-flags.txt"
+          # What the launcher's updater looks for on GitHub: the releases' tags and this download's name.
+          tr -d '\r' < "$top/kit/game.txt" | grep -qx "release_tag_prefix=v"
+          tr -d '\r' < "$top/kit/game.txt" | grep -qx "release_asset_prefix=$PACKAGE-"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ env.PACKAGE }}-${{ env.VERSION }}-windows-x64

@@ -99,7 +99,7 @@ build/qilin lift     path/to/default.xbe --out gen/ [--range lo-hi] [--only addr
 build/qilin image    path/to/default.xbe out.bin            # the flat memory image
 build/qilin --version
 build/qilin_run      path/to/default.xbe [--game-dir DIR] [--data-dir DIR] [--ram-mb N] [--dump-frames DIR] [--dump-audio FILE.wav]
-                     [--frames N] [--gpu N] [--audio-channels 2|6] [--headless] [--fullscreen] [--mute]
+                     [--frames N] [--press SCRIPT] [--gpu N] [--audio-channels 2|6] [--headless] [--fullscreen] [--mute]
 ```
 
 `--game-dir` is the extracted disc (default: `default.xbe`'s folder), `--data-dir` the saves and caches; `docs/runtime.md` covers every option. Code that compiles lifted C++ must link the `qilin_runtime` CMake target (or pass `-ffp-contract=off`): SSE results are only bit-exact without fused multiply-add.
