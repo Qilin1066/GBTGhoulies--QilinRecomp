@@ -40,6 +40,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 - CI fails if a file the repository ignores (game data, lifted code, build output) is tracked (BillyHatcher--QilinRecomp's check).
 - **x87 operations' common cases inlined**: `fadd`, `fsub`, `fmul`, `fdiv` and `fsqrt` have their usual cases (24-bit precision with 24-bit operands and a finite result; 53 or 64 bits with no NaN) always inlined and the rest out of line, with the same results; a bit test replaces `std::isfinite` (a call into the C runtime under MSVC); `fld32`, `fst32` and the other small helpers are always inlined; `sin`, `cos` and `tan` remember their slow path's last 64 results per thread. From SimpsonsRoadRage--QilinRecomp, as BarbieWildHorseRescue--QilinRecomp has it.
 - **x87 constants read at lift time**: an x87 operand at a fixed address in a read-only section of the executable (948 of them, the maths' constants in `.rdata`) is read by `qilin lift` and folded into the code, with its load and checks. From SimpsonsRoadRage--QilinRecomp, by way of BarbieWildHorseRescue--QilinRecomp.
+- **Read-only data is mapped read-only**: the executable's preloaded sections that are neither writable nor code (`.rdata`, `DOLBY`, `dirtydisk_bitmap`), from which `qilin lift` folds constants, can't be written once loaded; a write there stops the run with `the game wrote to read-only data at <address>` instead of going on out of step (`docs/runtime.md`, Read-only data). From SimpsonsRoadRage--QilinRecomp, by way of BarbieWildHorseRescue--QilinRecomp.
 
 ### Added
 

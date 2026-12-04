@@ -702,6 +702,36 @@ int main() {
         CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 3);
         CHECK(text.find("guest memory access at 7FFE1230") != std::string::npos);
     }
+    // A write to read-only data (protect_guest_pages: the XBE's read-only
+    // sections) stops the runtime, naming the address as read-only data;
+    // reading there is fine.
+    {
+        int out[2];
+        CHECK(pipe(out) == 0);
+        const pid_t child = fork();
+        if (child == 0) {
+            dup2(out[1], 2);
+            std::string why;
+            uint8_t* base = host::map_guest_ram(0x100000, &why);
+            if (!base) std::_Exit(10);
+            base[0x20010] = 7;
+            if (!host::protect_guest_pages(0x1F800, 0x22000, &why)) std::_Exit(12);  // whole host pages only
+            base[0x1F900] = 1;                                 // the partial page before stays writable
+            if (base[0x20010] != 7) std::_Exit(13);            // reads still work
+            volatile uint8_t* ro = base + 0x20010u;
+            *ro = 1;
+            std::_Exit(11);                                    // not reached
+        }
+        close(out[1]);
+        std::string text;
+        char buf[256];
+        for (ssize_t n; (n = read(out[0], buf, sizeof buf)) > 0;) text.append(buf, size_t(n));
+        close(out[0]);
+        int status = 0;
+        waitpid(child, &status, 0);
+        CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 3);
+        CHECK(text.find("wrote to read-only data at 00020010") != std::string::npos);
+    }
 #endif
 
     // Texture packs (texture_packs.hpp): names both ways, the hash a file

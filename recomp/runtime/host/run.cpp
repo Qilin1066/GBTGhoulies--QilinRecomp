@@ -287,6 +287,20 @@ int main(int argc, char** argv) {
             rt::st32(m, slot, host::kernel_addr(ordinal), 0);
         }
     }
+    // Read-only data (.rdata with the thunks just filled, DOLBY): read-only
+    // from now on. `qilin lift` folds the x87 constants it reads there
+    // (lifter.cpp, read_only: preloaded, neither writable nor code), so a
+    // write would leave the lifted code out of step with memory; the
+    // console has no such protection, so if the game ever wrote there, the
+    // run stops at the write, naming it, rather than going on wrong.
+    for (const XbeSection& s : xbe.sections) {
+        if (!s.preload() || s.writable() || s.code) continue;
+        std::string why;
+        if (!host::protect_guest_pages(s.va, s.vsize, &why)) {
+            std::fprintf(stderr, "qilin_run: can't make %s read-only: %s\n", s.name.c_str(), why.c_str());
+            return 2;
+        }
+    }
 
     // Code regions, for naming what the game calls.
     std::vector<host::Region> regions;

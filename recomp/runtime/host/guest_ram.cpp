@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -119,6 +120,12 @@ void host_take_back(uint8_t* p, size_t n) {
     if (!VirtualProtect(p, n, PAGE_READWRITE, &was)) host_commit(p, n);
 }
 size_t host_page() { return 0x1000; }
+bool host_read_only(uint8_t* p, size_t n, std::string* error) {
+    DWORD old = 0;
+    if (VirtualProtect(p, n, PAGE_READONLY, &old)) return true;
+    *error = "VirtualProtect failed (" + std::to_string(GetLastError()) + ")";
+    return false;
+}
 #else
 #if defined(QILIN_IOS)
 // iPadOS and iOS: an app's sandbox allows no POSIX shared memory (shm_open),
@@ -215,18 +222,37 @@ void host_keep(uint8_t* p, size_t n) {  // the same pages, no access
     if (mprotect(p, n, PROT_NONE) != 0) host_free(p, n);
 }
 void host_take_back(uint8_t* p, size_t n) { host_commit(p, n); }
+bool host_read_only(uint8_t* p, size_t n, std::string* error) {
+    if (mprotect(p, n, PROT_READ) == 0) return true;
+    *error = std::string("mprotect failed: ") + std::strerror(errno);
+    return false;
+}
 #endif
 
 uint8_t* g_base = nullptr;
+
+// The read-only data protect_guest_pages made so (the XBE's read-only
+// sections), for the stop to name: a fault there can only be a write.
+struct ReadOnly {
+    uint32_t lo, hi;
+};
+ReadOnly g_read_only[8];
+int g_read_only_count = 0;
 
 // The stop for an access to guest memory that isn't mapped: written with
 // nothing but write(2)-like calls, as it runs in a fault handler.
 void stop_at(uintptr_t host_address) {
     const uint32_t guest = uint32_t(host_address - uintptr_t(g_base));
-    char line[] = "qilin: stopped: guest memory access at 00000000, which isn't mapped (or is read-only)\n";
+    bool read_only = false;
+    for (int k = 0; k < g_read_only_count; ++k) read_only = read_only || (guest >= g_read_only[k].lo && guest < g_read_only[k].hi);
+    char plain[] = "qilin: stopped: guest memory access at 00000000, which isn't mapped (or is read-only)\n";
+    char written_ro[] =
+        "qilin: stopped: the game wrote to read-only data at 00000000 (an XBE section that isn't writable: qilin lift read "
+        "constants from it, so lifted code and memory would disagree)\n";
+    char* const line = read_only ? written_ro : plain;
+    const int n = int(read_only ? sizeof written_ro - 1 : sizeof plain - 1);
     char* digits = std::strchr(line, '0');  // the eight digits
     for (int k = 7; k >= 0; --k) digits[7 - k] = "0123456789ABCDEF"[(guest >> (4 * k)) & 0xF];
-    const int n = int(sizeof line - 1);
 #if defined(_WIN32)
     DWORD written = 0;
     WriteFile(GetStdHandle(STD_ERROR_HANDLE), line, DWORD(n), &written, nullptr);
@@ -371,6 +397,21 @@ void free_guest_pages(uint32_t at, uint32_t size) {
             for (size_t k = first; k < first + n; ++k) p.committed[k] = false;
         }
     });
+}
+
+// Only whole host pages (16 KB on Apple's ARM): a page the range shares with
+// a writable neighbour stays writable.
+bool protect_guest_pages(uint32_t at, uint32_t size, std::string* error) {
+    if (!g_base || uint64_t(at) + size > rt::g_ram_size) {
+        *error = "not inside guest RAM";
+        return false;
+    }
+    const size_t page = host_page();
+    const size_t lo = (size_t(at) + page - 1) & ~(page - 1), hi = (size_t(at) + size) & ~(page - 1);
+    if (hi <= lo) return true;
+    if (!host_read_only(g_base + lo, hi - lo, error)) return false;
+    if (g_read_only_count < int(std::size(g_read_only))) g_read_only[g_read_only_count++] = {uint32_t(lo), uint32_t(hi)};
+    return true;
 }
 
 }  // namespace qilin::host
