@@ -268,6 +268,18 @@ std::vector<uint8_t> make_xbe() {
         0xC3,                          // 120BC ret
     };
     std::memcpy(&d[0x14A0], libops, sizeof libops);
+    // 120E0: x87 operands in .rdata, a read-only section: constants the
+    // lifter reads at lift time, but for the kernel thunk table (12000),
+    // which the loader fills in.
+    const uint8_t rodata[] = {
+        0xD9, 0x05, 0xF8, 0x20, 0x01, 0x00,  // 120E0 fld dword ptr [0x120F8]     1.0f
+        0xDC, 0x0D, 0xF8, 0x20, 0x01, 0x00,  // 120E6 fmul qword ptr [0x120F8]
+        0xD9, 0x05, 0x00, 0x20, 0x01, 0x00,  // 120EC fld dword ptr [0x12000]     a kernel thunk
+        0xC3,                                // 120F2 ret
+    };
+    std::memcpy(&d[0x14E0], rodata, sizeof rodata);
+    put32(d, 0x14F8, 0x3F800000);  // 1.0f
+    put32(d, 0x14FC, 0x40000000);  // with 1.0f, the double 2.000000473111868
     return d;
 }
 
@@ -624,6 +636,18 @@ int main() {
             CHECK(r->contains("rt::st64(m, uint32_t(edi), mm0, 0x120AFu);"));
             CHECK(r->contains("rt::st128(m, uint32_t(edi), xmm0, true, 0x120B4u);"));  // movntps: aligned, as movaps
             CHECK(r->contains("eax = rt::mmio_read32(0xFE80200Cu, 0x120B7u);"));
+        }
+    }
+    {
+        Function ro;
+        ro.start = 0x120E0;
+        ro.insns = {0x120E0, 0x120E6, 0x120EC, 0x120F2};
+        auto r = lifter.lift(ro);
+        CHECK(r.has_value());
+        if (r) {
+            CHECK(r->contains("rt::fld32(0x3F800000u)"));
+            CHECK(r->contains("rt::f64_raw(0x400000003F800000ull)"));
+            CHECK(r->contains("rt::fld32(rt::ld32(m, uint32_t(0x12000u), 0x120ECu))"));  // the thunk table is loaded
         }
     }
     if (f.contains(0x11340)) {

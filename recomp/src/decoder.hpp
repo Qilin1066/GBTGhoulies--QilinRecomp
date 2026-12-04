@@ -106,6 +106,7 @@ public:
     static const char* mnemonic_name(ZydisMnemonic m);
 
     size_t cache_size() const { return insns_.size(); }
+    const Xbe& xbe() const { return xbe_; }
 
 private:
     static constexpr uint32_t kUnknown = 0, kInvalid = 1;  // slot values; n >= 2 -> insns_[n - 2]

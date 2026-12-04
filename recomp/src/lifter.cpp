@@ -250,6 +250,7 @@ private:
     // operand helpers
     std::string addr(const Insn& i, const Operand& o);
     std::optional<uint32_t> mmio_register(const Insn& i, const Operand& o, int w);
+    std::optional<uint64_t> read_only(const Operand& o, int bytes) const;
     std::string read(const Insn& i, const Operand& o, int w);
     std::string write(const Insn& i, const Operand& o, int w, std::string_view v);
     std::string xmm_lane0(const Insn& i, const Operand& o);  // 32-bit source: xmm lane 0 or m32
@@ -322,6 +323,27 @@ std::optional<uint32_t> FnEmitter::mmio_register(const Insn& i, const Operand& o
     if (!absolute || d < kMmioLo || d >= kMmioHi) return std::nullopt;
     if (w != 32 || (d & 3)) unsupported(i, "a device register access that isn't an aligned 32-bit load or store");
     return d;
+}
+
+// The bytes of an absolute memory operand in a read-only data section of the
+// executable (.rdata: not writable, not code, present in the file), read at
+// lift time: the x87 maths' constants (`fmul dword ptr [0x1B7E54]`, about one
+// x87 instruction in seven in this game). The lifted code then holds the
+// constant itself, which the compiler folds through the precision-control
+// helpers, instead of a load and its checks. The kernel thunk table, which
+// the loader fills in, is never one.
+std::optional<uint64_t> FnEmitter::read_only(const Operand& o, int bytes) const {
+    if (o.kind != Operand::Kind::Mem || o.base != ZYDIS_REGISTER_NONE || o.index != ZYDIS_REGISTER_NONE) return std::nullopt;
+    if (o.seg != ZYDIS_REGISTER_NONE && o.seg != ZYDIS_REGISTER_DS) return std::nullopt;
+    const Xbe& x = dec_.xbe();
+    const uint32_t a = uint32_t(o.disp);
+    const XbeSection* s = x.section_at(a);
+    if (!s || s->code || s->writable() || !s->preload() || uint64_t(a) + uint64_t(bytes) > s->file_end()) return std::nullopt;
+    const uint64_t thunks_end = uint64_t(x.kthunk) + 4 * (x.kernel_imports.size() + 1);
+    if (x.kthunk && a < thunks_end && uint64_t(a) + uint64_t(bytes) > x.kthunk) return std::nullopt;
+    uint64_t v = 0;
+    for (int k = 0; k < bytes; ++k) v |= uint64_t(x.u8(a + uint32_t(k))) << (8 * k);
+    return v;
 }
 
 std::string FnEmitter::addr(const Insn& i, const Operand& o) {
@@ -1261,6 +1283,9 @@ int FnEmitter::st_index(const Insn& i, const Operand& o) {
 std::string FnEmitter::fsrc(const Insn& i, const Operand& o) {
     if (o.kind == Operand::Kind::Reg) return std::format("ST({}u)", st_index(i, o));
     if (o.kind != Operand::Kind::Mem) unsupported(i, "x87 operand");
+    if (o.size == 32 || o.size == 64)
+        if (const auto k = read_only(o, o.size / 8))
+            return o.size == 32 ? std::format("rt::f32_raw(0x{:08X}u)", *k) : std::format("rt::f64_raw(0x{:016X}ull)", *k);
     const std::string a = addr(i, o);
     if (o.size == 32) return std::format("rt::f32_raw(rt::ld32(m, {}, 0x{:X}u))", a, i.addr);
     if (o.size == 64) return std::format("rt::f64_raw(rt::ld64(m, {}, 0x{:X}u))", a, i.addr);
@@ -1331,6 +1356,8 @@ bool FnEmitter::emit_x87(const Insn& i, uint8_t need) {
 
         case ZYDIS_MNEMONIC_FLD:
             if (d.kind == Operand::Kind::Reg) fpush(fsrc(i, d));
+            else if (const auto k = d.size == 32 || d.size == 64 ? read_only(d, d.size / 8) : std::nullopt)
+                fpush(d.size == 32 ? std::format("rt::fld32(0x{:08X}u)", *k) : std::format("rt::fld64(0x{:016X}ull)", *k));
             else if (d.size == 32) fpush(std::format("rt::fld32(rt::ld32(m, {}, 0x{:X}u))", addr(i, d), i.addr));
             else if (d.size == 64) fpush(std::format("rt::fld64(rt::ld64(m, {}, 0x{:X}u))", addr(i, d), i.addr));
             else if (d.size == 80) {
