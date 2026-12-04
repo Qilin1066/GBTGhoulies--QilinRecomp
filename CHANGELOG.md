@@ -38,6 +38,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 - **Controllers are the game's only while its window has the focus**: with another window in front the pads read as idle and their motors rest, so a controller used in another program no longer plays (and rumbles) this game too. The keyboard was already so. A run without a window is unaffected. As the GameCube, Wii and Dreamcast projects do (PunchOutWii-QilinRecomp's 8103309).
 - **Release checks in the download workflows**: a release tag that disagrees with CMake's version stops the three workflows (the launcher's updater compares the two; ApbArcade--QilinRecomp's check), and the Windows zip's `game.txt` is checked for the release keys the updater reads (MarioKartDD-QilinRecomp's).
 - CI fails if a file the repository ignores (game data, lifted code, build output) is tracked (BillyHatcher--QilinRecomp's check).
+- **x87 operations' common cases inlined**: `fadd`, `fsub`, `fmul`, `fdiv` and `fsqrt` have their usual cases (24-bit precision with 24-bit operands and a finite result; 53 or 64 bits with no NaN) always inlined and the rest out of line, with the same results; a bit test replaces `std::isfinite` (a call into the C runtime under MSVC); `fld32`, `fst32` and the other small helpers are always inlined; `sin`, `cos` and `tan` remember their slow path's last 64 results per thread. From SimpsonsRoadRage--QilinRecomp, as BarbieWildHorseRescue--QilinRecomp has it.
 
 ### Added
 

@@ -374,6 +374,30 @@ inline dd cos_fast(dd r) {
     return add(dd{1.0, 0.0}, add(dd{-0.5 * u.hi, -0.5 * u.lo}, add(mul(u2, dd{0x1.5555555555555p-5, 0x1.5555555555555p-59}), tail)));
 }
 
+// The slow paths' results, remembered per thread for the last few arguments
+// (64, by a hash of the bits). The fast reduction can't decide within 2^-20
+// of a multiple of pi/2, and floats there are few and common: angles of
+// exactly 90 or 180 degrees as floats (float(pi/2) is 2^-24 from pi/2) are
+// the likely ones, though which arguments came was not recorded. In this game an object's rotation matrix is built from three fsincos
+// every frame, so a race spent 3% of its time in the slow path. A result
+// remembered is the one the slow path returned for those bits, so nothing
+// changes but the time. Key 0 (+0.0) never comes here: it returns early.
+template <double (*Slow)(double)>
+inline double remembered(double x) {
+    struct Cache {
+        uint64_t key[64];
+        double value[64];
+    };
+    thread_local Cache cache{};
+    const uint64_t b = std::bit_cast<uint64_t>(x);
+    const unsigned h = unsigned((b * 0x9E3779B97F4A7C15ull) >> 58);
+    if (cache.key[h] == b && b != 0) return cache.value[h];
+    const double v = Slow(x);
+    cache.key[h] = b;
+    cache.value[h] = v;
+    return v;
+}
+
 // x87 fsin, fcos and fptan for finite x, |x| < 2^63, x != 0. Below 2^-27,
 // sin x and tan x round to x and cos x to 1.
 inline double sin(double x) {
@@ -386,7 +410,7 @@ inline double sin(double x) {
         if (rounded(q & 2 ? neg(v) : v, out)) return out;
     }
     QILIN_XM_FALLBACK(sin);
-    return sin_slow(x);
+    return remembered<sin_slow>(x);
 }
 inline double cos(double x) {
     if ((x < 0 ? -x : x) < 0x1p-27) return 1.0;
@@ -398,7 +422,7 @@ inline double cos(double x) {
         if (rounded((q + 1) & 2 ? neg(v) : v, out)) return out;
     }
     QILIN_XM_FALLBACK(cos);
-    return cos_slow(x);
+    return remembered<cos_slow>(x);
 }
 inline double tan(double x) {
     if ((x < 0 ? -x : x) < 0x1p-27) return x;
@@ -410,7 +434,7 @@ inline double tan(double x) {
         if (rounded(q & 1 ? neg(div2(c, s)) : div2(s, c), out)) return out;
     }
     QILIN_XM_FALLBACK(tan);
-    return tan_slow(x);
+    return remembered<tan_slow>(x);
 }
 
 // atan2 for finite, nonzero y and x: t = |y/x| or |x/y| in [0, 1], then

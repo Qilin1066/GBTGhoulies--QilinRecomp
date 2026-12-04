@@ -101,7 +101,7 @@ struct Context {
 // A lifted function ends with its guest `ret`, which pops the return address
 // into c.ret_to. Direct calls are plain C++ calls (fn_XXXXXXXX(c)); after one
 // returns, the caller checks it came back to the call site.
-inline void check_return(const Context& c, uint32_t expect, uint32_t at) {
+QILIN_HOT void check_return(const Context& c, uint32_t expect, uint32_t at) {
     if (c.ret_to != expect) [[unlikely]]
         trap(at, "callee returned somewhere other than its call site");
 }
@@ -583,11 +583,11 @@ inline void set_lo16(uint32_t& r, uint32_t v) { r = (r & 0xFFFF0000u) | (v & 0xF
 
 // ---------------------------------------------------------------- flags
 // x86 PF: set when the low byte of the result has an even number of 1 bits.
-inline bool parity8(uint32_t v) { return (std::popcount(v & 0xFFu) & 1) == 0; }
+QILIN_HOT bool parity8(uint32_t v) { return (std::popcount(v & 0xFFu) & 1) == 0; }
 
 // ---------------------------------------------------------------- floats
-inline float f32(uint32_t u) { return std::bit_cast<float>(u); }
-inline uint32_t u32(float f) { return std::bit_cast<uint32_t>(f); }
+QILIN_HOT float f32(uint32_t u) { return std::bit_cast<float>(u); }
+QILIN_HOT uint32_t u32(float f) { return std::bit_cast<uint32_t>(f); }
 
 // cvttss2si: truncate; NaN or out of range gives the "integer indefinite" 0x80000000.
 inline uint32_t cvtt_f32_i32(float f) {
@@ -642,8 +642,8 @@ inline uint32_t sqrtss(uint32_t a) { const float r = std::sqrt(f32(a)); return r
 // the 64-bit constants such as fldpi, and transcendental results, which the
 // x87 computes to 64 bits; these use the host's double maths), precision
 // control at 64 bits, and exponents beyond double's range.
-inline uint64_t dbits(double d) { return std::bit_cast<uint64_t>(d); }
-inline double dfrom(uint64_t b) { return std::bit_cast<double>(b); }
+QILIN_HOT uint64_t dbits(double d) { return std::bit_cast<uint64_t>(d); }
+QILIN_HOT double dfrom(uint64_t b) { return std::bit_cast<double>(b); }
 inline bool is_nan64(uint64_t b) { return (b & 0x7FFFFFFFFFFFFFFFull) > 0x7FF0000000000000ull; }
 inline bool is_snan64(uint64_t b) { return is_nan64(b) && !(b & (1ull << 51)); }
 constexpr uint64_t kX87Indefinite = 0xFFF8000000000000ull;  // the "real indefinite" QNaN
@@ -670,21 +670,21 @@ inline double x87_nan1(double a) { return is_nan64(dbits(a)) ? quiet64(a) : dfro
 
 // Memory operands. f32_raw/f64_raw keep an SNaN signalling (it matters for
 // which NaN an arithmetic result propagates); fld quietens, as the x87 does.
-inline double f32_raw(uint32_t u) {
+QILIN_HOT double f32_raw(uint32_t u) {
     if ((u & 0x7FFFFFFFu) > 0x7F800000u)
         return dfrom(uint64_t(u >> 31) << 63 | 0x7FF0000000000000ull | uint64_t(u & 0x7FFFFFu) << 29);
     return double(f32(u));
 }
-inline double f64_raw(uint64_t u) { return dfrom(u); }
-inline double fld32(uint32_t u) { const double d = f32_raw(u); return d == d ? d : quiet64(d); }
-inline double fld64(uint64_t u) { const double d = dfrom(u); return d == d ? d : quiet64(d); }
+QILIN_HOT double f64_raw(uint64_t u) { return dfrom(u); }
+QILIN_HOT double fld32(uint32_t u) { const double d = f32_raw(u); return d == d ? d : quiet64(d); }
+QILIN_HOT double fld64(uint64_t u) { const double d = dfrom(u); return d == d ? d : quiet64(d); }
 // fst m32: round to single precision and range (nearest); a NaN keeps the
 // top of its payload.
 #if defined(_MSC_VER)
 #pragma warning(push)
 #pragma warning(disable : 4756)  // overflow to infinity is intended (IEEE)
 #endif
-inline uint32_t fst32(double d) {
+QILIN_HOT uint32_t fst32(double d) {
     const uint64_t b = dbits(d);
     if (is_nan64(b)) return uint32_t(b >> 63) << 31 | 0x7FC00000u | uint32_t((b >> 29) & 0x3FFFFFu);
     return u32(float(d));
@@ -694,77 +694,110 @@ inline uint32_t fst32(double d) {
 #endif
 
 // Round to a 24-bit significand, ties to even, keeping double's exponent range.
-inline double round24(double x) {
+QILIN_HOT double round24(double x) {
     uint64_t b = dbits(x);
     if ((b & 0x7FF0000000000000ull) == 0x7FF0000000000000ull) return x;  // inf, NaN
     b += 0x0FFFFFFFull + ((b >> 29) & 1u);
     return dfrom(b & ~0x1FFFFFFFull);
 }
-inline bool narrow24(double x) { return (dbits(x) & 0x1FFFFFFFull) == 0; }
+QILIN_HOT bool narrow24(double x) { return (dbits(x) & 0x1FFFFFFFull) == 0; }
+// Neither infinite nor NaN, by its bits: std::isfinite is a call into the C
+// runtime under MSVC (_dclass), which cost every x87 operation one.
+QILIN_HOT bool finite64(double x) { return (dbits(x) & 0x7FF0000000000000ull) != 0x7FF0000000000000ull; }
 // r was rounded to nearest from r + e (e exact): make it round-to-odd.
 inline double to_odd(double r, double e) {
     if (e == 0.0 || (dbits(r) & 1u)) return r;
     return std::nextafter(r, e > 0.0 ? INFINITY : -INFINITY);
 }
-inline unsigned x87_pc(uint32_t cw) { return (cw >> 8) & 3u; }  // 0: 24 bits, 2: 53, 3: 64
+QILIN_HOT unsigned x87_pc(uint32_t cw) { return (cw >> 8) & 3u; }  // 0: 24 bits, 2: 53, 3: 64
 
-// The precision-controlled operations. `wide` is the exact-error fallback.
-template <class Op, class Err>
-inline double x87_arith(uint32_t cw, double a, double b, Op op, Err err) {
-    const double r = op(a, b);
+// The precision-controlled operations, in two parts. The common cases are
+// inline and small: precision control at 24 bits, both operands already
+// 24-bit (anything loaded from a float, or the result of an earlier
+// operation) and a finite result: then the double result rounded once is the
+// x87's (see above); or precision control at 53 or 64 bits and no NaN: the
+// double result. Everything else (other precisions, a wider
+// operand needing the exact error, NaNs and infinities) is the whole
+// computation, out of line: those are rare, and inlining them at each of the
+// game's ten thousand x87 operations made compilers stop inlining anything
+// (MSVC called even the common case, saving three registers each time).
+QILIN_HOT bool x87_common(uint32_t cw, double a, double b, double r) {
+    return x87_pc(cw) == 0u && narrow24(a) && narrow24(b) && finite64(r);
+}
+// At 53 or 64 bits (the C runtime's setting, and Direct3D's code), the double
+// result as it is unless it is a NaN.
+QILIN_HOT bool x87_plain(uint32_t cw, double r) { return x87_pc(cw) != 0u && r == r; }
+// The whole of it: the result r = op(a, b) is given; err gives its exact error.
+template <class Err>
+inline double x87_arith(uint32_t cw, double a, double b, double r, Err err) {
     if (r != r) [[unlikely]] return x87_nan(a, b);
-    if (x87_pc(cw) != 0u || !std::isfinite(r)) return r;
+    if (x87_pc(cw) != 0u || !finite64(r)) return r;
     if (narrow24(a) && narrow24(b)) return round24(r);
     return round24(to_odd(r, err(a, b, r)));
 }
-inline double fadd(uint32_t cw, double a, double b) {
-    return x87_arith(cw, a, b, [](double x, double y) { return x + y; },
-                     [](double x, double y, double r) { const double bb = r - x; return (x - (r - bb)) + (y - bb); });
+QILIN_COLD inline double fadd_all(uint32_t cw, double a, double b, double r) {
+    return x87_arith(cw, a, b, r, [](double x, double y, double s) { const double bb = s - x; return (x - (s - bb)) + (y - bb); });
 }
-inline double fsub(uint32_t cw, double a, double b) {
-    return x87_arith(cw, a, b, [](double x, double y) { return x - y; },
-                     [](double x, double y, double r) { const double bb = r - x; return (x - (r - bb)) + (-y - bb); });
+QILIN_COLD inline double fsub_all(uint32_t cw, double a, double b, double r) {
+    return x87_arith(cw, a, b, r, [](double x, double y, double s) { const double bb = s - x; return (x - (s - bb)) + (-y - bb); });
 }
-inline double fmul(uint32_t cw, double a, double b) {
-    return x87_arith(cw, a, b, [](double x, double y) { return x * y; },
-                     [](double x, double y, double r) { return std::fma(x, y, -r); });
+QILIN_COLD inline double fmul_all(uint32_t cw, double a, double b, double r) {
+    return x87_arith(cw, a, b, r, [](double x, double y, double s) { return std::fma(x, y, -s); });
+}
+QILIN_COLD inline double fdiv_all(uint32_t cw, double a, double b, double r) {
+    return x87_arith(cw, a, b, r, [](double x, double y, double q) {
+        const double rem = std::fma(-q, y, x);  // x - q*y, exact
+        if (rem == 0.0) return 0.0;  // exact
+        return (rem < 0.0) != (y < 0.0) ? -1.0 : 1.0;  // sign of x/y - q
+    });
+}
+QILIN_HOT double fadd(uint32_t cw, double a, double b) {
+    const double r = a + b;
+    return x87_common(cw, a, b, r) ? round24(r) : x87_plain(cw, r) ? r : fadd_all(cw, a, b, r);
+}
+QILIN_HOT double fsub(uint32_t cw, double a, double b) {
+    const double r = a - b;
+    return x87_common(cw, a, b, r) ? round24(r) : x87_plain(cw, r) ? r : fsub_all(cw, a, b, r);
+}
+QILIN_HOT double fmul(uint32_t cw, double a, double b) {
+    const double r = a * b;
+    return x87_common(cw, a, b, r) ? round24(r) : x87_plain(cw, r) ? r : fmul_all(cw, a, b, r);
 }
 #if defined(_MSC_VER)
 #pragma warning(push)
 #pragma warning(disable : 4723)  // IEEE division by zero is intended
 #endif
-inline double fdiv(uint32_t cw, double a, double b) {
-    return x87_arith(cw, a, b, [](double x, double y) { return x / y; },
-                     [](double x, double y, double r) {
-                         const double rem = std::fma(-r, y, x);  // x - r*y, exact
-                         if (rem == 0.0) return 0.0;  // exact
-                         return (rem < 0.0) != (y < 0.0) ? -1.0 : 1.0;  // sign of x/y - r
-                     });
+QILIN_HOT double fdiv(uint32_t cw, double a, double b) {
+    const double r = a / b;
+    return x87_common(cw, a, b, r) ? round24(r) : x87_plain(cw, r) ? r : fdiv_all(cw, a, b, r);
 }
 #if defined(_MSC_VER)
 #pragma warning(pop)
 #endif
-inline double fsqrt(uint32_t cw, double a) {
-    const double r = std::sqrt(a);
+QILIN_COLD inline double fsqrt_all(uint32_t cw, double a, double r) {
     if (r != r) [[unlikely]] return x87_nan1(a);
-    if (x87_pc(cw) != 0u || !std::isfinite(r)) return r;
+    if (x87_pc(cw) != 0u || !finite64(r)) return r;
     if (narrow24(a)) return round24(r);
     const double rem = std::fma(-r, r, a);  // a - r*r, exact
     return round24(to_odd(r, rem));
+}
+QILIN_HOT double fsqrt(uint32_t cw, double a) {
+    const double r = std::sqrt(a);
+    return x87_common(cw, a, 0.0, r) ? round24(r) : x87_plain(cw, r) ? r : fsqrt_all(cw, a, r);
 }
 // Transcendentals (precision control doesn't apply): x87_math.hpp, the same
 // bits on every host. Special operands follow the x87 tables, which match
 // C's for atan2 and IEEE's for y * log2(x).
 inline double fsin(double a) {
-    if (!std::isfinite(a)) return x87_nan1(a);  // an infinity is invalid
+    if (!finite64(a)) return x87_nan1(a);  // an infinity is invalid
     return a == 0 ? a : xm::sin(a);
 }
 inline double fcos(double a) {
-    if (!std::isfinite(a)) return x87_nan1(a);
+    if (!finite64(a)) return x87_nan1(a);
     return a == 0 ? 1.0 : xm::cos(a);
 }
 inline double ftan(double a) {
-    if (!std::isfinite(a)) return x87_nan1(a);
+    if (!finite64(a)) return x87_nan1(a);
     return a == 0 ? a : xm::tan(a);
 }
 inline double fpatan(double y, double x) {  // atan2(y, x)
@@ -779,7 +812,7 @@ inline double fpatan(double y, double x) {  // atan2(y, x)
 }
 inline double fyl2x(double y, double x) {  // y * log2(x)
     if (y != y || x != x) return x87_nan(y, x);
-    if (std::isfinite(y) && y != 0 && std::isfinite(x) && x > 0 && x != 1.0) return xm::yl2x(y, x);
+    if (finite64(y) && y != 0 && finite64(x) && x > 0 && x != 1.0) return xm::yl2x(y, x);
     // Special operands: IEEE y * log2(x), with log2 of 0, +inf and 1 being
     // -inf, +inf and 0, and of a negative number invalid. inf * 0 is invalid.
     const double inf = dfrom(0x7FF0000000000000ull);
@@ -896,7 +929,7 @@ inline void st80(const Mem& m, uint32_t a, double v, uint32_t at) {
 inline uint32_t x87_tag2(bool full, double v) {
     if (!full) return 3;
     if (v == 0) return 1;
-    return std::isfinite(v) ? 0 : 2;
+    return finite64(v) ? 0 : 2;
 }
 inline void fnsave(const Mem& m, uint32_t a, double* st, uint32_t& top, uint32_t& tag, uint32_t& cw, uint32_t& sw, uint32_t at) {
     uint32_t tw = 0;
@@ -924,7 +957,7 @@ inline void frstor(const Mem& m, uint32_t a, double* st, uint32_t& top, uint32_t
 }
 // fcom/fucom/ftst condition codes in the status word: C3 C2 C0 = 111
 // unordered, 000 greater, 001 less, 100 equal; C1 cleared.
-inline uint32_t fcom_codes(uint32_t sw, double a, double b) {
+QILIN_HOT uint32_t fcom_codes(uint32_t sw, double a, double b) {
     sw &= ~0x4700u;
     if (a != a || b != b) return sw | 0x4500u;
     if (a < b) return sw | 0x0100u;
