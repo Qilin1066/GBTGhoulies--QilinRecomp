@@ -11,6 +11,8 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+## [0.50.0] - 2026-12-04
+
 ### Fixed
 
 - **Zero normals in vertex programs**: RCP and RSQ of 0 are infinite, and the NV2A's vertex unit takes 0 × ∞ as 0 where a PC's GPU makes it NaN, so a zero normal normalised (dp3, rsq, mul) came out as NaN and whatever was lit by it could turn black or vanish. Their results are now kept finite (the largest float in place of infinity). From BarbieWildHorseRescue-QilinRecomp (its 0.9.1), with its renderer test.
