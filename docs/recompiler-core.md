@@ -234,6 +234,17 @@ Most x87 users used to be counted as "not a leaf", because they also make calls.
 
 The generated code compiles with no warnings at `-Wall -Wextra -Werror` under GCC 14 and Clang 19.
 
+### The lifted code's shape (from SimpsonsRoadRage--QilinRecomp)
+The lifter's rounds 3 to 10 in SimpsonsRoadRage--QilinRecomp (its `docs/recompiler-core.md` has the design and its measurements), as BarbieWildHorseRescue--QilinRecomp took them commit by commit:
+- **Registers in locals across calls.** The x87 stack is a set of locals wherever its depth is known at lift time (`plan_x87`); every register (general, xmm, x87 control and status, the stack's) is stored at a call or exit only if written since the last one and loaded after it only if read next (`sync`); and a direct callee that provably can't touch a register leaves it in the caller's locals (`Lifter::Refs`, `Lifter::close`: `qilin lift` lifts twice, the first pass recording what each function's code reaches). The MMX registers are locals as before (v0.43.0): all of those a function names are stored at every call and exit and loaded after a call; a function that names one counts as touching every register (`Refs::opaque`), so it is never inlined and its callers sync everything around it.
+- **Fused conditions**: `jbe`, `jl`, `jg` and the like whose flags come from `cmp`, `sub`, `test` or a logic operation on every path read a bool computed from the operands (`plan_fusion`).
+- **Small leaves inline** (`Lifter::inlinable`, `lift_inline`, `--inline n`): `il_XXXXXXXX` copies in each file that calls them.
+- **x87 tags relative to TOP**, TOP and the tags stored only when changed; **esp computed after a call** whose stack effect is proven (`stack_pops`, `stack_effects`).
+- **x87 constants** at fixed addresses in read-only sections read at lift time (`read_only`; `qilin_run` maps those sections read-only, `runtime.md`); **x87 fast paths** that skip tests on operands proven narrow (`fnar_`, `rt::x87_binop`); **a register plus a displacement** (1 to 0x7FFF) added in 64 bits, guest RAM's first 64 KB mapped again at 4 GB so that a sum the x86 wraps lands on the same bytes.
+- `Conventions` carries the sister projects' `returns_past_caller`, `after_return` and `before_entry`, empty here: the summaries, the inlining and the stack walk treat them as exceptions.
+
+Measured on this game (MSVC x64): the lifted code 12.6 MB to 8.8 MB, `qilin_run.exe` 15.5 MB to 13.5 MB; 285 leaves inline at 1,141 call sites; 3,001 functions with a proven stack effect; 948 x87 constants folded. The scripted self test (front end, story, mansion, about 22,000 frames, without a window): the game thread 215 G to 180 G cycles and 161 G to 144 G in two rounds side by side, the run going through the same. The differential test (`--trials 8`, zig's Clang 22 on Windows): 46,278 trials, no mismatch.
+
 ### Differential test (`tools/difftest/`)
 `difftest.py` lifts everything and builds a shared library from it. The build uses production settings (`-O2`, `-ffp-contract=off`, warnings as errors) plus bounds-checked, write-traced memory. It then runs each function in many trials.
 

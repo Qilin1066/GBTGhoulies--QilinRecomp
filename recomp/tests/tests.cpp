@@ -65,7 +65,7 @@ std::vector<uint8_t> make_xbe() {
         put32(d, o + 20, kBase + name);
     };
     sect(0, 6, 0x11000, 0x400, 0x1000, 0x300);
-    sect(1, 2, 0x12000, 0x100, 0x1400, 0x308);
+    sect(1, 2, 0x12000, 0x200, 0x1400, 0x308);
     std::memcpy(&d[0x300], ".text", 6);
     std::memcpy(&d[0x308], ".rdata", 7);
     put32(d, 0x408, 0x4D530053);
@@ -268,6 +268,22 @@ std::vector<uint8_t> make_xbe() {
         0xC3,                          // 120BC ret
     };
     std::memcpy(&d[0x14A0], libops, sizeof libops);
+    // 12070 (.rdata, lifted by hand in main): x87 stacks whose depth is known
+    // only at run time, and a value kept on the stack over a call.
+    const uint8_t x87depth[] = {
+        0xD9, 0xE8,                    // 12070 fld1: one more each time round
+        0x49,                          // 12072 dec ecx
+        0x75, 0xFB,                    // 12073 jnz 12070
+        0xC3,                          // 12075 ret
+        0xD9, 0xFB,                    // 12076 fsincos: pushes only in range
+        0xC3,                          // 12078 ret
+        0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC,
+        0xD9, 0xE8,                    // 12080 fld1
+        0xE8, 0xE9, 0xF2, 0xFF, 0xFF,  // 12082 call 11370 (returns in ST0)
+        0xDE, 0xC1,                    // 12087 faddp st1, st0
+        0xC3,                          // 12089 ret
+    };
+    std::memcpy(&d[0x1470], x87depth, sizeof x87depth);
     // 120E0: x87 operands in .rdata, a read-only section: constants the
     // lifter reads at lift time, but for the kernel thunk table (12000),
     // which the loader fills in.
@@ -280,6 +296,38 @@ std::vector<uint8_t> make_xbe() {
     std::memcpy(&d[0x14E0], rodata, sizeof rodata);
     put32(d, 0x14F8, 0x3F800000);  // 1.0f
     put32(d, 0x14FC, 0x40000000);  // with 1.0f, the double 2.000000473111868
+    // 12100: conditions computed by their flags' producers (plan_fusion).
+    const uint8_t fused[] = {
+        0x38, 0xC8,        // 12100 cmp al, cl
+        0x7C, 0x04,        // 12102 jl 12108
+        0x85, 0xC0,        // 12104 test eax, eax
+        0x7E, 0x05,        // 12106 jle 1210D
+        0x0F, 0x9F, 0xC2,  // 12108 setg dl          from the cmp or the test
+        0x3B, 0xC1,        // 1210B cmp eax, ecx
+        0x76, 0x01,        // 1210D jbe 12110        from the test or this cmp
+        0x40,              // 1210F inc eax
+        0x83, 0xD0, 0x01,  // 12110 adc eax, 1       CF as a bool, from the test or the cmp
+        0x7C, 0x01,        // 12113 jl 12116         from adc: flags as bools
+        0x42,              // 12115 inc edx
+        0xC3,              // 12116 ret
+    };
+    std::memcpy(&d[0x1500], fused, sizeof fused);
+    // 12120: a small leaf, run inline where it is called and tail-called.
+    const uint8_t leafcalls[] = {
+        0x8B, 0x41, 0x04,              // 12120 mov eax, [ecx+4]   the leaf
+        0x40,                          // 12123 inc eax
+        0xC3,                          // 12124 ret
+        0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC,
+        0x85, 0xC9,                    // 12130 test ecx, ecx
+        0x74, 0xEC,                    // 12132 je 12120           a conditional tail call
+        0x8B, 0xCA,                    // 12134 mov ecx, edx
+        0xE9, 0xE5, 0xFF, 0xFF, 0xFF,  // 12136 jmp 12120          a tail call
+        0xCC, 0xCC, 0xCC, 0xCC, 0xCC,
+        0xE8, 0xDB, 0xFF, 0xFF, 0xFF,  // 12140 call 12120
+        0x03, 0xC2,                    // 12145 add eax, edx
+        0xC3,                          // 12147 ret
+    };
+    std::memcpy(&d[0x1520], leafcalls, sizeof leafcalls);
     return d;
 }
 
@@ -544,6 +592,76 @@ int main() {
         CHECK(fst32(1.0 + 0x1p-24 + 0x1p-50) == 0x3F800001u);
         CHECK(fst32(1e39) == 0x7F800000u);                  // overflow to infinity
         CHECK(fst32(dfrom(0xFFF8000000000000ull)) == 0xFFC00000u);
+        // The lifter's shortcuts give the same bits as the general forms:
+        // the operands it proved narrow (N; narrow24 or a NaN) skip their
+        // test, a float operand from memory is converted by the host
+        // (x87_m32), and fld32, fst32 and f32_cmp test the converted value.
+        {
+            uint64_t s = 0x9E3779B97F4A7C15ull;
+            auto next = [&s] { s ^= s << 13; s ^= s >> 7; s ^= s << 17; return s; };
+            auto f32bits = [&]() -> uint32_t {  // floats of every class: normal, subnormal, zero, infinite, NaN
+                const uint32_t r = uint32_t(next());
+                switch (r & 7u) {
+                    case 0: return (r & 0x80000000u) | 0x7F800000u | ((r >> 3) & 0x7FFFFFu);  // NaN or infinity
+                    case 1: return (r & 0x80000000u) | ((r >> 3) & 0x7FFFFFu);                // subnormal or zero
+                    case 2: return (r & 0x80000000u) | 0x3F800000u | ((r >> 8) & 0xFFFFu);    // near 1: ties
+                    default: return r;
+                }
+            };
+            auto value = [&]() -> double {  // register values: narrow ones, wide ones, NaNs both ways, specials
+                const uint64_t r = next();
+                switch (r & 7u) {
+                    case 0: return dfrom(r | 0x7FF0000000000000ull);                    // NaN or infinity, any payload
+                    case 1: return dfrom(r & 0x800FFFFFFFFFFFFFull);                    // double subnormal
+                    case 2: return dfrom((r & 0x800FFFFFE0000000ull) | ((0x47Eull + (r >> 61)) << 52));  // narrow, past float's range
+                    case 3: return dfrom((r & 0x800FFFFFE0000000ull) | (((r >> 40) & 0x7FFull) << 52));   // narrow, any exponent
+                    case 4: return dfrom(r);                                            // anything
+                    default: return f32_raw(f32bits());                                 // a float's value
+                }
+            };
+            auto same = [](double xa, double xb) { return dbits(xa) == dbits(xb); };
+            auto old_op = [](int op, uint32_t cw, double a, double b) {  // the forms before the shortcuts
+                const double r = op == 0 ? a + b : op == 1 ? a - b : op == 2 ? a * b : a / b;
+                if (x87_common(cw, a, b, r)) return round24(r);
+                if (x87_plain(cw, r)) return r;
+                return op == 0 ? fadd_all(cw, a, b, r) : op == 1 ? fsub_all(cw, a, b, r) : op == 2 ? fmul_all(cw, a, b, r)
+                                                                                                   : fdiv_all(cw, a, b, r);
+            };
+            auto ok = [](double xv) { return narrow24(xv) || xv != xv; };
+            int bad = 0;
+            for (int t = 0; t < 400000; ++t) {
+                const uint32_t cw = (t & 3) == 3 ? 0x027Fu : (t & 7) == 2 ? 0x037Fu : 0x007Fu;
+                const double a = value(), b = value();
+                const uint32_t u = f32bits();
+                const int op = int(next() & 3u);
+                auto pick = [&]<unsigned N>(double xa, double xb) {
+                    return op == 0 ? fadd<N>(cw, xa, xb) : op == 1 ? fsub<N>(cw, xa, xb) : op == 2 ? fmul<N>(cw, xa, xb) : fdiv<N>(cw, xa, xb);
+                };
+                auto pick_m32 = [&]<unsigned N>(double xa) {
+                    return op == 0 ? fadd_m32<N>(cw, xa, u) : op == 1 ? fsub_m32<N>(cw, xa, u) : op == 2 ? fmul_m32<N>(cw, xa, u)
+                                                                                                     : fdiv_m32<N>(cw, xa, u);
+                };
+                const double want = old_op(op, cw, a, b);
+                if (!same(pick.template operator()<0>(a, b), want)) ++bad;
+                if (ok(a) && !same(pick.template operator()<kNarrowA>(a, b), want)) ++bad;
+                if (ok(b) && !same(pick.template operator()<kNarrowB>(a, b), want)) ++bad;
+                if (ok(a) && ok(b) && !same(pick.template operator()<kNarrowA | kNarrowB>(a, b), want)) ++bad;
+                // A float from memory: a op m32, and m32 op a.
+                const double l = f32_raw(u), fwd = old_op(op, cw, a, l), rev = old_op(op, cw, l, a);
+                if (!same(pick_m32.template operator()<0>(a), fwd) || (ok(a) && !same(pick_m32.template operator()<kNarrowA>(a), fwd))) ++bad;
+                if (op == 1 && (!same(fsubr_m32(cw, a, u), rev) || (ok(a) && !same(fsubr_m32<kNarrowA>(cw, a, u), rev)))) ++bad;
+                if (op == 3 && (!same(fdivr_m32(cw, a, u), rev) || (ok(a) && !same(fdivr_m32<kNarrowA>(cw, a, u), rev)))) ++bad;
+                // fsqrt, the memory conversions, the compare's operand.
+                const double sq = std::sqrt(a);
+                const double sq_old = x87_common(cw, a, 0.0, sq) ? round24(sq) : x87_plain(cw, sq) ? sq : fsqrt_all(cw, a, sq);
+                if (!same(fsqrt(cw, a), sq_old) || (ok(a) && !same(fsqrt<kNarrowA>(cw, a), sq_old))) ++bad;
+                if (!same(fld32(u), l == l ? l : quiet64(l))) ++bad;
+                const uint64_t ab = dbits(a);
+                if (fst32(a) != (is_nan64(ab) ? uint32_t(ab >> 63) << 31 | 0x7FC00000u | uint32_t((ab >> 29) & 0x3FFFFFu) : u32(float(a)))) ++bad;
+                if (fcom_codes(0x0200u, a, f32_cmp(u)) != fcom_codes(0x0200u, a, l)) ++bad;
+            }
+            CHECK(bad == 0);
+        }
         // Compares and integer stores.
         CHECK(fcom_codes(0, 1.0, 2.0) == 0x0100u && fcom_codes(0, 2.0, 1.0) == 0u && fcom_codes(0, 1.0, 1.0) == 0x4000u);
         CHECK(fcom_codes(0x0200u, NAN, 1.0) == 0x4500u);
@@ -567,13 +685,24 @@ int main() {
         auto r = lifter.lift(f.at(0x11370));
         CHECK(r.has_value());
         if (r) {
-            CHECK(r->contains("{ const double v_ = rt::fld32(rt::ld32(m, uint32_t(esp + 0x4u), 0x11370u)); ftop = (ftop - 1u) & 7u; "
-                              "ftag |= 1u << ftop; ST(0u) = v_; }"));
-            CHECK(r->contains("ST(0u) = rt::fmul(fpcw, ST(0u), rt::f32_raw(rt::ld32(m, uint32_t(esp + 0x8u), 0x11374u)));"));
-            CHECK(r->contains("ST(1u) = rt::fadd(fpcw, ST(1u), ST(0u));"));
+            // The stack in locals: ST(k) at depth d is fr{(k - d) & 7}, fr{j} register c.ftop + j;
+            // the tags relative to TOP, in the Context as here.
+            CHECK(r->contains("    [[maybe_unused]] uint32_t fb = c.ftop;\n    [[maybe_unused]] uint32_t rtag = c.ftag;\n"));
+            CHECK(r->contains("double fr6 = 0.0, fr7 = 0.0;"));  // both written before they are read: not loaded
+            // A register plus a small displacement: added in 64 bits by the helper (rt::kDispMax).
+            CHECK(r->contains("{ const double v_ = rt::fld32(rt::ld32(m, esp, 0x4u, 0x11370u)); fr7 = v_; rtag |= 0x80u; }"));
+            // fld m32 makes a narrow value; a float operand from memory is converted by the helper.
+            CHECK(r->contains("fr7 = rt::fmul_m32<1u>(fpcw, fr7, rt::ld32(m, esp, 0x8u, 0x11374u));"));
+            CHECK(r->contains("{ const double v_ = fr7; fr6 = v_; rtag |= 0x40u; }"));  // fld st0
+            CHECK(r->contains("fr7 = rt::fadd<3u>(fpcw, fr7, fr6);") && r->contains("rtag &= 0xBFu;"));  // both narrow (fld st0 copies)
+            CHECK(r->contains("const double a_ = fr6, b_ = fr7;"));
             CHECK(r->contains("zf = un_ || a_ == b_;") && r->contains("cf = un_ || a_ < b_;"));
-            CHECK(r->contains("ST(0u) = rt::dfrom(rt::dbits(ST(0u)) ^ 0x8000000000000000ull);"));
-            CHECK(r->contains("c.ftop = ftop; c.ftag = ftag;"));  // the return value stays on the x87 stack
+            CHECK(r->contains("fr7 = rt::dfrom(rt::dbits(fr7) ^ 0x8000000000000000ull);"));
+            // The return value stays on the x87 stack: TOP one below the base, the tags shifted by one.
+            CHECK(r->contains("esp += 4u; c.esp = esp; c.st[(fb + 6u) & 7u] = fr6; c.st[(fb + 7u) & 7u] = fr7; "
+                              "c.ftop = (fb - 1u) & 7u; c.ftag = rt::tag_rotl(rtag, 1u); return;"));
+            CHECK(!r->contains("<< fb") && !r->contains(">> fb"));  // no shift by TOP at run time
+            CHECK(!r->contains("ST(") && !r->contains("ftop = (ftop"));
         }
     }
     if (f.contains(0x11390)) {
@@ -583,7 +712,7 @@ int main() {
             CHECK(r->contains("eax = rt::ld32(m, uint32_t(c.fs_base), 0x11397u);"));
             CHECK(r->contains("rt::st32(m, uint32_t(c.fs_base), esp, 0x1139Eu);"));
             CHECK(r->contains("rt::st32(m, uint32_t(c.fs_base), ecx, 0x113A8u);"));
-            CHECK(r->contains("eax = rt::ld32(m, uint32_t(c.fs_base + ecx + 0x18u), 0x113AFu);"));
+            CHECK(r->contains("eax = rt::ld32(m, uint32_t(c.fs_base + ecx + 0x18u), 0x113AFu);"));  // fs: the 32-bit sum
         }
     } else CHECK(false);
     if (f.contains(0x113C0)) {
@@ -599,8 +728,24 @@ int main() {
             CHECK(r->contains("fpsw = rt::fxam_codes(") && r->contains("fpsw &= 0x4700u;"));
             CHECK(r->contains("ST(0u) = rt::f2xm1(ST(0u));") && r->contains("rt::fist64(fpcw, ST(0u))"));
             CHECK(r->contains("rt::fld80(") && r->contains("rt::fnsave(m,") && r->contains("rt::frstor(m,"));
+            // A negative displacement stays in the 32-bit sum (nothing guards below guest memory).
+            CHECK(r->contains("rt::st64(m, uint32_t(esp + 0xFFFFFFF8u), rt::fist64(fpcw, ST(0u)), 0x113D8u);"));
         }
     } else CHECK(false);
+    // The displacement form of the memory helpers is the 32-bit sum's access.
+    {
+        std::vector<uint8_t> mem(64);
+        for (size_t k = 0; k < mem.size(); ++k) mem[k] = uint8_t(k * 7 + 1);
+        const rt::Mem m{mem.data(), mem.size()};
+        CHECK(rt::ld32(m, 4, 9u, 0) == rt::ld32(m, 13, 0) && rt::ld16(m, 1, 2u, 0) == rt::ld16(m, 3, 0) &&
+              rt::ld8(m, 0, 5u, 0) == rt::ld8(m, 5, 0) && rt::ld64(m, 8, 8u, 0) == rt::ld64(m, 16, 0));
+        rt::st32(m, 20, 4u, 0xA1B2C3D4u, 0);
+        rt::st16(m, 30, 2u, uint16_t(0xBEEF), 0);
+        rt::st8(m, 40, 1u, uint8_t(0x5A), 0);
+        rt::st64(m, 40, 8u, 0x0102030405060708ull, 0);
+        CHECK(rt::ld32(m, 24, 0) == 0xA1B2C3D4u && rt::ld16(m, 32, 0) == 0xBEEFu && rt::ld8(m, 41, 0) == 0x5Au &&
+              rt::ld64(m, 48, 0) == 0x0102030405060708ull);
+    }
     {
         // 113EB and 113EE sit off the 16-byte grid the CFG wants for entries
         // here, so they're described by hand.
@@ -639,6 +784,145 @@ int main() {
         }
     }
     {
+        // A loop that pushes each time round: the depth isn't known at lift
+        // time, and the stack stays in the Context.
+        Function loop;
+        loop.start = 0x12070;
+        loop.insns = {0x12070, 0x12072, 0x12073, 0x12075};
+        auto r = lifter.lift(loop);
+        CHECK(r.has_value() && r->contains("ftop = (ftop - 1u) & 7u; ftag |= 1u << ftop; ST(0u) = v_;") && !r->contains("fb ="));
+        // fsincos pushes only in range: the same.
+        Function sincos;
+        sincos.start = 0x12076;
+        sincos.insns = {0x12076, 0x12078};
+        r = lifter.lift(sincos);
+        CHECK(r.has_value() && r->contains("ST(0u) = rt::fsin(x_);") && r->contains("c.ftop = ftop;"));
+        // TOP moves at run time: the tags are physical here, relative to TOP in the Context.
+        CHECK(r.has_value() && r->contains("ftag = rt::ftag_phys(c.ftag, c.ftop)") && r->contains("c.ftop = ftop; c.ftag = rt::ftag_rel(ftag, c.ftop);"));
+        // Out of range is a finite |x| >= 2^63: a NaN or an infinity pushes its NaN results.
+        CHECK(r.has_value() && r->contains("if (rt::x87_trig_in_range(ST(0u))) {"));
+        CHECK(rt::x87_trig_in_range(1.0) && rt::x87_trig_in_range(-0x1.fffffffffffffp62) && !rt::x87_trig_in_range(0x1p63) &&
+              !rt::x87_trig_in_range(-0x1p100) && !rt::x87_trig_in_range(0x1.fffffffffffffp1023));
+        CHECK(rt::x87_trig_in_range(rt::dfrom(0x7FF8000000000000ull)) && rt::x87_trig_in_range(rt::dfrom(0xFFF0000000000000ull)) &&
+              rt::x87_trig_in_range(rt::dfrom(0x7FF0000000000000ull)));  // NaN and infinities: in range
+        // The Context's tags relative to TOP: bit i is register (TOP + i) & 7.
+        CHECK(rt::ftag_rel(1u << 5, 5u) == 1u && rt::ftag_phys(1u, 5u) == (1u << 5) && rt::ftag_phys(rt::ftag_rel(0x81u, 3u), 3u) == 0x81u);
+        CHECK(rt::tag_rotl(0x80u, 1u) == 1u && rt::tag_rotr(1u, 1u) == 0x80u && rt::tag_rotl(0xA5u, 0u) == 0xA5u &&
+              rt::tag_rotr(0xA5u, 0u) == 0xA5u);
+        // A value kept over a call that returns one in ST0: written back with
+        // the depth before the call, read again from the callee's TOP after it.
+        Function over;
+        over.start = 0x12080;
+        over.insns = {0x12080, 0x12082, 0x12087, 0x12089};
+        r = lifter.lift(over);
+        CHECK(r.has_value());
+        if (r) {
+            // Stored before the call: only what was written; loaded after it: only what is read.
+            CHECK(r->contains("c.esp = esp; c.st[(fb + 7u) & 7u] = fr7; c.ftop = (fb - 1u) & 7u; c.ftag = rt::tag_rotl(rtag, 1u); "
+                              "fn_00011370(c); esp = c.esp; fpcw = c.fpcw; fb = c.ftop; rtag = c.ftag; "
+                              "fr0 = c.st[(fb + 0u) & 7u]; fr1 = c.st[(fb + 1u) & 7u]; rt::check_return(c, 0x12087u, 0x12082u);"));
+            CHECK(r->contains("double fr0 = 0.0, fr1 = 0.0, fr7 = 0.0;"));
+            CHECK(r->contains("fr1 = rt::fadd(fpcw, fr1, fr0);"));
+            // One below the base: the caller's TOP.
+            CHECK(r->contains("c.esp = esp; c.st[(fb + 1u) & 7u] = fr1; c.ftop = (fb - 7u) & 7u; c.ftag = rt::tag_rotl(rtag, 7u); return;"));
+        }
+        // Nothing pushed, popped or tagged since entry: TOP and the tags in
+        // the Context are already the guest's at the call, not stored again.
+        Function clean;
+        clean.start = 0x12082;
+        clean.insns = {0x12082, 0x12087, 0x12089};
+        r = lifter.lift(clean);
+        CHECK(r.has_value());
+        if (r) {
+            CHECK(r->contains("rt::st32(m, esp, 0x12087u, 0x12082u); c.esp = esp; fn_00011370(c); esp = c.esp; fpcw = c.fpcw; "
+                              "fb = c.ftop; rtag = c.ftag; fr0 = c.st[(fb + 0u) & 7u]; fr1 = c.st[(fb + 1u) & 7u];"));
+            CHECK(r->contains("c.st[(fb + 1u) & 7u] = fr1; c.ftop = (fb - 7u) & 7u; c.ftag = rt::tag_rotl(rtag, 7u); return;"));
+        }
+        // The same with a callee known to touch only esp (Lifter::set_touched):
+        // the x87 stack and the control word stay in locals over the call.
+        const std::unordered_map<uint32_t, uint32_t> only_esp{{0x11370u, 1u << 4}};
+        Lifter knowing(dec);
+        knowing.set_touched(&only_esp);
+        r = knowing.lift(over);
+        CHECK(r.has_value());
+        if (r) {
+            CHECK(r->contains("rt::st32(m, esp, 0x12087u, 0x12082u); c.esp = esp; fn_00011370(c); esp = c.esp; "
+                              "rt::check_return(c, 0x12087u, 0x12082u);"));
+            CHECK(r->contains("fr0 = rt::fadd<2u>(fpcw, fr0, fr7);"));  // the depth carries over the call, fld1's value narrow
+            CHECK(r->contains("c.esp = esp; c.st[(fb + 0u) & 7u] = fr0; c.st[(fb + 7u) & 7u] = fr7; c.ftop = fb; c.ftag = rtag; return;"));
+        }
+        // The callee as a small leaf run inline (Lifter::set_inline): its
+        // registers are the caller's, by reference, so esp is neither stored
+        // nor loaded; the x87 state still goes through the Context.
+        if (f.contains(0x11370)) {
+            const Function& leaf = f.at(0x11370);
+            Lifter::Refs lr;
+            // x87 leaves aren't chosen (Lifter::inlinable), but run inline all the same.
+            CHECK(lifter.lift(leaf, &lr).has_value() && !Lifter::inlinable(leaf, lr, nullptr));
+            const std::unordered_map<uint32_t, uint32_t> leaf_touches{{0x11370u, lr.regs}};
+            Lifter inliner(dec);
+            inliner.set_touched(&leaf_touches);
+            auto li = inliner.lift_inline(leaf);
+            CHECK(li.has_value());
+            if (li) {
+                CHECK(li->regs == ((1u << 4) | (1u << 18)) && li->written == (1u << 4));  // esp, and the control word read
+                CHECK(li->text.starts_with("QILIN_HOT static void il_00011370([[maybe_unused]] rt::Context& c, [[maybe_unused]] const rt::Mem& m, "
+                                           "uint32_t& back_, [[maybe_unused]] uint32_t& esp, uint32_t& fpcw) {\n    QILIN_FRAME(0x11370u, esp);\n"
+                                           "    [[maybe_unused]] uint32_t fb = c.ftop;\n"));
+                CHECK(!li->text.contains("c.esp") && !li->text.contains("c.ret_to") && !li->text.contains("c.fpcw"));
+                CHECK(li->text.contains("back_ = rt::ld32(m, esp, 0x11384u); esp += 4u; c.st[(fb + 6u) & 7u] = fr6; "
+                                        "c.st[(fb + 7u) & 7u] = fr7; c.ftop = (fb - 1u) & 7u; c.ftag = rt::tag_rotl(rtag, 1u); return;"));
+                const std::unordered_map<uint32_t, Lifter::Inline> inl{{0x11370u, *li}};
+                inliner.set_inline(&inl);
+                Lifter::Refs used;
+                r = inliner.lift(over, &used);
+                CHECK(r.has_value() && used.inlined == std::vector<uint32_t>{0x11370u});
+                // esp and fpcw neither stored nor loaded; the x87 stack as at any call.
+                CHECK(r && r->contains("{ esp -= 4u; rt::st32(m, esp, 0x12087u, 0x12082u); c.st[(fb + 7u) & 7u] = fr7; "
+                                       "c.ftop = (fb - 1u) & 7u; c.ftag = rt::tag_rotl(rtag, 1u); "
+                                       "uint32_t back_ = 0u; il_00011370(c, m, back_, esp, fpcw); fb = c.ftop; rtag = c.ftag; "
+                                       "fr0 = c.st[(fb + 0u) & 7u]; fr1 = c.st[(fb + 1u) & 7u]; rt::check_return(back_, 0x12087u, 0x12082u); }"));
+                CHECK(r && r->contains("    uint32_t fpcw = c.fpcw;\n"));  // read by the leaf before anything writes it
+            }
+        }
+    }
+    {
+        Function fu;
+        fu.start = 0x12100;
+        fu.insns = {0x12100, 0x12102, 0x12104, 0x12106, 0x12108, 0x1210B, 0x1210D, 0x1210F, 0x12110, 0x12113, 0x12115, 0x12116};
+        auto r = lifter.lift(fu);
+        CHECK(r.has_value());
+        if (r) {
+            CHECK(r->contains("bool k_be = false, k_l = false, k_le = false, k_nle = false;"));
+            CHECK(r->contains("k_l = int8_t(a) < int8_t(b);") && r->contains("k_nle = int8_t(a) > int8_t(b);"));  // cmp al, cl
+            CHECK(r->contains("if (k_l) { goto L_00012108; }"));
+            CHECK(r->contains("k_be = r == 0u;") && r->contains("k_nle = int32_t(r) > 0;"));  // test eax, eax
+            CHECK(r->contains("k_le = int32_t(r) <= 0;") && r->contains("if (k_le) { goto L_0001210D; }"));
+            CHECK(r->contains("rt::set_lo8(edx, uint32_t(k_nle));"));
+            CHECK(r->contains("k_be = a <= b;") && r->contains("if (k_be) { goto L_00012110; }"));  // cmp eax, ecx; jbe
+            CHECK(r->contains("cf = a < b;") && r->contains("cf = false;"));  // adc's carry in, from either
+            CHECK(r->contains("if (sf != of) {"));  // after adc: not fused
+        }
+    }
+    {
+        // Lifter::close: a function's registers with its callees', transitively;
+        // a callee with no lifted body, or one calling through dispatch: all.
+        std::unordered_map<uint32_t, Lifter::Refs> refs;
+        refs[1].regs = 0x10u;
+        refs[1].callees = {2u};
+        refs[2].regs = 0x01u;
+        refs[2].callees = {1u};  // recursion
+        refs[3].regs = 0x01u;
+        refs[3].callees = {4u};  // no lifted body
+        refs[5].regs = 0x01u;
+        refs[5].opaque = true;
+        refs[6].regs = 0x02u;
+        refs[6].callees = {5u};
+        auto t = Lifter::close(refs);
+        CHECK(t[1] == 0x11u && t[2] == 0x11u);
+        CHECK(t[3] == Lifter::kAllRegs && t[5] == Lifter::kAllRegs && t[6] == Lifter::kAllRegs);
+    }
+    {
         Function ro;
         ro.start = 0x120E0;
         ro.insns = {0x120E0, 0x120E6, 0x120EC, 0x120F2};
@@ -665,9 +949,11 @@ int main() {
         if (r) {
             CHECK(r->contains("switch (eax)"));
             CHECK(r->contains("case 2u: goto L_00011026;"));
-            // cmp eax, 2 feeds only ja: CF and ZF are computed, OF/SF/AF are not.
-            CHECK(r->contains("cf = a < b;"));
-            CHECK(!r->contains("of = (("));
+            // cmp eax, 2 feeds only ja: the condition is computed from the
+            // operands (plan_fusion), and none of the flags.
+            CHECK(r->contains("k_nbe = a > b;") && r->contains("if (k_nbe) {"));
+            CHECK(r->contains("bool k_nbe = false;"));
+            CHECK(!r->contains("cf = a < b;") && !r->contains("zf = r == 0;") && !r->contains("of = (("));
             // Only the registers it modifies are stored back.
             CHECK(r->contains("c.eax = eax;") && r->contains("c.esp = esp;"));
             CHECK(!r->contains("c.ebx = ebx;") && !r->contains("c.xmm[0] = xmm0;"));
@@ -678,19 +964,116 @@ int main() {
         CHECK(r.has_value() && r->contains("switch (ecx)"));
     }
     if (f.contains(0x11000)) {
-        // Calls: push the guest return address, write back, call, reload, check the return.
+        // Calls: push the guest return address, store what was written since
+        // the last call, call, load what is read next, check the return.
         auto r = lifter.lift(f.at(0x11000));
         CHECK(r.has_value());
         if (r) {
-            CHECK(r->contains("esp -= 4u; rt::st32(m, esp, 0x11005u, 0x11000u); writeback(); fn_00011010(c); reload(); "
+            CHECK(r->contains("esp -= 4u; rt::st32(m, esp, 0x11005u, 0x11000u); c.esp = esp; fn_00011010(c); esp = c.esp; "
                               "rt::check_return(c, 0x11005u, 0x11000u); }"));
             CHECK(r->contains("fn_00011100(c);") && r->contains("fn_00011130(c);"));
-            CHECK(r->contains("auto reload = [&] { esp = c.esp; };"));
+            CHECK(!r->contains("esp0_"));
         }
+        // A callee that can return past its caller (Conventions::returns_past_caller).
+        Conventions conv;
+        conv.returns_past_caller = {0x11010u};
+        Lifter with(dec, &conv);
+        auto p = with.lift(f.at(0x11000));
+        CHECK(p.has_value());
+        if (p) {
+            CHECK(p->contains("const uint32_t esp0_ = c.esp;"));
+            CHECK(p->contains("fn_00011010(c); if (c.ret_to != 0x11005u && c.esp == esp0_ + 4u) { return; } esp = c.esp; "
+                              "rt::check_return(c, 0x11005u, 0x11000u); }"));
+            CHECK(p->contains("fn_00011100(c); esp = c.esp; rt::check_return("));  // the other calls as before
+        }
+        // Native code before and after a function (Conventions::before_entry, after_return).
+        Conventions hooks;
+        hooks.before_entry = {0x11000u};
+        hooks.after_return = {0x11000u};
+        Lifter hooked(dec, &hooks);
+        auto h = hooked.lift(f.at(0x11000));
+        CHECK(h.has_value());
+        if (h) {
+            CHECK(h->contains("    QILIN_FRAME(0x11000u, c.esp);\n    rt::before_entry(c, 0x11000u);\n"));
+            CHECK(h->contains("c.esp = esp; rt::after_return(c, 0x11000u); return;"));
+        }
+    }
+    {
+        // A small leaf run inline (Lifter::set_inline) at a call, a tail
+        // call and a conditional tail call: its registers are the caller's.
+        Function leaf, tails, calls;
+        leaf.start = 0x12120;
+        leaf.insns = {0x12120, 0x12123, 0x12124};
+        tails.start = 0x12130;
+        tails.insns = {0x12130, 0x12132, 0x12134, 0x12136};
+        calls.start = 0x12140;
+        calls.insns = {0x12140, 0x12145, 0x12147};
+        Lifter::Refs lr;
+        CHECK(lifter.lift(leaf, &lr).has_value() && Lifter::inlinable(leaf, lr, nullptr));
+        Conventions hooks;
+        hooks.after_return = {0x12120u};
+        CHECK(!Lifter::inlinable(leaf, lr, &hooks) && !Lifter::inlinable(leaf, lr, nullptr, 2));
+        Conventions glue;
+        glue.stack_glue.insert(0x12120u);
+        CHECK(!Lifter::inlinable(leaf, lr, &glue));
+        const std::unordered_map<uint32_t, uint32_t> touches{{0x12120u, lr.regs}};
+        Lifter inliner(dec);
+        inliner.set_touched(&touches);
+        auto li = inliner.lift_inline(leaf);
+        CHECK(li.has_value() && li->regs == 0x13u && li->written == 0x11u);  // eax, ecx, esp; eax and esp written
+        if (li) {
+            CHECK(li->text.contains("back_ = rt::ld32(m, esp, 0x12124u); esp += 4u; return;\n"));
+            const std::unordered_map<uint32_t, Lifter::Inline> inl{{0x12120u, *li}};
+            inliner.set_inline(&inl);
+            auto r = inliner.lift(tails);
+            CHECK(r.has_value());
+            if (r) {
+                // Returning as the leaf's ret would: its return address, then
+                // the registers it and we wrote (ecx: only on the second path).
+                CHECK(r->contains("if (zf) { QILIN_TAIL(); uint32_t back_ = 0u; il_00012120(c, m, back_, eax, ecx, esp); "
+                                  "c.ret_to = back_; c.eax = eax; c.esp = esp; return; }  // conditional tail call"));
+                CHECK(r->contains("{ QILIN_TAIL(); uint32_t back_ = 0u; il_00012120(c, m, back_, eax, ecx, esp); "
+                                  "c.ret_to = back_; c.eax = eax; c.ecx = ecx; c.esp = esp; return; }  // tail call"));
+                CHECK(!r->contains("fn_00012120"));
+            }
+            r = inliner.lift(calls);
+            CHECK(r.has_value());
+            if (r) {
+                // Nothing stored or loaded around it: the return address is checked as it comes back.
+                CHECK(r->contains("{ esp -= 4u; rt::st32(m, esp, 0x12145u, 0x12140u); uint32_t back_ = 0u; "
+                                  "il_00012120(c, m, back_, eax, ecx, esp); rt::check_return(back_, 0x12145u, 0x12140u); }"));
+                CHECK(r->contains("c.ret_to = rt::ld32(m, esp, 0x12147u); esp += 4u; c.eax = eax; c.esp = esp; return;"));
+            }
+        }
+        // What a call adds to esp (Lifter::stack_pops): proven through push,
+        // pop and constant adjustments, and through callees already proven.
+        Lifter walker(dec);
+        walker.set_touched(&touches);
+        const std::unordered_map<uint32_t, uint32_t> none, leaf4{{0x12120u, 4u}};
+        CHECK(walker.stack_pops(leaf, none) == 4u);
+        CHECK(!walker.stack_pops(calls, none) && walker.stack_pops(calls, leaf4) == 4u);
+        CHECK(!walker.stack_pops(tails, none) && walker.stack_pops(tails, leaf4) == 4u);  // tail calls return as their target
+        if (f.contains(0x11390)) CHECK(walker.stack_pops(f.at(0x11390), none) == 4u);  // push, push, push, add esp, 0xC
+        if (f.contains(0x11370)) CHECK(walker.stack_pops(f.at(0x11370), none) == 4u);
+        Conventions past;
+        past.returns_past_caller = {0x12120u};
+        Lifter wary(dec, &past);
+        wary.set_touched(&touches);
+        CHECK(!wary.stack_pops(calls, leaf4) && !wary.stack_pops(leaf, none));  // a call that may return past us
+        // Round by round: the caller once its callee is proven.
+        CHECK(walker.stack_effects({leaf, calls, tails}) ==
+              (std::unordered_map<uint32_t, uint32_t>{{0x12120u, 4u}, {0x12130u, 4u}, {0x12140u, 4u}}));
+        // Called (not inline), esp after the call is ours plus that, not the Context's.
+        walker.set_stack(&leaf4);
+        auto r = walker.lift(calls);
+        CHECK(r.has_value() && r->contains("0x12140u); c.esp = esp; fn_00012120(c); eax = c.eax; esp = uint32_t(esp + 4u); "
+                                           "rt::check_return(c, 0x12145u, 0x12140u);"));
+        r = lifter.lift(calls);
+        CHECK(r.has_value() && r->contains("esp = c.esp;") && !r->contains("esp = uint32_t(esp +"));
     }
     if (f.contains(0x112D0)) {
         auto r = lifter.lift(f.at(0x112D0));  // __ehhandler stub: mov eax, &FuncInfo; jmp __CxxFrameHandler
-        CHECK(r.has_value() && r->contains("eax = 0x12040u;") && r->contains("writeback(); fn_00011130(c); return;  // tail call"));
+        CHECK(r.has_value() && r->contains("eax = 0x12040u;") && r->contains("{ QILIN_TAIL(); c.eax = eax; fn_00011130(c); return; }  // tail call"));
     }
     if (f.contains(0x11130)) {
         auto r = lifter.lift(f.at(0x11130));

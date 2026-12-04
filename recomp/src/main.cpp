@@ -5,7 +5,7 @@
 //   qilin cfg      <default.xbe> [--json out.json]   function discovery + control flow, summary
 //   qilin suspects <default.xbe>                     kept functions with problems, for review
 //   qilin insns    <default.xbe> [--linear] [-o out] instruction listing for the LLVM cross-check
-//   qilin lift     <default.xbe> --out <dir> [--range lo-hi] [--only addr]
+//   qilin lift     <default.xbe> --out <dir> [--range lo-hi] [--only addr] [--inline n]
 //                                                    lift to C++ (generated code: never commit it)
 //   qilin image    <default.xbe> <out.bin>           flat guest image (for the differential tests)
 //   qilin coverage <default.xbe> [--list]            byte accounting: code / tables / padding / unknown
@@ -205,7 +205,7 @@ int usage() {
                "  qilin cfg      <xbe> [--json out.json]\n"
                "  qilin suspects <xbe>\n"
                "  qilin insns    <xbe> [--linear] [-o out.txt]\n"
-               "  qilin lift     <xbe> --out <dir> [--range lo-hi] [--only addr]\n"
+               "  qilin lift     <xbe> --out <dir> [--range lo-hi] [--only addr] [--inline n]\n"
                "  qilin image    <xbe> <out.bin>\n"
                "  qilin coverage <xbe> [--list]   (exit 3 while any lifted byte is unaccounted for)\n"
                "  qilin identify <disc folder> --json [--build <title>]\n"
@@ -224,6 +224,13 @@ std::optional<uint32_t> parse_hex(std::string_view s) {
     if (s.starts_with("0x") || s.starts_with("0X")) s.remove_prefix(2);
     uint32_t v = 0;
     auto [p, ec] = std::from_chars(s.data(), s.data() + s.size(), v, 16);
+    if (ec != std::errc{} || p != s.data() + s.size()) return std::nullopt;
+    return v;
+}
+
+std::optional<uint32_t> parse_dec(std::string_view s) {
+    uint32_t v = 0;
+    auto [p, ec] = std::from_chars(s.data(), s.data() + s.size(), v, 10);
     if (ec != std::errc{} || p != s.data() + s.size()) return std::nullopt;
     return v;
 }
@@ -428,19 +435,25 @@ int cmd_lift(const Xbe& xbe, Decoder& dec, std::span<const std::string_view> arg
         in_chunk = 0;
     };
     int lib_failed = 0;
+    // Two passes: the first finds what lifts and what each function's code
+    // references (Lifter::Refs); the second writes them with the registers
+    // a direct callee can't touch kept in the caller's locals over the call.
+    std::vector<Function> lifted;
+    std::unordered_map<uint32_t, Lifter::Refs> refs;
     auto lift_one = [&](uint32_t a, const Function& fn) {
         ++total;
-        auto r = lifter.lift(fn);
+        Lifter::Refs ref;
+        auto r = lifter.lift(fn, &ref);
         if (!r) {
             failures += r.error().message() + '\n';
             buckets[r.error().category()]++;
             return false;
         }
-        chunk += *r + '\n';
+        lifted.push_back(fn);
+        refs[a] = std::move(ref);
         done.push_back(a);
         called.insert(fn.calls.begin(), fn.calls.end());
         called.insert(fn.tails.begin(), fn.tails.end());
-        if (++in_chunk == 200) flush();
         return true;
     };
     for (auto& [a, fn] : cfg.functions())
@@ -475,7 +488,57 @@ int cmd_lift(const Xbe& xbe, Decoder& dec, std::span<const std::string_view> arg
         }
         std::ranges::sort(done);
     }
-    flush();
+    const std::unordered_map<uint32_t, uint32_t> touched = Lifter::close(refs);
+    lifter.set_touched(&touched);
+    // What each function adds to esp, where proven: a direct call to one
+    // computes esp after it instead of reading it back.
+    const std::unordered_map<uint32_t, uint32_t> pops = lifter.stack_effects(lifted);
+    lifter.set_stack(&pops);
+    // Small leaves run in their callers (Lifter::Inline): each file gets a
+    // copy of those its functions call, ahead of them.
+    // --inline n: leaves of at most n instructions (0: none).
+    size_t inline_max = Lifter::kInlineMaxInsns;
+    if (auto o = opt(args, "--inline")) {
+        const auto v = parse_dec(*o);
+        if (!v) return usage();
+        inline_max = *v;
+    }
+    std::unordered_map<uint32_t, Lifter::Inline> inl;
+    for (const Function& fn : lifted) {
+        if (!Lifter::inlinable(fn, refs.at(fn.start), &conv, inline_max)) continue;
+        auto r = lifter.lift_inline(fn);
+        if (!r) {
+            std::println(stderr, "qilin: error: {:08X} lifted, then not as a leaf to run inline: {}", fn.start, r.error().message());
+            return 3;
+        }
+        inl.emplace(fn.start, std::move(*r));
+    }
+    lifter.set_inline(&inl);
+    std::set<uint32_t> chunk_inl;
+    size_t inline_sites = 0;
+    std::set<uint32_t> inlined_any;
+    auto flush_fns = [&] {
+        if (chunk.empty()) return;
+        std::string copies;
+        for (const uint32_t a : chunk_inl) copies += inl.at(a).text + '\n';
+        chunk = copies + chunk;
+        chunk_inl.clear();
+        flush();
+    };
+    for (const Function& fn : lifted) {
+        Lifter::Refs used;
+        auto r = lifter.lift(fn, &used);
+        if (!r) {
+            std::println(stderr, "qilin: error: {:08X} lifted, then not with its callees' registers known: {}", fn.start, r.error().message());
+            return 3;
+        }
+        chunk_inl.insert(used.inlined.begin(), used.inlined.end());
+        inlined_any.insert(used.inlined.begin(), used.inlined.end());
+        inline_sites += used.inlined.size();
+        chunk += *r + '\n';
+        if (++in_chunk == 200) flush_fns();
+    }
+    flush_fns();
     // Chunks a bigger lift wrote before (into the same folder) go, or they'd be built too.
     {
         std::error_code ec;
@@ -519,6 +582,8 @@ int cmd_lift(const Xbe& xbe, Decoder& dec, std::span<const std::string_view> arg
 
     std::println("lifted {} of {} functions ({} call targets without a lifted body get stubs)", done.size(), total, stubs.size());
     if (lib_n) std::println("  {} of them are C runtime, XAPI, XACT, XGraphics, D3DX, DirectSound-helper and D3D-resource functions that lifted code can reach", lib_n);
+    std::println("  {} small leaves run inline at {} calls ({} could)", inlined_any.size(), inline_sites, inl.size());
+    std::println("  {} functions return with esp moved by a proven amount", pops.size());
     if (lib_failed) {
         std::println(stderr, "qilin: error: {} reachable library functions don't lift (see failures.txt)", lib_failed);
         return 3;

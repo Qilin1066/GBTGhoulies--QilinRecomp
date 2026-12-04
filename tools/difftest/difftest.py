@@ -191,6 +191,17 @@ def x87_read(uc):
             "regs": [uc.reg_read(UC_X86_REG_FP0 + p) for p in range(8)]}
 
 
+def tag_phys(rel, top):
+    """The Context's tag word is relative to TOP (bit i: ST(i)); bit p: register p."""
+    top &= 7
+    return ((rel << top) | (rel >> (8 - top))) & 0xFF
+
+
+def tag_rel(phys, top):
+    top &= 7
+    return ((phys >> top) | (phys << (8 - top))) & 0xFF
+
+
 def x87_write(uc, cw, sw, top, valid, values):
     uc.reg_write(UC_X86_REG_FPCW, cw)
     uc.reg_write(UC_X86_REG_FPSW, (sw & ~0x3800) | (top << 11))
@@ -713,7 +724,7 @@ class Runner:
             # from earlier callees in this trial, as in the original. The x87
             # state is the lifted side's.
             uc.reg_write(UC_X86_REG_EFLAGS, 0x202)
-            x87_write(uc, ctx.fpcw, ctx.fpsw, ctx.ftop, ctx.ftag, list(ctx.st))
+            x87_write(uc, ctx.fpcw, ctx.fpsw, ctx.ftop, tag_phys(ctx.ftag, ctx.ftop), list(ctx.st))
             for k in range(8):
                 uc.reg_write(UC_X86_REG_XMM0 + k, sum(ctx.xmm[k].u[j] << (32 * j) for j in range(4)))
             self.intr2 = None
@@ -739,7 +750,7 @@ class Runner:
                 for j in range(4):
                     ctx.xmm[k].u[j] = (v >> (32 * j)) & 0xFFFFFFFF
             fx = x87_read(uc)
-            ctx.ftop, ctx.ftag, ctx.fpcw = fx["top"], fx["valid"], fx["cw"]
+            ctx.ftop, ctx.ftag, ctx.fpcw = fx["top"], tag_rel(fx["valid"], fx["top"]), fx["cw"]
             ctx.fpsw = fx["sw"] & ~0x3800
             for p in range(8):
                 v, exact = x802d(fx["regs"][p])
@@ -850,7 +861,7 @@ class Runner:
                 ctx.xmm[k].u[j] = xmm[k][j]
         for p in range(8):
             ctx.st[p] = fst[p]
-        ctx.ftop, ctx.ftag, ctx.fpcw, ctx.fpsw = ftop, fvalid, self.fpcw, 0
+        ctx.ftop, ctx.ftag, ctx.fpcw, ctx.fpsw = ftop, tag_rel(fvalid, ftop), self.fpcw, 0
         ctx.fs_base = TIB
         ctx.mem = C.addressof(self.hmem)
         ctx.mem_size = MEM_SIZE
@@ -913,9 +924,10 @@ class Runner:
             # MMX values in the x87 registers' mantissas; the lifted code keeps
             # MMX registers apart from its x87 doubles, so only TOP and the
             # tags are compared then.
-            mmx_state = ctx.ftop == 0 and ctx.ftag == 0xFF and uc_fx["top"] == 0 and uc_fx["valid"] == 0xFF
-            if ctx.ftop != uc_fx["top"] or ctx.ftag != uc_fx["valid"]:
-                diffs.append(f"x87 TOP/tags: original {uc_fx['top']}/{uc_fx['valid']:02X} lifted {ctx.ftop}/{ctx.ftag:02X}")
+            ftag = tag_phys(ctx.ftag, ctx.ftop)
+            mmx_state = ctx.ftop == 0 and ftag == 0xFF and uc_fx["top"] == 0 and uc_fx["valid"] == 0xFF
+            if ctx.ftop != uc_fx["top"] or ftag != uc_fx["valid"]:
+                diffs.append(f"x87 TOP/tags: original {uc_fx['top']}/{uc_fx['valid']:02X} lifted {ctx.ftop}/{ftag:02X}")
             elif not mmx_state:
                 for p in range(8):
                     if uc_fx["valid"] >> p & 1 and d2x80(ctx.st[p]) != tuple(uc_fx["regs"][p]):

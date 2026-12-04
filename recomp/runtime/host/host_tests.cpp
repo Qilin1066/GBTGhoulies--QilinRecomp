@@ -309,6 +309,20 @@ int main() {
             for (uint32_t k = 0; k < 0x40000; ++k) zero = zero && g[b + k] == 0;
             CHECK(zero);
             CHECK(hv.release(b));
+            // RAM's first 64 KB again at 4 GB: a register + displacement
+            // that passes 4 GB reaches what the x86's wrapped sum does.
+            uint8_t* const wrap = g + (uint64_t(1) << 32);
+            wrap[0x10] = 0x3C;
+            CHECK(g[0x10] == 0x3C);
+            g[0xFFFF] = 0xC3;
+            CHECK(wrap[0xFFFF] == 0xC3);
+            const rt::Mem m{g, 0x100000};
+            rt::st32(m, 0xFFFFFFF0u, 0x7FF0u, 0x11223344u, 0);  // eax = -16, [eax + 0x7FF0] = 0x7FE0
+            uint32_t word = 0;
+            std::memcpy(&word, g + 0x7FE0, 4);
+            CHECK(word == 0x11223344u);
+            std::memcpy(g + 0x20, "\x55\x66\x77\x88", 4);
+            CHECK(rt::ld32(m, 0xFFFFFFFCu, 0x24u, 0) == 0x88776655u);
         } else {
             std::fprintf(stderr, "map_guest_ram: %s\n", error.c_str());
         }
@@ -731,6 +745,32 @@ int main() {
         waitpid(child, &status, 0);
         CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 3);
         CHECK(text.find("wrote to read-only data at 00020010") != std::string::npos);
+    }
+    // A wrapped register + displacement that faults (here a write to a
+    // read-only page in RAM's first 64 KB, protected in the wrap view too)
+    // names the wrapped address and says it wrapped.
+    {
+        int out[2];
+        CHECK(pipe(out) == 0);
+        const pid_t child = fork();
+        if (child == 0) {
+            dup2(out[1], 2);
+            std::string why;
+            uint8_t* base = host::map_guest_ram(0x100000, &why);
+            if (!base || !host::protect_guest_pages(0, 0x10000, &why)) std::_Exit(10);
+            volatile uint8_t* wrapped = base + (uint64_t(1) << 32) + 0x1010;
+            *wrapped = 1;
+            std::_Exit(11);                                    // not reached
+        }
+        close(out[1]);
+        std::string text;
+        char buf[256];
+        for (ssize_t n; (n = read(out[0], buf, sizeof buf)) > 0;) text.append(buf, size_t(n));
+        close(out[0]);
+        int status = 0;
+        waitpid(child, &status, 0);
+        CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 3);
+        CHECK(text.find("guest memory access at 00001010 (register + displacement past 4 GB") != std::string::npos);
     }
 #endif
 

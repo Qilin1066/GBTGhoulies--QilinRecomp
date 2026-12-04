@@ -81,7 +81,11 @@ struct Context {
     // st[(ftop + i) & 7]. See the x87 section below for why doubles are exact.
     double st[8];
     uint32_t ftop;  // TOP
-    uint32_t ftag;  // bit p set: physical register p holds a value
+    // Tags relative to TOP: bit i set, ST(i) (register (ftop + i) & 7) holds a
+    // value. Relative, so that the lifted code keeping the stack in locals,
+    // whose tags are relative to its own base, moves them at a call or a
+    // return by a shift known at lift time (tag_rotl), not by TOP.
+    uint32_t ftag;
     uint32_t fpcw;  // control word: precision control in bits 8-9, rounding in 10-11
     uint32_t fpsw;  // status word except TOP: condition codes C0-C3, sticky exception bits
     uint8_t* mem;
@@ -103,6 +107,12 @@ struct Context {
 // returns, the caller checks it came back to the call site.
 QILIN_HOT void check_return(const Context& c, uint32_t expect, uint32_t at) {
     if (c.ret_to != expect) [[unlikely]]
+        trap(at, "callee returned somewhere other than its call site");
+}
+// The same after a small leaf run inline (il_XXXXXXXX), which hands back the
+// return address its `ret` popped instead of leaving it in c.ret_to.
+QILIN_HOT void check_return(uint32_t back, uint32_t expect, uint32_t at) {
+    if (back != expect) [[unlikely]]
         trap(at, "callee returned somewhere other than its call site");
 }
 
@@ -464,6 +474,35 @@ inline void st64(const Mem& m, uint32_t a, uint64_t v, uint32_t at) { check(m, a
 inline void st16(const Mem& m, uint32_t a, uint16_t v, uint32_t at) { check(m, a, 2, at); traced(a, 2); std::memcpy(m.base + a, &v, 2); }
 inline void st32(const Mem& m, uint32_t a, uint32_t v, uint32_t at) { check(m, a, 4, at); traced(a, 4); std::memcpy(m.base + a, &v, 4); }
 
+// The same with the address as a register and a small constant displacement
+// (0 <= d < kDispMax), added in 64 bits rather than 32: the host folds d
+// into the access ([x, #d] on AArch64, [base + r + d] on x86-64) and shares
+// base + r between the accesses through one register. Where a + d passes
+// 4 GB, the x86 wraps to the bottom of memory; the host's 64-bit sum lands
+// at base + 4 GB, where the runtime maps RAM's first 64 KB once more
+// (host/guest_ram.cpp, the wrap view), so the access reaches the same bytes
+// as the x86's. (Only random register values do that, such as the
+// difftest's with a pointer near 4 GB.) Checked builds wrap the sum
+// themselves, as tests' plain buffers have no wrap view.
+inline constexpr uint32_t kDispMax = 0x8000u;
+QILIN_HOT uint8_t* disp(const Mem& m, uint32_t a, uint32_t d, uint64_t n, uint32_t at) {
+#if defined(QILIN_CHECKED_MEMORY)
+    check(m, a + d, n, at);
+    return m.base + uint32_t(a + d);
+#else
+    (void)n; (void)at;
+    return m.base + a + size_t(d);
+#endif
+}
+inline uint8_t ld8(const Mem& m, uint32_t a, uint32_t d, uint32_t at) { return *disp(m, a, d, 1, at); }
+inline uint16_t ld16(const Mem& m, uint32_t a, uint32_t d, uint32_t at) { uint16_t v; std::memcpy(&v, disp(m, a, d, 2, at), 2); return v; }
+inline uint32_t ld32(const Mem& m, uint32_t a, uint32_t d, uint32_t at) { uint32_t v; std::memcpy(&v, disp(m, a, d, 4, at), 4); return v; }
+inline uint64_t ld64(const Mem& m, uint32_t a, uint32_t d, uint32_t at) { uint64_t v; std::memcpy(&v, disp(m, a, d, 8, at), 8); return v; }
+inline void st8(const Mem& m, uint32_t a, uint32_t d, uint8_t v, uint32_t at) { uint8_t* p = disp(m, a, d, 1, at); traced(a + d, 1); *p = v; }
+inline void st16(const Mem& m, uint32_t a, uint32_t d, uint16_t v, uint32_t at) { uint8_t* p = disp(m, a, d, 2, at); traced(a + d, 2); std::memcpy(p, &v, 2); }
+inline void st32(const Mem& m, uint32_t a, uint32_t d, uint32_t v, uint32_t at) { uint8_t* p = disp(m, a, d, 4, at); traced(a + d, 4); std::memcpy(p, &v, 4); }
+inline void st64(const Mem& m, uint32_t a, uint32_t d, uint64_t v, uint32_t at) { uint8_t* p = disp(m, a, d, 8, at); traced(a + d, 8); std::memcpy(p, &v, 8); }
+
 inline Xmm ld128(const Mem& m, uint32_t a, bool aligned, uint32_t at) {
     if (aligned && (a & 15)) trap(at, "misaligned 16-byte SSE access (#GP)");
     check(m, a, 16, at);
@@ -577,9 +616,20 @@ inline void rep_movs_back(const Mem& m, uint32_t& esi, uint32_t& edi, uint32_t& 
 }
 
 // ---------------------------------------------------------------- registers
-inline void set_lo8(uint32_t& r, uint32_t v) { r = (r & 0xFFFFFF00u) | (v & 0xFFu); }
+// Clang's x86-64 backend (22.1 at least; its X86FixupBWInsts pass) can
+// miscompile the byte or word load that fills a register's low part when
+// that register is also the load's address: "mov al, [rdx + rax]" (eax's
+// upper bits kept) is rewritten to "movzx eax, byte [rdx + rax]", which
+// zeroes them. An empty asm on the value read keeps the merge explicit
+// (movzx, and, or), where it can't be rewritten. Constants are left alone.
+#if defined(__clang__) && defined(__x86_64__)
+#define QILIN_MERGE_OPAQUE(v) do { if (!__builtin_constant_p(v)) __asm__("" : "+r"(v)); } while (0)
+#else
+#define QILIN_MERGE_OPAQUE(v) do { } while (0)
+#endif
+inline void set_lo8(uint32_t& r, uint32_t v) { v &= 0xFFu; QILIN_MERGE_OPAQUE(v); r = (r & 0xFFFFFF00u) | v; }
 inline void set_hi8(uint32_t& r, uint32_t v) { r = (r & 0xFFFF00FFu) | ((v & 0xFFu) << 8); }
-inline void set_lo16(uint32_t& r, uint32_t v) { r = (r & 0xFFFF0000u) | (v & 0xFFFFu); }
+inline void set_lo16(uint32_t& r, uint32_t v) { v &= 0xFFFFu; QILIN_MERGE_OPAQUE(v); r = (r & 0xFFFF0000u) | v; }
 
 // ---------------------------------------------------------------- flags
 // x86 PF: set when the low byte of the result has an even number of 1 bits.
@@ -670,13 +720,23 @@ inline double x87_nan1(double a) { return is_nan64(dbits(a)) ? quiet64(a) : dfro
 
 // Memory operands. f32_raw/f64_raw keep an SNaN signalling (it matters for
 // which NaN an arithmetic result propagates); fld quietens, as the x87 does.
+QILIN_HOT double f32_nan(uint32_t u) { return dfrom(uint64_t(u >> 31) << 63 | 0x7FF0000000000000ull | uint64_t(u & 0x7FFFFFu) << 29); }
 QILIN_HOT double f32_raw(uint32_t u) {
-    if ((u & 0x7FFFFFFFu) > 0x7F800000u)
-        return dfrom(uint64_t(u >> 31) << 63 | 0x7FF0000000000000ull | uint64_t(u & 0x7FFFFFu) << 29);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return f32_nan(u);
     return double(f32(u));
 }
 QILIN_HOT double f64_raw(uint64_t u) { return dfrom(u); }
-QILIN_HOT double fld32(uint32_t u) { const double d = f32_raw(u); return d == d ? d : quiet64(d); }
+// A float operand of a compare (fcom m32): only whether it is a NaN, and its
+// order, count, which the host's conversion keeps.
+QILIN_HOT double f32_cmp(uint32_t u) { return double(f32(u)); }
+// The float itself is passed on to the rare cases, not its bits: a copy keeps
+// a NaN's bits, and the load can then go straight to a floating-point register.
+QILIN_COLD inline double fld32_nan(float f) { return quiet64(f32_nan(u32(f))); }
+// The host's conversion is exact for every float but a NaN, whose payload and
+// signalling bit it may change: that one case is redone from the bits. Testing
+// the converted value keeps the load in a floating-point register (AArch64
+// otherwise loads into a general register, tests it and moves it across).
+QILIN_HOT double fld32(uint32_t u) { const float f = f32(u); const double d = f; return d == d ? d : fld32_nan(f); }
 QILIN_HOT double fld64(uint64_t u) { const double d = dfrom(u); return d == d ? d : quiet64(d); }
 // fst m32: round to single precision and range (nearest); a NaN keeps the
 // top of its payload.
@@ -684,10 +744,13 @@ QILIN_HOT double fld64(uint64_t u) { const double d = dfrom(u); return d == d ? 
 #pragma warning(push)
 #pragma warning(disable : 4756)  // overflow to infinity is intended (IEEE)
 #endif
-QILIN_HOT uint32_t fst32(double d) {
+QILIN_COLD inline uint32_t fst32_nan(double d) {
     const uint64_t b = dbits(d);
-    if (is_nan64(b)) return uint32_t(b >> 63) << 31 | 0x7FC00000u | uint32_t((b >> 29) & 0x3FFFFFu);
-    return u32(float(d));
+    return uint32_t(b >> 63) << 31 | 0x7FC00000u | uint32_t((b >> 29) & 0x3FFFFFu);
+}
+QILIN_HOT uint32_t fst32(double d) {
+    const float f = float(d);  // for a NaN, redone from the bits
+    return d == d ? u32(f) : fst32_nan(d);
 }
 #if defined(_MSC_VER)
 #pragma warning(pop)
@@ -700,7 +763,22 @@ QILIN_HOT double round24(double x) {
     b += 0x0FFFFFFFull + ((b >> 29) & 1u);
     return dfrom(b & ~0x1FFFFFFFull);
 }
+// round24 of a value known to be finite.
+QILIN_HOT double round24_finite(double x) {
+    const uint64_t b = dbits(x);
+    return dfrom((b + 0x0FFFFFFFull + ((b >> 29) & 1u)) & ~0x1FFFFFFFull);
+}
 QILIN_HOT bool narrow24(double x) { return (dbits(x) & 0x1FFFFFFFull) == 0; }
+// round24(x) by the host's conversion to float and back, where that is the
+// same rounding: x from 2^-126 (the smallest normal float) up to 2^127, so
+// that the float is normal and can't overflow. There both round to a 24-bit
+// significand, to nearest even, on the same steps (the host runs with
+// round-to-nearest and without flush-to-zero, as fst32 also assumes). The
+// value then stays in floating-point registers: on AArch64 moving it to a
+// general register and back, as round24's bit arithmetic does, costs
+// several cycles each way, and the test reads only the exponent, whose
+// limits fit the instructions' immediates (no constants kept in registers).
+QILIN_HOT bool float_rounds(double x) { return ((uint32_t(dbits(x) >> 52) & 0x7FFu) - 0x381u) <= 0x47Du - 0x381u; }
 // Neither infinite nor NaN, by its bits: std::isfinite is a call into the C
 // runtime under MSVC (_dclass), which cost every x87 operation one.
 QILIN_HOT bool finite64(double x) { return (dbits(x) & 0x7FF0000000000000ull) != 0x7FF0000000000000ull; }
@@ -751,29 +829,114 @@ QILIN_COLD inline double fdiv_all(uint32_t cw, double a, double b, double r) {
         return (rem < 0.0) != (y < 0.0) ? -1.0 : 1.0;  // sign of x/y - q
     });
 }
-QILIN_HOT double fadd(uint32_t cw, double a, double b) {
-    const double r = a + b;
-    return x87_common(cw, a, b, r) ? round24(r) : x87_plain(cw, r) ? r : fadd_all(cw, a, b, r);
-}
-QILIN_HOT double fsub(uint32_t cw, double a, double b) {
-    const double r = a - b;
-    return x87_common(cw, a, b, r) ? round24(r) : x87_plain(cw, r) ? r : fsub_all(cw, a, b, r);
-}
-QILIN_HOT double fmul(uint32_t cw, double a, double b) {
-    const double r = a * b;
-    return x87_common(cw, a, b, r) ? round24(r) : x87_plain(cw, r) ? r : fmul_all(cw, a, b, r);
-}
+// The four operations, by kind, for the templates below.
+enum class X87Op { add, sub, mul, div };
 #if defined(_MSC_VER)
 #pragma warning(push)
 #pragma warning(disable : 4723)  // IEEE division by zero is intended
 #endif
-QILIN_HOT double fdiv(uint32_t cw, double a, double b) {
-    const double r = a / b;
-    return x87_common(cw, a, b, r) ? round24(r) : x87_plain(cw, r) ? r : fdiv_all(cw, a, b, r);
+template <X87Op O>
+QILIN_HOT double x87_apply(double a, double b) {
+    if constexpr (O == X87Op::add) return a + b;
+    else if constexpr (O == X87Op::sub) return a - b;
+    else if constexpr (O == X87Op::mul) return a * b;
+    else return a / b;
 }
 #if defined(_MSC_VER)
 #pragma warning(pop)
 #endif
+template <X87Op O>
+QILIN_HOT double x87_all(uint32_t cw, double a, double b, double r) {
+    if constexpr (O == X87Op::add) return fadd_all(cw, a, b, r);
+    else if constexpr (O == X87Op::sub) return fsub_all(cw, a, b, r);
+    else if constexpr (O == X87Op::mul) return fmul_all(cw, a, b, r);
+    else return fdiv_all(cw, a, b, r);
+}
+// a op b. N says what the lifter proved of the operands (kNarrowA, kNarrowB):
+// with precision control at 24 bits, that operand is narrow24 or a NaN, so
+// its test can go. A NaN operand makes the result a NaN, which fails the
+// finite test the fast case keeps, so the result is the same either way:
+// with N = 0 this is exactly x87_common / x87_plain / the whole computation.
+inline constexpr unsigned kNarrowA = 1u, kNarrowB = 2u;
+// Whether both operands are narrow24, testing only those not proven so.
+template <unsigned N>
+QILIN_HOT bool x87_narrow(double a, double b) {
+    if constexpr ((N & (kNarrowA | kNarrowB)) == (kNarrowA | kNarrowB)) return true;
+    else if constexpr ((N & kNarrowA) != 0) return narrow24(b);
+    else if constexpr ((N & kNarrowB) != 0) return narrow24(a);
+    else return ((dbits(a) | dbits(b)) & 0x1FFFFFFFull) == 0;
+}
+// The fast case's rounding at 24 bits, of a result r of narrow24 operands:
+// a float's range above (float_rounds), a zero (round24 leaves it), and the
+// rest out of line: round24 if r is finite, else the whole computation.
+template <X87Op O>
+QILIN_COLD double x87_rest(uint32_t cw, double a, double b, double r) {
+    return finite64(r) ? round24_finite(r) : x87_all<O>(cw, a, b, r);
+}
+template <X87Op O, unsigned N>
+QILIN_HOT double x87_binop(uint32_t cw, double a, double b) {
+    const double r = x87_apply<O>(a, b);
+    if (x87_pc(cw) == 0u) [[likely]] {
+        if (x87_narrow<N>(a, b)) [[likely]] {
+            if (float_rounds(r)) [[likely]] return double(float(r));
+            if (r == 0) return r;
+            return x87_rest<O>(cw, a, b, r);
+        }
+    } else if (r == r) {
+        return r;
+    }
+    return x87_all<O>(cw, a, b, r);
+}
+template <unsigned N = 0>
+QILIN_HOT double fadd(uint32_t cw, double a, double b) { return x87_binop<X87Op::add, N>(cw, a, b); }
+template <unsigned N = 0>
+QILIN_HOT double fsub(uint32_t cw, double a, double b) { return x87_binop<X87Op::sub, N>(cw, a, b); }
+template <unsigned N = 0>
+QILIN_HOT double fmul(uint32_t cw, double a, double b) { return x87_binop<X87Op::mul, N>(cw, a, b); }
+template <unsigned N = 0>
+QILIN_HOT double fdiv(uint32_t cw, double a, double b) { return x87_binop<X87Op::div, N>(cw, a, b); }
+// With a 32-bit float from memory (u, its bits) as the operand: a op m32, or
+// m32 op a reversed (fsubr, fdivr). The same as the above on f32_raw(u),
+// with the host's conversion of u, which is exact for every float but a NaN
+// and narrow24; a NaN makes the result a NaN, and the whole computation then
+// starts again from f32_raw(u), as it always did.
+template <X87Op O, bool R>
+QILIN_COLD double x87_m32_all(uint32_t cw, double a, float f) {
+    const double b = f32_raw(u32(f));
+    return R ? x87_all<O>(cw, b, a, x87_apply<O>(b, a)) : x87_all<O>(cw, a, b, x87_apply<O>(a, b));
+}
+template <X87Op O, bool R>
+QILIN_COLD double x87_m32_rest(uint32_t cw, double a, float f, double r) {
+    return finite64(r) ? round24_finite(r) : x87_m32_all<O, R>(cw, a, f);  // finite: f wasn't a NaN
+}
+template <X87Op O, bool R, unsigned N>
+QILIN_HOT double x87_m32(uint32_t cw, double a, uint32_t u) {
+    const float f = f32(u);
+    const double b = f;
+    const double r = R ? x87_apply<O>(b, a) : x87_apply<O>(a, b);
+    if (x87_pc(cw) == 0u) [[likely]] {
+        if (x87_narrow<N | kNarrowB>(a, 0.0)) [[likely]] {
+            if (float_rounds(r)) [[likely]] return double(float(r));
+            if (r == 0) return r;
+            return x87_m32_rest<O, R>(cw, a, f, r);
+        }
+    } else if (r == r) {
+        return r;
+    }
+    return x87_m32_all<O, R>(cw, a, f);
+}
+template <unsigned N = 0>
+QILIN_HOT double fadd_m32(uint32_t cw, double a, uint32_t u) { return x87_m32<X87Op::add, false, N>(cw, a, u); }
+template <unsigned N = 0>
+QILIN_HOT double fsub_m32(uint32_t cw, double a, uint32_t u) { return x87_m32<X87Op::sub, false, N>(cw, a, u); }
+template <unsigned N = 0>
+QILIN_HOT double fsubr_m32(uint32_t cw, double a, uint32_t u) { return x87_m32<X87Op::sub, true, N>(cw, a, u); }
+template <unsigned N = 0>
+QILIN_HOT double fmul_m32(uint32_t cw, double a, uint32_t u) { return x87_m32<X87Op::mul, false, N>(cw, a, u); }
+template <unsigned N = 0>
+QILIN_HOT double fdiv_m32(uint32_t cw, double a, uint32_t u) { return x87_m32<X87Op::div, false, N>(cw, a, u); }
+template <unsigned N = 0>
+QILIN_HOT double fdivr_m32(uint32_t cw, double a, uint32_t u) { return x87_m32<X87Op::div, true, N>(cw, a, u); }
 QILIN_COLD inline double fsqrt_all(uint32_t cw, double a, double r) {
     if (r != r) [[unlikely]] return x87_nan1(a);
     if (x87_pc(cw) != 0u || !finite64(r)) return r;
@@ -781,9 +944,19 @@ QILIN_COLD inline double fsqrt_all(uint32_t cw, double a, double r) {
     const double rem = std::fma(-r, r, a);  // a - r*r, exact
     return round24(to_odd(r, rem));
 }
+template <unsigned N = 0>
 QILIN_HOT double fsqrt(uint32_t cw, double a) {
     const double r = std::sqrt(a);
-    return x87_common(cw, a, 0.0, r) ? round24(r) : x87_plain(cw, r) ? r : fsqrt_all(cw, a, r);
+    if (x87_pc(cw) == 0u) [[likely]] {
+        if (x87_narrow<N | kNarrowB>(a, 0.0)) [[likely]] {
+            if (float_rounds(r)) [[likely]] return double(float(r));
+            if (r == 0) return r;
+            if (finite64(r)) return round24_finite(r);
+        }
+    } else if (r == r) {
+        return r;
+    }
+    return fsqrt_all(cw, a, r);
 }
 // Transcendentals (precision control doesn't apply): x87_math.hpp, the same
 // bits on every host. Special operands follow the x87 tables, which match
@@ -823,7 +996,7 @@ inline double fyl2x(double y, double x) {  // y * log2(x)
 // fsin, fcos, fsincos and fptan leave a finite operand of magnitude 2^63 or
 // more unchanged (C2 = 1). A NaN or an infinity is in range: an invalid
 // operation, whose NaN results are written (and pushed) like any others.
-inline bool x87_trig_in_range(double a) {
+QILIN_HOT bool x87_trig_in_range(double a) {
     const double m = std::fabs(a);
     return !(m >= 0x1p63) || m == std::numeric_limits<double>::infinity();
 }
@@ -921,6 +1094,13 @@ inline void st80(const Mem& m, uint32_t a, double v, uint32_t at) {
     st64(m, a, mant, at);
     st16(m, a + 8, uint16_t(sign | ex), at);
 }
+// The 8-bit tag word rotated by n (0-7): bit j to bit j + n, or j - n.
+// Context::ftag is relative to TOP; code moving TOP at run time keeps the
+// physical word (bit p: register p), ftag_phys and ftag_rel convert.
+QILIN_HOT uint32_t tag_rotl(uint32_t t, uint32_t n) { return ((t << n) | (t >> (8u - n))) & 0xFFu; }
+QILIN_HOT uint32_t tag_rotr(uint32_t t, uint32_t n) { return ((t >> n) | (t << (8u - n))) & 0xFFu; }
+QILIN_HOT uint32_t ftag_phys(uint32_t rel, uint32_t top) { return tag_rotl(rel, top & 7u); }
+QILIN_HOT uint32_t ftag_rel(uint32_t phys, uint32_t top) { return tag_rotr(phys, top & 7u); }
 // fnsave / frstor, 32-bit protected-mode layout (108 bytes): control,
 // status (with TOP) and tag words as dwords, the instruction and operand
 // pointers (stored as 0, as the difftest's emulator does; nothing reads
