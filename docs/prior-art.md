@@ -37,7 +37,7 @@ What exists, what each project chose, and what it means for our project (Vulkan,
 ## 4. Halo 2 decompilation (kirklandsig) — matching decomp
 - Retail `halo2ship.exe`, XDK 5849, **Visual C++ 7.1 (cl 13.10.3077), `/GL /Gr`, `/LTCG`**. `tools/check.py` builds one LTCG image and compares every function byte for byte; status per function in `config/functions.csv`.
 - **Under LTCG, 42.5% of called functions take arguments in eax/ebx/esi/edi** (custom conventions). Library code identified by byte signature from the SDK `.lib` files and not decompiled ("a port would replace them").
-- Progress: 10,196 of 11,326 game functions matched (63.9%); decomp runs in reviewed automated lanes. GPL-3.0-or-later.
+- Progress: 10,196 of 11,326 game functions matched (63.9%). GPL-3.0-or-later.
 
 **Takeaways:** Ghoulies is the same compiler generation. We've already seen a function taking its argument in `eax` (`0x1DF70`), so expect LTCG custom conventions. The lifter must keep full register state across calls and never assume cdecl/stdcall. ABI recovery is only needed where hand-written C++ replaces a function. A matching decomp is a possible long-term path to readable source, but not our first step.
 
