@@ -13,6 +13,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ### Changed
 
+- Swizzled texture uploads build Morton offsets incrementally. P8 textures resolve their palette during decoding, skipping a second pass over the RGBA buffer.
 - Forward byte searches and comparisons (`REPNE SCASB` and `REPE CMPSB`) scan guest RAM in native page-bounded batches. The guest keeps the original cursor, count and flags at the first match, difference or end of the scan.
 
 ## [0.50.0] - 2026-12-04
