@@ -11,6 +11,10 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+### Changed
+
+- Forward byte searches and comparisons (`REPNE SCASB` and `REPE CMPSB`) scan guest RAM in native page-bounded batches. The guest keeps the original cursor, count and flags at the first match, difference or end of the scan.
+
 ## [0.50.0] - 2026-12-04
 
 ### Fixed

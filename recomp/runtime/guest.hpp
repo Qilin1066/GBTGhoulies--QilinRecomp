@@ -525,6 +525,77 @@ inline void rep_guard(uint32_t a, uint64_t bytes, uint32_t at) {
     if (uint64_t(a) + bytes > 0x100000000ull) trap(at, "rep string operation wraps the 4 GB address space");
 }
 
+// An early-out scan may be given a count far beyond the accessible string.
+// Keep each bulk read inside one page of the main memory view.
+inline uint32_t rep_scan_chunk(const Mem& m, uint32_t address, uint32_t count) {
+    const uint64_t limit = std::min<uint64_t>(m.size, kVirtualLimit);
+    if (address >= limit) return 0;
+    return uint32_t(std::min<uint64_t>({count, 0x1000u - (address & 0xFFFu), limit - address}));
+}
+
+inline uint8_t rep_scan8_tail(const Mem& m, uint32_t& edi, uint32_t& ecx, uint8_t needle, uint8_t last, uint32_t at) {
+    while (ecx) {
+        const uint32_t count = ecx >= 16 ? rep_scan_chunk(m, edi, ecx) : 0;
+        if (count >= 16) {
+            const uint8_t* const start = m.base + edi;
+            if (const auto* hit = static_cast<const uint8_t*>(std::memchr(start, needle, count))) {
+                const uint32_t consumed = uint32_t(hit - start) + 1;
+                edi += consumed;
+                ecx -= consumed;
+                return needle;
+            }
+            last = start[count - 1];
+            edi += count;
+            ecx -= count;
+            continue;
+        }
+        last = ld8(m, edi, at);
+        ++edi;
+        --ecx;
+        if (last == needle) break;
+    }
+    return last;
+}
+
+// Forward REPNE SCASB. Return the last byte examined for the guest flags.
+QILIN_HOT uint8_t rep_scan8(const Mem& m, uint32_t& edi, uint32_t& ecx, uint8_t needle, uint32_t at) {
+    if (!ecx) return 0;
+    const uint8_t first = ld8(m, edi, at);
+    ++edi;
+    --ecx;
+    if (first == needle || !ecx) return first;
+    return rep_scan8_tail(m, edi, ecx, needle, first, at);
+}
+
+// Forward REPE CMPSB. Keep both last operands for the guest subtraction.
+QILIN_HOT void rep_compare8(const Mem& m, uint32_t& esi, uint32_t& edi, uint32_t& ecx, uint32_t& lhs,
+                           uint32_t& rhs, uint32_t at) {
+    while (ecx) {
+        lhs = ld8(m, esi, at);
+        rhs = ld8(m, edi, at);
+        ++esi;
+        ++edi;
+        --ecx;
+        if (lhs != rhs) return;
+        if (ecx < 16) continue;
+        const uint32_t count = std::min(rep_scan_chunk(m, esi, ecx), rep_scan_chunk(m, edi, ecx));
+        if (count < 16) continue;
+        const uint8_t* const source = m.base + esi;
+        const uint8_t* const destination = m.base + edi;
+        uint32_t consumed = count;
+        if (std::memcmp(source, destination, count) != 0) {
+            const auto diff = std::mismatch(source, source + count, destination);
+            if (diff.first != source + count) consumed = uint32_t(diff.first - source) + 1;
+        }
+        lhs = source[consumed - 1];
+        rhs = destination[consumed - 1];
+        esi += consumed;
+        edi += consumed;
+        ecx -= consumed;
+        if (lhs != rhs) return;
+    }
+}
+
 inline void rep_stos8(const Mem& m, uint32_t& edi, uint32_t& ecx, uint32_t eax, uint32_t at) {
     const uint64_t n = ecx;
     if (!n) return;
