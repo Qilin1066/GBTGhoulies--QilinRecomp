@@ -83,6 +83,14 @@ constexpr Expanded<4> k4;
 constexpr Expanded<5> k5;
 constexpr Expanded<6> k6;
 
+// Swap the red and blue bytes in two little-endian ARGB words at once.
+uint64_t argb_pair(uint64_t bytes) {
+    static_assert(std::endian::native == std::endian::little);
+    return (bytes & 0xFF00FF00FF00FF00ull) |
+           ((bytes & 0x000000FF000000FFull) << 16) |
+           ((bytes & 0x00FF000000FF0000ull) >> 16);
+}
+
 // One texel of kind K at p as RGBA8 at o: a template, so that the loops
 // over a level (decode_texels) have no switch inside them.
 template <Kind K>
@@ -122,21 +130,46 @@ inline void texel(const uint8_t* p, uint8_t* o) {
 // interleave into places of their own, so a texel's offset is its x part
 // or'd with its y part, added here as they share no bits), or at
 // src + y · pitch + x · bpp (a linear one, at_x null).
-template <Kind K>
+template <Kind K, bool ExpandedPalette = false>
 void decode_texels(const uint8_t* src, uint8_t* dst, uint32_t w, uint32_t h, uint32_t bpp, size_t pitch,
                    const uint32_t* at_x, const uint32_t* at_y, const uint8_t* palette) {
     const auto decode = [palette](const uint8_t* p, uint8_t* o) {
         // P8 indices address A8R8G8B8 palette entries directly.
-        if constexpr (K == Kind::P8) texel<Kind::Argb8>(palette + size_t(*p) * 4, o);
+        if constexpr (ExpandedPalette) std::memcpy(o, palette + size_t(*p) * 4, 4);
+        else if constexpr (K == Kind::P8) texel<Kind::Argb8>(palette + size_t(*p) * 4, o);
         else texel<K>(p, o);
     };
     for (uint32_t y = 0; y < h; ++y, dst += size_t(w) * 4) {
-        if (at_x) {
-            const uint8_t* row = src + size_t(at_y[y]) * bpp;
-            for (uint32_t x = 0; x < w; ++x) decode(row + size_t(at_x[x]) * bpp, dst + size_t(x) * 4);
+        if constexpr (K == Kind::Argb8 || K == Kind::Xrgb8) {
+            // Bit zero of a swizzled row belongs to X, so even/odd
+            // pairs are adjacent in the source as well as the output.
+            const auto row_pairs = [&](const uint8_t* row, auto offset) {
+                uint32_t x = 0;
+                for (; x + 1 < w; x += 2) {
+                    uint64_t bytes;
+                    std::memcpy(&bytes, row + size_t(offset(x)) * 4, sizeof(bytes));
+                    bytes = argb_pair(bytes);
+                    if constexpr (K == Kind::Xrgb8) bytes |= 0xFF000000FF000000ull;
+                    std::memcpy(dst + size_t(x) * 4, &bytes, sizeof(bytes));
+                }
+                if (x < w) decode(row + size_t(offset(x)) * 4, dst + size_t(x) * 4);
+            };
+            if (at_x) row_pairs(src + size_t(at_y[y]) * 4, [at_x](uint32_t x) { return at_x[x]; });
+            else row_pairs(src + size_t(y) * pitch, [](uint32_t x) { return x; });
         } else {
-            const uint8_t* row = src + size_t(y) * pitch;
-            for (uint32_t x = 0; x < w; ++x) decode(row + size_t(x) * bpp, dst + size_t(x) * 4);
+            if constexpr (K == Kind::Abgr8) {
+                if (!at_x) {
+                    std::memcpy(dst, src + size_t(y) * pitch, size_t(w) * 4);
+                    continue;
+                }
+            }
+            if (at_x) {
+                const uint8_t* row = src + size_t(at_y[y]) * bpp;
+                for (uint32_t x = 0; x < w; ++x) decode(row + size_t(at_x[x]) * bpp, dst + size_t(x) * 4);
+            } else {
+                const uint8_t* row = src + size_t(y) * pitch;
+                for (uint32_t x = 0; x < w; ++x) decode(row + size_t(x) * bpp, dst + size_t(x) * 4);
+            }
         }
     }
 }
@@ -309,7 +342,15 @@ TextureData decode_texture(const TextureShape& s, const uint8_t* data, const uin
         face_bytes += s.compressed ? size_t(std::max(1u, w / 4)) * std::max(1u, h / 4) * (info.bits * 2) * d : size_t(w) * h * d * bpp;
     }
     if (s.cube) face_bytes = (face_bytes + 127) & ~size_t(127);
-    const DecodeTexels decode = decoder(info.kind);
+    DecodeTexels decode = decoder(info.kind);
+    uint8_t expanded_palette[256 * 4];
+    if (info.kind == Kind::P8 && size_t(s.width) * s.height * s.depth >= 4096) {
+        // Convert each entry once when the level is large enough to reuse it.
+        for (size_t i = 0; i < sizeof(expanded_palette); i += 4)
+            texel<Kind::Argb8>(palette + i, expanded_palette + i);
+        palette = expanded_palette;
+        decode = decode_texels<Kind::P8, true>;
+    }
     std::vector<uint32_t> at_x, at_y;
     for (uint32_t f = 0; f < t.faces; ++f) {
         const uint8_t* src = data + face_bytes * f;
