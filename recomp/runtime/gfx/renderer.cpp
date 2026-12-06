@@ -3955,8 +3955,6 @@ void VulkanRenderer::copy_frame_to_target(uint32_t frame_index, uint32_t target_
     end_pass(EndWhy::Copy);
     record();
     transition(from, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-    transition(to, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-    std::vector<VkImageCopy> copies;
     for (CopyRegion r : regions) {  // the game's pixels; both images are at the render resolution
         r.sx *= from.sx, r.dx *= from.sx, r.width *= from.sx;
         r.sy *= from.sy, r.dy *= from.sy, r.height *= from.sy;
@@ -3968,9 +3966,10 @@ void VulkanRenderer::copy_frame_to_target(uint32_t frame_index, uint32_t target_
         c.srcOffset = {int32_t(r.sx), int32_t(r.sy), 0};
         c.dstOffset = {int32_t(r.dx), int32_t(r.dy), 0};
         c.extent = {r.width, r.height, 1};
-        copies.push_back(c);
+        // A later rectangle can overwrite an earlier destination.
+        transition(to, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        vkCmdCopyImage(cmd_, from.image, from.layout, to.image, to.layout, 1, &c);
     }
-    if (!copies.empty()) vkCmdCopyImage(cmd_, from.image, from.layout, to.image, to.layout, uint32_t(copies.size()), copies.data());
     transition(to, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 }
 

@@ -50,6 +50,7 @@
 #include "menu.hpp"
 #include "settings.hpp"
 #include "strf.hpp"
+#include "surface_memory.hpp"
 #include "texture_packs.hpp"
 
 namespace qilin::host {
@@ -188,6 +189,7 @@ struct Device {
     struct CachedTexture {
         uint32_t id = 0;
         std::vector<uint8_t> texels;  // the guest's texels when uploaded, compared byte for byte
+        uint32_t checked_epoch = ~0u;
         uint32_t checked = ~0u;  // the frame the texels were last compared
         uint64_t sample = 0;     // sample_bytes of them
         uint32_t changed = 0;    // the frame they last changed in
@@ -238,6 +240,7 @@ struct Device {
     // memory keeps what the CPU last put there, hashed, so a CPU write (the
     // memory reused for another resource) takes over from the GPU's image.
     struct TargetTexture {
+        bool guest_current = false;  // the GPU image has no unmirrored writes
         CachedTexture texture;  // the renderer's id, the shape
         uint32_t format = 0;
         uint64_t guest = 0;     // hash of the guest bytes when last rendered
@@ -759,19 +762,25 @@ bool ranges_overlap(const std::map<uint32_t, uint32_t>& set, uint32_t lo, uint32
     return it != set.begin() && std::prev(it)->second > lo;
 }
 
+uint64_t track_changed_pages(Device::Tracking& t, uint32_t lo, uint64_t bytes) {
+    const uint32_t gen = t.paged = ++t.gen;
+    const uint64_t hi = std::min<uint64_t>(uint64_t(lo) + bytes, uint64_t(t.page_gen.size()) << kTrackPageBits);
+    if (lo < hi)
+        for (uint64_t p = lo >> kTrackPageBits; p <= (hi - 1) >> kTrackPageBits; ++p) t.page_gen[size_t(p)] = gen;
+    return hi;
+}
+
 // Guest memory [lo, lo + bytes) written, or about to be, by the CPU.
 // `freed`: a destroy, after which anything may write it; `foreign`: by a
 // thread that doesn't draw, whose writes may come at any time.
 void track_write(Device& d, uint32_t lo, uint64_t bytes, bool freed, bool foreign) {
     Device::Tracking& t = d.track;
-    const uint32_t gen = t.paged = ++t.gen;
-    lo &= 0x0FFFFFFFu;  // the contiguous memory's windows are the same pages
-    const uint64_t hi = std::min<uint64_t>(uint64_t(lo) + bytes, uint64_t(t.page_gen.size()) << kTrackPageBits);
+    lo &= 0x0FFFFFFFu;  // contiguous aliases share the same physical pages
+    const uint64_t hi = track_changed_pages(t, lo, bytes);
     if (lo >= hi) return;
-    for (uint64_t p = lo >> kTrackPageBits; p <= (hi - 1) >> kTrackPageBits; ++p) t.page_gen[size_t(p)] = gen;
     if (foreign) ranges_add(t.foreign, lo, uint32_t(hi));
     else if (freed) ranges_add(t.freed, lo, uint32_t(hi));
-    else ranges_remove(t.freed, lo, uint32_t(hi));  // a resource there again, locked
+    else ranges_remove(t.freed, lo, uint32_t(hi));
 }
 void track_everything(Device& d) { d.track.everything = d.track.paged = ++d.track.gen; }
 
@@ -1089,6 +1098,10 @@ void clear(rt::Context& c) {
                      ld(c, ld(c, kDeviceStorage + kDevRenderTarget) + 4), flags, color, double(z), stencil & 0xFF, list.size(), list[0].x, list[0].y,
                      list[0].w, list[0].h));
     d.renderer->clear(list.data(), uint32_t(list.size()), f, rgba, z, stencil & 0xFF);
+    if ((f & gfx::kClearColor) && !d.targets.empty()) {
+        const uint32_t data = ld(c, ld(c, kDeviceStorage + kDevRenderTarget) + 4);
+        if (auto target = d.targets.find(data); target != d.targets.end()) target->second.guest_current = false;
+    }
     ret(c, 0, 24);
 }
 
@@ -1149,7 +1162,11 @@ void update_aspect(rt::Context& c, Device& d, bool settings_changed) {
     }
     uint32_t sx = 1, sy = 1;
     platform::resolution_scale(*s, aspect, shown, &sx, &sy);
-    d.renderer->set_resolution_scale(sx, sy);  // nothing if it's the same
+    const auto& current = d.renderer->config();
+    if (sx != current.scale_x || sy != current.scale_y) {
+        d.renderer->set_resolution_scale(sx, sy);
+        for (auto& [data, target] : d.targets) target.guest_current = false;
+    }
 }
 
 #if defined(QILIN_IOS)
@@ -1588,6 +1605,7 @@ void copy_rects(rt::Context& c) {
         for (const Move& mv : moves)
             regions.push_back({uint32_t(mv.l), uint32_t(mv.t), uint32_t(mv.r - mv.l), uint32_t(mv.b - mv.t), uint32_t(mv.x), uint32_t(mv.y)});
         d.renderer->copy_frame_to_target(frame, t.texture.id, regions);
+        t.guest_current = false;
         ret(c, 0, 20);
         return;
     }
@@ -2279,10 +2297,10 @@ const Device::CachedTexture* stage_texture(rt::Context& c, Device& d, const char
         if (check_tracking() && std::memcmp(e.texels.data(), texels, shape.bytes) != 0) tracking_missed(d, "a texture", data);
         return &e;
     }
-    if (!packs_again && since == Since::EachFrame && e.id && e.checked == d.swaps && e.checked_lock >= d.locked_within(data, shape.bytes)) return &e;
+    if (!packs_again && since == Since::EachFrame && e.id && e.checked == d.swaps && e.checked_epoch == d.memory_epoch && e.checked_lock >= d.locked_within(data, shape.bytes)) return &e;
     // Texels still for kSettledSwaps frames get the quick look (above), unless one of the texture's levels was locked since.
     const bool kept = e.id && e.texels.size() == shape.bytes;
-    const bool quick = kept && d.swaps - e.changed >= kSettledSwaps && e.checked_lock >= d.locked_within(data, shape.bytes) && quick_look(d, key);
+    const bool quick = kept && e.checked_epoch == d.memory_epoch && d.swaps - e.changed >= kSettledSwaps && e.checked_lock >= d.locked_within(data, shape.bytes) && quick_look(d, key);
     const bool same = !packs_again && (quick ? sample_bytes(texels, shape.bytes) == e.sample : kept && std::memcmp(e.texels.data(), texels, shape.bytes) == 0);
     if (check_settled() && quick && same && std::memcmp(e.texels.data(), texels, shape.bytes) != 0)
         std::fprintf(stderr, "qilin: a settled texture changed without a lock (the quick look missed it): %08X, %zu bytes, swap %u\n", data, size_t(shape.bytes), d.swaps);
@@ -2332,6 +2350,7 @@ const Device::CachedTexture* stage_texture(rt::Context& c, Device& d, const char
         e.dims = t.dims(), e.linear = t.linear, e.width = t.width, e.height = t.height, e.depth = t.depth;
     }
     e.checked = d.swaps;
+    e.checked_epoch = d.memory_epoch;
     e.seen = seen_now(d, since);
     return &e;
 }
@@ -2460,16 +2479,34 @@ void image_to_guest(rt::Context& c, uint32_t data, bool linear, uint32_t pitch, 
         }
 }
 
-// A texture the GPU drew into, handed back to guest memory: its image read
-// back into the texels, as the console's memory would hold them, and the
-// renderer's image dropped, so the memory is the texture again.
+uint64_t surface_hash(const rt::Context& c, uint32_t data, uint32_t w, uint32_t h, bool linear, uint32_t pitch) {
+    const SurfaceMemory layout{w, h, pitch, linear};
+    if (!layout.fits(data, c.mem_size)) unmodelled("D3D surface tracking", "a surface layout outside guest memory");
+    uint64_t hash = 0x9E3779B97F4A7C15ull;
+    layout.rows(c.mem + data, [&](const uint8_t* row, size_t bytes) { hash = hash_bytes(row, bytes, hash); });
+    return hash;
+}
+
+uint64_t target_guest_hash(const rt::Context& c, uint32_t data, const Device::TargetTexture& t) {
+    return surface_hash(c, data, t.texture.width, t.texture.height, t.texture.linear, t.pitch);
+}
+
+void read_target_to_guest(rt::Context& c, Device& d, uint32_t data, const Device::TargetTexture& t) {
+    const gfx::Image pixels = d.renderer->read_render_target(t.texture.id);
+    const SurfaceMemory layout{pixels.width, pixels.height, t.pitch, t.texture.linear};
+    if (!layout.fits(data, c.mem_size)) unmodelled("D3D surface readback", "a surface layout outside guest memory");
+    image_to_guest(c, data, t.texture.linear, t.pitch, pixels);
+    track_changed_pages(d.track, data & 0x0FFFFFFFu, layout.bytes());
+    ++d.memory_epoch;
+}
+
+// Return a GPU-written target to guest memory before the CPU accesses it.
 void hand_back_target(rt::Context& c, Device& d, uint32_t data) {
     auto it = d.targets.find(data);
     if (it == d.targets.end()) return;
     const Device::TargetTexture& t = it->second;
     if (trace_draws(d)) trace_line(strf("handback %u rt=%08X\n", d.swaps, data));
-    image_to_guest(c, data, t.texture.linear, t.pitch, d.renderer->read_render_target(t.texture.id));
-    track_write(d, data, t.texture.linear ? uint64_t(t.pitch) * t.texture.height : uint64_t(t.texture.width) * t.texture.height * 4, false, false);
+    read_target_to_guest(c, d, data, t);
     d.renderer->destroy_texture(t.texture.id);
     d.targets.erase(it);
 }
@@ -2481,11 +2518,15 @@ void hand_back_target(rt::Context& c, Device& d, uint32_t data) {
 // texture's memory.
 Device::TargetTexture& texture_target(rt::Context& c, Device& d, uint32_t data, uint32_t w, uint32_t h, uint32_t fmt, uint32_t pitch) {
     Device::TargetTexture& t = d.targets[data];
-    const bool compare = !t.texture.id || t.checked_swap != d.swaps || t.checked_epoch != d.memory_epoch;
-    const uint64_t guest = compare ? hash_bytes(c.mem + data, size_t(w) * h * 4, 0x9E3779B97F4A7C15ull) : t.guest;
     const bool linear = fmt == kFmtLinA8R8G8B8 || fmt == kFmtLinX8R8G8B8;
-    if (!t.texture.id || t.texture.width != w || t.texture.height != h || t.format != fmt) {
-        if (t.texture.id) d.renderer->destroy_texture(t.texture.id);
+    const bool recreate = !t.texture.id || t.texture.width != w || t.texture.height != h || t.format != fmt || (linear && t.pitch != pitch);
+    if (recreate && t.texture.id) {
+        if (!t.guest_current && target_guest_hash(c, data, t) == t.guest) read_target_to_guest(c, d, data, t);
+        d.renderer->destroy_texture(t.texture.id);
+    }
+    const bool compare = recreate || t.checked_swap != d.swaps || t.checked_epoch != d.memory_epoch;
+    const uint64_t guest = compare ? surface_hash(c, data, w, h, linear, pitch) : t.guest;
+    if (recreate) {
         // Its memory was a depth surface: that's over (as apply_target, the other way round).
         if (auto old = d.depth_targets.find(data); old != d.depth_targets.end()) {
             if (trace_draws(d)) trace_line(strf("dropped %u depth=%08X now colour\n", d.swaps, data));
@@ -2503,8 +2544,11 @@ Device::TargetTexture& texture_target(rt::Context& c, Device& d, uint32_t data, 
     }
     // The texels the image starts from, or that the CPU wrote since the GPU
     // last drew: on the Xbox the GPU draws over the texture's memory.
-    if (t.guest != guest && trace_draws(d)) trace_line(strf("upload %u rt=%08X id=%u\n", d.swaps, data, t.texture.id));
-    if (t.guest != guest) d.renderer->write_render_target(t.texture.id, guest_image(c, data, w, h, linear, pitch));
+    if (t.guest != guest) {
+        if (trace_draws(d)) trace_line(strf("upload %u rt=%08X id=%u\n", d.swaps, data, t.texture.id));
+        d.renderer->write_render_target(t.texture.id, guest_image(c, data, w, h, linear, pitch));
+        t.guest_current = true;
+    }
     t.guest = guest;
     t.checked_swap = d.swaps, t.checked_epoch = d.memory_epoch;
     return t;
@@ -2634,17 +2678,24 @@ const Device::CachedTexture* target_texture(rt::Context& c, Device& d, uint32_t 
     Device::TargetTexture& t = it->second;
     const uint32_t format = ld(c, tex + 12), fmt = (format >> 8) & 0xFF;
     const auto [w, h] = surface_size(c, tex);
-    const bool same_shape = fmt == t.format && w == t.texture.width && h == t.texture.height && ((format >> 16) & 0xF) <= 1;
-    const bool compare = t.checked_swap != d.swaps || t.checked_epoch != d.memory_epoch;
-    const bool cpu_wrote = compare && hash_bytes(c.mem + data, size_t(t.texture.width) * t.texture.height * 4, 0x9E3779B97F4A7C15ull) != t.guest;
-    if ((!same_shape || cpu_wrote) && trace_draws(d)) trace_line(strf("dropped %u rt=%08X shape=%d cpu=%d\n", d.swaps, data, same_shape, cpu_wrote));
-    if (!same_shape || cpu_wrote) {  // the memory holds something else now
+    const uint32_t pitch = ((ld(c, tex + 16) >> 24) + 1) * 64;
+    const bool same_shape = fmt == t.format && w == t.texture.width && h == t.texture.height &&
+                            (!t.texture.linear || pitch == t.pitch) && ((format >> 16) & 0xF) <= 1;
+    const bool compare = !same_shape || t.checked_swap != d.swaps || t.checked_epoch != d.memory_epoch;
+    if (compare && target_guest_hash(c, data, t) != t.guest) {
+        if (trace_draws(d)) trace_line(strf("dropped %u rt=%08X after guest write\n", d.swaps, data));
         d.renderer->destroy_texture(t.texture.id);
         d.targets.erase(it);
         return nullptr;
     }
+    if (!same_shape && !t.guest_current) {
+        // Decode the alias through guest memory while keeping the attachment bound.
+        read_target_to_guest(c, d, data, t);
+        t.guest = target_guest_hash(c, data, t);
+        t.guest_current = true;
+    }
     t.checked_swap = d.swaps, t.checked_epoch = d.memory_epoch;
-    return &t.texture;
+    return same_shape ? &t.texture : nullptr;
 }
 
 // ---------------------------------------------------------------- the fixed-function vertex pipeline
@@ -3443,7 +3494,13 @@ void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertic
     // QILIN_NO_DRAW=1: nothing drawn (clears and presents only), so a slow
     // test machine reaches the frame rates a fast one does.
     static const bool no_draw = std::getenv("QILIN_NO_DRAW") != nullptr;
-    if (!no_draw) d.renderer->draw(cmd);
+    if (!no_draw) {
+        d.renderer->draw(cmd);
+        if (cmd.write_mask && !d.targets.empty()) {
+            const uint32_t data = ld(c, ld(c, dev + kDevRenderTarget) + 4);
+            if (auto target = d.targets.find(data); target != d.targets.end()) target->second.guest_current = false;
+        }
+    }
     t_spare_vertices = std::move(v);
     t_spare_sequence = std::move(seq);
 }

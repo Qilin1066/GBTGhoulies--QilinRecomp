@@ -82,7 +82,7 @@ constexpr uint32_t kStatusSuccess = 0, kStatusTimeout = 0x102, kStatusAbandoned 
 enum : uint8_t { kNotificationEvent = 0, kSynchronizationEvent = 1, kMutant = 2, kSemaphore = 5, kThreadObject = 6,
                  kNotificationTimer = 8, kSynchronizationTimer = 9 };
 
-constexpr uint32_t kMutantOwner = 0x18;  // (the game imports no semaphore calls: no limit to keep)
+constexpr uint32_t kMutantOwner = 0x18, kMutantAbandoned = 0x1C;  // (the game imports no semaphore calls: no limit to keep)
 // KTHREAD/ETHREAD fields this keeps: the header, StackBase (+0x1C),
 // StackLimit (+0x20), TlsData (+0x28), Priority (+0x8C, the kernel's byte),
 // and ETHREAD.UniqueThread (+0x12C), which GetCurrentThreadId reads.
@@ -108,6 +108,7 @@ struct Thread {
     std::vector<uint32_t> objects;
     Clock::time_point deadline = Clock::time_point::max();
     uint32_t result = 0;
+    std::vector<uint32_t> owned_mutants;
     // The NT_TIB fields the processor's KPCR holds for the running thread.
     uint32_t exception_list = 0xFFFFFFFFu, stack_base = 0, stack_limit = 0;
     uint8_t irql = 0;  // the KPCR's Irql while it runs (switches happen below DISPATCH_LEVEL)
@@ -216,15 +217,19 @@ bool signalled(uint32_t o, const Thread* t) {
     return state_of(o) > 0;
 }
 // What a satisfied wait does to the object: abandoned mutants report it.
-uint32_t acquire(uint32_t o, const Thread* t) {
+uint32_t acquire(uint32_t o, Thread* t) {
     switch (type_of(o)) {
         case kSynchronizationEvent: case kSynchronizationTimer: set_state(o, 0); break;
         case kSemaphore: set_state(o, state_of(o) - 1); break;
         case kMutant: {
-            set_state(o, state_of(o) - 1);
-            st(mc(), o + kMutantOwner, t->kthread);
-            if (rt::ld8(mem(mc()), o + 0x1C, 0)) {  // Abandoned
-                rt::st8(mem(mc()), o + 0x1C, 0, 0);
+            const int32_t prev = state_of(o);
+            set_state(o, prev - 1);
+            if (prev > 0) {
+                st(mc(), o + kMutantOwner, t->kthread);
+                t->owned_mutants.push_back(o);
+            }
+            if (rt::ld8(mem(mc()), o + kMutantAbandoned, 0)) {
+                rt::st8(mem(mc()), o + kMutantAbandoned, 0, 0);
                 return kStatusAbandoned;
             }
             break;
@@ -421,7 +426,18 @@ Thread* thread_of(uint32_t kthread) {
 }
 
 void terminate(Thread* me, std::unique_lock<std::mutex>& lk) {
+    // The guest routine has returned or unwound. Waiters may now observe
+    // its exit, but the thread object itself remains available by handle.
+    vm().release(me->stack_limit);
     me->terminated = true;
+    for (uint32_t mutant : me->owned_mutants) {
+        // Drop every recursion level. The first subsequent waiter acquires
+        // the mutant and observes its abandoned state.
+        set_state(mutant, 1);
+        st(mc(), mutant + kMutantOwner, 0);
+        rt::st8(mem(mc()), mutant + kMutantAbandoned, 1, 0);
+    }
+    me->owned_mutants.clear();
     set_state(me->kthread, 1);  // a thread object is signalled when it ends
     signalled_changed();
     me->running = false;
@@ -564,7 +580,7 @@ void ps_create_system_thread_ex(rt::Context& c) {
         } catch (const ThreadExit&) {
         }
         std::unique_lock lk(s().mu);
-        if (!tp->terminated) terminate(tp, lk);
+        terminate(tp, lk);
     });
     {
         std::lock_guard lk(s().mu);
@@ -583,10 +599,6 @@ void ps_terminate_system_thread(rt::Context& c) {
     (void)c;
     Thread* me = t_self;
     if (!me || me == s().threads.front().get()) rt::trap(kernel_addr(258), "PsTerminateSystemThread on the main thread");
-    {
-        std::unique_lock lk(s().mu);
-        terminate(me, lk);
-    }
     throw ThreadExit{};
 }
 
@@ -599,6 +611,7 @@ void nt_create_event(rt::Context& c) {
         std::lock_guard lk(s().mu);
         o = pool_alloc(16);
     }
+    if (!o) return ret(c, kStatusNoMemory, 16);
     init_header(o, uint8_t(type ? kSynchronizationEvent : kNotificationEvent), 4, initial ? 1 : 0);
     st(c, ph, new_handle(o));
     ret(c, kStatusSuccess, 16);
@@ -612,9 +625,11 @@ void nt_create_mutant(rt::Context& c) {
     {
         std::lock_guard lk(s().mu);
         o = pool_alloc(0x20);
+        if (!o) return ret(c, kStatusNoMemory, 12);
+        init_header(o, kMutant, 8, owner ? 0 : 1);
+        st(c, o + kMutantOwner, owner && t_self ? t_self->kthread : 0);
+        if (owner && t_self) t_self->owned_mutants.push_back(o);
     }
-    init_header(o, kMutant, 8, owner ? 0 : 1);
-    st(c, o + kMutantOwner, owner && t_self ? t_self->kthread : 0);
     st(c, ph, new_handle(o));
     ret(c, kStatusSuccess, 12);
 }
@@ -622,11 +637,13 @@ void nt_create_mutant(rt::Context& c) {
 // Releases a mutant the caller owns; returns the previous count.
 uint32_t release_mutant(uint32_t o, int32_t* prev) {
     std::lock_guard lk(s().mu);
-    if (ld(mc(), o + kMutantOwner) != (t_self ? t_self->kthread : 0)) return kStatusMutantNotOwned;
+    if (type_of(o) != kMutant) return kStatusTypeMismatch;
+    if (!t_self || ld(mc(), o + kMutantOwner) != t_self->kthread) return kStatusMutantNotOwned;
     *prev = state_of(o);
     set_state(o, *prev + 1);
-    if (*prev + 1 == 1) {
+    if (*prev == 0) {
         st(mc(), o + kMutantOwner, 0);
+        std::erase(t_self->owned_mutants, o);
         signalled_changed(1);  // MUTANT_INCREMENT
     }
     return kStatusSuccess;
@@ -654,9 +671,11 @@ void ke_set_event(rt::Context& c) {
 }
 // NTSTATUS NtSetEvent(HANDLE, PLONG PreviousState) (225)
 void nt_set_event(rt::Context& c) {
+    std::lock_guard lk(s().mu);
     const uint32_t o = object_of(arg(c, 0)), pp = arg(c, 1);
     if (!o) return ret(c, kStatusInvalidHandle, 8);
-    std::lock_guard lk(s().mu);
+    const uint8_t type = type_of(o);
+    if (type != kNotificationEvent && type != kSynchronizationEvent) return ret(c, kStatusTypeMismatch, 8);
     const int32_t prev = set_event_locked(o, 1);  // EVENT_INCREMENT
     if (pp) st(c, pp, uint32_t(prev));
     ret(c, kStatusSuccess, 8);

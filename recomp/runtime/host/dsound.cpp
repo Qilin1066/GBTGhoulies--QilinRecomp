@@ -252,6 +252,7 @@ void catch_up_locked() {
     DirectSound& d = ds();
     if (!d.object) return;
     const uint64_t target = audio_now();
+    if (d.out && target > d.mixed) d.out->prepare_catch_up(target - d.mixed);
     while (d.mixed < target) {
         const uint32_t n = uint32_t(std::min<uint64_t>(target - d.mixed, 256));
         mix_block(d, n);
@@ -413,6 +414,7 @@ void create_sound_buffer(rt::Context& c) {
         b->voice.set_format(read_format(c, wfx, "IDirectSound_CreateSoundBuffer"));
     }
     b->voice.mix_bins = read_mix_bins(c, bins);
+    b->voice.mix_bins_explicit = bins != 0;
     b->voice.headroom = default_headroom(flags);
     if (bytes) {
         // A buffer with its own memory: DirectSound allocates it (silence,
@@ -507,7 +509,11 @@ void apply_3d(Buffer& b) {
 BUFFER_SETTER(set_volume, 8, b.voice.volume = std::clamp(int32_t(arg(c, 1)), audio::kVolumeMin, 0))
 BUFFER_SETTER(set_pitch, 8, b.voice.pitch = int32_t(arg(c, 1)))
 BUFFER_SETTER(set_headroom, 8, b.voice.headroom = std::clamp(int32_t(arg(c, 1)), 0, 10000))
-BUFFER_SETTER(set_mix_bins, 8, b.voice.mix_bins = read_mix_bins(c, arg(c, 1)))
+BUFFER_SETTER(set_mix_bins, 8, {
+    const uint32_t bins = arg(c, 1);
+    b.voice.mix_bins = read_mix_bins(c, bins);
+    b.voice.mix_bins_explicit = bins != 0;
+})
 // SetMixBinVolumes changes the volumes of bins the voice already feeds.
 BUFFER_SETTER(set_mix_bin_volumes, 8, {
     for (const audio::MixBinVolume& v : read_mix_bins(c, arg(c, 1)))
@@ -821,7 +827,9 @@ void create_sound_stream(rt::Context& c) {
     b->context = ld(c, desc + 16);
     b->voice.set_format(read_format(c, wfx, fn));
     b->voice.make_stream();
-    b->voice.mix_bins = read_mix_bins(c, ld(c, desc + 20));
+    const uint32_t bins = ld(c, desc + 20);
+    b->voice.mix_bins = read_mix_bins(c, bins);
+    b->voice.mix_bins_explicit = bins != 0;
     b->voice.headroom = default_headroom(flags);
     const uint32_t obj = guest_object(c);
     st(c, obj, kStreamVtable);

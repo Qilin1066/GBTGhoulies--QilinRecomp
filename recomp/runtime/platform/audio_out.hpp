@@ -39,13 +39,17 @@ public:
     // Interleaved float frames, in the channel order given to start().
     void push(const float* frames, uint32_t count);
 
+    // Before a mixer catch-up: after a long stall, discard stale output and
+    // play only the last cushion of newly mixed frames. Captures are separate.
+    void prepare_catch_up(uint64_t frames);
+
     uint32_t channels() const { return channels_; }
     // For the sound log: frames queued for the device (-1 if unknown), and
     // the playback-rate trim.
     int queued_frames() const;
     float trim() const { return ratio_; }
     // Frames given to the device's queue so far, and frames dropped because
-    // the queue was full (the device not taking them).
+    // output was unavailable, its queue was full, or a catch-up was stale.
     uint64_t pushed() const { return pushed_; }
     uint64_t dropped() const { return dropped_; }
 
@@ -59,6 +63,7 @@ private:
     uint32_t target_frames_ = 0;  // the cushion held queued
     float ratio_ = 1.0f;
     uint64_t pushed_ = 0, dropped_ = 0;
+    uint64_t discard_ = 0;
 };
 
 }  // namespace qilin::platform

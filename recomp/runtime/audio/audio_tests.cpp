@@ -113,6 +113,14 @@ int main() {
     out = stereo(v, 1);
     CHECK(near(out[0], 0.0f) && near(out[1], 0.5f));
 
+    // An explicit empty route list leaves the voice playing silently.
+    v.mix_bins.clear();
+    v.mix_bins_explicit = true;
+    v.set_position(0);
+    v.play(false);
+    out = stereo(v, 1);
+    CHECK(near(out[0], 0.0f) && near(out[1], 0.0f) && v.position_bytes() > 0);
+
     // Xbox ADPCM: the header seeds the predictor; nibble 4 adds the step and
     // moves the index up 2 (steps 7, 9, 11 …).
     uint8_t block[36] = {};
@@ -123,6 +131,27 @@ int main() {
     CHECK(dec[0][0] == 7 && dec[0][1] == 17 && dec[0][2] == 29);
     CHECK((audio::Format{audio::Format::Codec::XboxAdpcm, 2, 44100, 4}.block_bytes() == 72));
     CHECK((audio::Format{audio::Format::Codec::XboxAdpcm, 1, 44100, 4}.bytes_to_frames(72) == 128));
+
+    // A caller can refill a buffer in place while the cursor stays in one block.
+    {
+        constexpr uint32_t data = 0x700;
+        const audio::Format format{audio::Format::Codec::XboxAdpcm, 2, 48000, 4};
+        std::fill_n(mem.data() + data, format.block_bytes(), uint8_t{0});
+        mem[data + 1] = mem[data + 5] = 0x40;
+        audio::Voice voice;
+        voice.set_format(format);
+        voice.set_data(data, format.block_bytes());
+        voice.play(true);
+        auto o = stereo(voice, 1);
+        CHECK(o[0] == 0.5f && o[1] == 0.5f);
+        mem[data + 5] = 0xc0;
+        o = stereo(voice, 1);
+        CHECK(o[0] == 0.5f && o[1] == -0.5f);
+        // A changed nibble must be noticed even if the header is unchanged.
+        mem[data + 13] = 0x04;
+        o = stereo(voice, 1);
+        CHECK(o[0] == 0.5f && o[1] == float(-16384 + 7) / 32768.0f);
+    }
 
     // Submixing: a mono voice into a stereo submix at -6.02 dB (half), and the
     // submix to the speakers at full volume, its channels to left and right.
@@ -184,6 +213,33 @@ int main() {
         o = stereo(s, 1);
         const auto flushed = s.flush();
         CHECK(flushed.size() == 2 && flushed[0].id == 4 && flushed[0].bytes == 2 && flushed[1].bytes == 0 && !s.playing());
+    }
+
+    // A flush drops interpolation history, and reinitializing the stream at
+    // logical block zero must not reuse the previous packet's ADPCM decode.
+    {
+        constexpr uint32_t data = 0x780;
+        const audio::Format format{audio::Format::Codec::XboxAdpcm, 1, 24000, 4};
+        std::fill_n(mem.data() + data, format.block_bytes(), uint8_t{0});
+        mem[data + 1] = 0x40;
+        audio::Voice stream;
+        stream.set_format(format);
+        stream.make_stream();
+        stream.queue_packet(data, format.block_bytes(), 1);
+        CHECK(stereo(stream, 126)[124] == 0.5f);
+        CHECK(stream.flush().size() == 1);
+        mem[data + 1] = 0xc0;
+        stream.queue_packet(data, format.block_bytes(), 2);
+        audio::Voice fresh;
+        fresh.set_format(format);
+        fresh.make_stream();
+        fresh.queue_packet(data, format.block_bytes(), 2);
+        CHECK(stereo(stream, 12) == stereo(fresh, 12));
+
+        mem[data + 1] = 0x40;
+        fresh.make_stream();
+        fresh.queue_packet(data, format.block_bytes(), 3);
+        CHECK(stereo(fresh, 1)[0] == 0.5f);
     }
 
     // The envelope: release units of 512 frames, linear to silence, then the
@@ -302,6 +358,40 @@ int main() {
         b.clear(40);
         r.mix(mem.data(), mem.size(), b, 40);
         CHECK(near(l[0], 0.5f) && near(b.bin(audio::kFrontLeft)[16], 0.25f) && b.bin(audio::kFrontLeft)[32] == 0.0f);
+
+        // A gain ramp spans short mix blocks and is retargeted from its current gain.
+        const auto voice = [&] {
+            audio::Voice v;
+            v.set_format(audio::Format{});
+            v.set_data(0x5000, uint32_t(dc.size() * 2));
+            v.play(true);
+            return v;
+        };
+        const auto append = [&](audio::Voice& v, std::vector<float>& output, uint32_t frames) {
+            audio::Bins b;
+            b.clear(frames);
+            v.mix(mem.data(), mem.size(), b, frames);
+            const float* left = b.bin(audio::kFrontLeft);
+            output.insert(output.end(), left, left + frames);
+        };
+        audio::Voice full = voice(), split = voice(), retarget = voice();
+        std::vector<float> full_output, split_output, retarget_output;
+        append(full, full_output, 40);
+        append(split, split_output, 1);
+        append(split, split_output, 9);
+        append(split, split_output, 30);
+        full.volume = split.volume = -10000;
+        append(full, full_output, 40);
+        append(split, split_output, 11);
+        append(split, split_output, 29);
+        CHECK(split_output == full_output);
+
+        append(retarget, retarget_output, 11);
+        retarget.volume = -10000;
+        append(retarget, retarget_output, 40);
+        CHECK(retarget_output[11] == 0.5f * 11 / 32);
+        CHECK(retarget_output[27] == 0.5f * retarget_output[11]);
+        CHECK(retarget_output[43] == 0.0f);
     }
 
     // The parametric EQ (mode 2, mono: FCB): the state-variable filter as a
@@ -334,6 +424,47 @@ int main() {
         z.play(true);
         o = stereo(z, 1024);
         CHECK(near(o[2 * 1023], 0.25f, 1e-3f));
+    }
+
+    // Repeated and changed filter frequencies retain the same state and
+    // samples as direct coefficient conversion, including gain/Q changes.
+    {
+        constexpr uint32_t address = 0x9000;
+        const int16_t dc = 8192;
+        for (uint32_t i = 0; i < 64; ++i) std::memcpy(mem.data() + address + i * 2, &dc, sizeof dc);
+        for (uint32_t mode : {1u, 2u}) {
+            audio::Voice voice;
+            voice.set_format(audio::Format{});
+            voice.set_data(address, 128);
+            voice.play(true);
+            audio::Svf reference;
+            uint32_t pass = 0;
+            for (int16_t fc : {int16_t(-16000), int16_t(-12000), int16_t(-12000), int16_t(-16000)}) {
+                audio::Filter filter;
+                filter.mode = mode;
+                filter.q = pass & 1;
+                const uint32_t first = mode == 1 ? 0 : 2;
+                filter.coefficients[first] = uint16_t(fc);
+                filter.coefficients[first + 1] = pass & 1 ? 8192 : 16384;
+                voice.set_filter(filter);
+                const auto samples = stereo(voice, 64);
+                const double frequency = audio::Svf::frequency(uint16_t(fc));
+                const double q = std::ldexp(1.0, -int(filter.q));
+                for (uint32_t i = 0; i < 64; ++i) {
+                    float expected;
+                    if (mode == 1) {
+                        reference.step(0.25, frequency, double(filter.coefficients[1]) / 32768.0);
+                        expected = float(reference.low);
+                    } else {
+                        reference.step(0.25, frequency, q);
+                        const double value = 0.25 + double(filter.coefficients[3]) / 8192.0 * q * reference.band;
+                        expected = float(std::floor(value * 134217728.0 + 0.5) / 134217728.0);
+                    }
+                    CHECK(samples[2 * i] == expected && samples[2 * i + 1] == expected);
+                }
+                ++pass;
+            }
+        }
     }
 
     // The reverb: off at the room's minimum; on, an impulse into the I3DL2
@@ -514,10 +645,9 @@ int main() {
         CHECK(rhash == expected);
     }
 
-    // The voices' output, bit for bit as it was before the resampler was
-    // made block-based (round 10), and the same on every platform (made on
-    // Windows; macOS's maths library gave other bits until audio_math.hpp
-    // replaced it): every bin of every block of a battery of
+    // The voices' output, bit for bit across platforms (macOS's maths
+    // library gave other bits until audio_math.hpp replaced it): every
+    // bin of every block of a battery of
     // voices (ADPCM and PCM, mono and stereo, pitches down and up, looping
     // regions that wrap inside a block, play regions, odd block sizes, an
     // envelope, the filters and a 3D voice's head-related filter), hashed.
@@ -587,7 +717,7 @@ int main() {
                     }
                     hash = (hash ^ voice.position_bytes()) * 0x100000001B3ull;
                 }
-        const uint64_t expected = 0x337697b021dfd053ull;
+        const uint64_t expected = 0xe45caba550f60755ull;
         if (hash != expected) std::printf("voice battery hash %016llx\n", (unsigned long long)hash);
         CHECK(hash == expected);
     }

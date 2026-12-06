@@ -397,6 +397,11 @@ int main() {
         CHECK(g.call("NtClose", {h}) == 0 && g.call("NtClose", {h}) == 0xC0000008);
 
         // The disc is read-only; names can't climb out of a device.
+        const auto disc_name = g.attributes("D:\\bundles\\common.bnl", kDos);
+        CHECK(g.call("NtCreateFile", {handle, 0x80100000, disc_name, iosb, 0, 0x80, 0, 3, 0x60}) == 0);
+        CHECK(g.u32(iosb + 4) == 1);
+        CHECK(g.call("NtClose", {g.u32(handle)}) == 0);
+        CHECK(g.call("NtCreateFile", {handle, 0x80100000, g.attributes("D:\\bundles\\absent.bnl", kDos), iosb, 0, 0x80, 0, 3, 0x60}) == 0xC00000A2);
         CHECK(g.call("NtOpenFile", {handle, 0x40100000, g.attributes("D:\\bundles\\common.bnl", kDos), iosb, 0, 0x60}) == 0xC00000A2);
         CHECK(g.call("NtOpenFile", {handle, 0x80100000, g.attributes("D:\\..\\x", kDos), iosb, 1, 0x60}) == 0xC000003A);
         CHECK(g.call("NtOpenFile", {handle, 0x80100000, g.attributes("D:\\missing", kDos), iosb, 1, 0x60}) == 0xC0000034);
@@ -503,6 +508,19 @@ int main() {
         CHECK(g.call("NtClose", {reader}) == 0);
 
         g.put32(off, 0); g.put32(off + 4, 0);
+        // Append-only access ignores a supplied offset and cannot resize the file.
+        std::ofstream(root / "hdd" / "partition1" / "append.dat", std::ios::binary) << "old";
+        const auto append_name = g.attributes("\\Device\\Harddisk0\\Partition1\\append.dat");
+        CHECK(g.call("NtOpenFile", {handle, 0x4, append_name, iosb, 0, 0x60}) == 0);
+        const auto appender = g.u32(handle), append_text = g.bytes("abc", 3);
+        g.put32(off, 0); g.put32(off + 4, 0);
+        CHECK(g.call("NtWriteFile", {appender, 0, 0, 0, iosb, append_text, 3, off}) == 0);
+        CHECK(g.call("NtSetInformationFile", {appender, iosb, off, 8, 20}) == 0xC0000022);
+        CHECK(g.call("NtClose", {appender}) == 0);
+        std::string appended;
+        std::getline(std::ifstream(root / "hdd" / "partition1" / "append.dat", std::ios::binary), appended);
+        CHECK(appended == "oldabc");
+
         // Formatting a cache partition: the FATX header empties it and sets
         // its cluster size, which the volume then reports.
         fs::create_directories(root / "hdd" / "partition3" / "old");

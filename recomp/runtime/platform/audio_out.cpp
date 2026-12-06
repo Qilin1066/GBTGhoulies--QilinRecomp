@@ -100,14 +100,34 @@ int AudioOut::queued_frames() const {
     return bytes < 0 ? -1 : bytes / int(channels_ * sizeof(float));
 }
 
+void AudioOut::prepare_catch_up(uint64_t frames) {
+    discard_ = 0;
+    const uint32_t cushion = rate_ * kCushionMs / 1000;
+    if (!cushion || frames <= uint64_t(cushion) * 4) return;
+    discard_ = frames - cushion;
+    if (!stream_) return;
+    const int queued = SDL_GetAudioStreamQueued(stream_);
+    if (queued < 0) { failed(); return; }
+    if (!SDL_ClearAudioStream(stream_) || !SDL_SetAudioStreamFrequencyRatio(stream_, 1.0f)) { failed(); return; }
+    dropped_ += uint32_t(queued) / (channels_ * uint32_t(sizeof(float)));
+    ratio_ = 1.0f;
+    full_since_ = 0;
+}
+
 void AudioOut::push(const float* frames, uint32_t count) {
     if (!count) return;
+    if (discard_) {
+        const uint32_t skip = uint32_t(std::min<uint64_t>(discard_, count));
+        discard_ -= skip;
+        dropped_ += skip;
+        frames += size_t(skip) * channels_;
+        count -= skip;
+        if (!count) return;
+    }
     if (!stream_ && rate_ && SDL_GetTicks() >= retry_at_) start(rate_, channels_, device_);
     if (!stream_) { dropped_ += count; return; }
-    // After a stall (the game loading without reaching DirectSound or a
-    // swap), the mixer catches up all at once: what's older than the queue's
-    // limit is already past, as it would have played on the console, so only
-    // the newest frames are queued.
+    // Bound ordinary queue growth if the device falls behind. Long mixer
+    // stalls discard obsolete frames through prepare_catch_up instead.
     const int before = SDL_GetAudioStreamQueued(stream_);
     if (before < 0) { dropped_ += count; failed(); return; }
     const uint32_t queued_frames = before > 0 ? uint32_t(before) / (channels_ * uint32_t(sizeof(float))) : 0;

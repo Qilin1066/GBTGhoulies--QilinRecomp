@@ -608,6 +608,17 @@ mad oPos.xyz, oPos.xyzz, r1.x, c-37.xyzz
     CHECK(pixel_is(back, 48, 40, 255, 0, 0, 255));
     CHECK(pixel_is(back, 63, 47, 255, 0, 0, 255));
 
+    // CopyRects applies overlapping destination rectangles in list order.
+    {
+        const uint32_t target = r->create_render_target(4, 1);
+        const std::vector<gfx::Renderer::CopyRegion> regions{{0, 0, 3, 1, 0, 0}, {48, 40, 2, 1, 2, 0}};
+        r->copy_frame_to_target(r->back_index(), target, regions);
+        const gfx::Image pixels = r->read_render_target(target);
+        CHECK(pixel_is(pixels, 0, 0, 0, 0, 255, 255) && pixel_is(pixels, 1, 0, 0, 0, 255, 255));
+        CHECK(pixel_is(pixels, 2, 0, 255, 0, 0, 255) && pixel_is(pixels, 3, 0, 255, 0, 0, 255));
+        r->destroy_texture(target);
+    }
+
     // Present flips: the frame becomes the front buffer; the next back buffer is the other one.
     CHECK(r->back_index() == 0 && r->front_index() == 1);
     r->present();
