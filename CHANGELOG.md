@@ -11,8 +11,14 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+## [0.50.1] - 2026-12-07
+
 - Ported matching Road Rage runtime fixes: guest stack/TLS reclamation, abandoned mutex handling, dispatcher failure handling, file-access and append semantics, pitched surface coherence and GPU copy ordering.
 - Audio gain ramps persist across short blocks, rewritten ADPCM invalidates decoded samples, unchanged filter/rate conversions are reused, and long speaker catch-ups retain recent sound while captures keep every frame.
+
+### Changed
+
+- Updated the project code and documentation notices to all rights reserved.
 
 ## [0.50.0] - 2026-12-04
 
