@@ -361,17 +361,17 @@ int main() {
 
         // A gain ramp spans short mix blocks and is retargeted from its current gain.
         const auto voice = [&] {
-            audio::Voice v;
-            v.set_format(audio::Format{});
-            v.set_data(0x5000, uint32_t(dc.size() * 2));
-            v.play(true);
-            return v;
+            audio::Voice new_voice;
+            new_voice.set_format(audio::Format{});
+            new_voice.set_data(0x5000, uint32_t(dc.size() * 2));
+            new_voice.play(true);
+            return new_voice;
         };
-        const auto append = [&](audio::Voice& v, std::vector<float>& output, uint32_t frames) {
-            audio::Bins b;
-            b.clear(frames);
-            v.mix(mem.data(), mem.size(), b, frames);
-            const float* left = b.bin(audio::kFrontLeft);
+        const auto append = [&](audio::Voice& mix_voice, std::vector<float>& output, uint32_t frames) {
+            audio::Bins mixed_bins;
+            mixed_bins.clear(frames);
+            mix_voice.mix(mem.data(), mem.size(), mixed_bins, frames);
+            const float* left = mixed_bins.bin(audio::kFrontLeft);
             output.insert(output.end(), left, left + frames);
         };
         audio::Voice full = voice(), split = voice(), retarget = voice();
