@@ -876,6 +876,19 @@ int main() {
         CHECK(!host::hud::corner_placement({280, 360, 200, 240}, {}, 640, 480, 0.75f, 5, 5, &placed));  // a message in the middle
         CHECK(!host::hud::corner_placement({20, 60, 220, 260}, {}, 640, 480, 0.75f, 5, 5, &placed));    // the left side's middle
         CHECK(!host::hud::corner_placement({0, 640, 0, 480}, {}, 640, 480, 0.75f, 5, 5, &placed));      // a fill
+        // A timer and the score well under it: one corner, moved together.
+        const std::array<Rect, 2> rows = {{{30, 100, 50, 80}, {30, 80, 100, 125}}};
+        CHECK(host::hud::corner_placement(rows[0], rows, 640, 480, 1, 10, 10, &placed));
+        CHECK(host::hud::corner_placement(rows[1], rows, 640, 480, 1, 10, 10, &twin));
+        CHECK(placed.offset.x == twin.offset.x && placed.offset.y == twin.offset.y && 50 + placed.offset.y == 48);
+        // Button prompts down the right side, a bar in the middle beside them:
+        // the prompts move together, the bar isn't part of their corner.
+        const std::array<Rect, 3> prompts = {{{420, 625, 72, 123}, {420, 625, 148, 199}, {224, 416, 42, 90}}};
+        CHECK(host::hud::corner_placement(prompts[0], prompts, 640, 480, 1, 10, 10, &placed));
+        CHECK(host::hud::corner_placement(prompts[1], prompts, 640, 480, 1, 10, 10, &twin));
+        CHECK(placed.about == 640 && 625 + placed.offset.x == 576 && 72 + placed.offset.y == 48);
+        CHECK(twin.offset.x == placed.offset.x && twin.offset.y == placed.offset.y);
+        CHECK(!host::hud::corner_placement(prompts[2], prompts, 640, 480, 1, 10, 10, &placed));
         const auto edge = host::hud::corner_inset({486, 586, 320, 440}, {}, 720, 480, 1, 0, 0);
         CHECK(586 + edge.x == 718 && 440 + edge.y == 478);
     }

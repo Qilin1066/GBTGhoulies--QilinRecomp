@@ -95,12 +95,15 @@ inline Offset corner_inset(Rect group, std::span<const Rect> layout, float width
 
 // The HUD setting's "custom" placement for a game whose 2D is squeezed back
 // to its shape about the screen's edges (the HUD at the edges, d3d.cpp): a
-// corner group, grown as corner_inset grows it, squeezed by `squeeze` about
-// its own side of the screen (`about`: 0 or `width`) and moved so that it
-// sits `inset_x` and `inset_y` percent of the frame (0-25) from that corner's
-// edges (0: against them). `offset` is in the frame's pixels after the
-// squeeze. Nothing for a group that isn't in a corner: messages and pieces
-// in the middle third across or down keep their place.
+// piece in the left or right third of the frame moves with its corner (every
+// piece on the same side within 10% of the frame's height of it, as a timer
+// and the score under it, or a column of button prompts), squeezed by
+// `squeeze` about its own side of the screen (`about`: 0 or `width`) and
+// moved so that the corner sits `inset_x` and `inset_y` percent of the frame
+// (0-25) from its edges (0: against them). `offset` is in the frame's pixels
+// after the squeeze. Nothing for a piece in the middle third across, or a
+// corner whose middle is in the middle third down: messages, and pieces
+// halfway down a side, keep their place.
 struct Placement {
     float about = 0;
     Offset offset;
@@ -108,11 +111,25 @@ struct Placement {
 inline bool corner_placement(Rect group, std::span<const Rect> layout, float width, float height, float squeeze,
                              unsigned inset_x, unsigned inset_y, Placement* out) {
     if (!(width > 0 && height > 0 && squeeze > 0) || !usable(group, width, height)) return false;
-    group = grown(group, layout, width, height);
-    const float centre_x = (group[0] + group[1]) * 0.5f, centre_y = (group[2] + group[3]) * 0.5f;
+    const float centre_x = (group[0] + group[1]) * 0.5f;
     const bool left = centre_x < width / 3, right = centre_x > width * 2 / 3;
+    if (!left && !right) return false;
+    const auto same_side = [&](const Rect& r) {
+        const float x = (r[0] + r[1]) * 0.5f;
+        return left ? x < width / 3 : x > width * 2 / 3;
+    };
+    const float gap_y = 0.1f * height;
+    for (bool grew = true; grew;) {
+        grew = false;
+        for (const Rect& r : layout) {
+            if (!usable(r, width, height) || !same_side(r) || r[2] > group[3] + gap_y || r[3] < group[2] - gap_y) continue;
+            const Rect joined = {std::min(group[0], r[0]), std::max(group[1], r[1]), std::min(group[2], r[2]), std::max(group[3], r[3])};
+            if (joined != group) group = joined, grew = true;
+        }
+    }
+    const float centre_y = (group[2] + group[3]) * 0.5f;
     const bool top = centre_y < height / 3, bottom = centre_y > height * 2 / 3;
-    if ((!left && !right) || (!top && !bottom)) return false;
+    if (!top && !bottom) return false;
     const float margin_x = std::max(2.0f, width * float(std::min(inset_x, 25u)) / 100);
     const float margin_y = std::max(2.0f, height * float(std::min(inset_y, 25u)) / 100);
     out->about = left ? 0.0f : width;
