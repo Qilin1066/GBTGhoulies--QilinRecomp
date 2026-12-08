@@ -165,7 +165,13 @@ std::string settings_text(const Settings& s) {
          "# The HUD on pictures wider than 4:3, at its own shape: edges (each part at\n"
          "# the screen's edge it's nearest), middle (the 4:3 area, as on a 4:3 TV), or\n"
          "# stretched (as the game draws it).\n"
-         "hud = " << (s.hud == Settings::Hud::Middle ? "middle" : s.hud == Settings::Hud::Stretched ? "stretched" : "edges") << "\n\n";
+         "hud = " << (s.hud == Settings::Hud::Middle ? "middle" : s.hud == Settings::Hud::Stretched ? "stretched" : "edges") << "\n"
+         "# The HUD's corners: original (where the game puts them) or custom (moved,\n"
+         "# their size kept, to the insets below: 0-25 percent of the picture from\n"
+         "# its edges, 0 against them).\n"
+         "hud_placement = " << (s.hud_placement == Settings::HudPlacement::Custom ? "custom" : "original") << "\n"
+         "hud_inset_x = " << s.hud_inset_x << "\n"
+         "hud_inset_y = " << s.hud_inset_y << "\n\n";
     o << "[controls]\n"
          "# Controllers use the Xbox controller's layout. These are the keyboard's\n"
          "# keys (SDL's names, several separated by commas; empty for none).\n"
@@ -245,7 +251,13 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
                 else if (v == "middle") s.hud = Settings::Hud::Middle;
                 else if (v == "stretched") s.hud = Settings::Hud::Stretched;
                 else ok = false;
-            } else if (key == "resolution") ok = v == "auto" ? (s.resolution = 0, true) : read_uint(v, 1, 4, &s.resolution);
+            } else if (key == "hud_placement") {
+                if (v == "original") s.hud_placement = Settings::HudPlacement::Original;
+                else if (v == "custom") s.hud_placement = Settings::HudPlacement::Custom;
+                else ok = false;
+            } else if (key == "hud_inset_x") ok = read_uint(v, 0, 25, &s.hud_inset_x);
+            else if (key == "hud_inset_y") ok = read_uint(v, 0, 25, &s.hud_inset_y);
+            else if (key == "resolution") ok = v == "auto" ? (s.resolution = 0, true) : read_uint(v, 1, 4, &s.resolution);
             else ok = false;
         } else if (section == "controls") {
             if (key == "rumble") {

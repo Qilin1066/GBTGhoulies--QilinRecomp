@@ -40,6 +40,17 @@ int main() {
         const auto back = parse_settings(settings_text(t), warnings);
         CHECK(!back.texture_packs && back.dump_textures && warnings.empty());
     }
+    {
+        // The HUD's placement: kept by the file; a value out of range is named and left at its default.
+        auto t = default_settings();
+        CHECK(t.hud_placement == Settings::HudPlacement::Original && t.hud_inset_x == 0 && t.hud_inset_y == 0);
+        t.hud_placement = Settings::HudPlacement::Custom, t.hud_inset_x = 5, t.hud_inset_y = 25;
+        const auto back = parse_settings(settings_text(t), warnings);
+        CHECK(back.hud_placement == Settings::HudPlacement::Custom && back.hud_inset_x == 5 && back.hud_inset_y == 25 && warnings.empty());
+        const auto bad = parse_settings("[display]\nhud_placement = unknown\nhud_inset_x = 26\nhud_inset_y = -1\n", warnings);
+        CHECK(warnings.size() == 3 && bad.hud_placement == Settings::HudPlacement::Original && bad.hud_inset_x == 0 && bad.hud_inset_y == 0);
+        warnings.clear();
+    }
     const auto blocked = root / "blocked";
     fs::create_directory(blocked);
     CHECK(!atomic_write(blocked, "must fail"));

@@ -23,6 +23,7 @@
 #include "crypto.hpp"
 #include "strf.hpp"
 #include "host.hpp"
+#include "hud_placement.hpp"
 #include "input.hpp"
 #include "texture_packs.hpp"
 
@@ -855,6 +856,28 @@ int main() {
             CHECK(!packs.update() && !packs.ready(name) && packs.replacement(name, false) == nullptr);
         }
         std::filesystem::remove_all(dir, ec);
+    }
+
+    // The HUD's custom placement (hud_placement.hpp): a corner group squeezed
+    // about its own side, all its pieces moved alike to the insets; nothing
+    // outside the corners moves.
+    {
+        using host::hud::Rect;
+        host::hud::Placement placed, twin;
+        const std::array<Rect, 2> timer = {{{40, 80, 30, 50}, {82, 120, 30, 50}}};
+        for (const float k : {1.0f, 0.75f, 0.5f}) {
+            CHECK(host::hud::corner_placement(timer[0], timer, 640, 480, k, 5, 10, &placed));
+            CHECK(host::hud::corner_placement(timer[1], timer, 640, 480, k, 5, 10, &twin));
+            CHECK(placed.about == 0 && std::fabs(40 * k + placed.offset.x - 32) < 1e-4f && std::fabs(30 + placed.offset.y - 48) < 1e-4f);
+            CHECK(twin.about == placed.about && twin.offset.x == placed.offset.x && twin.offset.y == placed.offset.y);
+        }
+        CHECK(host::hud::corner_placement({560, 620, 420, 450}, {}, 640, 480, 0.75f, 0, 0, &placed));
+        CHECK(placed.about == 640 && std::fabs(640 + (620 - 640) * 0.75f + placed.offset.x - 638) < 1e-4f && 450 + placed.offset.y == 478);
+        CHECK(!host::hud::corner_placement({280, 360, 200, 240}, {}, 640, 480, 0.75f, 5, 5, &placed));  // a message in the middle
+        CHECK(!host::hud::corner_placement({20, 60, 220, 260}, {}, 640, 480, 0.75f, 5, 5, &placed));    // the left side's middle
+        CHECK(!host::hud::corner_placement({0, 640, 0, 480}, {}, 640, 480, 0.75f, 5, 5, &placed));      // a fill
+        const auto edge = host::hud::corner_inset({486, 586, 320, 440}, {}, 720, 480, 1, 0, 0);
+        CHECK(586 + edge.x == 718 && 440 + edge.y == 478);
     }
 
     if (failures) std::fprintf(stderr, "%d check(s) failed\n", failures);

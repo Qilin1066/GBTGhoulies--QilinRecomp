@@ -13,7 +13,7 @@ The settings are in the game's own menu (F1 or Esc; on a controller, Back and St
 ### Picture
 
 - **Widescreen and ultrawide** — 4:3, 16:10, 16:9, 21:9 and 32:9, or the screen's own shape; the cameras see more at the sides rather than stretching.
-- **HUD placement** — on screens wider than 4:3 the HUD sits at the screen's edges, in the middle 4:3 or stretched as the game draws it.
+- **HUD placement** — on screens wider than 4:3 the HUD sits at the screen's edges, in the middle 4:3 or stretched as the game draws it; or moved in from the screen's edges, each corner of it together, by insets you choose (Custom, 0–25%).
 - **Higher render resolution** — 1× to 4× the original 480 lines, or matched to the window's size.
 - **SMAA and AMD FSR 1** — SMAA anti-aliasing, and FSR 1 upscaling with adjustable sharpness.
 - **Anisotropic filtering** — up to whatever the graphics card offers, for sharper textures at an angle.

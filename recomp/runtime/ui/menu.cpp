@@ -419,6 +419,26 @@ void Menu::display_page() {
     ImGui::SameLine();
     ImGui::TextDisabled("(any key or button comes back)");
 
+    ImGui::SeparatorText("HUD");
+    {
+        static const char* const kPlacement[] = {"Original", "Custom"};
+        int placement = int(s_.hud_placement);
+        if (ImGui::Combo("HUD placement", &placement, kPlacement, 2))
+            s_.hud_placement = platform::Settings::HudPlacement(placement), changed();
+        if (s_.hud_placement == platform::Settings::HudPlacement::Custom) {
+            int x = int(s_.hud_inset_x), y = int(s_.hud_inset_y);
+            if (ImGui::SliderInt("Horizontal inset", &x, 0, 25, "%d%%", ImGuiSliderFlags_AlwaysClamp)) s_.hud_inset_x = uint32_t(x), changed();
+            if (ImGui::SliderInt("Vertical inset", &y, 0, 25, "%d%%", ImGuiSliderFlags_AlwaysClamp)) s_.hud_inset_y = uint32_t(y), changed();
+        }
+        if (ImGui::Button("Reset to original")) {
+            s_.hud_placement = platform::Settings::HudPlacement::Original;
+            s_.hud_inset_x = s_.hud_inset_y = 0;
+            changed();
+        }
+        ImGui::TextDisabled("Corner HUD groups move together; central messages stay centred.");
+        ImGui::TextDisabled("Placement updates when play resumes.");
+    }
+
     ImGui::SeparatorText("Enhancements");
     const uint32_t most = renderer_.max_anisotropy();
     if (most > 1) {
