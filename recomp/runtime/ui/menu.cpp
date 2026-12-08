@@ -473,6 +473,15 @@ void Menu::controls_page() {
     }
     SDL_free(ids);
     if (ImGui::Checkbox("Rumble", &s_.rumble)) changed();
+    if (s_.rumble) {
+        int strength = int(s_.rumble_strength);
+        if (ImGui::SliderInt("Rumble strength", &strength, 0, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp))
+            s_.rumble_strength = uint32_t(strength), changed();
+    }
+    int zone = int(s_.stick_deadzone);
+    if (ImGui::SliderInt("Stick dead zone", &zone, 0, 50, "%d%%", ImGuiSliderFlags_AlwaysClamp)) s_.stick_deadzone = uint32_t(zone), changed();
+    ImGui::SameLine();
+    ImGui::TextDisabled("(0: the game's own only)");
     ImGui::SeparatorText("Keys");
     ImGui::TextWrapped("Controllers use the Xbox controller's layout (Black and White are the shoulder buttons). "
                        "The keyboard is controller 1; click a control's keys to add one, right-click a key to remove it.");
@@ -522,6 +531,7 @@ void Menu::game_page() {
     ImGui::SeparatorText("Sound and language");
     int volume = int(s_.volume);
     if (ImGui::SliderInt("Volume", &volume, 0, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp)) s_.volume = uint32_t(volume), changed();
+    if (ImGui::Checkbox("Mute when another window has the focus", &s_.mute_unfocused)) changed();
     static const char* kChannels[] = {"The device's own (5.1 where it has six speakers)", "Stereo", "5.1"};
     int channels = s_.channels == 2 ? 1 : s_.channels == 6 ? 2 : 0;
     if (ImGui::Combo("Sound output (from the next start)", &channels, kChannels, 3)) s_.channels = channels == 1 ? 2 : channels == 2 ? 6 : 0;

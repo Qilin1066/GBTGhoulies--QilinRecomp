@@ -4,6 +4,7 @@
 #include "input.hpp"
 #include "audio_out.hpp"
 #include <SDL3/SDL.h>
+#include <array>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -50,6 +51,31 @@ int main() {
         const auto bad = parse_settings("[display]\nhud_placement = unknown\nhud_inset_x = 26\nhud_inset_y = -1\n", warnings);
         CHECK(warnings.size() == 3 && bad.hud_placement == Settings::HudPlacement::Original && bad.hud_inset_x == 0 && bad.hud_inset_y == 0);
         warnings.clear();
+    }
+    // The sticks' dead zone: within it the centre, beyond it the rest of the
+    // travel stretched to the full range; none at 0.
+    {
+        auto zoned = [](int16_t x, int16_t y, uint32_t percent) {
+            stick_dead_zone(&x, &y, percent);
+            return std::array<int16_t, 2>{x, y};
+        };
+        CHECK((zoned(3000, -3000, 20) == std::array<int16_t, 2>{0, 0}));
+        CHECK((zoned(32767, 0, 20) == std::array<int16_t, 2>{32767, 0}));
+        CHECK((zoned(0, -32767, 20) == std::array<int16_t, 2>{0, -32767}));
+        CHECK((zoned(16384, 0, 20) == std::array<int16_t, 2>{12288, 0}));
+        CHECK((zoned(1234, -4321, 0) == std::array<int16_t, 2>{1234, -4321}));
+    }
+    // Sound and controls: muting without the focus, the rumble's strength and
+    // the sticks' dead zone, kept by the file; out of range named and left at the default.
+    {
+        Settings t = default_settings();
+        CHECK(!t.mute_unfocused && t.rumble_strength == 100 && t.stick_deadzone == 0);
+        t.mute_unfocused = true, t.rumble_strength = 35, t.stick_deadzone = 12;
+        std::vector<std::string> notes;
+        const Settings back = parse_settings(settings_text(t), notes);
+        CHECK(notes.empty() && back.mute_unfocused && back.rumble_strength == 35 && back.stick_deadzone == 12);
+        const Settings bad = parse_settings("[controls]\nrumble_strength = 101\nstick_deadzone = 51\n[sound]\nmute_unfocused = maybe\n", notes);
+        CHECK(notes.size() == 3 && !bad.mute_unfocused && bad.rumble_strength == 100 && bad.stick_deadzone == 0);
     }
     const auto blocked = root / "blocked";
     fs::create_directory(blocked);
@@ -99,6 +125,12 @@ int main() {
         CHECK(hold_key("Space", true));
         CHECK(input.state(0).analog[kPadA] == 255);
         CHECK(hold_key("Space", false));
+        input.rumble(0, 12345, 23456);
+        CHECK(motors.left == 12345 && motors.right == 23456);
+        input.set_rumble_strength(50);  // the settings' strength scales both motors
+        input.rumble(0, 12345, 23456);
+        CHECK(motors.left == 6172 && motors.right == 11728);
+        input.set_rumble_strength(100);
         input.rumble(0, 12345, 23456);
         CHECK(motors.left == 12345 && motors.right == 23456);
         input.set_rumble(false);

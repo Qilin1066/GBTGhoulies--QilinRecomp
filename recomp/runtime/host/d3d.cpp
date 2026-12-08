@@ -235,6 +235,7 @@ struct Device {
         uint32_t seen = 0;               // track.gen when they were last found the same (0: compare)
     };
     std::unordered_map<uint64_t, VertexRun> vertex_runs;
+    bool muted = false;  // the sound off while the window lacks the focus (apply_volume)
     uint32_t arena_full = 0;  // runs converted for their draw only, for want of room in the arena
     uint32_t vertex_pressure_sweep = UINT32_MAX;  // the last swap swept for lack of arena space
     uint64_t vertex_pressure_sweeps = 0;
@@ -1108,6 +1109,17 @@ void clear(rt::Context& c) {
     ret(c, 0, 24);
 }
 
+// The volume as set, or none while another window has the focus with
+// mute_unfocused on (followed at each Swap: mute_follows_focus).
+void apply_volume(Device& d, const platform::Settings& s) {
+    d.muted = s.mute_unfocused && d.config.window && d.config.input && !d.config.input->focused();
+    set_output_volume(d.muted ? 0.0f : float(s.volume) / 100.0f);
+}
+void mute_follows_focus(Device& d) {
+    const platform::Settings* s = d.config.settings;
+    if (s && d.config.window && d.config.input && (s->mute_unfocused || d.muted) && d.muted == d.config.input->focused()) apply_volume(d, *s);
+}
+
 // The settings in effect: the picture and texture filtering, the volume,
 // the keyboard's keys and rumble (the settings menu calls it as they change).
 void apply_settings(Device& d, const platform::Settings& s) {
@@ -1132,10 +1144,12 @@ void apply_settings(Device& d, const platform::Settings& s) {
         const std::filesystem::path textures = qilin::native_path(d.config.settings_folder) / "textures";
         d.packs.configure(s.texture_packs ? textures / "load" : std::filesystem::path{}, s.dump_textures ? textures / "dump" : std::filesystem::path{});
     }
-    set_output_volume(float(s.volume) / 100.0f);
+    apply_volume(d, s);
     if (platform::Input* in = d.config.input) {
         in->set_keys(s.keys);
         in->set_rumble(s.rumble);
+        in->set_rumble_strength(s.rumble_strength);
+        in->set_stick_deadzone(s.stick_deadzone);
     }
 }
 
@@ -1436,6 +1450,7 @@ void swap(rt::Context& c) {
     ++d.swaps;
     if (d.menu && d.menu->take_reload_textures()) d.packs.reload();
     d.packs.update();  // (texture packs: the settings' changes, and the replacements read since)
+    mute_follows_focus(d);
     // The settings menu, once the window has shown a frame (it draws with the window's images).
     if (!d.menu && d.config.window && d.config.settings) {
         auto m = std::make_unique<ui::Menu>(*d.config.window, *d.renderer, *d.config.settings, d.config.settings_folder,

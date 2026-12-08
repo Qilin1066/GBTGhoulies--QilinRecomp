@@ -69,9 +69,14 @@ struct Settings {
     uint32_t hud_inset_x = 0, hud_inset_y = 0;  // percentages of the framebuffer, 0-25
     // [controls]
     bool rumble = true;
+    uint32_t rumble_strength = 100;    // the motors at this percentage of what the game asks for, 0-100
+    // How much of each stick's travel from the centre reads as the centre,
+    // 0-50 percent, the rest stretched over the whole range; 0: the game's own only.
+    uint32_t stick_deadzone = 0;
     std::vector<std::string> keys[kControlCount];  // SDL's key names ("Space", "W")
     // [sound]
     uint32_t volume = 100;             // 0-100
+    bool mute_unfocused = false;       // silent while another window has the focus
     uint32_t channels = 0;             // 0 the device's own (5.1 where it has six speakers), 2 stereo, 6 5.1
     std::string sound_device;          // the playback device by its name; empty: the system's default, followed when it changes
     // [console]: what the game reads as the Xbox's own settings

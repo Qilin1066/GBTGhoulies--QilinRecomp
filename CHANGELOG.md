@@ -13,6 +13,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ### Added
 
+- Sound and controls options, as BillyHatcher--QilinRecomp has them: mute while another window has the focus (`mute_unfocused` in `[sound]`; the Game page), the rumble's strength (0–100%, `rumble_strength`) and a round dead zone for the sticks (0–50%, `stick_deadzone`; the rest of the travel stretched to the full range, 0 the default: the game's own only) on the Controls page. `qilin_platform_tests` checks the dead zone and the strength on a virtual pad, the settings tests the file.
 - F1 → Display → HUD placement: Original or Custom, with horizontal and vertical insets of 0–25%, saved in `ghoulies.ini` (`hud_placement`, `hud_inset_x`, `hud_inset_y`), as The Simpsons: Road Rage has it. Custom moves the HUD's corners (the heart and the count), each corner's pieces together, to the insets asked for from the screen's edges (0: against them), at their own shape; messages in the middle third keep their places, and the menus and pages (in a 4:3 viewport of their own) are not touched. It works at every aspect ratio and with the HUD at the edges, in the middle 4:3 or stretched (`hud::corner_placement`, `host/hud_placement.hpp`).
 
 ## [0.50.3] - 2026-12-08

@@ -68,6 +68,11 @@ public:
     // is the low-frequency one). Lasts until changed.
     void rumble(uint32_t port, uint16_t left, uint16_t right);
     void set_rumble(bool on);
+    // The settings' rumble strength (0-100 percent of what the game asks
+    // for) and stick dead zone (stick_dead_zone, 0-50 percent).
+    void set_rumble_strength(uint32_t percent);
+    void set_stick_deadzone(uint32_t percent);
+    bool focused() const { return focused_; }  // the window has the keyboard focus (always, with no window)
     void stop_rumble();
     // The keyboard's keys for each control (SDL's key names).
     void set_keys(const std::vector<std::string> (&names)[kControlCount]);
@@ -82,6 +87,7 @@ private:
     bool started_ = false;
     bool rumble_on_ = true;
     bool focused_ = true;  // the window has the keyboard focus (true with no window)
+    uint32_t rumble_strength_ = 100, stick_deadzone_ = 0;
     std::array<std::vector<int>, kControlCount> keys_;  // SDL scancodes
     void attach(uint32_t id);
     void detach(uint32_t id);
@@ -92,5 +98,10 @@ private:
 // keys this way): `name` is SDL's name for it ("Return", "Space", "W",
 // "Keypad 4"). False if SDL knows no such key.
 bool hold_key(const std::string& name, bool down);
+
+// A stick's dead zone, round: within `percent` (0-50) of its travel from
+// the centre it reads as the centre; beyond, the rest of its travel is
+// stretched over the whole range, so a stick pushed fully still reads fully.
+void stick_dead_zone(int16_t* x, int16_t* y, uint32_t percent);
 
 }  // namespace qilin::platform

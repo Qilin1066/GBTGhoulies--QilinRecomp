@@ -1,5 +1,6 @@
 #include "input.hpp"
 
+#include <cmath>
 #include <SDL3/SDL.h>
 
 #include <algorithm>
@@ -294,6 +295,10 @@ PadState Input::state(uint32_t port) const {
         s.thumbs[0] = xi.pad.lx, s.thumbs[1] = xi.pad.ly, s.thumbs[2] = xi.pad.rx, s.thumbs[3] = xi.pad.ry;
     }
 #endif
+    if (stick_deadzone_) {  // the controller's sticks (not the keyboard's, added below)
+        stick_dead_zone(&s.thumbs[0], &s.thumbs[1], stick_deadzone_);
+        stick_dead_zone(&s.thumbs[2], &s.thumbs[3], stick_deadzone_);
+    }
     if (!focused_) {  // connected, with nothing held (the keyboard's keys SDL has already let go)
         const bool connected = s.connected;
         s = PadState{};
@@ -331,6 +336,21 @@ void Input::stop_rumble() {
 #endif
     for (uint32_t port = 0; port < kPorts; ++port) rumble(port, 0, 0);
 }
+void Input::set_rumble_strength(uint32_t percent) { rumble_strength_ = std::min(percent, 100u); }
+void Input::set_stick_deadzone(uint32_t percent) { stick_deadzone_ = std::min(percent, 50u); }
+
+void stick_dead_zone(int16_t* x, int16_t* y, uint32_t percent) {
+    const float zone = float(std::min(percent, 50u)) / 100.0f;
+    const float fx = float(*x) / 32767.0f, fy = float(*y) / 32767.0f, length = std::sqrt(fx * fx + fy * fy);
+    if (length <= zone) {
+        *x = *y = 0;
+        return;
+    }
+    const float scale = (length - zone) / (1.0f - zone) / length;
+    const auto axis = [&](float v) { return int16_t(std::lround(std::clamp(v * scale * 32767.0f, -32768.0f, 32767.0f))); };
+    *x = axis(fx), *y = axis(fy);
+}
+
 void Input::set_rumble(bool on) {
     rumble_on_ = on;
     if (!on) stop_rumble();
@@ -338,6 +358,7 @@ void Input::set_rumble(bool on) {
 
 void Input::rumble(uint32_t port, uint16_t left, uint16_t right) {
     if (!rumble_on_ || !focused_) left = right = 0;
+    if (rumble_strength_ < 100) left = uint16_t(uint32_t(left) * rumble_strength_ / 100), right = uint16_t(uint32_t(right) * rumble_strength_ / 100);
 #ifdef _WIN32
     if (port < kPorts && !any_sdl_pad() && xinput().set_state && xinput().present[port]) {
         XiVibration v{left, right};

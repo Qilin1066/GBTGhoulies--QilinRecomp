@@ -175,7 +175,12 @@ std::string settings_text(const Settings& s) {
     o << "[controls]\n"
          "# Controllers use the Xbox controller's layout. These are the keyboard's\n"
          "# keys (SDL's names, several separated by commas; empty for none).\n"
-         "rumble = " << on(s.rumble) << "\n";
+         "rumble = " << on(s.rumble) << "\n"
+         "# The rumble's strength: 0-100 percent of what the game asks for.\n"
+         "rumble_strength = " << s.rumble_strength << "\n"
+         "# How much of each stick's travel from the centre reads as the centre,\n"
+         "# 0-50 percent (the rest stretched over the whole range); 0: the game's own only.\n"
+         "stick_deadzone = " << s.stick_deadzone << "\n";
     for (uint32_t c = 0; c < kControlCount; ++c) {
         o << control_name(Control(c)) << " = ";
         for (size_t k = 0; k < s.keys[c].size(); ++k) o << (k ? ", " : "") << s.keys[c][k];
@@ -184,6 +189,8 @@ std::string settings_text(const Settings& s) {
     o << "\n[sound]\n"
          "# 0-100.\n"
          "volume = " << s.volume << "\n"
+         "# Silent while another window has the focus: on or off.\n"
+         "mute_unfocused = " << on(s.mute_unfocused) << "\n"
          "# 0: the device's own (5.1 where it has six speakers), 2: stereo, 6: 5.1. From the next start.\n"
          "channels = " << s.channels << "\n"
          "# The playback device, by its name as the settings menu lists it; empty: the\n"
@@ -262,6 +269,10 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
         } else if (section == "controls") {
             if (key == "rumble") {
                 ok = read_bool(v, &s.rumble);
+            } else if (key == "rumble_strength") {
+                ok = read_uint(v, 0, 100, &s.rumble_strength);
+            } else if (key == "stick_deadzone") {
+                ok = read_uint(v, 0, 50, &s.stick_deadzone);
             } else {
                 uint32_t c = 0;
                 while (c < kControlCount && key != control_name(Control(c))) ++c;
@@ -276,6 +287,7 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
             }
         } else if (section == "sound") {
             if (key == "volume") ok = read_uint(v, 0, 100, &s.volume);
+            else if (key == "mute_unfocused") ok = read_bool(v, &s.mute_unfocused);
             else if (key == "channels") {
                 // Read aside: a value refused (4, say) leaves the setting as it was, as the warning says.
                 uint32_t ch = 0;
