@@ -11,6 +11,14 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+## [0.50.2] - 2026-12-08
+
+### Fixed
+
+- Bound vertex-cache eviction scans under allocation pressure to once per frame. Dynamic meshes in the mansion could otherwise scan the entire cache for every draw that needed space, causing progressive frame drops ([#2](https://github.com/Qilin1066/GBTGhoulies--QilinRecomp/issues/2)). Freed vertices still wait for the GPU before reuse; draws without cache space use their normal fallback.
+- Cancel obsolete texture-pack loads on reload and finish pending texture dumps on exit.
+- Improve validation of launcher metadata and keep installation cleanup within the download folder.
+
 ## [0.50.1] - 2026-12-07
 
 - Ported matching Road Rage runtime fixes: guest stack/TLS reclamation, abandoned mutex handling, dispatcher failure handling, file-access and append semantics, pitched surface coherence and GPU copy ordering.
