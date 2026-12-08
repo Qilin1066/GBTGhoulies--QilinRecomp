@@ -344,6 +344,13 @@ target_link_libraries(qilin_d3d_lifetime_tests PRIVATE qilin_host qilin_warnings
 add_test(NAME qilin_d3d_lifetime_tests COMMAND qilin_d3d_lifetime_tests)
 set_tests_properties(qilin_d3d_lifetime_tests PROPERTIES SKIP_RETURN_CODE 77)
 
+add_executable(qilin_d3d_vertex_cache_tests recomp/runtime/host/d3d_vertex_cache_tests.cpp
+    recomp/runtime/dispatch.cpp tools/player-kit/link_check.cpp)
+target_compile_definitions(qilin_d3d_vertex_cache_tests PRIVATE QILIN_VERSION="${PROJECT_VERSION}")
+target_link_libraries(qilin_d3d_vertex_cache_tests PRIVATE qilin_host qilin_warnings)
+add_test(NAME qilin_d3d_vertex_cache_tests COMMAND qilin_d3d_vertex_cache_tests)
+set_tests_properties(qilin_d3d_vertex_cache_tests PROPERTIES SKIP_RETURN_CODE 77)
+
 # Bounds-check every guest memory access in lifted code (bring-up): off, an
 # access outside guest memory faults instead, and guest_ram.cpp's fault
 # handler stops the runtime naming the guest address, at no cost per access.
