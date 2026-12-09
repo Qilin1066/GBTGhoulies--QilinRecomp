@@ -734,7 +734,7 @@ mad oPos.xyz, oPos.xyzz, r1.x, c-37.xyzz
     }
     // Every pixel of a patch in its place at uneven scales: each of the
     // game's pixels sx wide and sy tall, the rows repeated whole.
-    for (const auto [sx, sy] : {std::pair{3u, 2u}, std::pair{1u, 3u}}) {
+    for (const auto& [sx, sy] : {std::pair{3u, 2u}, std::pair{1u, 3u}}) {
         r->set_resolution_scale(sx, sy);
         r->clear(nullptr, 0, gfx::kClearColor, blue, 1.0f, 0);
         gfx::Image patch{5, 3, std::vector<uint8_t>(5 * 3 * 4, 255)};
