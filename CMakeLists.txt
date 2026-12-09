@@ -329,10 +329,14 @@ endif()
 add_library(qilin_host STATIC recomp/runtime/host/host.cpp recomp/runtime/host/xapi.cpp recomp/runtime/host/game_fixes.cpp recomp/runtime/host/kernel.cpp recomp/runtime/host/kernel_crypto.cpp recomp/runtime/host/sched.cpp
                               recomp/runtime/host/kernel_io.cpp recomp/runtime/host/xinput.cpp recomp/runtime/host/input_script.cpp
                               recomp/runtime/host/call_guest.cpp recomp/runtime/host/d3d.cpp
-                              recomp/runtime/host/dsound.cpp recomp/runtime/host/guest_ram.cpp recomp/runtime/host/aspect.cpp recomp/runtime/host/texture_packs.cpp)
+                              recomp/runtime/host/dsound.cpp recomp/runtime/host/guest_ram.cpp recomp/runtime/host/aspect.cpp recomp/runtime/host/texture_packs.cpp
+                              recomp/runtime/host/profiler.cpp recomp/runtime/host/precise_wait.cpp)
 target_compile_definitions(qilin_host PRIVATE QILIN_VERSION="${PROJECT_VERSION}")
 target_include_directories(qilin_host PUBLIC recomp/runtime/host)
 target_link_libraries(qilin_host PUBLIC qilin_runtime qilin_gfx qilin_audio qilin_platform qilin_ui PRIVATE qilin_warnings)
+if(WIN32)
+    target_link_libraries(qilin_host PRIVATE dbghelp)  # QILIN_PROFILE's names (host/profiler.cpp)
+endif()
 add_executable(qilin_host_tests recomp/runtime/host/host_tests.cpp
     recomp/runtime/dispatch.cpp tools/player-kit/link_check.cpp)
 target_link_libraries(qilin_host_tests PRIVATE qilin_host qilin_warnings)
@@ -467,7 +471,7 @@ if(QILIN_PLAYER_KIT)
             # The system libraries SDL3 and the runtime need (MinGW names).
             # Lifted calls nest as deeply as the guest's: a 16 MB main stack.
             set(kit_system_libraries -lm -lkernel32 -luser32 -lgdi32 -lwinmm -limm32 -lole32 -loleaut32 -lversion -luuid -ladvapi32
-                -lsetupapi -lshell32 -ldinput8 -lwinspool -lcomdlg32 -lbcrypt)
+                -lsetupapi -lshell32 -ldinput8 -lwinspool -lcomdlg32 -lbcrypt -ldbghelp)  # (dbghelp: QILIN_PROFILE's names)
             set(kit_ldflags "-static -O2 -Wl,--stack,16777216")
             set(kit_link_options -static -Wl,--stack,16777216)
             set(kit_icon " $kit/lib/icon.o")

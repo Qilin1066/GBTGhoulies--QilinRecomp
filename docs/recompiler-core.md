@@ -160,7 +160,7 @@ Inside a lifted function:
   - imul/mul/div/idiv (traps on #DE);
   - cdq/cwde, setcc/cmovcc, lahf/sahf;
   - push/pop/leave/ret.
-- **String ops:** `rep stos`/`rep movs` (8, 16 and 32-bit, with an F2 or F3 prefix) run as whole runs. They use `memset`/`memmove` where that's equivalent, and an element-wise copy only when the destination overlaps the source run in the direction of copying, which is exactly the CPU's pattern-replicating behaviour. Backward copies (DF = 1) have their own helper. `cmps` and `scas` (v0.11.0) with `repe`/`repne` update the flags only if at least one element was compared, as the CPU does when ecx is 0.
+- **String ops:** `rep stos`/`rep movs` (8, 16 and 32-bit, with an F2 or F3 prefix) run as whole runs. They use `memset`/`memmove` where that's equivalent, and an element-wise copy only when the destination overlaps the source run in the direction of copying, which is exactly the CPU's pattern-replicating behaviour. Backward copies (DF = 1) have their own helper. `cmps` and `scas` (v0.11.0) with `repe`/`repne` update the flags only if at least one element was compared, as the CPU does when ecx is 0. Forward `repne scasb` and `repe cmpsb` (`rt::rep_scan8`, `rt::rep_compare8`) check their first byte as the loop would, then scan with `memchr`/`memcmp` a page at a time below the end of RAM and the title's virtual memory, so a count far past the string's end never reaches a page the byte loop wouldn't have read; they stop with the cursor, count and last operands the loop would have left. Other widths, backward scans and addresses in the kernel's RAM windows go element by element.
 - **Scalar SSE**, bit-exact on lane 0:
   - movss/movaps/movups;
   - add/sub/mul/div/min/max/sqrtss;

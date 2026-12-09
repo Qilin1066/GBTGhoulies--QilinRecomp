@@ -29,6 +29,19 @@ bool on_main_thread();  // the host thread the runtime started on (SDL's events 
 // The calling guest thread gives up the processor until `t` (Swap's vblank
 // wait, which blocks the thread on the console), letting others run.
 void sleep_until(Clock::time_point t);
+// The same, but over as soon as no other guest thread is ready to run (and
+// no DPC waits): giving way to the others without idling the processor
+// once they're done (frame_pacing's late frames).
+void yield_until(Clock::time_point t);
+// sleep_until for a frame's wait (frame_pacing): at `t` the thread takes the
+// processor from one of its own priority at once rather than at that one's
+// next wait or quantum's end (up to 20 ms), which left frames late with the
+// game's work long done.
+void pace_until(Clock::time_point t);
+// Waits on the host until `t`, holding the processor, to within a few
+// microseconds (a high-resolution timer, then a short spin): the last
+// stretch of a frame's wait, after sleep_until has let the others run.
+void precise_wait_until(Clock::time_point t);
 
 // Sets a KEVENT in guest memory from runtime code (a DirectSound packet's
 // completion event, a critical section's hand-over), waking what waits on

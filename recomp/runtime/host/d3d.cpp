@@ -24,6 +24,7 @@
 #include <cmath>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <string_view>
 #include <chrono>
 #include <cstdio>
@@ -45,6 +46,7 @@
 #include "vsh.hpp"
 #include "host.hpp"
 #include "hud_placement.hpp"
+#include "profiler.hpp"
 #include "sched.hpp"
 #include "window.hpp"
 #include "input.hpp"
@@ -163,6 +165,13 @@ struct Device {
     // -96..95, biased by 96): what the push buffer would have loaded.
     uint32_t vs_constants[192][4] = {};
     uint32_t vs_program[136][4] = {};  // the GPU's vertex program memory, as Load(Vertex)Shader fills it
+    uint32_t vs_program_writes = 0;     // counts the loads into it
+    // A program's words hashed, by its start slot, as of vs_program_writes
+    // (issue_draw: every draw copied and hashed up to 136 instructions).
+    struct ProgramHash {
+        uint64_t hash = 0;
+        uint32_t writes = UINT32_MAX;
+    } vs_program_hash[136];
     // Pixel shader constant 0 as given (the GPU's fog/specular factor input
     // the original also loads from it).
     uint32_t ps_constant0[3] = {};
@@ -181,6 +190,8 @@ struct Device {
     // Draws decoded since the last Swap, until the renderer draws them.
     // Shaders made so far, by key, and textures uploaded, by their header and address.
     std::unordered_map<uint64_t, std::vector<uint32_t>> shaders;
+    // This device among every one made (shader_code's cache tells them apart).
+    const uint64_t serial = [] { static std::atomic<uint64_t> n{0}; return ++n; }();
     // What each was made from, for the renderer's pipeline library (gfx::DrawCmd::vs_program).
     std::unordered_map<uint64_t, gfx::vsh::Program> vs_programs;
     std::unordered_map<uint64_t, gfx::nv2a::CombinerSetup> fs_setups;
@@ -235,6 +246,11 @@ struct Device {
         uint32_t seen = 0;               // track.gen when they were last found the same (0: compare)
     };
     std::unordered_map<uint64_t, VertexRun> vertex_runs;
+    // Runs seen in one frame only so far, by key: the swap they were first
+    // drawn in. A run takes room in the vertex arena once it's drawn again
+    // in a later frame (stream_from_arena).
+    std::unordered_map<uint64_t, uint32_t> run_candidates;
+    uint64_t runs_admitted = 0, runs_turned_away = 0;
     bool muted = false;  // the sound off while the window lacks the focus (apply_volume)
     uint32_t arena_full = 0;  // runs converted for their draw only, for want of room in the arena
     uint32_t vertex_pressure_sweep = UINT32_MAX;  // the last swap swept for lack of arena space
@@ -477,14 +493,31 @@ void frame_clock(rt::Context& c) {
 // until just before the refresh (from when the last acquire returned), then
 // the acquire: the processor is held a millisecond or so at most.
 constexpr auto kYield = std::chrono::milliseconds(2);
+// A frame's wait ends at its time: asleep until kFinish before it (the
+// guest's other threads running), then precisely (a spin, holding the
+// processor: the others have the rest of the frame). The scheduler's sleep
+// wakes on the clock thread's next look, a millisecond or two late, which
+// made frames at 60 fps 16.7 ms and 17.7 ms by turns (the self test's 90th
+// percentile was 17.6 ms) and, catching up, shorter ones after.
+constexpr auto kFinish = std::chrono::microseconds(2500);  // the scheduler gave the thread back up to 2.1 ms late
+void pace_to(std::chrono::steady_clock::time_point t) {
+    using Clock = std::chrono::steady_clock;
+    auto ms = [](Clock::duration x) { return std::chrono::duration<double, std::milli>(x).count(); };
+    double sched_late = 0;
+    if (t - Clock::now() > kFinish) {
+        host::sched::pace_until(t - kFinish);
+        sched_late = std::max(0.0, ms(Clock::now() - (t - kFinish)));
+    }
+    host::sched::precise_wait_until(t);
+    profiler::wait_ended(sched_late, std::max(0.0, ms(Clock::now() - t)));
+}
 void frame_pacing(rt::Context& c, Device& d) {
     using Rate = platform::Settings::FrameRate;
     using Clock = std::chrono::steady_clock;
     if (d.frame_rate == Rate::Original) {
         const uint32_t target = std::max(d.vblanks + d.interval, vblanks_elapsed(d) + 1);
         // The thread blocks until then, as on the console: other guest threads run.
-        host::sched::sleep_until(d.epoch + std::chrono::duration_cast<Clock::duration>(
-                                               std::chrono::duration<double>(double(target) / kVblankHz)));
+        pace_to(d.epoch + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(double(target) / kVblankHz)));
         mirror_device(c, d);
         run_vblanks(c, d, target, true);
         return;
@@ -495,9 +528,19 @@ void frame_pacing(rt::Context& c, Device& d) {
     const auto period = std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(1.0 / hz));
     const auto now = Clock::now();
     bool by_display = false;
+    // A frame with time to spare waits for its time, the guest's other
+    // threads running meanwhile. One that's late gives way for up to kYield
+    // only while they have something to do: a mansion frame of 15 ms of work
+    // then made 18 with an idle processor and missed its time (the self
+    // test's 99th percentile, at 60 fps, was 18.1 ms).
+    auto give_way = [&](Clock::time_point wake) {
+        if (wake >= now + kYield) return pace_to(wake);
+        if (wake > now) pace_to(wake);
+        host::sched::yield_until(now + kYield);
+    };
     if (d.picture.vsync && d.config.window && d.frame_rate != Rate::Sixty) {
         const auto before_refresh = d.last_refresh + period - std::chrono::microseconds(1500);
-        host::sched::sleep_until(std::max(now + kYield, before_refresh));
+        give_way(before_refresh);
         by_display = d.renderer->acquire_early();
         if (by_display) d.last_refresh = Clock::now();
     }
@@ -507,8 +550,14 @@ void frame_pacing(rt::Context& c, Device& d) {
             d.next_frame += period;
             if (d.next_frame < now - period || d.next_frame > now + 2 * period) d.next_frame = now;  // fell behind, or a new start
             wake = std::max(wake, d.next_frame);
+            give_way(d.next_frame);
+        } else {
+            // Unlimited: the others have up to kYield, but only while one of
+            // them is ready. A sleep of kYield, ending on the clock thread's
+            // next look, was three quarters of a frame in the self test (a
+            // median frame of 4.5 ms, 3.2 of them waiting).
+            host::sched::yield_until(wake);
         }
-        if (wake > Clock::now()) host::sched::sleep_until(wake);
     }
     mirror_device(c, d);
     run_vblanks(c, d, std::max(d.vblanks, vblanks_elapsed(d)), true);
@@ -1280,6 +1329,11 @@ void long_frames(Device& d, std::chrono::steady_clock::time_point present_from) 
                          costs.texture_ms, ms(now - present_from), std::chrono::duration<double>(now.time_since_epoch()).count());
         }
         usual = usual > 0 ? usual + (std::min(total, usual * 4) - usual) * 0.05 : total;
+        // A capture's frames (the one that opened it on) are the capture's
+        // cost, not the game's: the profile keeps them apart.
+        static bool capture_was_open = false;
+        profiler::frame(total, ms(present_from - d.frame_began), capture_was_open || g_capture.log != nullptr);
+        capture_was_open = g_capture.log != nullptr;
     }
     d.frame_began = now;
 }
@@ -1484,6 +1538,8 @@ void swap(rt::Context& c) {
     d.flat_before.swap(d.flat_now);
     d.flat_now.clear();
     if (d.swaps % 64 == 0) sweep_vertex_runs(d, 120);  // runs not drawn for 4 seconds leave the vertex arena
+    if (d.swaps % 16 == 0)  // a run not drawn again within 16 frames starts over as new
+        std::erase_if(d.run_candidates, [&](const auto& kv) { return d.swaps - kv.second > 16; });
     // A render target that was the back buffer becomes the new one (the
     // device's internal reference moves with it).
     if (ld(c, kDeviceStorage + kDevRenderTarget) == old_back) {
@@ -1520,11 +1576,12 @@ void swap(rt::Context& c) {
         std::fprintf(stderr,
                      "qilin: frame %u: %llu draws; pipeline binds %.1f%%, descriptor-set binds %.1f%%, vertex-buffer binds in %.1f%% (%llu calls); "
                      "arena at most %u vertices (full %u times, %llu pressure sweeps), %u attribute planes; draws' own vertices in the arena %u times; "
-                     "submissions for room %u\n",
+                     "submissions for room %u; runs admitted to the arena %llu, drawn in one frame only %llu (%zu waiting)\n",
                      d.swaps, static_cast<unsigned long long>(k.draws), double(k.pipeline_binds) * per, double(k.set_binds) * per,
                      double(k.vertex_bind_draws) * per, static_cast<unsigned long long>(k.vertex_binds), k.arena_peak, d.arena_full,
                      static_cast<unsigned long long>(d.vertex_pressure_sweeps), k.planes,
-                     k.own_in_arena, k.room_submissions);
+                     k.own_in_arena, k.room_submissions, static_cast<unsigned long long>(d.runs_admitted),
+                     static_cast<unsigned long long>(d.runs_turned_away), d.run_candidates.size());
     }
     deliver_frame(d);
     test_run(d);
@@ -1785,9 +1842,29 @@ void notice_once(Device& d, const std::string& what) {
 
 // ---- Vertices: each hardware attribute as vec4 floats, NV2A formats
 // converted as the hardware reads them; missing components (0, 0, 0, 1).
+// An allocator whose resize leaves new floats as they are: every caller
+// writes them all at once (convert_attribute_run), and zeroing them first
+// was a frame's worth of memset for a large mesh drawn once (the save).
+template <class T>
+struct UninitAllocator : std::allocator<T> {
+    template <class U>
+    struct rebind {
+        using other = UninitAllocator<U>;
+    };
+    UninitAllocator() = default;
+    template <class U>
+    UninitAllocator(const UninitAllocator<U>&) {}
+    template <class U, class... Args>
+    void construct(U* p, Args&&... args) {
+        if constexpr (sizeof...(Args) == 0) ::new (static_cast<void*>(p)) U;
+        else ::new (static_cast<void*>(p)) U(std::forward<Args>(args)...);
+    }
+};
+using Floats = std::vector<float, UninitAllocator<float>>;
+
 struct Vertices {
     uint32_t count = 0, mask = 0;
-    std::vector<float> attr[16];
+    Floats attr[16];
     uint32_t arena[16];  // an attribute in the vertex arena instead of `attr`: its first vertex (gfx::DrawCmd::arena)
     uint32_t constant = 0;  // bit n: attr[n] is one vec4 for every vertex (gfx::DrawCmd::constant_inputs)
     Vertices() { std::fill_n(arena, 16, gfx::DrawCmd::kNoArena); }
@@ -1861,16 +1938,38 @@ void convert_attribute(const uint8_t* p, uint32_t format, float* out) {
 
 // A run of `count` attributes `stride` bytes apart, as convert_attribute
 // converts each, with the format chosen once for the run.
+// A byte over 255 as a float, each the same quotient as the division.
+const std::array<float, 256> kUnorm8 = [] {
+    std::array<float, 256> t{};
+    for (uint32_t k = 0; k < 256; ++k) t[k] = float(k) / 255.0f;
+    return t;
+}();
+
+// The float formats' runs, a copy of a fixed size per vertex (one of a size
+// known only at run time was a call into the C runtime for every vertex:
+// a tenth of the mansion's heaviest frames).
+template <uint32_t N>
+void copy_float_run(const uint8_t* p, uint32_t stride, uint32_t count, float* out) {
+    for (uint32_t i = 0; i < count; ++i, p += stride, out += 4) {
+        if constexpr (N < 4) out[3] = 1;
+        if constexpr (N < 3) out[2] = 0;
+        if constexpr (N < 2) out[1] = 0;
+        std::memcpy(out, p, 4 * N);
+    }
+}
+
 void convert_attribute_run(const uint8_t* p, uint32_t stride, uint32_t count, uint32_t format, float* out) {
     const uint32_t type = format & 0xF, size = (format >> 4) & 0xF;
     if (type == 2 && size >= 1 && size <= 4) {  // F: the common case, floats copied
-        for (uint32_t i = 0; i < count; ++i, p += stride, out += 4) {
-            out[0] = out[1] = out[2] = 0, out[3] = 1;
-            std::memcpy(out, p, 4 * size);
+        switch (size) {
+            case 1: copy_float_run<1>(p, stride, count, out); break;
+            case 2: copy_float_run<2>(p, stride, count, out); break;
+            case 3: copy_float_run<3>(p, stride, count, out); break;
+            default: copy_float_run<4>(p, stride, count, out); break;
         }
     } else if (type == 0 && size == 4) {  // UB_D3D colour
         for (uint32_t i = 0; i < count; ++i, p += stride, out += 4)
-            out[0] = p[2] / 255.0f, out[1] = p[1] / 255.0f, out[2] = p[0] / 255.0f, out[3] = p[3] / 255.0f;
+            out[0] = kUnorm8[p[2]], out[1] = kUnorm8[p[1]], out[2] = kUnorm8[p[0]], out[3] = kUnorm8[p[3]];
     } else {
         for (uint32_t i = 0; i < count; ++i, p += stride, out += 4) convert_attribute(p, format, out);
     }
@@ -1996,7 +2095,22 @@ bool stream_from_arena(rt::Context& c, Device& d, const std::array<Slot, 16>& sl
     rt::check(mem(c), src_at, span, 0);
     const uint8_t* src = mem(c).base + src_at;
     const uint64_t key = (uint64_t(stream_at) << 32 | stride) * 0x9E3779B97F4A7C15ull ^ uint64_t(count) * 0xC2B2AE3D27D4EB4Full ^ layout;
-    Device::VertexRun& r = d.vertex_runs[key];
+    // Admission: a run gets room in the arena only when it is drawn again in
+    // a later frame than its first. In the mansion the imps' meshes are made
+    // at a new address every frame (about 3,700 runs a frame); kept on first
+    // sight they filled the arena with runs never drawn again, and half the
+    // frame's draws (about 1,500), the scenery's included, were converted
+    // for their draw only, every frame. Its first frame a run is converted
+    // for each draw, as a run without room is.
+    auto known = d.vertex_runs.find(key);
+    if (known == d.vertex_runs.end()) {
+        const auto [candidate, inserted] = d.run_candidates.try_emplace(key, d.swaps);
+        if (inserted || candidate->second == d.swaps) return ++d.runs_turned_away, false;
+        d.run_candidates.erase(candidate);
+        ++d.runs_admitted;
+        known = d.vertex_runs.try_emplace(key).first;
+    }
+    Device::VertexRun& r = known->second;
     const bool same_run = r.at == stream_at && r.stride == stride && r.count == count && r.layout == layout && r.base == base;
     if (!same_run) {  // new, or another run under the same key: start over
         forget_vertex_run(d, r);
@@ -2290,25 +2404,56 @@ const Device::CachedTexture* depth_texture(rt::Context& c, Device& d, uint32_t t
 // keeps at +0xF88 (SetPalette is inline: the game stores it there): 256
 // A8R8G8B8 entries at most (D3DPalette's size code: 256 >> code), part of
 // what the cached texture is made from.
+// A texture's shape by its format and size words, through a small cache of
+// the pairs seen last (a draw's textures are nearly always the last draw's).
+const gfx::TextureShape& texture_shape_of(const char* fn, uint32_t format, uint32_t size) {
+    struct Entry {
+        uint32_t format = 0, size = 0;
+        bool valid = false;
+        gfx::TextureShape shape;
+    };
+    thread_local std::array<Entry, 32> cache;
+    Entry& e = cache[(format * 0x9E3779B1u ^ size * 0x85EBCA6Bu) >> 27];
+    if (!e.valid || e.format != format || e.size != size) {
+        std::string why;
+        gfx::TextureShape shape;
+        if (!gfx::texture_shape(format, size, &shape, &why)) unmodelled(fn, why);
+        e = {format, size, true, shape};
+    }
+    return e.shape;
+}
+
+// d.textures[key] through a small cache of the keys looked up last: the map
+// never loses an entry, so its references last.
+Device::CachedTexture& cached_texture(Device& d, uint64_t key) {
+    struct Entry {
+        uint64_t device = 0, key = 0;
+        Device::CachedTexture* texture = nullptr;
+    };
+    thread_local std::array<Entry, 64> cache;
+    Entry& e = cache[(key ^ key >> 23 ^ key >> 41) & 63];
+    if (e.device != d.serial || e.key != key) e = {d.serial, key, &d.textures[key]};
+    return *e.texture;
+}
+
 const Device::CachedTexture* stage_texture(rt::Context& c, Device& d, const char* fn, uint32_t tex, uint32_t stage) {
     if (const Device::CachedTexture* t = target_texture(c, d, tex)) return t;
     if (const Device::CachedTexture* t = depth_texture(c, d, tex)) return t;
     const uint32_t format = ld(c, tex + 12), size = ld(c, tex + 16), data = ld(c, tex + 4);
-    gfx::TextureShape shape;
-    std::string why;
-    if (!gfx::texture_shape(format, size, &shape, &why)) unmodelled(fn, why);
+    const gfx::TextureShape shape = texture_shape_of(fn, format, size);
     if (size_t(data) + shape.bytes > c.mem_size) unmodelled(fn, strf("a texture past the end of memory (%08X)", data));
-    uint8_t palette[256 * 4] = {};
+    thread_local uint8_t palette[256 * 4];  // filled for a palettized texture, the only kind that reads it (no clearing at every draw)
     uint64_t palette_hash = 0;
     if (shape.palettized) {
         const uint32_t pal = ld(c, kDeviceStorage + 0xF88 + 4 * stage);
         if (!pal) unmodelled(fn, strf("a palettized texture on stage %u with no palette", stage));
         const uint32_t entries = 256u >> ((ld(c, pal) >> 30) & 3), pdata = ld(c, pal + 4);
         std::memcpy(palette, c.mem + pdata, entries * 4);
+        std::memset(palette + entries * 4, 0, sizeof palette - entries * 4);
         palette_hash = hash_bytes(palette, sizeof palette) | 1;
     }
     const uint64_t key = (uint64_t(data) << 32 ^ uint64_t(format) * 0x9E3779B1u ^ size) + palette_hash * 31;
-    Device::CachedTexture& e = d.textures[key];
+    Device::CachedTexture& e = cached_texture(d, key);
     const uint8_t* texels = c.mem + data;
     // Compared again only after a write event over its memory (what the CPU
     // writes, above). Where the tracking can't say, once a frame, and again
@@ -3079,6 +3224,40 @@ struct RawIndices {
     uint32_t count = 0;
     int32_t base_vertex = 0;  // added to each
 };
+// A shader's code by its key (empty until made), through a small cache of
+// the keys looked up last: a draw looks up two, nearly always the ones the
+// draw before did. d.shaders never loses an entry, so its references last.
+std::vector<uint32_t>& shader_code(Device& d, uint64_t key) {
+    struct Entry {
+        uint64_t device = 0, key = 0;
+        std::vector<uint32_t>* code = nullptr;
+    };
+    thread_local std::array<Entry, 64> cache;
+    Entry& e = cache[(key ^ key >> 29 ^ key >> 47) & 63];
+    if (e.device != d.serial || e.key != key) e = {d.serial, key, &d.shaders[key]};
+    return *e.code;
+}
+
+// m.find(key)'s value, or null, through a small cache of the entries found
+// last: for the device's maps that never lose an entry (vs_programs,
+// fs_setups, position_matrix), looked up by the same keys draw after draw.
+// Misses aren't kept, so an entry added later is found.
+template <class Map>
+typename Map::mapped_type* find_kept(const Device& d, Map& m, uint64_t key) {
+    struct Entry {
+        const Map* map = nullptr;
+        uint64_t device = 0, key = 0;
+        typename Map::mapped_type* value = nullptr;
+    };
+    thread_local std::array<Entry, 64> cache;
+    Entry& e = cache[(key ^ key >> 29 ^ key >> 47) & 63];
+    if (e.map == &m && e.device == d.serial && e.key == key) return e.value;
+    const auto it = m.find(key);
+    if (it == m.end()) return nullptr;
+    e = {&m, d.serial, key, &it->second};
+    return e.value;
+}
+
 void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertices&& v, std::vector<uint32_t> seq, bool indexed,
                 const RawIndices& raw = {}) {
     st(c, kDeviceStorage + 8, ld(c, kDeviceStorage + 8) | 0x800u);
@@ -3120,10 +3299,10 @@ void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertic
         // offsetting by c-95, which it loads with it (passthrough_constants).
         const uint32_t start = rs(kRsFogTableMode) == 0 ? 0x17FC28u : (ld(c, dev + 8) & 0x2) ? 0x17FB78u : 0x17FAB8u;
         const uint32_t dwords = start == 0x17FB78u ? 0x2Cu : 0x30u;
-        std::vector<uint32_t> words{0x2078u | (dwords / 4) << 16};
-        for (uint32_t i = 0; i < dwords; ++i) words.push_back(ld(c, start + 4 * i));
         vs_key = 0xF2F0000000000000ull ^ uint64_t(start) ^ (uint64_t(v.mask) << 40);
-        if (d.shaders[vs_key].empty()) {
+        if (shader_code(d, vs_key).empty()) {
+            std::vector<uint32_t> words{0x2078u | (dwords / 4) << 16};
+            for (uint32_t i = 0; i < dwords; ++i) words.push_back(ld(c, start + 4 * i));
             std::string error;
             prog = gfx::vsh::decode(words.data(), words.size(), &error);
             if (!prog) unmodelled(fn, "the passthrough program doesn't decode (" + error + ")");
@@ -3132,26 +3311,36 @@ void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertic
     } else if (fixed_function) {
         FixedFunction f = fixed_function_program(c, d, fn, prim == 1, uint64_t(v.mask) << 40);
         vs_key = f.key ^ (uint64_t(v.mask) << 40);
-        if (d.shaders[vs_key].empty()) prog = std::move(f.program);
+        if (shader_code(d, vs_key).empty()) prog = std::move(f.program);
     } else {
         const uint32_t start = ld(c, dev + kDevVertexShader + 8);
         if (start >= 136) unmodelled(fn, strf("a vertex program at slot %u", start));
         thread_local std::vector<uint32_t> words;  // kept from draw to draw: no allocation each time
-        words.assign(1, 0x2078u);
-        for (uint32_t i = start; i < 136; ++i) {
-            words.insert(words.end(), d.vs_program[i], d.vs_program[i] + 4);
-            if (d.vs_program[i][3] & 1) break;  // FINAL
+        auto program_words = [&] {
+            words.assign(1, 0x2078u);
+            for (uint32_t i = start; i < 136; ++i) {
+                words.insert(words.end(), d.vs_program[i], d.vs_program[i] + 4);
+                if (d.vs_program[i][3] & 1) break;  // FINAL
+            }
+            words[0] |= uint32_t((words.size() - 1) / 4) << 16;  // the instruction count, as the header has it
+        };
+        // The words' hash, made again only after a load into program memory.
+        Device::ProgramHash& known = d.vs_program_hash[start];
+        if (known.writes != d.vs_program_writes) {
+            program_words();
+            known.hash = hash_bytes(reinterpret_cast<const uint8_t*>(words.data()), words.size() * 4);
+            known.writes = d.vs_program_writes;
         }
-        words[0] |= uint32_t((words.size() - 1) / 4) << 16;  // the instruction count, as the header has it
-        vs_key = hash_bytes(reinterpret_cast<const uint8_t*>(words.data()), words.size() * 4) ^ (uint64_t(v.mask) << 40) ^ 1;
-        if (d.shaders[vs_key].empty()) {
+        vs_key = known.hash ^ (uint64_t(v.mask) << 40) ^ 1;
+        if (shader_code(d, vs_key).empty()) {
+            program_words();
             std::string error;
             prog = gfx::vsh::decode(words.data(), words.size(), &error);
             if (!prog) unmodelled(fn, "a vertex program that doesn't decode (" + error + ")");
         }
     }
     if (prog && !passthrough) d.position_matrix[vs_key] = position_matrix_of(*prog);
-    auto& vs_code = d.shaders[vs_key];
+    auto& vs_code = shader_code(d, vs_key);
     if (vs_code.empty()) {
         try {
             vs_code = gfx::nv2a::vertex_program(*prog, v.mask);
@@ -3238,7 +3427,7 @@ void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertic
     thread_local uint64_t last_key = 0;
     if (!last_key || !(cs == last_setup)) last_setup = cs, last_key = cs.hash() ^ 2;
     const uint64_t fs_key = last_key;
-    auto& fs_code = d.shaders[fs_key];
+    auto& fs_code = shader_code(d, fs_key);
     if (fs_code.empty()) fs_code = gfx::nv2a::combiners(cs), d.fs_setups[fs_key] = cs;
     if (!fixed_pixels) {
         for (uint32_t i = 0; i < 8; ++i) {
@@ -3253,8 +3442,13 @@ void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertic
 
     // Vertex constants, with the viewport's and the renderer's own.
     thread_local std::vector<float> vsu;
-    vsu.assign(gfx::nv2a::kVsUniformVec4s * 4, 0.0f);
+    // The game's constants, then the renderer's own vec4s (kVsScreen,
+    // kVsPixels) from zeros: every float written, without clearing the whole
+    // block first at every draw.
+    static_assert(sizeof d.vs_constants == gfx::nv2a::kVsConstants * 16 && gfx::nv2a::kVsUniformVec4s == gfx::nv2a::kVsConstants + 2);
+    vsu.resize(gfx::nv2a::kVsUniformVec4s * 4);
     std::memcpy(vsu.data(), d.vs_constants, sizeof d.vs_constants);
+    std::fill_n(&vsu[gfx::nv2a::kVsConstants * 4], 8, 0.0f);
     viewport_constants(c, &vsu[58 * 4], &vsu[59 * 4]);  // c-38, c-37
     if (fixed_function && (ld(c, kDirtyFlags) & 0x80000000u)) {
         // The title's composite (SetModelView), already to the screen: the
@@ -3294,8 +3488,8 @@ void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertic
     // menus' and pages' pictures and text), and where on screen across.
     bool flat = false;
     float flat_x0 = 0, flat_x1 = 0, flat_y0 = 0, flat_y1 = 0;
-    if (const auto it = d.position_matrix.find(vs_key); !passthrough && it != d.position_matrix.end() && it->second >= 0 && !v.attr[0].empty()) {
-        const float* m = &vsu[size_t(it->second) * 4];  // the x row at m[0], the w row at m[12]
+    if (const int* at = passthrough || v.attr[0].empty() ? nullptr : find_kept(d, d.position_matrix, vs_key); at && *at >= 0) {
+        const float* m = &vsu[size_t(*at) * 4];  // the x row at m[0], the w row at m[12]
         if (m[12] == 0 && m[13] == 0 && m[14] == 0 && m[15] != 0) {
             const float sx = vsu[(96 - 38) * 4], ox = vsu[(96 - 37) * 4], sy = vsu[(96 - 38) * 4 + 1], oy = vsu[(96 - 37) * 4 + 1];
             flat_x0 = flat_y0 = INFINITY, flat_x1 = flat_y1 = -INFINITY;
@@ -3446,8 +3640,8 @@ void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertic
 
     cmd.primitive = convert_primitive(fn, prim, seq, indexed);
     cmd.vs_key = vs_key, cmd.fs_key = fs_key, cmd.vs_code = &vs_code, cmd.fs_code = &fs_code;
-    if (auto it = d.vs_programs.find(vs_key); it != d.vs_programs.end()) cmd.vs_program = &it->second;
-    if (auto it = d.fs_setups.find(fs_key); it != d.fs_setups.end()) cmd.fs_setup = &it->second;
+    if (const auto* p = find_kept(d, d.vs_programs, vs_key)) cmd.vs_program = p;
+    if (const auto* p = find_kept(d, d.fs_setups, fs_key)) cmd.fs_setup = p;
     cmd.inputs = v.mask;
     cmd.vertex_count = v.count;
     for (uint32_t n = 0; n < 16; ++n)
@@ -4320,6 +4514,7 @@ void load_vertex_shader_impl(rt::Context& c, const char* fn, uint32_t handle, ui
                 if (program_slot >= 136 * 4) unmodelled(fn, "a program past the GPU's 136 slots");
                 d.vs_program[program_slot / 4 % 136][program_slot % 4] = ld(c, at + 4 * k);
             }
+            ++d.vs_program_writes;
         } else if (method == 0x1EA4 && count == 1) {
             constant = ld(c, at) * 4;
         } else if (method == 0x0B80) {

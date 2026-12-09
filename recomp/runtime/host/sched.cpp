@@ -101,6 +101,8 @@ struct Thread {
     // The quantum whose end last lowered a boosted priority (each ends one step).
     Clock::time_point decayed_at{};
     bool running = false, terminated = false, ready = false;
+    bool yielding = false;  // in yield_until: its wait ends when the processor would go idle
+    bool pacing = false;    // in pace_until: its wait's end takes the processor from its own priority
     int suspend = 0;
     std::condition_variable cv;
     // A wait: the objects, any or all, until when; the status it ends with.
@@ -120,6 +122,7 @@ struct State {
     std::condition_variable clock_cv;
     std::vector<std::unique_ptr<Thread>> threads;
     Thread* current = nullptr;   // holding the processor
+    Thread* prompt = nullptr;    // a frame's wait just over (pace_until): next at its priority
     bool dpc_running = false;    // the clock thread runs DPCs on an idle processor
     std::deque<Thread*> ready[32];
     std::vector<Thread*> waiting;
@@ -178,10 +181,28 @@ void run(Thread* t) {
     t->cv.notify_one();
 }
 
+void make_ready(Thread* t);
 void dispatch() {
     if (s().dpc_running) return;
-    if (Thread* n = best_ready()) run(n);
-    else s().current = nullptr;
+    if (Thread* n = best_ready()) {
+        run(n);
+        return;
+    }
+    s().current = nullptr;
+    // Nothing else to run: a thread giving way (yield_until) has the
+    // processor back now rather than at its deadline. DPCs first: the
+    // clock thread runs them on an idle processor, then dispatches again.
+    if (!s().dpcs.empty()) return;
+    for (auto it = s().waiting.begin(); it != s().waiting.end(); ++it) {
+        Thread* t = *it;
+        if (!t->yielding || t->suspend) continue;
+        t->yielding = false;
+        t->result = kStatusTimeout;
+        t->waiting = false;
+        s().waiting.erase(it);
+        make_ready(t);
+        return;
+    }
 }
 
 void make_ready(Thread* t) {
@@ -382,6 +403,13 @@ void clock_thread() {
                 t->waiting = false;
                 it = s().waiting.erase(it);
                 make_ready(t);
+                if (t->pacing && t->ready) {
+                    auto& q = s().ready[t->priority];  // first of its priority
+                    q.erase(std::find(q.begin(), q.end(), t));
+                    q.push_front(t);
+                    s().prompt = t;
+                    if (s().current && t->priority >= s().current->priority) rt::g_preempt.store(true, std::memory_order_relaxed);
+                }
             } else {
                 ++it;
             }
@@ -954,6 +982,40 @@ void sleep_until(Clock::time_point t) {
     wait({}, false, t);
 }
 
+void pace_until(Clock::time_point t) {
+    Thread* me = t_self;
+    if (!me || !started()) {
+        std::this_thread::sleep_until(t);
+        return;
+    }
+    {
+        std::lock_guard lk(s().mu);
+        me->pacing = true;
+    }
+    sleep_until(t);
+    std::lock_guard lk(s().mu);
+    me->pacing = false;
+    if (s().prompt == me) s().prompt = nullptr;
+}
+
+void yield_until(Clock::time_point t) {
+    Thread* me = t_self;
+    if (!me || !started()) {
+        std::this_thread::sleep_until(t);
+        return;
+    }
+    std::unique_lock lk(s().mu);
+    if (t <= Clock::now()) return;
+    me->objects.clear();
+    me->wait_all = false;
+    me->waiting = true;
+    me->yielding = true;
+    me->deadline = t;
+    s().waiting.push_back(me);
+    switch_out(me, lk);
+    me->yielding = false;  // (its deadline may have ended it first)
+}
+
 void set_event(uint32_t event, int increment) {
     std::lock_guard lk(s().mu);
     set_event_locked(event, increment);
@@ -1044,7 +1106,7 @@ void preempt() {
     Thread* r = best_ready();
     if (!r || S.current != me) return;
     const bool higher = r->priority > me->priority;
-    const bool turn = r->priority >= me->priority && Clock::now() >= S.quantum_end;
+    const bool turn = r->priority >= me->priority && (Clock::now() >= S.quantum_end || r == S.prompt);
     if (!higher && !turn) return;
     me->running = false;
     S.current = nullptr;

@@ -142,6 +142,9 @@ void register_xapi();
 void register_game_fixes();
 // Nanoseconds spent reading the game's files since the last call (the long-frame log's).
 uint64_t take_file_read_ns();
+// Until the files the game closed are closed on the host, and the save
+// history's copies written (both on a thread of their own: kernel_io.cpp).
+void finish_file_work();
 // Direct3D (d3d.cpp), over the Vulkan renderer.
 struct D3dConfig {
     std::string dump_dir;     // write each presented frame there as frame_NNNNN.png (--dump-frames)

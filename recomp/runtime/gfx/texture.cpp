@@ -83,11 +83,19 @@ constexpr Expanded<4> k4;
 constexpr Expanded<5> k5;
 constexpr Expanded<6> k6;
 
+// Swap the red and blue bytes in two little-endian ARGB words at once.
+uint64_t argb_pair(uint64_t bytes) {
+    static_assert(std::endian::native == std::endian::little);
+    return (bytes & 0xFF00FF00FF00FF00ull) |
+           ((bytes & 0x000000FF000000FFull) << 16) |
+           ((bytes & 0x00FF000000FF0000ull) >> 16);
+}
+
 // One texel of kind K at p as RGBA8 at o: a template, so that the loops
 // over a level (decode_texels) have no switch inside them.
 template <Kind K>
 inline void texel(const uint8_t* p, uint8_t* o) {
-    const uint32_t h = uint32_t(p[0]) | uint32_t(K == Kind::L8 || K == Kind::Al8 || K == Kind::A8 || K == Kind::P8 ? 0 : p[1]) << 8;
+    const uint32_t h = uint32_t(p[0]) | uint32_t(K == Kind::L8 || K == Kind::Al8 || K == Kind::A8 ? 0 : p[1]) << 8;
     if constexpr (K == Kind::Argb8) o[0] = p[2], o[1] = p[1], o[2] = p[0], o[3] = p[3];
     else if constexpr (K == Kind::Xrgb8) o[0] = p[2], o[1] = p[1], o[2] = p[0], o[3] = 255;
     else if constexpr (K == Kind::Abgr8) o[0] = p[0], o[1] = p[1], o[2] = p[2], o[3] = p[3];
@@ -104,7 +112,6 @@ inline void texel(const uint8_t* p, uint8_t* o) {
     else if constexpr (K == Kind::A8) o[0] = o[1] = o[2] = 0, o[3] = p[0];
     else if constexpr (K == Kind::A8l8) o[0] = o[1] = o[2] = p[0], o[3] = p[1];
     else if constexpr (K == Kind::L16) o[0] = o[1] = o[2] = p[1], o[3] = 255;
-    else if constexpr (K == Kind::P8) o[0] = p[0], o[1] = o[2] = o[3] = 0;  // the index, looked up after (decode_texture)
     // Two channels in a 16-bit texel, the high byte first by name; the
     // channels a format lacks read 1 (the bump maps' signed bytes stay
     // as they are, for the texture modes to read as two's complement).
@@ -123,20 +130,62 @@ inline void texel(const uint8_t* p, uint8_t* o) {
 // interleave into places of their own, so a texel's offset is its x part
 // or'd with its y part, added here as they share no bits), or at
 // src + y · pitch + x · bpp (a linear one, at_x null).
-template <Kind K>
-void decode_texels(const uint8_t* src, uint8_t* dst, uint32_t w, uint32_t h, uint32_t bpp, size_t pitch, const uint32_t* at_x, const uint32_t* at_y) {
+template <Kind K, bool ExpandedPalette = false>
+void decode_texels(const uint8_t* src, uint8_t* dst, uint32_t w, uint32_t h, uint32_t bpp, size_t pitch,
+                   const uint32_t* at_x, const uint32_t* at_y, const uint8_t* palette) {
+    const auto decode = [&](const uint8_t* p, uint8_t* o) {  // ([&]: clang warns of a named capture that a kind without a palette leaves unused)
+        // P8 indices address A8R8G8B8 palette entries directly.
+        if constexpr (ExpandedPalette) std::memcpy(o, palette + size_t(*p) * 4, 4);
+        else if constexpr (K == Kind::P8) texel<Kind::Argb8>(palette + size_t(*p) * 4, o);
+        else texel<K>(p, o);
+    };
     for (uint32_t y = 0; y < h; ++y, dst += size_t(w) * 4) {
-        if (at_x) {
-            const uint8_t* row = src + size_t(at_y[y]) * bpp;
-            for (uint32_t x = 0; x < w; ++x) texel<K>(row + size_t(at_x[x]) * bpp, dst + size_t(x) * 4);
+        if constexpr (K == Kind::Argb8 || K == Kind::Xrgb8) {
+            // Bit zero of a swizzled row belongs to X, so even/odd
+            // pairs are adjacent in the source as well as the output.
+            const auto row_pairs = [&](const uint8_t* row, auto offset) {
+                uint32_t x = 0;
+                for (; x + 1 < w; x += 2) {
+                    uint64_t bytes;
+                    std::memcpy(&bytes, row + size_t(offset(x)) * 4, sizeof(bytes));
+                    bytes = argb_pair(bytes);
+                    if constexpr (K == Kind::Xrgb8) bytes |= 0xFF000000FF000000ull;
+                    std::memcpy(dst + size_t(x) * 4, &bytes, sizeof(bytes));
+                }
+                if (x < w) decode(row + size_t(offset(x)) * 4, dst + size_t(x) * 4);
+            };
+            if (at_x) row_pairs(src + size_t(at_y[y]) * 4, [at_x](uint32_t x) { return at_x[x]; });
+            else row_pairs(src + size_t(y) * pitch, [](uint32_t x) { return x; });
         } else {
-            const uint8_t* row = src + size_t(y) * pitch;
-            for (uint32_t x = 0; x < w; ++x) texel<K>(row + size_t(x) * bpp, dst + size_t(x) * 4);
+            if constexpr (K == Kind::Abgr8) {
+                if (!at_x) {
+                    std::memcpy(dst, src + size_t(y) * pitch, size_t(w) * 4);
+                    continue;
+                }
+            }
+            if (at_x) {
+                const uint8_t* row = src + size_t(at_y[y]) * bpp;
+                for (uint32_t x = 0; x < w; ++x) decode(row + size_t(at_x[x]) * bpp, dst + size_t(x) * 4);
+            } else {
+                const uint8_t* row = src + size_t(y) * pitch;
+                for (uint32_t x = 0; x < w; ++x) decode(row + size_t(x) * bpp, dst + size_t(x) * 4);
+            }
         }
     }
 }
 
-using DecodeTexels = void (*)(const uint8_t*, uint8_t*, uint32_t, uint32_t, uint32_t, size_t, const uint32_t*, const uint32_t*);
+using DecodeTexels = decltype(&decode_texels<Kind::Argb8>);
+
+// Subtracting the mask increments its interleaved bits while leaving the
+// bits for the other coordinates clear after masking.
+void fill_swizzle_offsets(std::vector<uint32_t>& offsets, uint32_t size, uint32_t mask) {
+    offsets.resize(size);
+    uint32_t offset = 0;
+    for (uint32_t& value : offsets) {
+        value = offset;
+        offset = (offset - mask) & mask;
+    }
+}
 
 DecodeTexels decoder(Kind k) {
     switch (k) {
@@ -285,6 +334,7 @@ TextureData decode_texture(const TextureShape& s, const uint8_t* data, const uin
     TextureData t;
     t.width = s.width, t.height = s.height, t.depth = s.depth, t.levels = s.levels, t.faces = s.cube ? 6 : 1, t.linear = s.linear;
     t.rgba.resize(t.level_offset(t.faces, 0));
+    if (info.kind == Kind::P8 && !palette) return t;
     const uint32_t bpp = info.bits / 8;
     size_t face_bytes = 0;
     for (uint32_t l = 0; l < s.levels; ++l) {
@@ -292,7 +342,15 @@ TextureData decode_texture(const TextureShape& s, const uint8_t* data, const uin
         face_bytes += s.compressed ? size_t(std::max(1u, w / 4)) * std::max(1u, h / 4) * (info.bits * 2) * d : size_t(w) * h * d * bpp;
     }
     if (s.cube) face_bytes = (face_bytes + 127) & ~size_t(127);
-    const DecodeTexels decode = decoder(info.kind);
+    DecodeTexels decode = decoder(info.kind);
+    uint8_t expanded_palette[256 * 4];
+    if (info.kind == Kind::P8 && size_t(s.width) * s.height * s.depth >= 4096) {
+        // Convert each entry once when the level is large enough to reuse it.
+        for (size_t i = 0; i < sizeof(expanded_palette); i += 4)
+            texel<Kind::Argb8>(palette + i, expanded_palette + i);
+        palette = expanded_palette;
+        decode = decode_texels<Kind::P8, true>;
+    }
     std::vector<uint32_t> at_x, at_y;
     for (uint32_t f = 0; f < t.faces; ++f) {
         const uint8_t* src = data + face_bytes * f;
@@ -316,22 +374,20 @@ TextureData decode_texture(const TextureShape& s, const uint8_t* data, const uin
                     }
                 src += size_t(bw) * bh * block * d;
             } else if (s.linear) {
-                decode(src, dst, w, h, bpp, s.pitch, nullptr, nullptr);
+                decode(src, dst, w, h, bpp, s.pitch, nullptr, nullptr, palette);
             } else {
-                // Each coordinate's part of the swizzled offsets (swizzle_offset).
-                at_x.resize(w), at_y.resize(h);
-                for (uint32_t x = 0; x < w; ++x) at_x[x] = swizzle_offset(x, 0, 0, w, h, d);
-                for (uint32_t y = 0; y < h; ++y) at_y[y] = swizzle_offset(0, y, 0, w, h, d);
-                for (uint32_t z = 0; z < d; ++z)
-                    decode(src + size_t(swizzle_offset(0, 0, z, w, h, d)) * bpp, dst + size_t(z) * h * w * 4, w, h, bpp, 0, at_x.data(), at_y.data());
+                constexpr uint32_t all_bits = UINT32_MAX;
+                fill_swizzle_offsets(at_x, w, swizzle_offset(all_bits, 0, 0, w, h, d));
+                fill_swizzle_offsets(at_y, h, swizzle_offset(0, all_bits, 0, w, h, d));
+                const uint32_t mask_z = swizzle_offset(0, 0, all_bits, w, h, d);
+                uint32_t offset_z = 0;
+                for (uint32_t z = 0; z < d; ++z) {
+                    decode(src + size_t(offset_z) * bpp, dst + size_t(z) * h * w * 4,
+                           w, h, bpp, 0, at_x.data(), at_y.data(), palette);
+                    offset_z = (offset_z - mask_z) & mask_z;
+                }
                 src += size_t(w) * h * d * bpp;
             }
-        }
-    }
-    if (info.kind == Kind::P8) {  // the palette's A8R8G8B8 entries (B, G, R, A in memory)
-        for (size_t i = 0; i < t.rgba.size(); i += 4) {
-            const uint8_t* e = palette ? palette + size_t(t.rgba[i]) * 4 : nullptr;
-            t.rgba[i] = e ? e[2] : 0, t.rgba[i + 1] = e ? e[1] : 0, t.rgba[i + 2] = e ? e[0] : 0, t.rgba[i + 3] = e ? e[3] : 0;
         }
     }
     return t;

@@ -14,6 +14,10 @@
 // information class) stops the runtime with its name.
 #include "path.hpp"
 #include <thread>
+#include <condition_variable>
+#include <deque>
+#include <functional>
+#include <mutex>
 #include <atomic>
 #include <set>
 #include <algorithm>
@@ -108,6 +112,10 @@ std::vector<Device>& devices() {
     static std::vector<Device> d;
     return d;
 }
+std::set<fs::path>& made_roots() {  // partition folders made this run (resolve)
+    static std::set<fs::path> m;
+    return m;
+}
 std::map<std::string, std::string>& links() {  // lower-case link name -> target
     static std::map<std::string, std::string> l;
     return l;
@@ -119,6 +127,13 @@ fs::path child(const fs::path& dir, const std::string& name) {
     fs::path p = dir / name;
     std::error_code ec;
     if (fs::exists(p, ec)) return p;
+#ifdef _WIN32
+    // Windows' own lookup ignores case already (NTFS's folders are case-
+    // insensitive unless made otherwise): a scan would only repeat the miss,
+    // a whole folder read each time the game asks for a file it hasn't
+    // written yet (its partition-5 caches, at a scene's start).
+    return p;
+#endif
     const std::string want = lower(name);
     for (const auto& e : fs::directory_iterator(dir, ec))
         if (lower(utf8_path(e.path().filename())) == want) return e.path();
@@ -162,10 +177,17 @@ std::optional<Resolved> resolve(std::string name, const std::string& root, uint3
         if (!low.starts_with(d.name) || (low.size() > d.name.size() && low[d.name.size()] != '\\')) continue;
         Resolved r{&d, {}, name};
         const std::string rest = name.substr(d.name.size());
-        // Partitions are directories made on first use.
-        std::error_code ec;
-        if (d.partition > 0) fs::create_directories(d.root, ec);
-        else if (d.partition == 0) fs::create_directories(d.root.parent_path(), ec);
+        // Partitions are directories made on first use (once a run: a format
+        // empties one but keeps it, and each look was several system calls
+        // on every file the game opened or asked about).
+        if (d.partition >= 0) {
+            const fs::path folder = d.partition > 0 ? d.root : d.root.parent_path();
+            if (!made_roots().contains(folder)) {
+                std::error_code ec;
+                fs::create_directories(folder, ec);
+                if (!ec) made_roots().insert(folder);
+            }
+        }
         if (rest.empty()) return r;  // the device object itself: no host path
         fs::path p = d.root;         // "\\": the volume's root directory
         size_t at = 0;
@@ -231,6 +253,81 @@ Handle* find(uint32_t h) {
     return it == handles().end() ? nullptr : &it->second;
 }
 
+// Files the game wrote are closed on a thread of their own. On Windows the
+// close of a file just written can take a long time: the antivirus scans it
+// then, and the game thread stood still meanwhile (0.5 s and 1.7 s for the
+// partition-5 caches the mansion writes, 800 KB each; the console's close
+// is immediate). Its bytes are flushed to the system first, on the game
+// thread, so a failed write is still the close's error and every later
+// open sees them. What needs the file closed waits for it (wait_closed):
+// opening the path to write or truncate, deleting it, formatting the
+// partition. The rest (reading, its size and attributes) works on a file
+// still open here, as a host file opened for sharing. A save's copy in the
+// save history (preserve_save) is written there too.
+class Closer {
+public:
+    void close_later(fs::path path, std::unique_ptr<std::fstream> file) {
+        auto shared = std::shared_ptr<std::fstream>(std::move(file));
+        later(path, [path, shared] {
+            shared->close();
+            if (shared->fail()) std::fprintf(stderr, "qilin: closing %s failed after its bytes were written\n", qilin::utf8_path(path).c_str());
+        });
+    }
+    // `work` on the closer's thread, after what was asked before; `path` is
+    // the file it makes or closes, for wait_closed.
+    void later(fs::path path, std::function<void()> work) {
+        std::lock_guard lock(mutex_);
+        if (!thread_.joinable()) thread_ = std::thread([this] { run(); });
+        queue_.emplace_back(std::move(path), std::move(work));
+        wake_.notify_all();
+    }
+    // Until no close of `path` (empty: of any file) is waiting or running.
+    void wait_closed(const fs::path& path) {
+        std::unique_lock lock(mutex_);
+        done_.wait(lock, [&] {
+            if (path.empty()) return queue_.empty() && closing_.empty();
+            if (closing_ == path) return false;
+            return std::none_of(queue_.begin(), queue_.end(), [&](const auto& q) { return q.first == path; });
+        });
+    }
+    ~Closer() {
+        {
+            std::lock_guard lock(mutex_);
+            stop_ = true;
+            wake_.notify_all();
+        }
+        if (thread_.joinable()) thread_.join();
+    }
+
+private:
+    void run() {
+        std::unique_lock lock(mutex_);
+        for (;;) {
+            wake_.wait(lock, [&] { return stop_ || !queue_.empty(); });
+            if (queue_.empty()) return;  // stopping, everything closed
+            auto [path, work] = std::move(queue_.front());
+            queue_.pop_front();
+            closing_ = path;
+            lock.unlock();
+            work();
+            work = nullptr;
+            lock.lock();
+            closing_.clear();
+            done_.notify_all();
+        }
+    }
+    std::mutex mutex_;
+    std::condition_variable wake_, done_;
+    std::deque<std::pair<fs::path, std::function<void()>>> queue_;
+    fs::path closing_;
+    bool stop_ = false;
+    std::thread thread_;
+};
+Closer& closer() {
+    static Closer c;
+    return c;
+}
+
 // Keep five pre-write copies outside the guest's partitions. Cache partitions
 // are deliberately excluded; title saves live on partition 1.
 bool preserve_save(const Device& device, const fs::path& path) {
@@ -249,15 +346,30 @@ bool preserve_save(const Device& device, const fs::path& path) {
     const fs::path folder = device.root.parent_path() / "save-history" / "partition1" / path.lexically_relative(device.root);
     fs::create_directories(folder, ec);
     if (ec) return false;
-    auto copy = [](const fs::path& from, const fs::path& to) {
-        return platform::atomic_copy(from, to);
-    };
+    // The save as it is, read now (before the game writes over it).
+    std::string bytes;
+    if (!platform::read_file(path, bytes)) return false;
+    // The older copies move one place down by renaming (each was written
+    // and flushed whole when it was made), once the last save's copy is
+    // written; the save's copy is written and flushed on the closer's
+    // thread. Copying all five, each flushed to the disk, stood the game
+    // thread still for 100 to 200 ms at each save.
+    const fs::path newest = folder / "1.bin";
+    closer().wait_closed(newest);
     for (int n = 4; n >= 1; --n) {
         const fs::path previous = folder / (std::to_string(n) + ".bin");
         const bool present = fs::exists(previous, ec);
-        if (ec || (present && !copy(previous, folder / (std::to_string(n + 1) + ".bin")))) return false;
+        if (ec) return false;
+        if (present) {
+            fs::rename(previous, folder / (std::to_string(n + 1) + ".bin"), ec);
+            if (ec) return false;
+        }
     }
-    return copy(path, folder / "1.bin");
+    closer().later(newest, [newest, bytes = std::move(bytes)] {
+        if (!platform::atomic_write(newest, bytes))
+            std::fprintf(stderr, "qilin: the save history's copy %s couldn't be written\n", qilin::utf8_path(newest).c_str());
+    });
+    return true;
 }
 bool preserve_save(Handle& h) {
     if (h.history_saved) return true;
@@ -314,6 +426,21 @@ uint64_t host_size(const fs::path& p) {
     const auto n = fs::file_size(p, ec);
     return ec ? 0 : uint64_t(n);
 }
+// An open file's size, through its own handle: asking by path opens the
+// file again, which on Windows can wait for the antivirus to finish with it
+// (160 ms once in the self test, a cache file just written and closed).
+// Its writes are flushed as they're made, so the system's size is current.
+uint64_t open_size(Handle& h) {
+    if (h.file && h.kind == Handle::Kind::File) {
+        h.file->clear();
+        h.file->seekg(0, std::ios::end);
+        const auto end = h.file->tellg();
+        h.file->clear();
+        if (end >= 0) return uint64_t(end);
+    }
+    return host_size(h.host);
+}
+
 // FILE_NETWORK_OPEN_INFORMATION: Creation, LastAccess, LastWrite, Change
 // times, AllocationSize, EndOfFile, FileAttributes (56 bytes).
 void network_open_info(const rt::Context& c, uint32_t out, const fs::path& p, bool writable) {
@@ -362,6 +489,7 @@ uint32_t create_file(const rt::Context& c, uint32_t phandle, uint32_t access, ui
         io_status(c, iosb, kSuccess, 1);  // FILE_OPENED
         return kSuccess;
     }
+    if (want_write) closer().wait_closed(r->host);  // a close of it still under way (Closer)
     std::error_code ec;
     const bool exists = fs::exists(r->host, ec), is_dir = exists && fs::is_directory(r->host, ec);
     if (!fs::exists(r->host.parent_path(), ec)) {
@@ -464,13 +592,25 @@ void nt_close(rt::Context& c) {
     uint32_t status = h.write_failed ? kAccessDenied : kSuccess;
     if (h.file) {
         if (!h.write_failed && !h.file->bad()) h.file->clear(); // EOF is not a close failure
-        h.file->close();
-        if (h.file->fail()) status = kAccessDenied;
+        if (h.writable && !h.delete_on_close) {
+            // Its bytes to the system now, the close itself on the closer's thread.
+            h.file->flush();
+            if (h.file->fail()) {
+                status = kAccessDenied;
+                h.file->close();
+            } else {
+                closer().close_later(h.host, std::move(h.file));
+            }
+        } else {
+            h.file->close();
+            if (h.file->fail()) status = kAccessDenied;
+        }
     }
     if (h.delete_on_close && status == kSuccess) {
         if (h.kind == Handle::Kind::File && !preserve_save(h)) status = kAccessDenied;
         else {
             std::error_code ec;
+            closer().wait_closed(h.host);  // another handle's close of it
             fs::remove(h.host, ec);
             if (ec) status = kAccessDenied;
         }
@@ -536,6 +676,7 @@ void raw_transfer(rt::Context& c, Handle& h, bool write, const char* fn) {
     } else if (d.partition > 0 && write) {
         if (off == 0 && len >= 4 && std::memcmp(p, "FATX", 4) == 0) {
             std::error_code ec;
+            closer().wait_closed({});  // nothing of the volume still being closed
             for (fs::directory_iterator it(d.root, ec), end; !ec && it != end; it.increment(ec))
                 fs::remove_all(it->path(), ec);
             // Keep the header only after a successful format.
@@ -609,8 +750,8 @@ void transfer(rt::Context& c, bool write, const char* fn) {
     } else {
         // The disc's files don't change: their size is asked of the host once
         // (it was two calls to the file system at every read).
-        if (!h->device->writable && !h->fixed_size) h->fixed_size = host_size(h->host);
-        const uint64_t size = h->fixed_size ? *h->fixed_size : host_size(h->host);
+        if (!h->device->writable && !h->fixed_size) h->fixed_size = open_size(*h);
+        const uint64_t size = h->fixed_size ? *h->fixed_size : open_size(*h);
         if (off >= size && len) {
             status = kEndOfFile;
         } else {
@@ -686,7 +827,7 @@ void nt_query_information_file(rt::Context& c) {
             break;
         }
         case 5: {  // AllocationSize, EndOfFile, NumberOfLinks, DeletePending, Directory
-            const uint64_t n = host_size(h->host);
+            const uint64_t n = dir ? 0 : open_size(*h);
             st64(c, out, (n + 0xFFF) & ~uint64_t(0xFFF));
             st64(c, out + 8, n);
             st(c, out + 16, 1);
@@ -728,7 +869,7 @@ void nt_set_information_file(rt::Context& c) {
         case 20: case 19: {  // FileEndOfFileInformation, FileAllocationInformation
             if (!h->writable || h->append_only) { status = kAccessDenied; break; }
             const uint64_t n = rt::ld64(mem(c), in, 0);
-            if (cls == 20 || n < host_size(h->host)) {
+            if (cls == 20 || n < open_size(*h)) {
                 if (h->write_failed || !preserve_save(*h)) { status = kAccessDenied; break; }
                 h->file->clear();
                 h->file->flush();
@@ -1128,6 +1269,7 @@ void warm_disc(fs::path disc) {
 void register_kernel_io(const IoConfig& cfg) {
     if (cfg.warm_disc) warm_disc(cfg.disc);
     devices().clear();
+    made_roots().clear();
     links().clear();
     handles().clear();
     devices().push_back({"\\device\\cdrom0", cfg.disc, false, -1, {}});
@@ -1146,5 +1288,6 @@ void register_kernel_io(const IoConfig& cfg) {
 }
 
 uint64_t take_file_read_ns() { return g_io_ns.exchange(0); }
+void finish_file_work() { closer().wait_closed({}); }
 
 }  // namespace qilin::host

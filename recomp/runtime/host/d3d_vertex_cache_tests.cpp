@@ -13,6 +13,21 @@
 
 int main() {
     using namespace qilin;
+    // A run converted at once is bit for bit each vertex converted alone:
+    // floats of every size, both colour orders, the signed and packed kinds.
+    {
+        std::vector<uint8_t> bytes(64 * 7);
+        for (size_t i = 0; i < bytes.size(); ++i) bytes[i] = uint8_t(i * 37 + 11);
+        for (uint32_t format : {0x12u, 0x22u, 0x32u, 0x42u, 0x72u, 0x40u, 0x30u, 0x44u, 0x21u, 0x31u, 0x25u, 0x16u}) {
+            const uint32_t stride = 28, count = 13;
+            std::vector<float> run(count * 4, -7.0f), one(4);
+            host::convert_attribute_run(bytes.data() + 3, stride, count, format, run.data());
+            for (uint32_t i = 0; i < count; ++i) {
+                host::convert_attribute(bytes.data() + 3 + i * stride, format, one.data());
+                REQUIRE(std::memcmp(one.data(), &run[i * 4], 16) == 0);
+            }
+        }
+    }
     host::Device d;
     gfx::Config config;
     config.width = 64; config.height = 48; config.validation = true;
@@ -33,18 +48,38 @@ int main() {
         host::Vertices vertices;
         return host::stream_from_arena(c, d, slots, 0, at, at, 16, count, vertices);
     };
-    // Fill the real arena with distinct cached runs, as dynamic meshes do.
-    uint32_t at = 0x1000;
-    for (; at < (12u << 20) && stream(at, 256); at += 4096) {}
-    REQUIRE(at < (12u << 20) && d.vertex_runs.size() >= 100);
+    // A run takes room in the arena only when it's drawn again in a later
+    // frame than its first: before that it's converted for its draw alone.
     const uint32_t live_at = 0x1000;
-    for (uint32_t frame = 0; frame < 4; ++frame) {
+    d.swaps = 0;
+    REQUIRE(!stream(live_at, 256));
+    REQUIRE(!stream(live_at, 256));  // again in the same frame: still not kept
+    d.swaps = 1;
+    REQUIRE(stream(live_at, 256));
+    REQUIRE(d.runs_admitted == 1 && d.runs_turned_away == 2);
+    // Fill the real arena with distinct cached runs, as dynamic meshes do,
+    // each seen once in an earlier frame; and small runs, seen once too.
+    // 1,024 vertices each, overlapping in guest memory: more than the
+    // largest arena (1,048,576 vertices) holds.
+    const uint32_t small_at = 12u << 20;
+    for (uint32_t a = 0x2000; a < (12u << 20); a += 4096) {
+        REQUIRE(!stream(a, 1024));
+        REQUIRE(!stream(a, 16));
+    }
+    for (uint32_t draw = 0; draw < 1024; ++draw) REQUIRE(!stream(small_at + draw * 256, 16));
+    d.swaps = 2;
+    uint32_t at = 0x2000;
+    for (; at < (12u << 20) && stream(at, 1024); at += 4096) {}
+    REQUIRE(at < (12u << 20) && d.vertex_runs.size() >= 100);
+    // What the large runs leave, filled with small ones.
+    for (uint32_t a = 0x2000; a < (12u << 20) && stream(a, 16); a += 4096) {}
+    for (uint32_t frame = 3; frame < 7; ++frame) {
         d.swaps = frame;
         // A live cached run still works when the arena has no free space.
         REQUIRE(stream(live_at, 256));
         const auto before = d.vertex_pressure_sweeps;
         for (uint32_t draw = 0; draw < 1024; ++draw) {
-            REQUIRE(!stream(at + draw * 256, 16));
+            REQUIRE(!stream(small_at + draw * 256, 16));
         }
         const auto sweeps = d.vertex_pressure_sweeps - before;
         if (sweeps > 1) {
@@ -52,12 +87,12 @@ int main() {
             return 1;
         }
     }
-    // At frame 3 the idle runs have been freed, but their space must remain
+    // By now the idle runs have been freed, but their space must remain
     // unavailable until the GPU submission retires. It is reusable afterwards.
     (void)d.renderer->read_back_buffer();  // submit and wait for its fence
     ++d.swaps;
-    REQUIRE(stream(at, 16));
+    REQUIRE(stream(small_at, 16));
     REQUIRE(stream(live_at, 256));
-    std::puts("Full vertex arena: bounded sweeps, live runs retained, deferred space reused");
+    std::puts("Vertex arena: runs admitted on a later frame; full: bounded sweeps, live runs retained, deferred space reused");
     return 0;
 }

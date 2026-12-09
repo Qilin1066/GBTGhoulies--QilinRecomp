@@ -468,6 +468,7 @@ int main() {
             CHECK(g.call("NtFlushBuffersFile", {out, iosb}) == 0);
             CHECK(g.call("NtClose", {out}) == 0);
         }
+        host::finish_file_work();  // the history's copies are written on a thread of their own
         std::string previous;
         std::getline(std::ifstream(history / "1.bin"), previous); CHECK(previous == "5");
         std::getline(std::ifstream(history / "5.bin"), previous); CHECK(previous == "1");

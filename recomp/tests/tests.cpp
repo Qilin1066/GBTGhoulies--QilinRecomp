@@ -677,8 +677,8 @@ int main() {
         CHECK(r.has_value());
         if (r) {
             CHECK(r->contains("rt::rep_movs_back(m, esi, edi, ecx, 4u, 0x11361u);"));  // DF = 1 after std
-            CHECK(r->contains("if (a != b) break;") && r->contains("if (ran) {") && r->contains("zf = r == 0;"));
-            CHECK(r->contains("esi += 1u; edi += 1u;"));  // DF = 0 again after cld
+            CHECK(r->contains("rt::rep_compare8(m, esi, edi, ecx, a, b, 0x11366u)") &&
+                  r->contains("if (ran) {") && r->contains("zf = r == 0;"));
         }
     }
     if (f.contains(0x11370)) {
@@ -723,7 +723,7 @@ int main() {
             CHECK(r->contains("const uint32_t n = (ecx & 31u);") && r->contains("const uint32_t r = (a >> n) | (b << (32u - n));"));
             CHECK(r->contains("const uint32_t c0 = cf ? 1u : 0u;"));               // rcr through carry
             CHECK(r->contains("if (ecx == 0u) { goto L_000113CE; }"));              // jecxz
-            CHECK(r->contains("if (a == b) break;"));                                // repne scasb stops on a match
+            CHECK(r->contains("rt::rep_scan8(m, edi, ecx, uint8_t(a), 0x113CBu)"));  // repne scasb stops on a match
             CHECK(r->contains("ST(0u) = rt::frndint(fpcw, ST(0u));") && r->contains("ST(0u) = rt::fscale(ST(0u), ST(1u));"));
             CHECK(r->contains("fpsw = rt::fxam_codes(") && r->contains("fpsw &= 0x4700u;"));
             CHECK(r->contains("ST(0u) = rt::f2xm1(ST(0u));") && r->contains("rt::fist64(fpcw, ST(0u))"));
@@ -1117,6 +1117,31 @@ int main() {
         uint32_t v;
         std::memcpy(&v, &mem[24], 4);
         CHECK(v == 0x11223344u && edi == 28 && ecx == 0);
+    }
+    // Forward repne scasb and repe cmpsb in page-bounded native batches:
+    // the guest's cursor, count and last operands as the byte loop leaves them.
+    {
+        std::vector<uint8_t> mem(0x4000, 0xAB);
+        const rt::Mem m{mem.data(), mem.size()};
+        uint32_t edi = 0xFE8, ecx = 0xFFFFFFFFu;
+        mem[0x1031] = 0;
+        CHECK(rt::rep_scan8(m, edi, ecx, 0, 0) == 0);
+        CHECK(edi == 0x1032 && ecx == 0xFFFFFFFFu - 0x4Au);
+        edi = 0xFE8, ecx = 73;
+        mem[0x1030] = 0xCE;
+        CHECK(rt::rep_scan8(m, edi, ecx, 1, 0) == 0xCE && edi == 0x1031 && ecx == 0);
+        CHECK(rt::rep_scan8(m, edi, ecx, 1, 0) == 0 && edi == 0x1031 && ecx == 0);
+
+        uint32_t esi = 0xFE8, a = 0, b = 0;
+        edi = 0x1FF8, ecx = 100;
+        rt::rep_compare8(m, esi, edi, ecx, a, b, 0);
+        CHECK(esi == 0x1031 && edi == 0x2041 && ecx == 27 && a == 0xCE && b == 0xAB);
+        esi = 0x2001, edi = 0x3003, ecx = 64;
+        rt::rep_compare8(m, esi, edi, ecx, a, b, 0);
+        CHECK(esi == 0x2041 && edi == 0x3043 && ecx == 0 && a == 0xAB && b == 0xAB);
+        a = 1, b = 2;
+        rt::rep_compare8(m, esi, edi, ecx, a, b, 0);
+        CHECK(esi == 0x2041 && edi == 0x3043 && ecx == 0 && a == 1 && b == 2);
     }
 
     // ---------------------------------------------------------------- identify
