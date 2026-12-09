@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <memory>
 #include <utility>
 
 #include "gfx.hpp"
@@ -213,12 +214,10 @@ void Menu::tick() {
         if (drawing_) renderer_.set_overlay({}), drawing_ = false;
         return;
     }
-    if (!drawing_) {
-        renderer_.set_overlay([](void* cmd) {
-            if (ImDrawData* data = ImGui::GetDrawData()) ImGui_ImplVulkan_RenderDrawData(data, static_cast<VkCommandBuffer>(cmd));
-        });
-        drawing_ = true;
-    }
+    drawing_ = true;
+    // ImGui's textures, uploaded by the last frame's overlay at its present
+    // (on the render thread), stay as they are until that's done.
+    if (std::exchange(textures_waiting_, false)) renderer_.finish_overlay();
     ImGui_ImplVulkan_NewFrame();
     ImGui_ImplSDL3_NewFrame();
     ImGui::NewFrame();
@@ -235,6 +234,28 @@ void Menu::tick() {
     if (hint) draw_hint();
     else if (open_ && !peek_) draw_menu();
     ImGui::Render();
+    // The frame's draw lists, copied: the overlay draws them at the present,
+    // on the render thread (gfx::make_threaded), while this thread goes on to
+    // the next frame. ImGui's textures are left out unless one has an upload
+    // waiting; then the next frame waits for this one's present first.
+    struct Snapshot {
+        ImDrawData data;
+        ~Snapshot() {
+            for (ImDrawList* l : data.CmdLists) IM_DELETE(l);
+        }
+    };
+    if (const ImDrawData* live = ImGui::GetDrawData()) {
+        auto snap = std::make_shared<Snapshot>();
+        snap->data = *live;
+        snap->data.CmdLists.resize(0);
+        for (ImDrawList* l : live->CmdLists) snap->data.CmdLists.push_back(l->CloneOutput());
+        bool uploads = false;
+        if (live->Textures)
+            for (const ImTextureData* t : *live->Textures) uploads |= t->Status != ImTextureStatus_OK;
+        if (!uploads) snap->data.Textures = nullptr;
+        textures_waiting_ = uploads;
+        renderer_.set_overlay([snap](void* cmd) { ImGui_ImplVulkan_RenderDrawData(&snap->data, static_cast<VkCommandBuffer>(cmd)); });
+    }
     if (close_asked_) close_asked_ = false, close();
 }
 

@@ -207,7 +207,7 @@ else()
     target_include_directories(qilin_volk PUBLIC ${qilin_ios_volk_SOURCE_DIR} ${qilin_ios_vulkan_headers_SOURCE_DIR}/include)
     target_compile_definitions(qilin_volk PUBLIC VK_NO_PROTOTYPES VOLK_NAMESPACE VK_USE_PLATFORM_METAL_EXT)
 endif()
-add_library(qilin_gfx STATIC recomp/runtime/gfx/renderer.cpp recomp/runtime/gfx/fsr/fsr_constants.cpp recomp/runtime/gfx/png.cpp recomp/runtime/gfx/vsh.cpp
+add_library(qilin_gfx STATIC recomp/runtime/gfx/renderer.cpp recomp/runtime/gfx/threaded_renderer.cpp recomp/runtime/gfx/fsr/fsr_constants.cpp recomp/runtime/gfx/png.cpp recomp/runtime/gfx/vsh.cpp
     recomp/runtime/gfx/spirv.cpp recomp/runtime/gfx/nv2a_vs.cpp recomp/runtime/gfx/nv2a_ps.cpp recomp/runtime/gfx/texture.cpp)
 target_include_directories(qilin_gfx PUBLIC recomp/runtime/gfx PRIVATE recomp/runtime)
 target_link_libraries(qilin_gfx PUBLIC qilin_volk qilin_file_store PRIVATE qilin_warnings)
@@ -215,6 +215,8 @@ add_executable(qilin_gfx_tests recomp/runtime/gfx/gfx_tests.cpp)
 target_link_libraries(qilin_gfx_tests PRIVATE qilin_gfx qilin_warnings)
 add_test(NAME qilin_gfx_tests COMMAND qilin_gfx_tests)
 set_tests_properties(qilin_gfx_tests PROPERTIES SKIP_RETURN_CODE 77)
+add_test(NAME qilin_gfx_tests_threaded COMMAND qilin_gfx_tests)
+set_tests_properties(qilin_gfx_tests_threaded PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT QILIN_TEST_THREADED=1)
 
 # ---- Audio engine: voices and the software mixer ----
 add_library(qilin_audio STATIC recomp/runtime/audio/voice.cpp recomp/runtime/audio/reverb.cpp recomp/runtime/audio/audio_math.cpp)

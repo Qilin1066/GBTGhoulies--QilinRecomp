@@ -7,6 +7,7 @@
 // window copies the finished frame to it.
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -270,7 +271,9 @@ public:
     virtual bool wide_lines() const = 0;
     // New texels for a texture made by create_texture, of the same shape,
     // into its image (draws recorded before see the old ones); false, and
-    // nothing done, for another shape.
+    // nothing done, for another shape. Through make_threaded always true:
+    // one of another shape is made again under the same id (what the caller
+    // does with a refusal: destroy it, make a new one).
     virtual bool update_texture(uint32_t id, const TextureData& data) = 0;
     virtual void destroy_texture(uint32_t id) = 0;
 
@@ -311,6 +314,8 @@ public:
     // stencil. For a draw that reads a depth surface as a colour texture.
     // False where the device can't sample its depth format.
     virtual bool pack_depth(uint32_t depth_target, uint32_t render_target) = 0;
+    // Whether pack_depth can work here at all (the device samples its depth format).
+    virtual bool packs_depth() const = 0;
     // A render target's pixels read back, or written from the CPU (an image
     // of its size): its texels as the guest's memory has them.
     virtual Image read_render_target(uint32_t id) = 0;
@@ -354,7 +359,30 @@ public:
     virtual void set_resolution_scale(uint32_t x, uint32_t y) = 0;
     virtual uint32_t resolution_scale_x() const = 0;
     virtual uint32_t resolution_scale_y() const = 0;
+
+    // For make_threaded, before its render thread starts: from then on
+    // arena_alloc and arena_attribute may be called on one thread while
+    // everything else runs on another (the arena's bookkeeping under a lock,
+    // every attribute's plane made now).
+    virtual void prepare_threads() {}
+    // Returns once every overlay callback of the frames presented so far has
+    // run: what it draws from (the menu's draw data) can change after that.
+    // At once where presenting happens in the call itself.
+    virtual void finish_overlay() {}
 };
+
+// The renderer's work on a thread of its own (threaded_renderer.cpp): the
+// same interface, its calls queued for that thread in order, those that
+// answer with what the renderer holds waiting for the queue to empty.
+// The caller's thread runs at most a frame ahead of it.
+std::unique_ptr<Renderer> make_threaded(std::unique_ptr<Renderer> inner);
+// The vertex uniforms' vec4s a program reads, a bit each (all of them for
+// none, or one that addresses them relatively), the renderer's own two
+// (nv2a::kVsScreen, kVsPixels) always: only these need be copied.
+std::array<uint64_t, 4> vs_uniforms_read(const vsh::Program* program);
+// The newest render thread's native handle (a HANDLE on Windows), or null:
+// for QILIN_PROFILE_THREAD=render.
+void* render_thread_handle();
 
 // Writes an image as a PNG (deflated). False if the file can't be written.
 bool write_png(const std::string& path, const Image& image);

@@ -657,6 +657,13 @@ mad oPos.xyz, oPos.xyzz, r1.x, c-37.xyzz
     cfg.descriptor_sets = 32;  // a small pool, so the regressions roll over
     std::string error;
     auto r = gfx::Renderer::create(cfg, &error);
+    // QILIN_TEST_THREADED=1: every check again through the render thread (make_threaded).
+    const char* threaded_env = std::getenv("QILIN_TEST_THREADED");
+    const bool threaded = threaded_env && *threaded_env == '1';
+    if (r && threaded) {
+        r = gfx::make_threaded(std::move(r));
+        std::printf("through the render thread\n");
+    }
     if (!r) {
         if (failures) {  // the GPU-free checks above still count
             std::fprintf(stderr, "%d check(s) failed\n", failures);
@@ -999,7 +1006,8 @@ mad oPos.xyz, oPos.xyzz, r1.x, c-37.xyzz
             const gfx::TextureData cpu2 = gfx::decode_texture(shape, next.data());
             CHECK(r->update_texture(tex, gfx::texture_blocks(shape, next.data())));
             CHECK(drawn(tex, cpu2) <= kBcTolerance);
-            CHECK(!r->update_texture(tex, cpu2));  // another shape (RGBA): refused
+            if (!threaded) CHECK(!r->update_texture(tex, cpu2));  // another shape (RGBA): refused
+            else CHECK(r->update_texture(tex, cpu2) && drawn(tex, cpu2) == 0);  // made again, as RGBA
             r->destroy_texture(tex);
             const uint32_t plain = r->create_texture(cpu);
             CHECK(drawn(plain, cpu) == 0);
@@ -1108,7 +1116,7 @@ mad oPos.xyz, oPos.xyzz, r1.x, c-37.xyzz
             for (int how = 0; how < 3; ++how) CHECK(drawn(packed, how) == drawn(rgba, how));
             gfx::TextureData colour = next;
             colour.rgba[kind == 3 ? 2 : 1] ^= 1;
-            CHECK(!r->update_texture(packed, colour));
+            CHECK(r->update_texture(packed, colour) == threaded);  // (through the render thread made again instead)
             r->destroy_texture(packed);
             r->destroy_texture(rgba);
         }

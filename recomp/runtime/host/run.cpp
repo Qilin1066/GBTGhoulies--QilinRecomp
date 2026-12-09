@@ -148,6 +148,7 @@ int main(int argc, char** argv) {
 #endif
     const qilin::CommandLine command_line(argc, argv);
     argc = command_line.count(); argv = command_line.values();
+    host::sched::run_above_background();
     const char* path = nullptr;
     const char* game_dir = nullptr;
     const char* data_dir = nullptr;

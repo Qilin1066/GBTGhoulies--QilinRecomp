@@ -42,6 +42,12 @@ void pace_until(Clock::time_point t);
 // microseconds (a high-resolution timer, then a short spin): the last
 // stretch of a frame's wait, after sleep_until has let the others run.
 void precise_wait_until(Clock::time_point t);
+// Windows: the process at above-normal priority (QILIN_PRIORITY=normal
+// leaves it), so a busy machine's other programs (a build, say) don't take
+// the processor from the game's threads for seconds: a ready thread at the
+// same priority as theirs waited up to 2.8 s for its turn in the self test.
+// Nothing elsewhere. In precise_wait.cpp.
+void run_above_background();
 
 // Sets a KEVENT in guest memory from runtime code (a DirectSound packet's
 // completion event, a critical section's hand-over), waking what waits on

@@ -1100,6 +1100,31 @@ int main() {
         CHECK(rt::minss(pz, nz) == nz && rt::maxss(nz, pz) == pz);        // second operand on ±0
     }
     {
+        // The packed operations (the host's own vector instruction on x86-64)
+        // give each lane's bits as the scalar operation does, NaNs, zeros,
+        // infinities and denormals included.
+        const uint32_t special[] = {0, 0x80000000u, 0x3F800000u, 0xBF800000u, 0x7F800000u, 0xFF800000u, 0x7FC00000u, 0xFFC00000u,
+                                    0x7F800001u, 0xFFA00005u, 0x00000001u, 0x807FFFFFu, 0x7F7FFFFFu, 0x40490FDBu};
+        uint64_t seed = 0x9E3779B97F4A7C15ull;
+        auto next = [&] {
+            seed ^= seed << 13, seed ^= seed >> 7, seed ^= seed << 17;
+            return (seed & 3) == 0 ? special[(seed >> 8) % std::size(special)] : uint32_t(seed >> 32);
+        };
+        using Packed = rt::Xmm (*)(const rt::Xmm&, const rt::Xmm&);
+        using Scalar = uint32_t (*)(uint32_t, uint32_t);
+        const std::pair<Packed, Scalar> ops[] = {{rt::addps, rt::addss}, {rt::subps, rt::subss}, {rt::mulps, rt::mulss},
+                                                 {rt::divps, rt::divss}, {rt::minps, rt::minss}, {rt::maxps, rt::maxss}};
+        bool same = true;
+        for (int round = 0; round < 200000 && same; ++round) {
+            const rt::Xmm a{{next(), next(), next(), next()}}, b{{next(), next(), next(), next()}};
+            for (const auto& [packed, scalar] : ops) {
+                const rt::Xmm r = packed(a, b);
+                for (int k = 0; k < 4; ++k) same = same && r.u[k] == scalar(a.u[k], b.u[k]);
+            }
+        }
+        CHECK(same);
+    }
+    {
         std::vector<uint8_t> mem(64, 0);
         const rt::Mem m{mem.data(), mem.size()};
         for (int k = 0; k < 8; ++k) mem[size_t(k)] = uint8_t(k + 1);

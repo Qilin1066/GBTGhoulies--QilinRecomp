@@ -2,6 +2,9 @@
 // frame's time within a few microseconds (sched.hpp).
 #include "sched.hpp"
 
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <thread>
 
 #if defined(_WIN32)
@@ -41,6 +44,15 @@ void precise_wait_until(Clock::time_point t) {
 #else
     if (Clock::now() < t - kSpin) std::this_thread::sleep_until(t - kSpin);
     while (Clock::now() < t) std::this_thread::yield();
+#endif
+}
+
+void run_above_background() {
+#if defined(_WIN32)
+    const char* e = std::getenv("QILIN_PRIORITY");
+    if (e && std::strcmp(e, "normal") == 0) return;
+    if (!SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS))
+        std::fprintf(stderr, "qilin: the process's priority stays normal (error %lu)\n", (unsigned long)GetLastError());
 #endif
 }
 

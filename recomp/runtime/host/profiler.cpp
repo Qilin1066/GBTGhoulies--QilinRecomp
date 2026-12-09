@@ -7,6 +7,8 @@
 #include <windows.h>
 #include <dbghelp.h>
 
+#include "gfx.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <atomic>
@@ -341,7 +343,15 @@ void frame(double total_ms, double game_ms, bool aside) {
         g = new State;
         g->path = std::strcmp(env, "1") == 0 ? "profile.txt" : env;
         g->frames.reserve(1 << 16);
-        DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &g->game,
+        // QILIN_PROFILE_THREAD=render: the render thread's stacks instead
+        // (gfx::make_threaded), each sample still in the game's frame.
+        HANDLE sampled = GetCurrentThread();
+        const char* which = std::getenv("QILIN_PROFILE_THREAD");
+        if (which && std::strcmp(which, "render") == 0) {
+            if (void* r = gfx::render_thread_handle()) sampled = static_cast<HANDLE>(r);
+            else std::fprintf(stderr, "qilin: QILIN_PROFILE_THREAD=render, but there's no render thread: the game thread instead\n");
+        }
+        DuplicateHandle(GetCurrentProcess(), sampled, GetCurrentProcess(), &g->game,
                         THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, 0);
         g->sampler = std::thread(sample_loop, std::ref(*g));
         std::atexit(report);

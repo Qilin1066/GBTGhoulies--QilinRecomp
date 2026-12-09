@@ -165,7 +165,7 @@ struct Device {
     // -96..95, biased by 96): what the push buffer would have loaded.
     uint32_t vs_constants[192][4] = {};
     uint32_t vs_program[136][4] = {};  // the GPU's vertex program memory, as Load(Vertex)Shader fills it
-    uint32_t vs_program_writes = 0;     // counts the loads into it
+    uint32_t vs_program_writes = 0;     // counts the loads that changed it
     // A program's words hashed, by its start slot, as of vs_program_writes
     // (issue_draw: every draw copied and hashed up to 136 instructions).
     struct ProgramHash {
@@ -687,6 +687,19 @@ void create_device(rt::Context& c) {
         host::shutdown_dsound();
         host::shutdown_d3d();
         std::exit(3);
+    }
+    // Its work on a thread of its own (gfx::make_threaded): this thread
+    // translates the game's calls and goes on with the game. Off on Apple's
+    // systems for now (the window's calls belong on the main thread there),
+    // and with QILIN_RENDER_THREAD=0; QILIN_RENDER_THREAD=1 turns it on.
+    {
+        const char* e = std::getenv("QILIN_RENDER_THREAD");
+#if defined(__APPLE__)
+        const bool threaded = e && *e == '1';
+#else
+        const bool threaded = !e || *e != '0';
+#endif
+        if (threaded) d->renderer = gfx::make_threaded(std::move(d->renderer));
     }
     for (int k = 0; k < 3; ++k)
         for (int i = 0; i < 256; ++i) d->gamma[k][i] = uint8_t(i);
@@ -2333,9 +2346,16 @@ uint64_t hash_bytes(const uint8_t* p, size_t n, uint64_t h = 0x9E3779B97F4A7C15u
     return h ^ n;
 }
 
+// A byte over 255 as a float, from a table (the same values: 19 colours a
+// draw, four divisions each, were 1.6% of the game's thread).
+const std::array<float, 256> kByteFloat = [] {
+    std::array<float, 256> t{};
+    for (uint32_t i = 0; i < 256; ++i) t[i] = float(i) / 255.0f;
+    return t;
+}();
 void color_to_float(uint32_t argb, float* out) {
-    out[0] = float(argb >> 16 & 0xFF) / 255.0f, out[1] = float(argb >> 8 & 0xFF) / 255.0f, out[2] = float(argb & 0xFF) / 255.0f;
-    out[3] = float(argb >> 24) / 255.0f;
+    out[0] = kByteFloat[argb >> 16 & 0xFF], out[1] = kByteFloat[argb >> 8 & 0xFF], out[2] = kByteFloat[argb & 0xFF];
+    out[3] = kByteFloat[argb >> 24];
 }
 
 gfx::BlendFactor blend_factor(const char* fn, uint32_t v) {
@@ -4525,11 +4545,18 @@ void load_vertex_shader_impl(rt::Context& c, const char* fn, uint32_t handle, ui
         const uint32_t count = header >> 18, method = header & 0xFFFFu;
         at += 4;
         if (method == 0x0B00) {
+            // Counted only when a word changes: the game loads the same
+            // program again before many of its draws, and a count makes
+            // issue_draw gather and hash the program's words again.
+            bool changed = false;
             for (uint32_t k = 0; k < count; ++k, ++program_slot) {
                 if (program_slot >= 136 * 4) unmodelled(fn, "a program past the GPU's 136 slots");
-                d.vs_program[program_slot / 4 % 136][program_slot % 4] = ld(c, at + 4 * k);
+                uint32_t& word = d.vs_program[program_slot / 4 % 136][program_slot % 4];
+                const uint32_t to = ld(c, at + 4 * k);
+                changed |= word != to;
+                word = to;
             }
-            ++d.vs_program_writes;
+            if (changed) ++d.vs_program_writes;
         } else if (method == 0x1EA4 && count == 1) {
             constant = ld(c, at) * 4;
         } else if (method == 0x0B80) {
@@ -4819,6 +4846,9 @@ void shutdown_d3d() {
     // needed: std::exit bypasses the player's automatic platform objects.
     std::unique_ptr<Device> owned(std::exchange(g_device, nullptr));
     if (owned && owned->config.input) owned->config.input->stop_rumble();
+    // What the render thread still has queued, done while the shader code and
+    // programs its draws point to are here (the device's members go first).
+    if (owned && owned->renderer) owned->renderer->flush();
     gfx::finish_png_writes();  // dumped and captured frames still queued
     if (g_capture.log) {
         std::fclose(g_capture.log);

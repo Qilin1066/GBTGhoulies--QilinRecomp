@@ -305,23 +305,42 @@ void frame_shown() { g_frames_shown.fetch_add(1, std::memory_order_relaxed); }
 
 namespace qilin::rt {
 
+namespace {
+// QILIN_TRACE_HLE=1 logs every replacement call: caller, arguments, result.
+bool trace_hle() {
+    static const bool trace = [] {
+        const char* v = std::getenv("QILIN_TRACE_HLE");
+        return v && *v && *v != '0';
+    }();
+    return trace;
+}
+}  // namespace
+
 void call_unlifted(Context& c, uint32_t target) {
-    const auto& r = host::registry();
-    if (const auto it = r.find(target); it != r.end()) {
-        // QILIN_TRACE_HLE=1 logs every replacement call: caller, arguments, result.
-        static const bool trace = [] {
-            const char* v = std::getenv("QILIN_TRACE_HLE");
-            return v && *v && *v != '0';
-        }();
-        if (trace) {
+    // The replacement by a small direct-mapped cache before the tree:
+    // thousands of calls a frame (the Direct3D state, textures and draws)
+    // made the tree's lookup 3.5% of the game's thread. Its nodes stay put.
+    struct Cached {
+        uint32_t target = 0;
+        const host::Hle* hle = nullptr;
+    };
+    thread_local Cached cache[1024];
+    Cached& slot = cache[(target * 0x9E3779B1u) >> 22];
+    const host::Hle* hle = slot.target == target ? slot.hle : nullptr;
+    if (!hle) {
+        const auto& r = host::registry();
+        if (const auto it = r.find(target); it != r.end()) hle = &it->second, slot = {target, hle};
+    }
+    if (hle) {
+        if (trace_hle()) [[unlikely]] {
             const Mem m{c.mem, c.mem_size};
-            std::fprintf(stderr, "hle %08X %s(%08X %08X %08X %08X %08X %08X)", ld32(m, c.esp, 0), it->second.name,
+            std::fprintf(stderr, "hle %08X %s(%08X %08X %08X %08X %08X %08X)", ld32(m, c.esp, 0), hle->name,
                          host::arg(c, 0), host::arg(c, 1), host::arg(c, 2), host::arg(c, 3), host::arg(c, 4), host::arg(c, 5));
-            it->second.fn(c);
+            hle->fn(c);
             std::fprintf(stderr, " = %08X\n", c.eax);
             return;
         }
-        it->second.fn(c);
+        hle->fn(c);
         return;
     }
     const Mem m{c.mem, c.mem_size};

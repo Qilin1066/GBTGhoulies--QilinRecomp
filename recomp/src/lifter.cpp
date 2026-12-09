@@ -1447,11 +1447,10 @@ void FnEmitter::emit(const Insn& i, uint8_t live_out, uint8_t check_out) {
         // ---- packed SSE (XGraphics maths): each lane exactly as the scalar op
         case ZYDIS_MNEMONIC_ADDPS: case ZYDIS_MNEMONIC_SUBPS: case ZYDIS_MNEMONIC_MULPS: case ZYDIS_MNEMONIC_DIVPS:
         case ZYDIS_MNEMONIC_MINPS: case ZYDIS_MNEMONIC_MAXPS: {
-            const char* op = M == ZYDIS_MNEMONIC_ADDPS ? "addss" : M == ZYDIS_MNEMONIC_SUBPS ? "subss" : M == ZYDIS_MNEMONIC_MULPS ? "mulss"
-                           : M == ZYDIS_MNEMONIC_DIVPS ? "divss" : M == ZYDIS_MNEMONIC_MINPS ? "minss" : "maxss";
+            const char* op = M == ZYDIS_MNEMONIC_ADDPS ? "addps" : M == ZYDIS_MNEMONIC_SUBPS ? "subps" : M == ZYDIS_MNEMONIC_MULPS ? "mulps"
+                           : M == ZYDIS_MNEMONIC_DIVPS ? "divps" : M == ZYDIS_MNEMONIC_MINPS ? "minps" : "maxps";
             const int x = xmm_dst(i, d);
-            line(std::format("{{ const rt::Xmm s_ = {1}; for (int k = 0; k < 4; ++k) xmm{0}.u[k] = rt::{2}(xmm{0}.u[k], s_.u[k]); }}", x,
-                             xmm128(i, s, true), op));
+            line(std::format("xmm{0} = rt::{2}(xmm{0}, {1});", x, xmm128(i, s, true), op));
             return;
         }
         case ZYDIS_MNEMONIC_SHUFPS: {
