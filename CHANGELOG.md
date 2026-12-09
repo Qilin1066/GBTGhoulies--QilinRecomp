@@ -11,6 +11,8 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+## [0.51.0] - 2026-12-09
+
 ### Added
 
 - `QILIN_PROFILE=1` (Windows): a sampling profiler of the game thread for stutter. About a thousand samples a second of its call stack, each with the frame it fell in; at exit `profile.txt` has the run's average, 1% and 0.1% lows as the overlay counts them, the frame-time percentiles, the frame times' spread, how late frame waits ended (and the scheduler's part of it), what the slowest 1% of frames spent their time on against the rest, the 25 slowest frames one by one, and every stack folded for flame-graph tools (the five slowest frames' own in `.worst.folded`). `QILIN_PROFILE_LINES=<name>` adds the own time of the functions so named by source line. F9 captures' frames are left out. Names come from the build's PDB (`docs/frame-timing.md`).
