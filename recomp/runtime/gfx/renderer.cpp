@@ -2648,7 +2648,9 @@ void VulkanRenderer::write(Target& t, const Image& im, uint32_t x0, uint32_t y0)
     if ((t.sx > 1 || t.sy > 1) && t.format == VK_FORMAT_B8G8R8A8_UNORM && blits_) {
         if (upload_scratch_.width < im.width || upload_scratch_.height < im.height) {
             if (upload_scratch_.image) dead_targets_.push_back(upload_scratch_);
-            upload_scratch_ = create_image(VK_FORMAT_B8G8R8A8_UNORM, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+            // (SAMPLED too: create_image makes every image a view, which a transfer-only image can't have.)
+            upload_scratch_ = create_image(VK_FORMAT_B8G8R8A8_UNORM,
+                                           VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                                            VK_IMAGE_ASPECT_COLOR_BIT, std::max(upload_scratch_.width, im.width),
                                            std::max(upload_scratch_.height, im.height));
         }

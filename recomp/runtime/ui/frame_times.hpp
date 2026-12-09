@@ -49,12 +49,17 @@ public:
         Summary s;
         s.frames = count_;
         if (count_ == 0) return s;
-        std::vector<float> t(ring_.begin(), ring_.begin() + count_);
+        // (Asked every frame the counter shows: only the slowest 1% are put
+        // in order, the rest left where nth_element puts them.)
+        std::vector<float>& t = scratch_;
+        t.assign(ring_.begin(), ring_.begin() + count_);
         double sum = 0;
         for (float v : t) sum += v;
         s.average_ms = sum / double(count_);
         s.fps = s.average_ms > 0 ? 1000.0 / s.average_ms : 0;
-        std::sort(t.begin(), t.end(), std::greater<float>());
+        const size_t slowest = std::min(count_, std::max<size_t>(1, count_ * 10 / 1000));
+        std::nth_element(t.begin(), t.begin() + (slowest - 1), t.end(), std::greater<float>());
+        std::sort(t.begin(), t.begin() + slowest, std::greater<float>());
         s.worst_ms = t[0];
         const auto low = [&](size_t per_thousand) {
             const size_t n = std::max<size_t>(1, count_ * per_thousand / 1000);
@@ -70,6 +75,7 @@ public:
 
 private:
     std::array<float, kWindow> ring_{};
+    mutable std::vector<float> scratch_;  // summary's copy, kept
     size_t next_ = 0, count_ = 0;
 };
 

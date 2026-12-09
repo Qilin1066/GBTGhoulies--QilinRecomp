@@ -20,15 +20,28 @@ void precise_wait_until(Clock::time_point t) {
     constexpr auto kSpin = milliseconds(2);
 #if defined(_WIN32)
     static thread_local HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
-    if (const auto left = t - kSpin - Clock::now(); timer && left > Clock::duration::zero()) {
+    if (const auto left = t - kSpin - Clock::now(); left > Clock::duration::zero()) {
         LARGE_INTEGER due;
         due.QuadPart = -std::max<long long>(1, duration_cast<nanoseconds>(left).count() / 100);  // relative, 100 ns units
-        if (SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) WaitForSingleObject(timer, INFINITE);
+        if (!timer || !SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE) || WaitForSingleObject(timer, INFINITE) != WAIT_OBJECT_0)
+            std::this_thread::sleep_until(t - kSpin);
+    }
+    // The spin keeps the processor, at a raised priority, rather than
+    // yielding it at each look at the clock: on a machine busy with other
+    // programs a yielded thread got no boost back, and waited for its turn
+    // for up to 2.8 s (the system's rescue of starved threads comes after
+    // about 4 s). At most kSpin of it.
+    if (Clock::now() < t) {
+        const HANDLE self = GetCurrentThread();
+        const int was = GetThreadPriority(self);
+        const bool raised = was != THREAD_PRIORITY_ERROR_RETURN && was < THREAD_PRIORITY_HIGHEST && SetThreadPriority(self, THREAD_PRIORITY_HIGHEST);
+        while (Clock::now() < t) YieldProcessor();
+        if (raised) SetThreadPriority(self, was);
     }
 #else
     if (Clock::now() < t - kSpin) std::this_thread::sleep_until(t - kSpin);
-#endif
     while (Clock::now() < t) std::this_thread::yield();
+#endif
 }
 
 }  // namespace qilin::host::sched

@@ -26,6 +26,9 @@
 #include "hud_placement.hpp"
 #include "input.hpp"
 #include "texture_packs.hpp"
+#include "ui/frame_times.hpp"
+#include <functional>
+#include <random>
 
 using namespace qilin;
 
@@ -892,6 +895,30 @@ int main() {
         CHECK(!host::hud::corner_placement(prompts[2], prompts, 640, 480, 1, 10, 10, &placed));
         const auto edge = host::hud::corner_inset({486, 586, 320, 440}, {}, 720, 480, 1, 0, 0);
         CHECK(586 + edge.x == 718 && 440 + edge.y == 478);
+    }
+
+    // The frame-time counter's summary, which puts only the slowest 1% in
+    // order, against every frame time sorted, at each fill of its window.
+    {
+        ui::FrameTimes ft;
+        std::mt19937 rng(7);
+        std::vector<float> all;
+        for (size_t i = 0; i < ui::FrameTimes::kWindow + 300; ++i) {
+            const float ms = rng() % 50 == 0 ? float(20 + rng() % 200) : 16.0f + float(rng() % 1000) / 1000.0f;
+            ft.add(ms), all.push_back(ms);
+            if (i % 97 != 0 && i != ui::FrameTimes::kWindow - 1) continue;
+            std::vector<float> w(all.end() - std::ptrdiff_t(std::min(all.size(), ui::FrameTimes::kWindow)), all.end());
+            std::sort(w.begin(), w.end(), std::greater<float>());
+            const auto low = [&](size_t per_thousand) {
+                const size_t n = std::max<size_t>(1, w.size() * per_thousand / 1000);
+                double sum = 0;
+                for (size_t k = 0; k < n; ++k) sum += w[k];
+                return 1000.0 / (sum / double(n));
+            };
+            const ui::FrameTimes::Summary s = ft.summary();
+            CHECK(s.frames == w.size() && s.worst_ms == w[0]);
+            CHECK(std::fabs(s.low1_fps - low(10)) < 1e-9 && std::fabs(s.low01_fps - low(1)) < 1e-9);
+        }
     }
 
     if (failures) std::fprintf(stderr, "%d check(s) failed\n", failures);

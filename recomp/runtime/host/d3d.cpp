@@ -266,6 +266,7 @@ struct Device {
         uint64_t guest = 0;     // hash of the guest bytes when last rendered
         uint32_t pitch = 0;     // bytes a row, for a linear one
         uint32_t checked_swap = ~0u, checked_epoch = ~0u;  // when guest was last compared with the memory
+        uint32_t seen = 0;  // the write-tracking generation that comparison vouches for (texture_since; 0 for none)
     };
     std::map<uint32_t, TargetTexture> targets;
     // Depth surfaces other than the device's, as the renderer's depth
@@ -1864,7 +1865,10 @@ using Floats = std::vector<float, UninitAllocator<float>>;
 
 struct Vertices {
     uint32_t count = 0, mask = 0;
-    Floats attr[16];
+    // The attributes' floats, in one block of their own: a draw's Vertices
+    // move several times (and back to the spare), each move then a pointer's.
+    std::unique_ptr<Floats[]> store = std::make_unique<Floats[]>(16);
+    Floats* attr = store.get();
     uint32_t arena[16];  // an attribute in the vertex arena instead of `attr`: its first vertex (gfx::DrawCmd::arena)
     uint32_t constant = 0;  // bit n: attr[n] is one vec4 for every vertex (gfx::DrawCmd::constant_inputs)
     Vertices() { std::fill_n(arena, 16, gfx::DrawCmd::kNoArena); }
@@ -1981,6 +1985,7 @@ thread_local Vertices t_spare_vertices;
 thread_local std::vector<uint32_t> t_spare_sequence;
 Vertices take_vertices() {
     Vertices v = std::move(t_spare_vertices);
+    if (!v.store) v.store = std::make_unique<Floats[]>(16), v.attr = v.store.get();  // (the spare is out: a draw within a draw)
     v.count = v.mask = v.constant = 0;
     std::fill_n(v.arena, 16, gfx::DrawCmd::kNoArena);
     return v;
@@ -2697,7 +2702,12 @@ Device::TargetTexture& texture_target(rt::Context& c, Device& d, uint32_t data, 
         if (!t.guest_current && target_guest_hash(c, data, t) == t.guest) read_target_to_guest(c, d, data, t);
         d.renderer->destroy_texture(t.texture.id);
     }
-    const bool compare = recreate || t.checked_swap != d.swaps || t.checked_epoch != d.memory_epoch;
+    // Compared once a frame, or not even that while no write event has come
+    // over its memory since (the tracking, as for textures).
+    const Since since = texture_since(d, data, SurfaceMemory{w, h, pitch, linear}.bytes(), recreate ? 0 : t.seen);
+    const bool compare = recreate || t.checked_epoch != d.memory_epoch || (t.checked_swap != d.swaps && since != Since::Same);
+    if (!compare && since == Since::Same && t.checked_swap != d.swaps && check_tracking() && surface_hash(c, data, w, h, linear, pitch) != t.guest)
+        tracking_missed(d, "a drawn texture", data);
     const uint64_t guest = compare ? surface_hash(c, data, w, h, linear, pitch) : t.guest;
     if (recreate) {
         // Its memory was a depth surface: that's over (as apply_target, the other way round).
@@ -2723,6 +2733,7 @@ Device::TargetTexture& texture_target(rt::Context& c, Device& d, uint32_t data, 
         t.guest_current = true;
     }
     t.guest = guest;
+    if (compare) t.seen = seen_now(d, since);
     t.checked_swap = d.swaps, t.checked_epoch = d.memory_epoch;
     return t;
 }
@@ -2854,7 +2865,10 @@ const Device::CachedTexture* target_texture(rt::Context& c, Device& d, uint32_t 
     const uint32_t pitch = ((ld(c, tex + 16) >> 24) + 1) * 64;
     const bool same_shape = fmt == t.format && w == t.texture.width && h == t.texture.height &&
                             (!t.texture.linear || pitch == t.pitch) && ((format >> 16) & 0xF) <= 1;
-    const bool compare = !same_shape || t.checked_swap != d.swaps || t.checked_epoch != d.memory_epoch;
+    const Since since = texture_since(d, data, SurfaceMemory{t.texture.width, t.texture.height, t.pitch, t.texture.linear}.bytes(), t.seen);
+    const bool compare = !same_shape || t.checked_epoch != d.memory_epoch || (t.checked_swap != d.swaps && since != Since::Same);
+    if (!compare && since == Since::Same && t.checked_swap != d.swaps && check_tracking() && target_guest_hash(c, data, t) != t.guest)
+        tracking_missed(d, "a drawn texture", data);
     if (compare && target_guest_hash(c, data, t) != t.guest) {
         if (trace_draws(d)) trace_line(strf("dropped %u rt=%08X after guest write\n", d.swaps, data));
         d.renderer->destroy_texture(t.texture.id);
@@ -2867,6 +2881,7 @@ const Device::CachedTexture* target_texture(rt::Context& c, Device& d, uint32_t 
         t.guest = target_guest_hash(c, data, t);
         t.guest_current = true;
     }
+    if (compare) t.seen = same_shape ? seen_now(d, since) : 0;  // (read back above: written since)
     t.checked_swap = d.swaps, t.checked_epoch = d.memory_epoch;
     return same_shape ? &t.texture : nullptr;
 }
@@ -3783,7 +3798,7 @@ void draw_vertices_up(rt::Context& c) {
     if (dirty & 0x3FFFFF8Fu) dirty &= 0xC0000070u;
     if (dirty & 0x20u) dirty = (dirty & ~0x20u) | 0x50u;
     st(c, kDirtyFlags, dirty);
-    Vertices v;
+    Vertices v = take_vertices();
     v.count = count;
     const auto sl = slots(c, fn);
     for (uint32_t n = 0; n < 16; ++n) {
@@ -3988,7 +4003,7 @@ void end(rt::Context& c) {
     if (!d.immediate) unmodelled(fn, "an End without Begin");
     const uint32_t prim = d.immediate;
     d.immediate = 0;
-    Vertices v;
+    Vertices v = take_vertices();
     v.count = uint32_t(d.immediate_vertices.size() / 64);
     v.mask = d.attributes_written;
     for (uint32_t n = 0; n < 16; ++n) {
