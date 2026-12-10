@@ -122,9 +122,11 @@ struct Batch {
     std::vector<std::vector<Renderer::CopyRegion>> regions;
     std::vector<std::function<void(void*)>> overlays;
     uint32_t presents = 0, draw_count = 0;
+    size_t last_fs = kNone;  // the last draw's pixel uniforms in bytes (a draw with the same takes them)
     void clear() {
         cmds.clear(), bytes.clear(), draws.clear(), textures.clear(), images.clear(), regions.clear(), overlays.clear();
         presents = draw_count = 0;
+        last_fs = kNone;
     }
 };
 
@@ -288,18 +290,26 @@ public:
         if (c.vs_uniforms) {
             // Only the vec4s the program reads (a few dozen of the 194): the
             // renderer looks at no others (put_vertex_uniforms).
-            if (!read_.valid || read_.key != c.vs_key) read_ = {true, c.vs_key, vs_uniforms_read(rec.cmd.vs_program)};
+            Read& read = read_[size_t(c.vs_key ^ c.vs_key >> 32) % read_.size()];
+            if (!read.valid || read.key != c.vs_key) read = {true, c.vs_key, vs_uniforms_read(rec.cmd.vs_program)};
             std::byte* to = b.bytes.take(size_t(nv2a::kVsUniformVec4s) * 16, &rec.vs_uniforms);
             const auto* from = reinterpret_cast<const std::byte*>(c.vs_uniforms);
             for (uint32_t w = 0; w < 4; ++w)
-                for (uint64_t bits = read_.bits[w]; bits;) {
+                for (uint64_t bits = read.bits[w]; bits;) {
                     const uint32_t lo = uint32_t(std::countr_zero(bits)), n = uint32_t(std::countr_one(bits >> lo));
                     const size_t at = size_t(w) * 64 + lo, count = std::min<size_t>(n, nv2a::kVsUniformVec4s > at ? nv2a::kVsUniformVec4s - at : 0);
                     if (count) std::memcpy(to + at * 16, from + at * 16, count * 16);
                     bits = lo + n >= 64 ? 0 : bits & ~((uint64_t(1) << (lo + n)) - 1);
                 }
         }
-        if (c.fs_uniforms) rec.fs_uniforms = b.bytes.put(c.fs_uniforms, size_t(nv2a::kFsUniformVec4s) * 16);
+        if (c.fs_uniforms) {
+            // The draw before's when the same (most are: their state is the
+            // same, issue_draw's translation kept): read, never written, by
+            // the render thread.
+            constexpr size_t kFsBytes = size_t(nv2a::kFsUniformVec4s) * 16;
+            if (b.last_fs != kNone && std::memcmp(b.bytes.at(b.last_fs), c.fs_uniforms, kFsBytes) == 0) rec.fs_uniforms = b.last_fs;
+            else rec.fs_uniforms = b.last_fs = b.bytes.put(c.fs_uniforms, kFsBytes);
+        }
         b.cmds.push_back({Op::Draw, 0, 0, 0, 0, b.draws.size() - 1});
         if (++b.draw_count >= kBatchDraws) submit();
     }
@@ -382,12 +392,15 @@ private:
             return last;  // (a node: it stays where it is as the map grows, read by the render thread)
         }
     };
-    // The vertex uniforms the last program read (vs_uniforms_read), by its key.
+    // The vertex uniforms programs read (vs_uniforms_read), by their keys:
+    // the last few (the game switches between a handful of programs from
+    // draw to draw).
     struct Read {
         bool valid = false;
         uint64_t key = 0;
         std::array<uint64_t, 4> bits{};
-    } read_;
+    };
+    std::array<Read, 32> read_{};
     void submit() {
         if (cur_->cmds.empty()) return;
         std::unique_ptr<Batch> next;

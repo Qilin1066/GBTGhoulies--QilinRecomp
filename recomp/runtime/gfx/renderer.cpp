@@ -757,9 +757,14 @@ private:
     DescriptorKey last_key_{};
     VkDescriptorSet last_set_ = VK_NULL_HANDLE;
     static constexpr uint32_t kSlots = 3;  // at most
-    // Submissions in flight at once: 2, or 3 with QILIN_GPU_SLOTS=3 (the GPU
-    // further behind the CPU, for measuring; not yet shown to be faster).
-    uint32_t slot_count_ = [] { const char* e = std::getenv("QILIN_GPU_SLOTS"); return e && *e == '3' ? 3u : 2u; }();
+    // Submissions in flight at once: 3, or 2 with QILIN_GPU_SLOTS=2. With two,
+    // the render thread waited on the GPU's last frame and the GPU then had
+    // nothing until the next submit: idle gaps, its clocks dropping and
+    // rising, frame times swinging (the self test uncapped: frames differing
+    // from the last by 0.38 ms on average, 0.12 with three; 597 fps against
+    // 645, 1% low 125 against 139). The third adds latency only while the
+    // GPU is behind: a capped frame rate never fills it.
+    uint32_t slot_count_ = [] { const char* e = std::getenv("QILIN_GPU_SLOTS"); return e && *e == '2' ? 2u : 3u; }();
     struct Slot {
         VkCommandBuffer cmd = VK_NULL_HANDLE;
         VkFence fence = VK_NULL_HANDLE;

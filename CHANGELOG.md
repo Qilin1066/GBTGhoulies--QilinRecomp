@@ -11,6 +11,16 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+### Changed
+
+- A draw's state is translated again only when something it is made from has changed: the vertex program chosen, the register combiners and their uniforms, blending, depth, stencil, culling and the scissor are the draw before's when the texture-stage and render-state tables, the device's shader and viewport words, the vertex program's flags, the stages' texture formats, the primitive, the vertex inputs and program memory are all as they were (`translate_state`, `StateInputs` in `host/d3d.cpp`). In the self test 79% of draws are translated so. The textures are still bound at every draw, and the vertex uniforms made (the game sets an object's matrices between most draws). `QILIN_CHECK_STATE_CACHE=1` translates every such draw afresh too and reports any difference: none in 55 million draws of the self test. `QILIN_DRAW_STATS=1` prints the share. The game thread's busy time per frame in the self test, uncapped: 1.30 ms before, 1.13 ms after.
+- Three submissions in flight to the GPU by default, not two (`QILIN_GPU_SLOTS=2` for two). With two, the render thread waited for the GPU's last frame, and the GPU then idled until the next submit, its clocks falling and rising: uncapped frame rates swung constantly. In the self test, uncapped, a frame's time differed from the one before by 0.12 ms on average instead of 0.38; 645 fps instead of 597, the 1% low 139 instead of 125. A capped frame rate never fills the third, so adds no latency.
+- The draw path's hot spots, from a line-level profile of the runtime:
+  - The vertex runs kept in the vertex arena are looked up through a flat index (open addressing, `Device::RunIndex`), not the map alone, whose look-up was a cache miss or two a draw and an eighth of the runtime's time: the look-up and comparison of runs cost a quarter less.
+  - A vertex program load is compared with and copied into the GPU's program memory whole, as are vertex constants into their registers and D3D's shadow of them, not word by word: these loads cost 45% less.
+  - The lowest and highest index of an indexed draw are found eight at a time (SSE2, NEON).
+  - The render thread's batch takes a draw's pixel uniforms once for a run of draws with the same, and the vertex uniforms each program reads are kept for the last 32 programs, not the last one.
+
 ## [0.51.0] - 2026-12-09
 
 ### Added

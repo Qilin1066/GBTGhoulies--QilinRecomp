@@ -327,7 +327,7 @@ void report() {
         }
         std::fprintf(f, "\nOwn time of functions named like \"%s\", by line (%llu samples, %llu in the slowest 1%% of frames):\n", want,
                      static_cast<unsigned long long>(total), static_cast<unsigned long long>(slow_total));
-        top(f, "All frames:", lines, total, 60);
+        top(f, "All frames:", lines, total, 150);
         top(f, "Slowest 1% of frames:", slow_lines, slow_total, 40);
     }
     std::fclose(f);

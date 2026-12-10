@@ -245,11 +245,63 @@ struct Device {
         const TrackedBuffer* buffer = nullptr;  // its tracking
         uint32_t seen = 0;               // track.gen when they were last found the same (0: compare)
     };
-    std::unordered_map<uint64_t, VertexRun> vertex_runs;
+    // (Keys already mixed: hashed as they are, not byte by byte as std::hash does.)
+    struct MixedKey {
+        size_t operator()(uint64_t k) const noexcept { return size_t(k ^ k >> 29); }
+    };
+    std::unordered_map<uint64_t, VertexRun, MixedKey> vertex_runs;
+    // The runs by key in one flat table (open addressing, linear probing,
+    // half full at most): a look-up is a cache line or so, found or not,
+    // where the map's was a cache miss or two (its buckets, its nodes): a
+    // twelfth of the runtime's time. The map's entries stay where they are,
+    // so the table points at them; made again after a sweep erases any.
+    struct RunIndex {
+        struct Entry {
+            uint64_t key = 0;
+            VertexRun* run = nullptr;  // null: empty
+        };
+        std::vector<Entry> table;
+        size_t used = 0;
+        VertexRun* find(uint64_t key) const {
+            if (table.empty()) return nullptr;
+            const size_t mask = table.size() - 1;
+            for (size_t i = size_t(key ^ key >> 29) & mask;; i = (i + 1) & mask) {
+                const Entry& e = table[i];
+                if (!e.run) return nullptr;
+                if (e.key == key) return e.run;
+            }
+        }
+        void add(uint64_t key, VertexRun* run) {
+            if ((used + 1) * 2 > table.size()) grow(std::max<size_t>(1024, table.size() * 2));
+            put(key, run);
+        }
+        template <class Map> void rebuild(Map& runs) {
+            size_t size = 1024;
+            while (runs.size() * 2 >= size) size *= 2;
+            table.assign(size, Entry{});
+            used = 0;
+            for (auto& [key, run] : runs) put(key, &run);
+        }
+
+    private:
+        void put(uint64_t key, VertexRun* run) {
+            const size_t mask = table.size() - 1;
+            size_t i = size_t(key ^ key >> 29) & mask;
+            while (table[i].run) i = (i + 1) & mask;
+            table[i] = {key, run}, ++used;
+        }
+        void grow(size_t size) {
+            std::vector<Entry> old = std::move(table);
+            table.assign(size, Entry{});
+            used = 0;
+            for (const Entry& e : old)
+                if (e.run) put(e.key, e.run);
+        }
+    } run_index;
     // Runs seen in one frame only so far, by key: the swap they were first
     // drawn in. A run takes room in the vertex arena once it's drawn again
     // in a later frame (stream_from_arena).
-    std::unordered_map<uint64_t, uint32_t> run_candidates;
+    std::unordered_map<uint64_t, uint32_t, MixedKey> run_candidates;
     uint64_t runs_admitted = 0, runs_turned_away = 0;
     bool muted = false;  // the sound off while the window lacks the focus (apply_volume)
     uint32_t arena_full = 0;  // runs converted for their draw only, for want of room in the arena
@@ -2040,14 +2092,17 @@ void forget_vertex_run(Device& d, Device::VertexRun& r) {
 
 // Runs not drawn lately leave the arena (periodically, or under pressure).
 void sweep_vertex_runs(Device& d, uint32_t idle) {
+    bool erased = false;
     for (auto it = d.vertex_runs.begin(); it != d.vertex_runs.end();) {
         if (d.swaps - it->second.used > idle) {
             forget_vertex_run(d, it->second);
             it = d.vertex_runs.erase(it);
+            erased = true;
         } else {
             ++it;
         }
     }
+    if (erased) d.run_index.rebuild(d.vertex_runs);
 }
 
 // One stream's attributes for a run of vertices from the vertex arena:
@@ -2120,15 +2175,17 @@ bool stream_from_arena(rt::Context& c, Device& d, const std::array<Slot, 16>& sl
     // frame's draws (about 1,500), the scenery's included, were converted
     // for their draw only, every frame. Its first frame a run is converted
     // for each draw, as a run without room is.
-    auto known = d.vertex_runs.find(key);
-    if (known == d.vertex_runs.end()) {
+    // (The run through the flat index: Device::RunIndex.)
+    Device::VertexRun* run = d.run_index.find(key);
+    if (!run) {
         const auto [candidate, inserted] = d.run_candidates.try_emplace(key, d.swaps);
         if (inserted || candidate->second == d.swaps) return ++d.runs_turned_away, false;
         d.run_candidates.erase(candidate);
         ++d.runs_admitted;
-        known = d.vertex_runs.try_emplace(key).first;
+        run = &d.vertex_runs.try_emplace(key).first->second;
+        d.run_index.add(key, run);
     }
-    Device::VertexRun& r = known->second;
+    Device::VertexRun& r = *run;
     const bool same_run = r.at == stream_at && r.stride == stride && r.count == count && r.layout == layout && r.base == base;
     if (!same_run) {  // new, or another run under the same key: start over
         forget_vertex_run(d, r);
@@ -3293,34 +3350,66 @@ typename Map::mapped_type* find_kept(const Device& d, Map& m, uint64_t key) {
     return e.value;
 }
 
-void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertices&& v, std::vector<uint32_t> seq, bool indexed,
-                const RawIndices& raw = {}) {
-    st(c, kDeviceStorage + 8, ld(c, kDeviceStorage + 8) | 0x800u);
-    if (!v.count) {
-        t_spare_vertices = std::move(v), t_spare_sequence = std::move(seq);
-        return;
+// A draw's state translated (translate_state): the vertex program chosen,
+// the combiners and their uniforms, the fixed-function state, the textures
+// bound. Not the vertex uniforms (made at every draw: the game sets an
+// object's matrices between most draws), nor anything of the vertices.
+struct StageBinding {
+    const Device::CachedTexture* t[4] = {};
+    uint32_t levels[4] = {};
+    uint32_t textures[4] = {};
+    gfx::SamplerDesc samplers[4];
+    uint8_t dims[4] = {};
+    float scale[4][3] = {{1, 1, 1}, {1, 1, 1}, {1, 1, 1}, {1, 1, 1}};  // 1/size for linear textures, else 1
+    // What the translation took from the textures: the same for another
+    // draw's textures means the same translation.
+    bool same_shape(const StageBinding& o) const {
+        return std::memcmp(dims, o.dims, sizeof dims) == 0 && std::memcmp(scale, o.scale, sizeof scale) == 0;
     }
-    // An attribute the vertices don't have reads the GPU's register for it:
-    // the last value SetVertexData* wrote there (0, 0, 0, 1 if never written).
-    for (uint32_t n = 0; n < 16; ++n) {
-        if ((v.mask & (1u << n)) || !(d.attributes_written & (1u << n))) continue;
-        v.mask |= 1u << n;
-        static const bool off = [] { const char* e = std::getenv("QILIN_NO_VERTEX_CACHE"); return e && *e == '1'; }();
-        if (off) {
-            v.attr[n].resize(size_t(v.count) * 4);
-            for (uint32_t i = 0; i < v.count; ++i) std::copy_n(d.attribute_values[n], 4, &v.attr[n][size_t(i) * 4]);
-            continue;
+};
+struct Translated {
+    gfx::DrawCmd cmd;  // the state's fields (not the vertices, indices or uniforms)
+    gfx::nv2a::CombinerSetup cs;
+    std::vector<float> fsu;
+    bool passthrough = false, fixed_function = false;
+    const int* position_at = nullptr;  // the program's position matrix (flat draws), where known
+    StageBinding binding;
+};
+
+// The textures the stages sample, at every draw: each one's texture (made or
+// updated as its memory has changed, stage_texture) and sampler. `last`:
+// the draw before's, whose samplers are kept for the same texture (the
+// stage's states then being the same).
+StageBinding bind_stage_textures(rt::Context& c, Device& d, const char* fn, uint32_t modes, const StageBinding* last) {
+    StageBinding b;
+    // Every mode that samples its stage's texture: the projected ones,
+    // the bump maps, the dependent reads and the dot-product lookups.
+    constexpr uint32_t kSamples = 1u << 1 | 1u << 2 | 1u << 3 | 1u << 6 | 1u << 7 | 1u << 9 | 1u << 11 | 1u << 12 | 1u << 13 | 1u << 14 | 1u << 15 | 1u << 16;
+    for (uint32_t stage = 0; stage < 4; ++stage) {
+        const uint32_t mode = modes >> (5 * stage) & 0x1F;
+        const uint32_t tex = ld(c, kDeviceStorage + 0xF78 + 4 * stage);
+        if (!tex || !(kSamples >> mode & 1)) continue;
+        const Device::CachedTexture* t = stage_texture(c, d, fn, tex, stage);
+        const uint32_t levels = std::max(1u, ld(c, tex + 12) >> 16 & 0xF);
+        b.t[stage] = t, b.levels[stage] = levels;
+        b.dims[stage] = uint8_t(t->dims);
+        b.textures[stage] = t->id;
+        b.samplers[stage] = last && last->t[stage] == t && last->levels[stage] == levels ? last->samplers[stage]
+                                                                                        : stage_sampler(c, fn, stage, *t, levels);
+        if (t->linear) {  // the hardware addresses linear textures in texels
+            b.scale[stage][0] = 1.0f / float(t->width);
+            b.scale[stage][1] = 1.0f / float(t->height);
+            b.scale[stage][2] = 1.0f / float(t->depth);
         }
-        v.attr[n].assign(d.attribute_values[n], d.attribute_values[n] + 4);  // one value, for every vertex
-        v.constant |= 1u << n;
     }
+    return b;
+}
+
+void translate_state(rt::Context& c, Device& d, const char* fn, uint32_t prim, const Vertices& v, Translated& o) {
     const uint32_t dev = kDeviceStorage;
     auto rs = [&](uint32_t i) { return ld(c, kRenderStateTable + 4 * i); };
-
-    // The back buffer, or a texture the game renders into.
-    const auto [target_w, target_h] = apply_target(c, d, fn);
-
-    gfx::DrawCmd cmd;
+    gfx::DrawCmd& cmd = o.cmd;
+    cmd = gfx::DrawCmd{};
     // The vertex program at the selected slot of the GPU's program memory,
     // or the fixed-function pipeline as one.
     const uint32_t vs_flags = ld(c, ld(c, dev + kDevVertexShader) + 4);
@@ -3342,7 +3431,6 @@ void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertic
             prog = gfx::vsh::decode(words.data(), words.size(), &error);
             if (!prog) unmodelled(fn, "the passthrough program doesn't decode (" + error + ")");
         }
-        passthrough_constants(c, d);
     } else if (fixed_function) {
         FixedFunction f = fixed_function_program(c, d, fn, prim == 1, uint64_t(v.mask) << 40);
         vs_key = f.key ^ (uint64_t(v.mask) << 40);
@@ -3386,7 +3474,8 @@ void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertic
     }
 
     // The register combiners as the render states hold them.
-    gfx::nv2a::CombinerSetup cs{};
+    gfx::nv2a::CombinerSetup& cs = o.cs;
+    cs = {};
     for (uint32_t i = 0; i < 8; ++i) {
         cs.alpha_inputs[i] = rs(i);
         cs.alpha_outputs[i] = rs(kRsPsAlphaOutputs + i);
@@ -3399,7 +3488,7 @@ void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertic
     cs.input_texture = rs(kRsPsInputTexture), cs.dot_mapping = rs(kRsPsDotMapping), cs.compare_mode = rs(kRsPsCompareMode);
     cs.alpha_func = rs(kRsAlphaTestEnable) ? rs(kRsAlphaFunc) : 0;
 
-    thread_local std::vector<float> fsu;
+    std::vector<float>& fsu = o.fsu;
     fsu.assign(gfx::nv2a::kFsUniformVec4s * 4, 0.0f);
     const bool fixed_pixels = !ld(c, dev + 0x780);  // no pixel shader: the texture-stage operations
     if (fixed_pixels) {
@@ -3418,10 +3507,7 @@ void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertic
     fsu[gfx::nv2a::kFsFogParams * 4 + 0] = fog.p0;
     fsu[gfx::nv2a::kFsFogParams * 4 + 1] = fog.p1;
     for (uint32_t stage = 0; stage < 4; ++stage) {
-        fsu[(gfx::nv2a::kFsTexScale + stage) * 4 + 0] = fsu[(gfx::nv2a::kFsTexScale + stage) * 4 + 1] = 1;
-        fsu[(gfx::nv2a::kFsTexScale + stage) * 4 + 2] = 1;
         const uint32_t mode = cs.texture_modes >> (5 * stage) & 0x1F;
-        const uint32_t tex = ld(c, dev + 0xF78 + 4 * stage);
         // The bump-environment matrix and luminance terms, from the table
         // entries of the stage D3D pushed them for: the stage itself under a
         // pixel shader, else the one before (SetTextureState_BumpEnv, 0x1719D0).
@@ -3436,19 +3522,13 @@ void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertic
             fsu[(gfx::nv2a::kFsBumpLum + stage) * 4 + 0] = tsf(kTsBumpEnvLScale);
             fsu[(gfx::nv2a::kFsBumpLum + stage) * 4 + 1] = tsf(kTsBumpEnvLOffset);
         }
-        // Every mode that samples its stage's texture: the projected ones,
-        // the bump maps, the dependent reads and the dot-product lookups.
-        constexpr uint32_t kSamples = 1u << 1 | 1u << 2 | 1u << 3 | 1u << 6 | 1u << 7 | 1u << 9 | 1u << 11 | 1u << 12 | 1u << 13 | 1u << 14 | 1u << 15 | 1u << 16;
-        if (!tex || !(kSamples >> mode & 1)) continue;
-        const Device::CachedTexture* t = stage_texture(c, d, fn, tex, stage);
-        cs.texture_dims[stage] = uint8_t(t->dims);
-        cmd.textures[stage] = t->id;
-        cmd.samplers[stage] = stage_sampler(c, fn, stage, *t, std::max(1u, ld(c, tex + 12) >> 16 & 0xF));
-        if (t->linear) {  // the hardware addresses linear textures in texels
-            fsu[(gfx::nv2a::kFsTexScale + stage) * 4 + 0] = 1.0f / float(t->width);
-            fsu[(gfx::nv2a::kFsTexScale + stage) * 4 + 1] = 1.0f / float(t->height);
-            fsu[(gfx::nv2a::kFsTexScale + stage) * 4 + 2] = 1.0f / float(t->depth);
-        }
+    }
+    // The stages' textures (bind_stage_textures): their dimensions in the
+    // setup, the texel scales of linear ones in the uniforms.
+    o.binding = bind_stage_textures(c, d, fn, cs.texture_modes, nullptr);
+    for (uint32_t stage = 0; stage < 4; ++stage) {
+        cs.texture_dims[stage] = o.binding.dims[stage];
+        for (uint32_t k = 0; k < 3; ++k) fsu[(gfx::nv2a::kFsTexScale + stage) * 4 + k] = o.binding.scale[stage][k];
     }
     if (const char* why = gfx::nv2a::combiners_unsupported(cs)) {
         std::string formats;
@@ -3474,126 +3554,6 @@ void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertic
     }
     color_to_float(rs(kRsFogColor), &fsu[gfx::nv2a::kFsFogColor * 4]);
     fsu[gfx::nv2a::kFsAlphaRef * 4] = float(rs(kRsAlphaRef) & 0xFF);
-
-    // Vertex constants, with the viewport's and the renderer's own.
-    thread_local std::vector<float> vsu;
-    // The game's constants, then the renderer's own vec4s (kVsScreen,
-    // kVsPixels) from zeros: every float written, without clearing the whole
-    // block first at every draw.
-    static_assert(sizeof d.vs_constants == gfx::nv2a::kVsConstants * 16 && gfx::nv2a::kVsUniformVec4s == gfx::nv2a::kVsConstants + 2);
-    vsu.resize(gfx::nv2a::kVsUniformVec4s * 4);
-    std::memcpy(vsu.data(), d.vs_constants, sizeof d.vs_constants);
-    std::fill_n(&vsu[gfx::nv2a::kVsConstants * 4], 8, 0.0f);
-    viewport_constants(c, &vsu[58 * 4], &vsu[59 * 4]);  // c-38, c-37
-    if (fixed_function && (ld(c, kDirtyFlags) & 0x80000000u)) {
-        // The title's composite (SetModelView), already to the screen: the
-        // program's screen-space step only divides by w.
-        for (int col = 0; col < 4; ++col)
-            for (int row = 0; row < 4; ++row) vsu[size_t(col) * 4 + size_t(row)] = d.composite[row * 4 + col];
-        for (int col = 0; col < 4; ++col)
-            for (int row = 0; row < 4; ++row) vsu[16 + size_t(col) * 4 + size_t(row)] = d.model_view[row * 4 + col];
-        const float one[4] = {1, 1, 1, 0}, zero[4] = {};
-        std::copy_n(one, 4, &vsu[58 * 4]);
-        std::copy_n(zero, 4, &vsu[59 * 4]);
-    } else if (fixed_function) {
-        composite_constants(c, vsu.data());  // c0-c3, and the model view in c4-c7 (the program's own constants aren't used)
-    }
-    if (prim == 1) {
-        // The point size's constants (fixed_function_program): c8 the
-        // attenuation (C, B, 0, A), c9 (viewport height × size, or the size,
-        // minimum, maximum, 0); the screen uniform's w the size for programs
-        // that don't write oPts.
-        auto rf = [&](uint32_t i) { return std::bit_cast<float>(rs(i)); };
-        const float vh = float(ld(c, dev + kDevViewport + 12));
-        const float scale = rs(kRsPointScaleEnable) ? vh : 1.0f;
-        const float c8[4] = {rf(kRsPointScaleC), rf(kRsPointScaleB), 0.0f, rf(kRsPointScaleA)};
-        const float c9[4] = {scale * rf(kRsPointSize), rf(kRsPointSizeMin), std::min(rf(kRsPointSizeMax), 63.875f), 0.0f};
-        if (fixed_function) std::copy_n(c8, 4, &vsu[8 * 4]), std::copy_n(c9, 4, &vsu[9 * 4]);
-        vsu[gfx::nv2a::kVsScreen * 4 + 3] = rf(kRsPointSize);
-    }
-    const float zscale = std::bit_cast<float>(ld(c, dev + 0x944));
-    vsu[gfx::nv2a::kVsScreen * 4 + 0] = 2.0f / float(target_w);
-    vsu[gfx::nv2a::kVsScreen * 4 + 1] = 2.0f / float(target_h);
-    vsu[gfx::nv2a::kVsScreen * 4 + 2] = zscale > 0 ? 1.0f / zscale : 1.0f;
-    vsu[gfx::nv2a::kVsPixels * 4] = float(d.renderer->resolution_scale_y());
-    vsu[gfx::nv2a::kVsPixels * 4 + 1] = 1.0f;  // the HUD's squeeze across, and the x it's about (flat_overlay)
-    vsu[gfx::nv2a::kVsPixels * 4 + 2] = 0.0f;
-
-    // Flat: placed by a position matrix with no perspective (the HUD, the
-    // menus' and pages' pictures and text), and where on screen across.
-    bool flat = false;
-    float flat_x0 = 0, flat_x1 = 0, flat_y0 = 0, flat_y1 = 0;
-    if (const int* at = passthrough || v.attr[0].empty() ? nullptr : find_kept(d, d.position_matrix, vs_key); at && *at >= 0) {
-        const float* m = &vsu[size_t(*at) * 4];  // the x row at m[0], the w row at m[12]
-        if (m[12] == 0 && m[13] == 0 && m[14] == 0 && m[15] != 0) {
-            const float sx = vsu[(96 - 38) * 4], ox = vsu[(96 - 37) * 4], sy = vsu[(96 - 38) * 4 + 1], oy = vsu[(96 - 37) * 4 + 1];
-            flat_x0 = flat_y0 = INFINITY, flat_x1 = flat_y1 = -INFINITY;
-            for (uint32_t i = 0; i < v.count; ++i) {
-                const float* p = &v.attr[0][(v.constant & 1) ? 0 : size_t(i) * 4];
-                const float x = (p[0] * m[0] + p[1] * m[1] + p[2] * m[2] + p[3] * m[3]) * sx / (p[3] * m[15]) + ox;
-                const float y = (p[0] * m[4] + p[1] * m[5] + p[2] * m[6] + p[3] * m[7]) * sy / (p[3] * m[15]) + oy;
-                flat_x0 = std::min(flat_x0, x), flat_x1 = std::max(flat_x1, x);
-                flat_y0 = std::min(flat_y0, y), flat_y1 = std::max(flat_y1, y);
-            }
-            flat = v.count > 0;
-        }
-    }
-    // The HUD at its own shape on pictures wider than 4:3. The game lays its
-    // 2D out in 640×480 and, for 16:9, lets the TV stretch it with the 3D;
-    // what it draws flat across the whole frame (its menus and pages draw in
-    // a 4:3 viewport of their own, already their shape) is squeezed back by
-    // 4:3 over the picture's shape, about the screen's edge it's nearest (a
-    // part within the left or right third) or its middle. Pictures across
-    // the whole frame (videos, fades) stay as they are. A part is the line
-    // it's on: the flat draws of this frame and the last that share its
-    // height and sit within 3% of the frame's width of it, as the game draws
-    // a line of text in pieces (the pause menu's "Chapter 1, Scene 9:
-    // Basement" in three), which would otherwise each go their own way.
-    const platform::Settings* hs = d.config.settings;
-    //
-    // Custom placement (the settings' hud_placement): the HUD's corners (the
-    // heart and the count) are moved, each corner's pieces together, to the
-    // insets asked for from the screen's edges, squeezed about their own
-    // side (hud::corner_placement), at any HUD setting but "stretched",
-    // which only moves them.
-    const bool squeeze_hud = hs && hs->hud != platform::Settings::Hud::Stretched && d.aspect > 4.0f / 3.0f + 1e-3f;
-    const bool custom_hud = hs && hs->hud_placement == platform::Settings::HudPlacement::Custom;
-    hud::Offset hud_offset;
-    if (flat && (squeeze_hud || custom_hud)) {
-        const uint32_t target = ld(c, dev + kDevRenderTarget);
-        const bool frame_buffer = std::find(d.frame_buffers.begin(), d.frame_buffers.end(), target) != d.frame_buffers.end();
-        const float w = float(target_w);
-        if (frame_buffer && ld(c, dev + kDevViewport) == 0 && ld(c, dev + kDevViewport + 8) == target_w && flat_x1 - flat_x0 < 0.9f * w) {
-            d.flat_now.push_back({flat_x0, flat_x1, flat_y0, flat_y1});
-            float lo = flat_x0, hi = flat_x1;
-            const float gap = 0.03f * w, h = flat_y1 - flat_y0;
-            for (bool grew = true; grew;) {
-                grew = false;
-                for (const auto* list : {&d.flat_before, &d.flat_now})
-                    for (const auto& r : *list) {
-                        const float shared = std::min(r[3], flat_y1) - std::max(r[2], flat_y0);
-                        if (shared <= 0.5f * std::min(h, r[3] - r[2]) || r[0] > hi + gap || r[1] < lo - gap) continue;
-                        if (r[0] < lo || r[1] > hi) lo = std::min(lo, r[0]), hi = std::max(hi, r[1]), grew = true;
-                    }
-            }
-            const float centre = (lo + hi) * 0.5f;
-            const float k = squeeze_hud ? (4.0f / 3.0f) / d.aspect : 1.0f;
-            float about = hs->hud == platform::Settings::Hud::Middle ? w * 0.5f : centre < w / 3 ? 0.0f : centre > w * 2 / 3 ? w : w * 0.5f;
-            hud::Placement p;
-            if (custom_hud && hud::corner_placement({lo, hi, flat_y0, flat_y1}, d.flat_before, w, float(target_h), k, hs->hud_inset_x,
-                                                    hs->hud_inset_y, &p))
-                about = p.about, hud_offset = p.offset;
-            vsu[gfx::nv2a::kVsPixels * 4 + 1] = k;
-            vsu[gfx::nv2a::kVsPixels * 4 + 2] = about;
-        }
-    }
-    if (hud_offset.x != 0 || hud_offset.y != 0) {
-        // Programs apply c-37 after projection (XYZRHW quads c-95): moved
-        // there, before the squeeze across, so the size is kept.
-        float* offset = &vsu[(passthrough ? 1 : 59) * 4];
-        offset[0] += hud_offset.x / vsu[gfx::nv2a::kVsPixels * 4 + 1];
-        offset[1] += hud_offset.y;
-    }
 
     // Fixed-function state.
     cmd.blend = rs(kRsAlphaBlendEnable);
@@ -3673,23 +3633,298 @@ void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertic
     cmd.scissor.w = ld(c, dev + kDevViewport + 8);
     cmd.scissor.h = ld(c, dev + kDevViewport + 12);
 
-    cmd.primitive = convert_primitive(fn, prim, seq, indexed);
     cmd.vs_key = vs_key, cmd.fs_key = fs_key, cmd.vs_code = &vs_code, cmd.fs_code = &fs_code;
     if (const auto* p = find_kept(d, d.vs_programs, vs_key)) cmd.vs_program = p;
     if (const auto* p = find_kept(d, d.fs_setups, fs_key)) cmd.fs_setup = p;
+    for (uint32_t stage = 0; stage < 4; ++stage) cmd.textures[stage] = o.binding.textures[stage], cmd.samplers[stage] = o.binding.samplers[stage];
+    o.passthrough = passthrough, o.fixed_function = fixed_function;
+    o.position_at = passthrough ? nullptr : find_kept(d, d.position_matrix, vs_key);
+}
+
+// Everything translate_state reads, compared whole: the dirty flags, the
+// texture-stage and render-state tables (guest memory from the dirty flags
+// to the device object), the device's shader and viewport words, the
+// vertex program's flags, each stage's texture format and size (not which
+// texture: those are bound at every draw), the primitive, the vertex
+// inputs, and the loads into program memory. The draw before's
+// translation is this draw's when they're the same.
+constexpr uint32_t kStateTablesEnd = kDeviceStorage;  // the tables run up to the device object
+// (The tables are compared where they are, and copied only when they differ.)
+struct StateWords {
+    uint32_t flags, shader[8], viewport[8], vs_flags, textures[4][3];
+    uint32_t prim, mask, program_writes;
+};
+struct StateInputs {
+    uint8_t tables[kStateTablesEnd - kDirtyFlags];
+    StateWords words;
+};
+static_assert(std::is_trivially_copyable_v<StateWords> && sizeof(StateWords) % 4 == 0);
+void state_words(rt::Context& c, const Device& d, uint32_t prim, uint32_t mask, StateWords& in) {
+    std::memset(&in, 0, sizeof in);
+    const uint32_t dev = kDeviceStorage;
+    in.flags = ld(c, dev + 8);  // the device's flags word
+    std::memcpy(in.shader, c.mem + dev + 0x780, sizeof in.shader);  // the pixel shader, its final-combiner flag, the vertex shader, its handle and start
+    std::memcpy(in.viewport, c.mem + dev + kDevViewport, sizeof in.viewport);
+    in.vs_flags = ld(c, ld(c, dev + kDevVertexShader) + 4);
+    for (uint32_t stage = 0; stage < 4; ++stage)
+        if (const uint32_t tex = ld(c, dev + 0xF78 + 4 * stage)) in.textures[stage][0] = 1, in.textures[stage][1] = ld(c, tex + 12), in.textures[stage][2] = ld(c, tex + 16);
+    in.prim = prim, in.mask = mask, in.program_writes = d.vs_program_writes;
+}
+// QILIN_CHECK_STATE_CACHE=1: each draw whose translation is the draw
+// before's translated again too, any difference reported.
+bool check_state_cache() {
+    static const bool on = std::getenv("QILIN_CHECK_STATE_CACHE") != nullptr;
+    return on;
+}
+struct StateCache {
+    uint64_t device = 0;  // the Device's serial it is for
+    bool valid = false;
+    StateInputs in;
+    Translated tr;
+    uint64_t hits = 0, misses = 0, checked = 0, differed = 0;
+};
+StateCache& state_cache(const Device& d) {
+    thread_local StateCache cache;
+    if (cache.device != d.serial) cache.valid = false, cache.device = d.serial;
+    return cache;
+}
+void compare_translations(const Device& d, const char* fn, StateCache& sc, const Translated& fresh) {
+    const Translated& a = sc.tr;
+    const gfx::DrawCmd &x = a.cmd, &y = fresh.cmd;
+    std::string what;
+    auto differs = [&](bool same, const char* name) { if (!same) what += std::string(what.empty() ? "" : ", ") + name; };
+    differs(x.vs_key == y.vs_key && x.fs_key == y.fs_key && x.vs_code == y.vs_code && x.fs_code == y.fs_code && x.vs_program == y.vs_program &&
+                x.fs_setup == y.fs_setup, "shaders");
+    differs(a.cs == fresh.cs, "combiners");
+    differs(a.fsu.size() == fresh.fsu.size() && std::memcmp(a.fsu.data(), fresh.fsu.data(), a.fsu.size() * 4) == 0, "pixel uniforms");
+    differs(a.passthrough == fresh.passthrough && a.fixed_function == fresh.fixed_function && a.position_at == fresh.position_at, "vertex program kind");
+    differs(x.blend == y.blend && x.src_color == y.src_color && x.dst_color == y.dst_color && x.src_alpha == y.src_alpha && x.dst_alpha == y.dst_alpha &&
+                x.color_op == y.color_op && x.alpha_op == y.alpha_op && x.write_mask == y.write_mask &&
+                std::memcmp(x.blend_constant, y.blend_constant, sizeof x.blend_constant) == 0, "blending");
+    differs(std::bit_cast<uint32_t>(x.depth_bias) == std::bit_cast<uint32_t>(y.depth_bias) &&
+                std::bit_cast<uint32_t>(x.depth_slope) == std::bit_cast<uint32_t>(y.depth_slope) &&
+                std::bit_cast<uint32_t>(x.line_width) == std::bit_cast<uint32_t>(y.line_width), "bias or line width");
+    differs(x.depth_test == y.depth_test && x.depth_write == y.depth_write && x.depth_compare == y.depth_compare && x.stencil_test == y.stencil_test &&
+                x.stencil_compare == y.stencil_compare && x.stencil_fail == y.stencil_fail && x.stencil_depth_fail == y.stencil_depth_fail &&
+                x.stencil_pass == y.stencil_pass && x.stencil_ref == y.stencil_ref && x.stencil_read_mask == y.stencil_read_mask &&
+                x.stencil_write_mask == y.stencil_write_mask, "depth or stencil");
+    differs(x.cull == y.cull && x.scissor.x == y.scissor.x && x.scissor.y == y.scissor.y && x.scissor.w == y.scissor.w && x.scissor.h == y.scissor.h,
+            "cull or scissor");
+    bool textures = true;
+    for (uint32_t s = 0; s < 4; ++s) textures = textures && a.binding.textures[s] == fresh.binding.textures[s] && a.binding.samplers[s] == fresh.binding.samplers[s];
+    differs(textures, "textures or samplers");
+    ++sc.checked;
+    if (what.empty()) return;
+    if (++sc.differed <= 20)
+        std::fprintf(stderr, "qilin: state cache: draw %llu of frame %u (%s) kept a translation that differs in %s\n",
+                     (unsigned long long)(sc.hits + sc.misses), d.swaps, fn, what.c_str());
+}
+
+void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertices&& v, std::vector<uint32_t> seq, bool indexed,
+                const RawIndices& raw = {}) {
+    st(c, kDeviceStorage + 8, ld(c, kDeviceStorage + 8) | 0x800u);
+    if (!v.count) {
+        t_spare_vertices = std::move(v), t_spare_sequence = std::move(seq);
+        return;
+    }
+    // An attribute the vertices don't have reads the GPU's register for it:
+    // the last value SetVertexData* wrote there (0, 0, 0, 1 if never written).
+    for (uint32_t missing = d.attributes_written & ~v.mask & 0xFFFFu; missing; missing &= missing - 1) {
+        const uint32_t n = uint32_t(std::countr_zero(missing));
+        v.mask |= 1u << n;
+        static const bool off = [] { const char* e = std::getenv("QILIN_NO_VERTEX_CACHE"); return e && *e == '1'; }();
+        if (off) {
+            v.attr[n].resize(size_t(v.count) * 4);
+            for (uint32_t i = 0; i < v.count; ++i) std::copy_n(d.attribute_values[n], 4, &v.attr[n][size_t(i) * 4]);
+            continue;
+        }
+        v.attr[n].assign(d.attribute_values[n], d.attribute_values[n] + 4);  // one value, for every vertex
+        v.constant |= 1u << n;
+    }
+    const uint32_t dev = kDeviceStorage;
+    auto rs = [&](uint32_t i) { return ld(c, kRenderStateTable + 4 * i); };
+
+    // The back buffer, or a texture the game renders into.
+    const auto [target_w, target_h] = apply_target(c, d, fn);
+
+    // The draw's state, translated (translate_state): the draw before's
+    // translation when all it is made from is as it was then (StateInputs;
+    // a run of draws of one material, one character's parts), else made
+    // again. The textures are bound at every draw: they are the same kind
+    // as before, but not necessarily the same, and their memory is tracked
+    // on its own.
+    StateCache& sc = state_cache(d);
+    StateWords words;
+    state_words(c, d, prim, v.mask, words);
+    rt::check(mem(c), kDirtyFlags, sizeof sc.in.tables, 0);
+    const uint8_t* tables = c.mem + kDirtyFlags;
+    bool hit = sc.valid && std::memcmp(&sc.in.words, &words, sizeof words) == 0 && std::memcmp(sc.in.tables, tables, sizeof sc.in.tables) == 0;
+    if (hit) {
+        const StageBinding b = bind_stage_textures(c, d, fn, sc.tr.cs.texture_modes, &sc.tr.binding);
+        hit = b.same_shape(sc.tr.binding);
+        if (hit) sc.tr.binding = b;
+    }
+    if (hit) {
+        ++sc.hits;
+        if (check_state_cache()) {
+            Translated fresh;
+            translate_state(c, d, fn, prim, v, fresh);
+            compare_translations(d, fn, sc, fresh);
+        }
+    } else {
+        ++sc.misses;
+        translate_state(c, d, fn, prim, v, sc.tr);
+        std::memcpy(sc.in.tables, tables, sizeof sc.in.tables);
+        std::memcpy(&sc.in.words, &words, sizeof words);
+        sc.valid = true;
+    }
+    static const bool stats = std::getenv("QILIN_DRAW_STATS") != nullptr;
+    if (stats && (sc.hits + sc.misses) % 100000 == 0)
+        std::fprintf(stderr, "qilin: state cache: %llu draws, %.1f%% translated as the one before%s\n", (unsigned long long)(sc.hits + sc.misses),
+                     100.0 * double(sc.hits) / double(sc.hits + sc.misses),
+                     check_state_cache() ? strf(" (%llu checked, %llu differed)", (unsigned long long)sc.checked, (unsigned long long)sc.differed).c_str() : "");
+    const Translated& tr = sc.tr;
+    gfx::DrawCmd cmd = tr.cmd;
+    for (uint32_t stage = 0; stage < 4; ++stage) cmd.textures[stage] = tr.binding.textures[stage], cmd.samplers[stage] = tr.binding.samplers[stage];
+    const bool passthrough = tr.passthrough, fixed_function = tr.fixed_function;
+    const gfx::nv2a::CombinerSetup& cs = tr.cs;
+
+    // Vertex constants, with the viewport's and the renderer's own.
+    thread_local std::vector<float> vsu;
+    if (passthrough) passthrough_constants(c, d);
+    // The game's constants, then the renderer's own vec4s (kVsScreen,
+    // kVsPixels) from zeros: every float written, without clearing the whole
+    // block first at every draw.
+    static_assert(sizeof d.vs_constants == gfx::nv2a::kVsConstants * 16 && gfx::nv2a::kVsUniformVec4s == gfx::nv2a::kVsConstants + 2);
+    vsu.resize(gfx::nv2a::kVsUniformVec4s * 4);
+    std::memcpy(vsu.data(), d.vs_constants, sizeof d.vs_constants);
+    std::fill_n(&vsu[gfx::nv2a::kVsConstants * 4], 8, 0.0f);
+    viewport_constants(c, &vsu[58 * 4], &vsu[59 * 4]);  // c-38, c-37
+    if (fixed_function && (ld(c, kDirtyFlags) & 0x80000000u)) {
+        // The title's composite (SetModelView), already to the screen: the
+        // program's screen-space step only divides by w.
+        for (int col = 0; col < 4; ++col)
+            for (int row = 0; row < 4; ++row) vsu[size_t(col) * 4 + size_t(row)] = d.composite[row * 4 + col];
+        for (int col = 0; col < 4; ++col)
+            for (int row = 0; row < 4; ++row) vsu[16 + size_t(col) * 4 + size_t(row)] = d.model_view[row * 4 + col];
+        const float one[4] = {1, 1, 1, 0}, zero[4] = {};
+        std::copy_n(one, 4, &vsu[58 * 4]);
+        std::copy_n(zero, 4, &vsu[59 * 4]);
+    } else if (fixed_function) {
+        composite_constants(c, vsu.data());  // c0-c3, and the model view in c4-c7 (the program's own constants aren't used)
+    }
+    if (prim == 1) {
+        // The point size's constants (fixed_function_program): c8 the
+        // attenuation (C, B, 0, A), c9 (viewport height × size, or the size,
+        // minimum, maximum, 0); the screen uniform's w the size for programs
+        // that don't write oPts.
+        auto rf = [&](uint32_t i) { return std::bit_cast<float>(rs(i)); };
+        const float vh = float(ld(c, dev + kDevViewport + 12));
+        const float scale = rs(kRsPointScaleEnable) ? vh : 1.0f;
+        const float c8[4] = {rf(kRsPointScaleC), rf(kRsPointScaleB), 0.0f, rf(kRsPointScaleA)};
+        const float c9[4] = {scale * rf(kRsPointSize), rf(kRsPointSizeMin), std::min(rf(kRsPointSizeMax), 63.875f), 0.0f};
+        if (fixed_function) std::copy_n(c8, 4, &vsu[8 * 4]), std::copy_n(c9, 4, &vsu[9 * 4]);
+        vsu[gfx::nv2a::kVsScreen * 4 + 3] = rf(kRsPointSize);
+    }
+    const float zscale = std::bit_cast<float>(ld(c, dev + 0x944));
+    vsu[gfx::nv2a::kVsScreen * 4 + 0] = 2.0f / float(target_w);
+    vsu[gfx::nv2a::kVsScreen * 4 + 1] = 2.0f / float(target_h);
+    vsu[gfx::nv2a::kVsScreen * 4 + 2] = zscale > 0 ? 1.0f / zscale : 1.0f;
+    vsu[gfx::nv2a::kVsPixels * 4] = float(d.renderer->resolution_scale_y());
+    vsu[gfx::nv2a::kVsPixels * 4 + 1] = 1.0f;  // the HUD's squeeze across, and the x it's about (flat_overlay)
+    vsu[gfx::nv2a::kVsPixels * 4 + 2] = 0.0f;
+
+    // Flat: placed by a position matrix with no perspective (the HUD, the
+    // menus' and pages' pictures and text), and where on screen across.
+    bool flat = false;
+    float flat_x0 = 0, flat_x1 = 0, flat_y0 = 0, flat_y1 = 0;
+    if (const int* at = v.attr[0].empty() ? nullptr : tr.position_at; at && *at >= 0) {
+        const float* m = &vsu[size_t(*at) * 4];  // the x row at m[0], the w row at m[12]
+        if (m[12] == 0 && m[13] == 0 && m[14] == 0 && m[15] != 0) {
+            const float sx = vsu[(96 - 38) * 4], ox = vsu[(96 - 37) * 4], sy = vsu[(96 - 38) * 4 + 1], oy = vsu[(96 - 37) * 4 + 1];
+            flat_x0 = flat_y0 = INFINITY, flat_x1 = flat_y1 = -INFINITY;
+            for (uint32_t i = 0; i < v.count; ++i) {
+                const float* p = &v.attr[0][(v.constant & 1) ? 0 : size_t(i) * 4];
+                const float x = (p[0] * m[0] + p[1] * m[1] + p[2] * m[2] + p[3] * m[3]) * sx / (p[3] * m[15]) + ox;
+                const float y = (p[0] * m[4] + p[1] * m[5] + p[2] * m[6] + p[3] * m[7]) * sy / (p[3] * m[15]) + oy;
+                flat_x0 = std::min(flat_x0, x), flat_x1 = std::max(flat_x1, x);
+                flat_y0 = std::min(flat_y0, y), flat_y1 = std::max(flat_y1, y);
+            }
+            flat = v.count > 0;
+        }
+    }
+    // The HUD at its own shape on pictures wider than 4:3. The game lays its
+    // 2D out in 640×480 and, for 16:9, lets the TV stretch it with the 3D;
+    // what it draws flat across the whole frame (its menus and pages draw in
+    // a 4:3 viewport of their own, already their shape) is squeezed back by
+    // 4:3 over the picture's shape, about the screen's edge it's nearest (a
+    // part within the left or right third) or its middle. Pictures across
+    // the whole frame (videos, fades) stay as they are. A part is the line
+    // it's on: the flat draws of this frame and the last that share its
+    // height and sit within 3% of the frame's width of it, as the game draws
+    // a line of text in pieces (the pause menu's "Chapter 1, Scene 9:
+    // Basement" in three), which would otherwise each go their own way.
+    const platform::Settings* hs = d.config.settings;
+    //
+    // Custom placement (the settings' hud_placement): the HUD's corners (the
+    // heart and the count) are moved, each corner's pieces together, to the
+    // insets asked for from the screen's edges, squeezed about their own
+    // side (hud::corner_placement), at any HUD setting but "stretched",
+    // which only moves them.
+    const bool squeeze_hud = hs && hs->hud != platform::Settings::Hud::Stretched && d.aspect > 4.0f / 3.0f + 1e-3f;
+    const bool custom_hud = hs && hs->hud_placement == platform::Settings::HudPlacement::Custom;
+    hud::Offset hud_offset;
+    if (flat && (squeeze_hud || custom_hud)) {
+        const uint32_t target = ld(c, dev + kDevRenderTarget);
+        const bool frame_buffer = std::find(d.frame_buffers.begin(), d.frame_buffers.end(), target) != d.frame_buffers.end();
+        const float w = float(target_w);
+        if (frame_buffer && ld(c, dev + kDevViewport) == 0 && ld(c, dev + kDevViewport + 8) == target_w && flat_x1 - flat_x0 < 0.9f * w) {
+            d.flat_now.push_back({flat_x0, flat_x1, flat_y0, flat_y1});
+            float lo = flat_x0, hi = flat_x1;
+            const float gap = 0.03f * w, h = flat_y1 - flat_y0;
+            for (bool grew = true; grew;) {
+                grew = false;
+                for (const auto* list : {&d.flat_before, &d.flat_now})
+                    for (const auto& r : *list) {
+                        const float shared = std::min(r[3], flat_y1) - std::max(r[2], flat_y0);
+                        if (shared <= 0.5f * std::min(h, r[3] - r[2]) || r[0] > hi + gap || r[1] < lo - gap) continue;
+                        if (r[0] < lo || r[1] > hi) lo = std::min(lo, r[0]), hi = std::max(hi, r[1]), grew = true;
+                    }
+            }
+            const float centre = (lo + hi) * 0.5f;
+            const float k = squeeze_hud ? (4.0f / 3.0f) / d.aspect : 1.0f;
+            float about = hs->hud == platform::Settings::Hud::Middle ? w * 0.5f : centre < w / 3 ? 0.0f : centre > w * 2 / 3 ? w : w * 0.5f;
+            hud::Placement p;
+            if (custom_hud && hud::corner_placement({lo, hi, flat_y0, flat_y1}, d.flat_before, w, float(target_h), k, hs->hud_inset_x,
+                                                    hs->hud_inset_y, &p))
+                about = p.about, hud_offset = p.offset;
+            vsu[gfx::nv2a::kVsPixels * 4 + 1] = k;
+            vsu[gfx::nv2a::kVsPixels * 4 + 2] = about;
+        }
+    }
+    if (hud_offset.x != 0 || hud_offset.y != 0) {
+        // Programs apply c-37 after projection (XYZRHW quads c-95): moved
+        // there, before the squeeze across, so the size is kept.
+        float* offset = &vsu[(passthrough ? 1 : 59) * 4];
+        offset[0] += hud_offset.x / vsu[gfx::nv2a::kVsPixels * 4 + 1];
+        offset[1] += hud_offset.y;
+    }
+
+    cmd.primitive = convert_primitive(fn, prim, seq, indexed);
     cmd.inputs = v.mask;
     cmd.vertex_count = v.count;
-    for (uint32_t n = 0; n < 16; ++n)
-        if (v.mask & (1u << n)) {
-            cmd.attributes[n] = v.attr[n].data();
-            cmd.arena[n] = v.arena[n];
-            if (v.constant & (1u << n)) cmd.constant_inputs |= 1u << n;
-        }
+    for (uint32_t bits = v.mask & 0xFFFFu; bits; bits &= bits - 1) {
+        const uint32_t n = uint32_t(std::countr_zero(bits));
+        cmd.attributes[n] = v.attr[n].data();
+        cmd.arena[n] = v.arena[n];
+    }
+    cmd.constant_inputs = v.constant & v.mask;
     if (raw.at) cmd.indices_u16 = raw.at, cmd.index_count = raw.count, cmd.base_vertex = raw.base_vertex;
     else if (indexed) cmd.indices = seq.data(), cmd.index_count = uint32_t(seq.size());
     cmd.vs_uniforms = vsu.data();
-    cmd.fs_uniforms = fsu.data();
+    cmd.fs_uniforms = tr.fsu.data();
     if (trace_draws(d)) {
+        const uint32_t zenable = rs(kRsZEnable), cw = rs(kRsColorWriteEnable), cull = rs(kRsCullMode);
         std::string t;
         for (uint32_t stage = 0; stage < 4; ++stage)
             if (const uint32_t tex = ld(c, dev + 0xF78 + 4 * stage); tex && cmd.textures[stage])
@@ -3728,7 +3963,7 @@ void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertic
                           cs.alpha_outputs[i], rs(kRsPsConstant0 + i), rs(kRsPsConstant1 + i));
             if (g_capture.log) {  // the program's first constants and the viewport's (c-38, c-37)
                 for (int k : {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, -38, -37}) {
-                    const float* q = &vsu[size_t(96 + k) * 4];
+                    const float* q = cmd.vs_uniforms + size_t(96 + k) * 4;
                     x += strf("%sc%d=(%.9g %.9g %.9g %.9g)", k % 4 == 0 || k == -38 ? "\n  " : " ", k, double(q[0]), double(q[1]), double(q[2]), double(q[3]));
                 }
                 x += "\n";
@@ -3841,6 +4076,44 @@ void draw_vertices_up(rt::Context& c) {
 
 // VOID D3DDevice_DrawIndexedVertices(D3DPRIMITIVETYPE, UINT VertexCount, CONST WORD* pIndexData):
 // relative to the base vertex index SetIndices left at +0x1C.
+// The lowest and highest of n 16-bit indices (unaligned) into lo and hi,
+// eight at a time where the host has vectors (the compiler left the plain
+// loop scalar: a fiftieth of the runtime's time).
+void index_bounds(const uint8_t* src, uint32_t n, uint32_t& lo, uint32_t& hi) {
+    uint32_t k = 0;
+#if defined(QILIN_MMX_SSE2)
+    if (n >= 8) {
+        // Unsigned through signed: the top bit flipped.
+        const __m128i flip = _mm_set1_epi16(INT16_MIN);
+        __m128i vlo = _mm_set1_epi16(0x7FFF), vhi = _mm_set1_epi16(INT16_MIN);
+        for (; k + 8 <= n; k += 8) {
+            const __m128i x = _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(src + 2 * size_t(k))), flip);
+            vlo = _mm_min_epi16(vlo, x), vhi = _mm_max_epi16(vhi, x);
+        }
+        alignas(16) uint16_t l[8], h[8];
+        _mm_store_si128(reinterpret_cast<__m128i*>(l), _mm_xor_si128(vlo, flip));
+        _mm_store_si128(reinterpret_cast<__m128i*>(h), _mm_xor_si128(vhi, flip));
+        for (int i = 0; i < 8; ++i) lo = std::min<uint32_t>(lo, l[i]), hi = std::max<uint32_t>(hi, h[i]);
+    }
+#elif defined(QILIN_MMX_NEON)
+    if (n >= 8) {
+        uint16x8_t vlo = vdupq_n_u16(0xFFFF), vhi = vdupq_n_u16(0);
+        for (; k + 8 <= n; k += 8) {
+            uint16_t w[8];
+            std::memcpy(w, src + 2 * size_t(k), 16);
+            const uint16x8_t x = vld1q_u16(w);
+            vlo = vminq_u16(vlo, x), vhi = vmaxq_u16(vhi, x);
+        }
+        lo = std::min<uint32_t>(lo, vminvq_u16(vlo)), hi = std::max<uint32_t>(hi, vmaxvq_u16(vhi));
+    }
+#endif
+    for (; k < n; ++k) {
+        uint16_t i;
+        std::memcpy(&i, src + 2 * size_t(k), 2);
+        lo = std::min<uint32_t>(lo, i), hi = std::max<uint32_t>(hi, i);
+    }
+}
+
 void draw_indexed_vertices(rt::Context& c) {
     const char* fn = "D3DDevice_DrawIndexedVertices";
     Device& d = device(fn);
@@ -3852,12 +4125,7 @@ void draw_indexed_vertices(rt::Context& c) {
     rt::check(mem(c), index_data, uint64_t(count) * 2, 0);
     const uint8_t* src = mem(c).base + index_data;
     uint32_t lo = 0xFFFF, hi = 0;
-    for (uint32_t k = 0; k < count; ++k) {
-        uint16_t i;
-        std::memcpy(&i, src + 2 * k, 2);
-        lo = std::min<uint32_t>(lo, i);
-        hi = std::max<uint32_t>(hi, i);
-    }
+    index_bounds(src, count, lo, hi);
     if (!count) lo = hi = 0;
     // The vertices from the lowest index on. Points, lines, line strips,
     // triangle lists and strips take the game's indices as they are, the
@@ -4407,10 +4675,14 @@ constexpr uint32_t kVsConstantShadow = 0x180D50;
 void load_vs_constants(rt::Context& c, const char* fn, uint32_t reg, uint32_t data, uint32_t dwords, bool shadow) {
     Device& d = device(fn);
     if (reg >= 192 || dwords > 4 * (192 - reg)) unmodelled(fn, strf("%u dwords at constant register %u", dwords, reg));
-    for (uint32_t k = 0; k < dwords; ++k) {
-        const uint32_t v = ld(c, data + 4 * k);
-        d.vs_constants[reg + k / 4][k % 4] = v;
-        if (shadow) st(c, kVsConstantShadow + 16 * reg + 4 * k, v);
+    // (One run of words each side: copied whole.)
+    const uint64_t bytes = uint64_t(dwords) * 4;
+    rt::check(mem(c), data, bytes, 0);
+    std::memcpy(&d.vs_constants[reg][0], mem(c).base + data, size_t(bytes));
+    if (shadow) {
+        rt::check(mem(c), kVsConstantShadow + 16 * reg, bytes, 0);
+        rt::traced(kVsConstantShadow + 16 * reg, bytes);
+        std::memmove(mem(c).base + kVsConstantShadow + 16 * reg, mem(c).base + data, size_t(bytes));
     }
 }
 // Fastcall: ecx the register, edx the data.
@@ -4548,15 +4820,17 @@ void load_vertex_shader_impl(rt::Context& c, const char* fn, uint32_t handle, ui
             // Counted only when a word changes: the game loads the same
             // program again before many of its draws, and a count makes
             // issue_draw gather and hash the program's words again.
-            bool changed = false;
-            for (uint32_t k = 0; k < count; ++k, ++program_slot) {
-                if (program_slot >= 136 * 4) unmodelled(fn, "a program past the GPU's 136 slots");
-                uint32_t& word = d.vs_program[program_slot / 4 % 136][program_slot % 4];
-                const uint32_t to = ld(c, at + 4 * k);
-                changed |= word != to;
-                word = to;
+            // (Compared and copied whole: the GPU's slots are one run of words.)
+            if (count && program_slot + count > 136 * 4) unmodelled(fn, "a program past the GPU's 136 slots");
+            static_assert(sizeof d.vs_program == 136 * 4 * 4);
+            rt::check(mem(c), at, uint64_t(count) * 4, 0);
+            uint32_t* words = &d.vs_program[0][0] + program_slot;
+            const uint8_t* from = mem(c).base + at;
+            if (std::memcmp(words, from, size_t(count) * 4) != 0) {
+                std::memcpy(words, from, size_t(count) * 4);
+                ++d.vs_program_writes;
             }
-            if (changed) ++d.vs_program_writes;
+            program_slot += count;
         } else if (method == 0x1EA4 && count == 1) {
             constant = ld(c, at) * 4;
         } else if (method == 0x0B80) {
