@@ -167,6 +167,12 @@ struct Device {
     // The vertex program constants as the GPU holds them (D3D's registers
     // -96..95, biased by 96): what the push buffer would have loaded.
     uint32_t vs_constants[192][4] = {};
+    // The registers written since issue_draw last copied them, [lo, hi):
+    // only those are copied for the next draw (3 KB a draw was copied whole).
+    uint32_t vs_dirty_lo = 0, vs_dirty_hi = 192;
+    void vs_written(uint32_t reg, uint32_t count) {
+        vs_dirty_lo = std::min(vs_dirty_lo, reg), vs_dirty_hi = std::max(vs_dirty_hi, reg + count);
+    }
     uint32_t vs_program[136][4] = {};  // the GPU's vertex program memory, as Load(Vertex)Shader fills it
     uint32_t vs_program_writes = 0;     // counts the loads that changed it
     // A program's words hashed, by its start slot, as of vs_program_writes
@@ -1747,6 +1753,10 @@ void swap(rt::Context& c) {
     // (gfx::Renderer::Counts; docs/graphics.md, "Binding").
     static const bool draw_stats = std::getenv("QILIN_DRAW_STATS") != nullptr;
     if (draw_stats && d.swaps % 300 == 0) {
+        static double cpu_from = 0;  // the game thread's CPU time per frame, its waits left out
+        const double cpu = host::thread_cpu_ms();
+        std::fprintf(stderr, "qilin: the game thread worked %.2f ms a frame over the last 300\n", (cpu - cpu_from) / 300);
+        cpu_from = cpu;
         const gfx::Renderer::Counts k = d.renderer->counts();
         const double per = k.draws ? 100.0 / double(k.draws) : 0.0;
         std::fprintf(stderr,
@@ -3329,6 +3339,7 @@ void passthrough_constants(rt::Context& c, Device& d) {
         d.vs_constants[0][k] = std::bit_cast<uint32_t>(c96[k]);
         d.vs_constants[1][k] = std::bit_cast<uint32_t>(c95[k]);
     }
+    d.vs_written(0, 2);
 }
 
 // The composite the fixed-function program reads in c0-c3: the columns of
@@ -3963,8 +3974,20 @@ void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertic
     // kVsPixels) from zeros: every float written, without clearing the whole
     // block first at every draw.
     static_assert(sizeof d.vs_constants == gfx::nv2a::kVsConstants * 16 && gfx::nv2a::kVsUniformVec4s == gfx::nv2a::kVsConstants + 2);
-    vsu.resize(gfx::nv2a::kVsUniformVec4s * 4);
-    std::memcpy(vsu.data(), d.vs_constants, sizeof d.vs_constants);
+    // Of the game's, only the registers written since the last draw are
+    // copied, and those the draw before changed here (c0-c9, c-38, c-37):
+    // the others are as they were (the whole 3 KB at every draw was a
+    // twentieth of the Grand Hallway's game thread).
+    thread_local const Device* vsu_device = nullptr;
+    if (vsu_device != &d || vsu.size() != size_t(gfx::nv2a::kVsUniformVec4s) * 4) {
+        vsu.resize(gfx::nv2a::kVsUniformVec4s * 4);
+        vsu_device = &d, d.vs_dirty_lo = 0, d.vs_dirty_hi = 192;
+    }
+    std::memcpy(vsu.data(), d.vs_constants, 10 * 16);
+    std::memcpy(&vsu[58 * 4], d.vs_constants[58], 2 * 16);
+    if (d.vs_dirty_lo < d.vs_dirty_hi)
+        std::memcpy(&vsu[size_t(d.vs_dirty_lo) * 4], d.vs_constants[d.vs_dirty_lo], size_t(d.vs_dirty_hi - d.vs_dirty_lo) * 16);
+    d.vs_dirty_lo = 192, d.vs_dirty_hi = 0;
     std::fill_n(&vsu[gfx::nv2a::kVsConstants * 4], 8, 0.0f);
     viewport_constants(c, &vsu[58 * 4], &vsu[59 * 4]);  // c-38, c-37
     if (fixed_function && (ld(c, kDirtyFlags) & 0x80000000u)) {
@@ -4846,6 +4869,7 @@ void load_vs_constants(rt::Context& c, const char* fn, uint32_t reg, uint32_t da
     const uint64_t bytes = uint64_t(dwords) * 4;
     rt::check(mem(c), data, bytes, 0);
     std::memcpy(&d.vs_constants[reg][0], mem(c).base + data, size_t(bytes));
+    d.vs_written(reg, (dwords + 3) / 4);
     if (shadow) {
         rt::check(mem(c), kVsConstantShadow + 16 * reg, bytes, 0);
         rt::traced(kVsConstantShadow + 16 * reg, bytes);
@@ -5004,6 +5028,7 @@ void load_vertex_shader_impl(rt::Context& c, const char* fn, uint32_t handle, ui
             for (uint32_t k = 0; k < count; ++k, ++constant) {
                 if (constant >= 192 * 4) unmodelled(fn, "constants past the GPU's 192");
                 d.vs_constants[constant / 4][constant % 4] = ld(c, at + 4 * k);
+                d.vs_written(constant / 4, 1);
             }
         } else {
             unmodelled(fn, strf("shader object method %04X x%u", method, count));

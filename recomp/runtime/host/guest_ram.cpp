@@ -24,6 +24,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <iterator>
 #include <string>
 #include <vector>
@@ -435,6 +436,20 @@ bool protect_guest_pages(uint32_t at, uint32_t size, std::string* error) {
     if (!host_read_only(g_base + lo, hi - lo, error)) return false;
     if (g_read_only_count < int(std::size(g_read_only))) g_read_only[g_read_only_count++] = {uint32_t(lo), uint32_t(hi)};
     return lo >= kWrap || host_read_only(g_base + k4G + lo, std::min<size_t>(hi, kWrap) - lo, error);
+}
+
+// The calling thread's CPU time, in milliseconds: its work, not its waits.
+double thread_cpu_ms() {
+#if defined(_WIN32)
+    FILETIME created, exited, kernel, user;
+    if (!GetThreadTimes(GetCurrentThread(), &created, &exited, &kernel, &user)) return 0;
+    auto ms = [](FILETIME f) { return double(uint64_t(f.dwHighDateTime) << 32 | f.dwLowDateTime) / 1e4; };
+    return ms(kernel) + ms(user);
+#else
+    timespec t{};
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
+    return double(t.tv_sec) * 1e3 + double(t.tv_nsec) / 1e6;
+#endif
 }
 
 }  // namespace qilin::host

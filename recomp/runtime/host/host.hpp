@@ -249,6 +249,8 @@ bool a_held_anywhere();
 // a second on a story page shows the prompt, once more skips the story.
 // True while the prompt shows.
 bool story_skip_frame(rt::Context& c, bool a_held);
+// The calling thread's CPU time in ms (its work, not its waits).
+double thread_cpu_ms();
 // The kernel replacements, registered at kernel_addr(ordinal) (kernel.cpp).
 void register_kernel();
 void register_kernel_crypto();  // XcSHA*, XcHMAC (kernel_crypto.cpp); register_kernel calls it
