@@ -5,6 +5,7 @@
 #include <SDL3/SDL.h>
 
 #include <algorithm>
+#include <cfloat>
 #include <cstdio>
 #include <memory>
 #include <utility>
@@ -210,7 +211,8 @@ void Menu::tick() {
     if (capture_ >= 0 && now >= capture_until_) capture_ = -1, note_ = "Nothing was pressed: unchanged.";
     const bool hint = !open_ && (now < hint_until_ || now < banner_until_);
     const bool counter = !open_ && s_.performance_overlay;
-    if (!open_ && !hint && !counter) {
+    const bool prompt = !open_ && skip_prompt_;
+    if (!open_ && !hint && !counter && !prompt) {
         if (drawing_) renderer_.set_overlay({}), drawing_ = false;
         return;
     }
@@ -235,6 +237,7 @@ void Menu::tick() {
     }
 #endif
     if (counter) draw_frame_times();
+    if (prompt) draw_skip_prompt();
     if (hint) draw_hint();
     else if (open_ && !peek_) draw_menu();
     ImGui::Render();
@@ -306,6 +309,54 @@ void Menu::draw_hint() {
                      ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoSavedSettings);
     ImGui::TextUnformatted(SDL_GetTicks() < banner_until_ ? banner_.c_str() : kHint);
     ImGui::End();
+}
+
+// The storybook's skip prompt, bottom right: "Skip the story" beside the A
+// button as the game's pages show it (a green button, a bat hanging on it),
+// drawn rather than taken from the game's textures.
+void Menu::draw_skip_prompt() {
+    const ImGuiViewport* vp = ImGui::GetMainViewport();
+    ImDrawList* dl = ImGui::GetForegroundDrawList();
+    const float r = std::max(14.0f, vp->WorkSize.y * 0.032f);
+    const ImVec2 c(vp->WorkPos.x + vp->WorkSize.x - r * 2.2f, vp->WorkPos.y + vp->WorkSize.y - r * 1.9f);
+    // The button: a dark rim, the green, a highlight, and its A.
+    dl->AddCircleFilled(c, r * 1.08f, IM_COL32(20, 50, 10, 230), 40);
+    dl->AddCircleFilled(c, r, IM_COL32(70, 170, 40, 255), 40);
+    dl->AddCircleFilled(ImVec2(c.x, c.y + r * 0.12f), r * 0.82f, IM_COL32(110, 205, 60, 255), 40);
+    dl->AddCircleFilled(ImVec2(c.x - r * 0.32f, c.y - r * 0.38f), r * 0.3f, IM_COL32(235, 255, 210, 150), 24);
+    ImFont* font = ImGui::GetFont();
+    const float big = r * 1.25f;
+    const ImVec2 a = font->CalcTextSizeA(big, FLT_MAX, 0.0f, "A");
+    const ImVec2 at(c.x - a.x * 0.5f, c.y - a.y * 0.5f + r * 0.05f);
+    for (int dx = -1; dx <= 1; ++dx)
+        for (int dy = -1; dy <= 1; ++dy) dl->AddText(font, big, ImVec2(at.x + dx * 1.5f, at.y + dy * 1.5f), IM_COL32(20, 60, 10, 255), "A");
+    dl->AddText(font, big, at, IM_COL32(255, 255, 255, 255), "A");
+    // The bat, hanging on the top of the button: wings out, a body, ears.
+    const ImU32 bat = IM_COL32(150, 45, 30, 255), dark = IM_COL32(60, 15, 10, 255);
+    const ImVec2 b(c.x, c.y - r * 1.02f);
+    for (int side : {-1, 1}) {
+        const float s = float(side);
+        const ImVec2 wing[] = {
+            ImVec2(b.x + s * r * 0.12f, b.y - r * 0.18f), ImVec2(b.x + s * r * 0.55f, b.y - r * 0.42f), ImVec2(b.x + s * r * 0.95f, b.y - r * 0.2f),
+            ImVec2(b.x + s * r * 0.72f, b.y - r * 0.02f), ImVec2(b.x + s * r * 0.52f, b.y - r * 0.14f), ImVec2(b.x + s * r * 0.36f, b.y + r * 0.02f),
+            ImVec2(b.x + s * r * 0.12f, b.y + r * 0.04f)};
+        dl->AddConvexPolyFilled(wing, 4, bat);
+        dl->AddConvexPolyFilled(&wing[3], 4, bat);
+        dl->AddTriangleFilled(wing[0], wing[3], wing[6], bat);
+        dl->AddPolyline(wing, 7, dark, 1.5f, ImDrawFlags_Closed);
+        const ImVec2 ear[] = {ImVec2(b.x + s * r * 0.05f, b.y - r * 0.3f), ImVec2(b.x + s * r * 0.2f, b.y - r * 0.5f), ImVec2(b.x + s * r * 0.2f, b.y - r * 0.24f)};
+        dl->AddTriangleFilled(ear[0], ear[1], ear[2], bat);
+    }
+    dl->AddEllipseFilled(b, ImVec2(r * 0.2f, r * 0.3f), bat, 0.0f, 20);
+    dl->AddEllipse(b, ImVec2(r * 0.2f, r * 0.3f), dark, 0.0f, 20, 1.5f);
+    // The words, to its left, in the game's green on a shadow.
+    const char* text = "Skip the story";
+    const float size = r * 0.95f;
+    const ImVec2 t = font->CalcTextSizeA(size, FLT_MAX, 0.0f, text);
+    const ImVec2 tp(c.x - r * 1.5f - t.x, c.y - t.y * 0.5f);
+    dl->AddRectFilled(ImVec2(tp.x - r * 0.4f, tp.y - r * 0.25f), ImVec2(c.x + r * 1.5f, tp.y + t.y + r * 0.25f), IM_COL32(0, 0, 0, 110), r * 0.4f);
+    dl->AddText(font, size, ImVec2(tp.x + 2, tp.y + 2), IM_COL32(0, 0, 0, 200), text);
+    dl->AddText(font, size, tp, IM_COL32(200, 235, 70, 255), text);
 }
 
 void Menu::draw_menu() {

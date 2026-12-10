@@ -59,12 +59,16 @@ public:
     bool take_reload_textures() { return std::exchange(reload_textures_, false); }
     // A line shown bottom left for a few seconds (where the hint goes).
     void banner(std::string text);
+    // The storybook's skip prompt (the game's A button and its bat, bottom
+    // right) is drawn over the frames while this is true.
+    void skip_prompt(bool shown) { skip_prompt_ = shown; }
 
 private:
     void toggle();
     void close();
     void draw_menu();
     void draw_hint();
+    void draw_skip_prompt();
     void draw_frame_times();
     void controls_page();
     void display_page();
@@ -84,6 +88,7 @@ private:
     bool capture_frames_ = false;
     bool reload_textures_ = false;
     std::string banner_;
+    bool skip_prompt_ = false;
     uint64_t banner_until_ = 0;
     FrameTimes frame_times_;
     std::vector<std::string> frame_details_;

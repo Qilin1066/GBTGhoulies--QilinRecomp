@@ -242,6 +242,13 @@ uint32_t scripted_ports();
 // with frame_shown().
 uint64_t frames_shown();
 void frame_shown();
+// A held on any controller (the keyboard's too, and --press's), as the
+// game would read it now.
+bool a_held_anywhere();
+// The storybook's skip (story_skip.cpp), once a frame: A three times within
+// a second on a story page shows the prompt, once more skips the story.
+// True while the prompt shows.
+bool story_skip_frame(rt::Context& c, bool a_held);
 // The kernel replacements, registered at kernel_addr(ordinal) (kernel.cpp).
 void register_kernel();
 void register_kernel_crypto();  // XcSHA*, XcHMAC (kernel_crypto.cpp); register_kernel calls it

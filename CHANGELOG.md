@@ -11,6 +11,10 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+### Added
+
+- **Skip the story**: on a storybook page, press A three times within a second and a prompt shows (the A button with its bat, bottom right); press A once more while it shows and the rest of the story is skipped, through the game's own end of each story script, to the loading screen and play (`recomp/runtime/host/story_skip.cpp`). The presses are timed by the runtime's clock, so under `--virtual-time` a scripted skip lands the same way every run: a `--press` script that skips from the first page reaches the Grand Hallway at frame 2,770, where one that presses A every four seconds through the story reaches it at 7,800, and two such runs give the same frames and sound, byte for byte. Not while the settings menu is open.
+
 ## [0.52.0] - 2026-12-10
 
 ### Added

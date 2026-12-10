@@ -209,6 +209,14 @@ void x_input_set_state(rt::Context& c) {
 
 }  // namespace
 
+bool a_held_anywhere() {
+    for (uint32_t port = 0; port < platform::Input::kPorts; ++port) {
+        const platform::PadState s = with_script(port, g_input ? g_input->state(port) : platform::PadState{});
+        if (s.connected && s.analog[platform::kPadA] > 0x40) return true;
+    }
+    return false;
+}
+
 void register_xinput(platform::Input* input) {
     g_input = input;
     // By name (xdk_symbols.inc), with a clear stop for one that isn't there.

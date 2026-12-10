@@ -1647,7 +1647,12 @@ void swap(rt::Context& c) {
     const uint32_t old_back = d.frame_buffers[d.renderer->back_index()];
     if (!d.cpu_frames.empty()) flush_cpu_frames(c, d);
     d.cpu_frames.clear();  // a lock lasts until the next Swap
-    if (d.menu) d.menu->tick();  // what's drawn over this frame (the hint, the frame rate counter)
+    // The storybook's skip (story_skip.cpp): not while the settings menu is up (the game's paused under it).
+    if (!d.menu || !d.menu->open()) {
+        const bool prompt = host::story_skip_frame(c, host::a_held_anywhere());
+        if (d.menu) d.menu->skip_prompt(prompt);
+    }
+    if (d.menu) d.menu->tick();  // what's drawn over this frame (the hint, the frame rate counter, the skip prompt)
     const auto present_from = std::chrono::steady_clock::now();
     d.renderer->present();
     if (d.menu && d.config.settings && d.config.settings->performance_overlay) {
