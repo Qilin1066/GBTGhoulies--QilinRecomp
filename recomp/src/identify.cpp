@@ -171,7 +171,9 @@ Identity identify(const fs::path& input, std::string_view want, const SupportedB
             return answer(2, "This is a file, not a folder. If it's the disc image (an .iso), extract it first (with extract-xiso or xdvdfs, for "
                              "example), then choose the folder that holds default.xbe.");
         xbe_path = input;
+        // A bare relative name (`default.xbe`): its folder is the current one.
         folder = input.parent_path();
+        if (folder.empty()) folder = ".";
     }
 
     std::vector<uint8_t> bytes;

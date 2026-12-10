@@ -25,6 +25,7 @@
 #include <atomic>
 #include <type_traits>
 #include <cstdint>
+#include <limits>
 #include <cstring>
 
 // The host's vector instructions for MMX's operations (mmx, below).
@@ -154,7 +155,7 @@ namespace scalar {
 template <typename L, typename F>
 inline uint64_t lanes(uint64_t a, uint64_t b, F f) {
     constexpr int bits = int(sizeof(L) * 8);
-    constexpr uint64_t mask = UINT64_MAX >> (64 - bits);
+    constexpr uint64_t mask = bits == 64 ? ~0ull : (1ull << (bits & 63)) - 1;  // (& 63: MSVC warns about the branch not taken)
     uint64_t r = 0;
     for (int k = 0; k < 64; k += bits) r |= (uint64_t(f(L((a >> k) & mask), L((b >> k) & mask))) & mask) << k;
     return r;
@@ -229,11 +230,55 @@ inline uint64_t sar(uint64_t a, uint64_t n) {
     const int k = n >= sizeof(L) * 8 ? int(sizeof(L) * 8 - 1) : int(n);
     return lanes<U>(a, 0, [k](U x, U) { return U(L(x) >> k); });
 }
+// Comparisons: each lane all ones where it holds, else 0. pcmpgt is signed.
+template <typename L>
+inline uint64_t cmpeq(uint64_t a, uint64_t b) { return lanes<L>(a, b, [](L x, L y) { return L(x == y ? ~L(0) : L(0)); }); }
+template <typename S>
+inline uint64_t cmpgt(uint64_t a, uint64_t b) {
+    using U = std::make_unsigned_t<S>;
+    return lanes<U>(a, b, [](U x, U y) { return U(S(x) > S(y) ? ~U(0) : U(0)); });
+}
+// pavgb / pavgw: (a + b + 1) >> 1, unsigned, without overflow.
+template <typename L>
+inline uint64_t avg(uint64_t a, uint64_t b) { return lanes<L>(a, b, [](L x, L y) { return L((uint32_t(x) + uint32_t(y) + 1u) >> 1); }); }
+// pminub, pmaxub (unsigned bytes), pminsw, pmaxsw (signed words).
+template <typename S>
+inline uint64_t min(uint64_t a, uint64_t b) {
+    using U = std::make_unsigned_t<S>;
+    return lanes<U>(a, b, [](U x, U y) { return S(x) < S(y) ? x : y; });
+}
+template <typename S>
+inline uint64_t max(uint64_t a, uint64_t b) {
+    using U = std::make_unsigned_t<S>;
+    return lanes<U>(a, b, [](U x, U y) { return S(x) > S(y) ? x : y; });
+}
+// Saturating add and subtract, signed or unsigned by the lane type.
+template <typename S>
+inline uint64_t addsat(uint64_t a, uint64_t b) {
+    using U = std::make_unsigned_t<S>;
+    return lanes<U>(a, b, [](U x, U y) {
+        const int32_t v = int32_t(S(x)) + int32_t(S(y));
+        const int32_t lo = int32_t(std::numeric_limits<S>::min()), hi = int32_t(std::numeric_limits<S>::max());
+        return U(S(v < lo ? lo : v > hi ? hi : v));
+    });
+}
+template <typename S>
+inline uint64_t subsat(uint64_t a, uint64_t b) {
+    using U = std::make_unsigned_t<S>;
+    return lanes<U>(a, b, [](U x, U y) {
+        const int32_t v = int32_t(S(x)) - int32_t(S(y));
+        const int32_t lo = int32_t(std::numeric_limits<S>::min()), hi = int32_t(std::numeric_limits<S>::max());
+        return U(S(v < lo ? lo : v > hi ? hi : v));
+    });
+}
+inline uint64_t pmulhuw(uint64_t a, uint64_t b) {
+    return lanes<uint16_t>(a, b, [](uint16_t x, uint16_t y) { return uint16_t((uint32_t(x) * uint32_t(y)) >> 16); });
+}
 // Unpacks: the low (or high) halves of a and b, interleaved a, b, a, b.
 template <typename L>
 inline uint64_t unpack(uint64_t a, uint64_t b, bool high) {
     constexpr int bits = int(sizeof(L) * 8);
-    constexpr uint64_t mask = UINT64_MAX >> (64 - bits);
+    constexpr uint64_t mask = bits == 64 ? ~0ull : (1ull << (bits & 63)) - 1;  // (& 63: MSVC warns about the branch not taken)
     if (high) a >>= 32, b >>= 32;
     uint64_t r = 0;
     for (int k = 0; k < 32 / bits; ++k) {
@@ -256,6 +301,7 @@ inline uint64_t psubusw(uint64_t a, uint64_t b) { return simd::u(_mm_subs_epu16(
 inline uint64_t psubsw(uint64_t a, uint64_t b) { return simd::u(_mm_subs_epi16(simd::v(a), simd::v(b))); }
 inline uint64_t pmullw(uint64_t a, uint64_t b) { return simd::u(_mm_mullo_epi16(simd::v(a), simd::v(b))); }
 inline uint64_t pmulhw(uint64_t a, uint64_t b) { return simd::u(_mm_mulhi_epi16(simd::v(a), simd::v(b))); }
+inline uint64_t pmulhuw(uint64_t a, uint64_t b) { return simd::u(_mm_mulhi_epu16(simd::v(a), simd::v(b))); }
 inline uint64_t pmaddwd(uint64_t a, uint64_t b) { return simd::u(_mm_madd_epi16(simd::v(a), simd::v(b))); }
 template <typename L>
 inline uint64_t shl(uint64_t a, uint64_t n) {
@@ -307,6 +353,55 @@ inline uint64_t packuswb(uint64_t a, uint64_t b) {
     const __m128i x = _mm_unpacklo_epi64(simd::v(a), simd::v(b));
     return simd::u(_mm_packus_epi16(x, x));
 }
+template <typename L>
+inline uint64_t cmpeq(uint64_t a, uint64_t b) {
+    if constexpr (sizeof(L) == 1) return simd::u(_mm_cmpeq_epi8(simd::v(a), simd::v(b)));
+    else if constexpr (sizeof(L) == 2) return simd::u(_mm_cmpeq_epi16(simd::v(a), simd::v(b)));
+    else if constexpr (sizeof(L) == 4) return simd::u(_mm_cmpeq_epi32(simd::v(a), simd::v(b)));
+    else return scalar::cmpeq<L>(a, b);
+}
+template <typename S>
+inline uint64_t cmpgt(uint64_t a, uint64_t b) {
+    if constexpr (sizeof(S) == 1) return simd::u(_mm_cmpgt_epi8(simd::v(a), simd::v(b)));
+    else if constexpr (sizeof(S) == 2) return simd::u(_mm_cmpgt_epi16(simd::v(a), simd::v(b)));
+    else if constexpr (sizeof(S) == 4) return simd::u(_mm_cmpgt_epi32(simd::v(a), simd::v(b)));
+    else return scalar::cmpgt<S>(a, b);
+}
+template <typename L>
+inline uint64_t avg(uint64_t a, uint64_t b) {
+    if constexpr (sizeof(L) == 1) return simd::u(_mm_avg_epu8(simd::v(a), simd::v(b)));
+    else if constexpr (sizeof(L) == 2) return simd::u(_mm_avg_epu16(simd::v(a), simd::v(b)));
+    else return scalar::avg<L>(a, b);
+}
+// SSE2 has the unsigned byte and the signed word minimum and maximum, the four MMX has.
+template <typename S>
+inline uint64_t min(uint64_t a, uint64_t b) {
+    if constexpr (sizeof(S) == 1 && std::is_unsigned_v<S>) return simd::u(_mm_min_epu8(simd::v(a), simd::v(b)));
+    else if constexpr (sizeof(S) == 2 && std::is_signed_v<S>) return simd::u(_mm_min_epi16(simd::v(a), simd::v(b)));
+    else return scalar::min<S>(a, b);
+}
+template <typename S>
+inline uint64_t max(uint64_t a, uint64_t b) {
+    if constexpr (sizeof(S) == 1 && std::is_unsigned_v<S>) return simd::u(_mm_max_epu8(simd::v(a), simd::v(b)));
+    else if constexpr (sizeof(S) == 2 && std::is_signed_v<S>) return simd::u(_mm_max_epi16(simd::v(a), simd::v(b)));
+    else return scalar::max<S>(a, b);
+}
+template <typename S>
+inline uint64_t addsat(uint64_t a, uint64_t b) {
+    if constexpr (sizeof(S) == 1 && std::is_unsigned_v<S>) return simd::u(_mm_adds_epu8(simd::v(a), simd::v(b)));
+    else if constexpr (sizeof(S) == 1) return simd::u(_mm_adds_epi8(simd::v(a), simd::v(b)));
+    else if constexpr (sizeof(S) == 2 && std::is_unsigned_v<S>) return simd::u(_mm_adds_epu16(simd::v(a), simd::v(b)));
+    else if constexpr (sizeof(S) == 2) return simd::u(_mm_adds_epi16(simd::v(a), simd::v(b)));
+    else return scalar::addsat<S>(a, b);
+}
+template <typename S>
+inline uint64_t subsat(uint64_t a, uint64_t b) {
+    if constexpr (sizeof(S) == 1 && std::is_unsigned_v<S>) return simd::u(_mm_subs_epu8(simd::v(a), simd::v(b)));
+    else if constexpr (sizeof(S) == 1) return simd::u(_mm_subs_epi8(simd::v(a), simd::v(b)));
+    else if constexpr (sizeof(S) == 2 && std::is_unsigned_v<S>) return simd::u(_mm_subs_epu16(simd::v(a), simd::v(b)));
+    else if constexpr (sizeof(S) == 2) return simd::u(_mm_subs_epi16(simd::v(a), simd::v(b)));
+    else return scalar::subsat<S>(a, b);
+}
 // The unpacks: SSE2's low unpack of the two holds MMX's low unpack in its low half and its high one above.
 template <typename L>
 inline uint64_t unpack(uint64_t a, uint64_t b, bool high) {
@@ -332,6 +427,7 @@ inline uint64_t psubusw(uint64_t a, uint64_t b) { return simd::u(vqsub_u16(vcrea
 inline uint64_t psubsw(uint64_t a, uint64_t b) { return simd::u(vqsub_s16(vcreate_s16(a), vcreate_s16(b))); }
 inline uint64_t pmullw(uint64_t a, uint64_t b) { return simd::u(vmul_u16(vcreate_u16(a), vcreate_u16(b))); }
 inline uint64_t pmulhw(uint64_t a, uint64_t b) { return simd::u(vshrn_n_s32(vmull_s16(vcreate_s16(a), vcreate_s16(b)), 16)); }
+inline uint64_t pmulhuw(uint64_t a, uint64_t b) { return simd::u(vshrn_n_u32(vmull_u16(vcreate_u16(a), vcreate_u16(b)), 16)); }
 inline uint64_t pmaddwd(uint64_t a, uint64_t b) {
     const int32x4_t p = vmull_s16(vcreate_s16(a), vcreate_s16(b));
     return simd::u(vpadd_s32(vget_low_s32(p), vget_high_s32(p)));
@@ -376,6 +472,54 @@ inline uint64_t sub(uint64_t a, uint64_t b) {
 inline uint64_t packssdw(uint64_t a, uint64_t b) { return simd::u(vqmovn_s32(vcombine_s32(vcreate_s32(a), vcreate_s32(b)))); }
 inline uint64_t packsswb(uint64_t a, uint64_t b) { return simd::u(vqmovn_s16(vcombine_s16(vcreate_s16(a), vcreate_s16(b)))); }
 inline uint64_t packuswb(uint64_t a, uint64_t b) { return simd::u(vqmovun_s16(vcombine_s16(vcreate_s16(a), vcreate_s16(b)))); }
+template <typename L>
+inline uint64_t cmpeq(uint64_t a, uint64_t b) {
+    if constexpr (sizeof(L) == 1) return simd::u(vceq_u8(vcreate_u8(a), vcreate_u8(b)));
+    else if constexpr (sizeof(L) == 2) return simd::u(vceq_u16(vcreate_u16(a), vcreate_u16(b)));
+    else if constexpr (sizeof(L) == 4) return simd::u(vceq_u32(vcreate_u32(a), vcreate_u32(b)));
+    else return scalar::cmpeq<L>(a, b);
+}
+template <typename S>
+inline uint64_t cmpgt(uint64_t a, uint64_t b) {
+    if constexpr (sizeof(S) == 1) return simd::u(vcgt_s8(vcreate_s8(a), vcreate_s8(b)));
+    else if constexpr (sizeof(S) == 2) return simd::u(vcgt_s16(vcreate_s16(a), vcreate_s16(b)));
+    else if constexpr (sizeof(S) == 4) return simd::u(vcgt_s32(vcreate_s32(a), vcreate_s32(b)));
+    else return scalar::cmpgt<S>(a, b);
+}
+template <typename L>
+inline uint64_t avg(uint64_t a, uint64_t b) {
+    if constexpr (sizeof(L) == 1) return simd::u(vrhadd_u8(vcreate_u8(a), vcreate_u8(b)));
+    else if constexpr (sizeof(L) == 2) return simd::u(vrhadd_u16(vcreate_u16(a), vcreate_u16(b)));
+    else return scalar::avg<L>(a, b);
+}
+template <typename S>
+inline uint64_t min(uint64_t a, uint64_t b) {
+    if constexpr (sizeof(S) == 1 && std::is_unsigned_v<S>) return simd::u(vmin_u8(vcreate_u8(a), vcreate_u8(b)));
+    else if constexpr (sizeof(S) == 2 && std::is_signed_v<S>) return simd::u(vmin_s16(vcreate_s16(a), vcreate_s16(b)));
+    else return scalar::min<S>(a, b);
+}
+template <typename S>
+inline uint64_t max(uint64_t a, uint64_t b) {
+    if constexpr (sizeof(S) == 1 && std::is_unsigned_v<S>) return simd::u(vmax_u8(vcreate_u8(a), vcreate_u8(b)));
+    else if constexpr (sizeof(S) == 2 && std::is_signed_v<S>) return simd::u(vmax_s16(vcreate_s16(a), vcreate_s16(b)));
+    else return scalar::max<S>(a, b);
+}
+template <typename S>
+inline uint64_t addsat(uint64_t a, uint64_t b) {
+    if constexpr (sizeof(S) == 1 && std::is_unsigned_v<S>) return simd::u(vqadd_u8(vcreate_u8(a), vcreate_u8(b)));
+    else if constexpr (sizeof(S) == 1) return simd::u(vqadd_s8(vcreate_s8(a), vcreate_s8(b)));
+    else if constexpr (sizeof(S) == 2 && std::is_unsigned_v<S>) return simd::u(vqadd_u16(vcreate_u16(a), vcreate_u16(b)));
+    else if constexpr (sizeof(S) == 2) return simd::u(vqadd_s16(vcreate_s16(a), vcreate_s16(b)));
+    else return scalar::addsat<S>(a, b);
+}
+template <typename S>
+inline uint64_t subsat(uint64_t a, uint64_t b) {
+    if constexpr (sizeof(S) == 1 && std::is_unsigned_v<S>) return simd::u(vqsub_u8(vcreate_u8(a), vcreate_u8(b)));
+    else if constexpr (sizeof(S) == 1) return simd::u(vqsub_s8(vcreate_s8(a), vcreate_s8(b)));
+    else if constexpr (sizeof(S) == 2 && std::is_unsigned_v<S>) return simd::u(vqsub_u16(vcreate_u16(a), vcreate_u16(b)));
+    else if constexpr (sizeof(S) == 2) return simd::u(vqsub_s16(vcreate_s16(a), vcreate_s16(b)));
+    else return scalar::subsat<S>(a, b);
+}
 template <typename L>
 inline uint64_t unpack(uint64_t a, uint64_t b, bool high) {
     if constexpr (sizeof(L) == 1) return simd::u(high ? vzip2_u8(vcreate_u8(a), vcreate_u8(b)) : vzip1_u8(vcreate_u8(a), vcreate_u8(b)));
@@ -1040,6 +1184,12 @@ inline double fcos(double a) {
     if (!finite64(a)) return x87_nan1(a);
     return a == 0 ? 1.0 : xm::cos(a);
 }
+// fsincos in range: fsin(a), and fcos(a) in c, sharing the reduction.
+inline double fsincos(double a, double& c) {
+    if (!finite64(a)) return c = x87_nan1(a), c;
+    if (a == 0) return c = 1.0, a;
+    return xm::sincos(a, c);
+}
 inline double ftan(double a) {
     if (!finite64(a)) return x87_nan1(a);
     return a == 0 ? a : xm::tan(a);
@@ -1214,6 +1364,20 @@ QILIN_HOT uint32_t fcom_codes(uint32_t sw, double a, double b) {
     if (a < b) return sw | 0x0100u;
     if (a == b) return sw | 0x4000u;
     return sw;
+}
+
+// fprem: a - q * b with q = a / b truncated, exactly (fmod), and the status
+// word's C0 C3 C1 = q's bits 2 1 0. The x87 reduces at most 63 exponent bits
+// a step and sets C2 while more remain; code loops on C2, so reducing fully
+// with C2 clear leaves the same value and the same quotient bits.
+inline double fprem(double a, double b, uint32_t& sw) {
+    sw &= ~0x4700u;
+    const double r = std::fmod(a, b);
+    if (r != r) return r;  // a NaN, an infinite dividend or a zero divisor
+    // |a| mod 8|b| less |a| mod |b| is 0 to 7 times |b| (8|b| may overflow to infinity: then |a| < 8|b| itself).
+    const double r8 = std::fabs(std::fmod(a, 8.0 * b));
+    const uint32_t q = uint32_t(std::llround((r8 - std::fabs(r)) / std::fabs(b))) & 7u;
+    return sw |= ((q & 4u) ? 0x0100u : 0u) | ((q & 2u) ? 0x4000u : 0u) | ((q & 1u) ? 0x0200u : 0u), r;
 }
 
 // minss/maxss: return the second operand if either is NaN or both are zero.

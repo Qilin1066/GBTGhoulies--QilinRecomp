@@ -424,6 +424,27 @@ inline double cos(double x) {
     QILIN_XM_FALLBACK(cos);
     return remembered<cos_slow>(x);
 }
+// fsincos: sin x, and cos x in c, from one reduction. The same results as
+// sin and cos: each is the fast path's when it rounds, else the function's
+// own (whose fast path then fails the same way and takes the slow path).
+inline double sincos(double x, double& c) {
+    if ((x < 0 ? -x : x) < 0x1p-27) {
+        c = 1.0;
+        return x;
+    }
+    dd r;
+    unsigned q;
+    if (reduce_fast(x, r, q)) {
+        const dd sf = sin_fast(r), cf = cos_fast(r);
+        const dd sv = q & 1 ? cf : sf, cv = q & 1 ? sf : cf;
+        double s = 0.0;
+        if (!rounded(q & 2 ? neg(sv) : sv, s)) s = sin(x);
+        if (!rounded((q + 1) & 2 ? neg(cv) : cv, c)) c = cos(x);
+        return s;
+    }
+    c = cos(x);
+    return sin(x);
+}
 inline double tan(double x) {
     if ((x < 0 ? -x : x) < 0x1p-27) return x;
     dd r;

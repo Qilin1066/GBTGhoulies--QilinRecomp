@@ -41,6 +41,9 @@ write_game_txt() {
         printf 'run_args=--game-dir {input} {input}/default.xbe\n'
         printf 'old_files=Play Ghoulies.bat; kit/play.ps1; kit/ninja.exe; kit/kit.ninja; work/build.ninja; work/.ninja_log; work/.ninja_deps\n'
         printf 'old_input_file=work/disc-folder.txt\n'
+        # Launcher 16's crash report, with the newest F9 capture from the
+        # game's data folder (host/d3d.cpp keeps them in <data>/captures).
+        printf 'crash_report=1\ncrash_captures=captures\n'
         printf 'compiler=%s\n' "$3"
         if [ -n "${4:-}" ]; then printf 'compiler_args=%s\n' "$4"; fi
     } | if [ "${GAME_TXT_CRLF:-0}" = 1 ]; then sed 's/$/\r/'; else cat; fi > "$1"

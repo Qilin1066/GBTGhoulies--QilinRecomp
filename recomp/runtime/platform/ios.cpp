@@ -2,7 +2,6 @@
 #include "ios.hpp"
 
 #include <SDL3/SDL.h>
-#include <SDL3/SDL_metal.h>
 #include <TargetConditionals.h>
 #include <execinfo.h>
 #include <fcntl.h>
@@ -10,6 +9,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -67,6 +67,12 @@ namespace qilin::platform::ios {
 namespace {
 
 std::string g_game = "qilin", g_title = "Qilin";
+// In the data folder: what stopped the game on a thread that couldn't show
+// it (show_fatal), shown at the next start.
+constexpr const char* kLastStop = "last-stop.txt";
+char g_last_stop_file[1024] = "";  // its path, made at the start: keep_stop may run in a fault handler
+
+std::string where_the_log_is() { return "The log is in the Files app: On My iPad, " + g_title + ", qilin, " + g_game + ", log.txt."; }
 
 [[noreturn]] void die(const char* text) {
     std::fprintf(stderr, "qilin: %s\n", text);
@@ -113,11 +119,30 @@ void start(const char* game, const char* title) {
         std::_Exit(3);
     }
     g_fatal_hook = show_fatal;
+    g_keep_stop_hook = keep_stop;
     const std::filesystem::path data = data_folder();
     std::error_code ec;
     std::filesystem::create_directories(data, ec);
+    // What stopped the game last time, where it couldn't be shown then
+    // (show_fatal): read now, shown once the log is in place.
+    std::string last_stop;
+    if (std::FILE* f = qilin::open_file(data / kLastStop, "r")) {
+        char text[1024];
+        last_stop.assign(text, std::fread(text, 1, sizeof text, f));
+        std::fclose(f);
+        std::filesystem::remove(data / kLastStop, ec);
+    }
+    if (const std::string file = qilin::utf8_path(data / kLastStop); file.size() < sizeof g_last_stop_file)
+        std::memcpy(g_last_stop_file, file.c_str(), file.size() + 1);
+    const auto say_last_stop = [&] {
+        if (last_stop.empty()) return;
+        const std::string title = g_title + " stopped last time";
+        // (This start's log has replaced that run's: the message is what's left of it.)
+        const std::string text = last_stop + "\n\nIf it happens again, look at the log before starting the game once more. " + where_the_log_is();
+        tell(title.c_str(), text.c_str());
+    };
     const char* log = std::getenv("QILIN_LOG");
-    if (log && std::strcmp(log, "console") == 0) return;
+    if (log && std::strcmp(log, "console") == 0) return say_last_stop();
     // Nobody sees an app's output: it goes to the data folder, which the
     // Files app shows, for a report (the self test's too: CI reads it from
     // the Simulator's app container). The runtime writes to both stdout
@@ -127,11 +152,13 @@ void start(const char* game, const char* title) {
     // first, then put under both descriptors; from Billy Hatcher's host.)
     const std::string file = qilin::utf8_path(data / "log.txt");
     const int fd = open(file.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, 0644);
-    if (fd < 0) return;
-    std::fflush(nullptr);
-    if (dup2(fd, STDERR_FILENO) >= 0) std::setvbuf(stderr, nullptr, _IONBF, 0);
-    if (dup2(fd, STDOUT_FILENO) >= 0) std::setvbuf(stdout, nullptr, _IOLBF, 0);
-    close(fd);
+    if (fd >= 0) {
+        std::fflush(nullptr);
+        if (dup2(fd, STDERR_FILENO) >= 0) std::setvbuf(stderr, nullptr, _IONBF, 0);
+        if (dup2(fd, STDOUT_FILENO) >= 0) std::setvbuf(stdout, nullptr, _IOLBF, 0);
+        close(fd);
+    }
+    say_last_stop();
 }
 
 void tell(const char* title, const char* text) {
@@ -162,16 +189,28 @@ bool ask(const char* title, const char* text, const char* yes, const char* no) {
     return pressed == 1;
 }
 
+void keep_stop(const char* message, size_t length) {
+    if (!g_last_stop_file[0]) return;
+    const int fd = open(g_last_stop_file, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return;
+    [[maybe_unused]] const ssize_t written = write(fd, message, length);
+    close(fd);
+}
+
 void show_fatal(const char* message) {
     std::fflush(nullptr);
     if (self_test()) return;  // the log has it
-    // A message waits for UIKit's main thread, which another thread's stop
-    // can't count on: that one is in the log only.
-    if (!pthread_main_np()) return;
-    static bool showing = false;  // a stop while showing one: the first is enough
-    if (showing) return;
-    showing = true;
-    const std::string text = std::string(message) + "\n\nThe log is in the Files app: On My iPad, " + g_title + ", qilin, " + g_game + ", log.txt.";
+    static std::atomic<bool> showing{false};  // a stop while showing one: the first is enough
+    if (showing.exchange(true)) return;
+    if (!pthread_main_np()) {
+        // A message is UIKit's, which is the main thread's, and that thread
+        // is waiting for its turn at the guest's processor, which the
+        // stopped thread holds: asking it to show one would wait for ever.
+        // Kept for the next start instead (start), and the app ends.
+        keep_stop(message, std::strlen(message));
+        return;
+    }
+    const std::string text = std::string(message) + "\n\n" + where_the_log_is();
     const std::string title = g_title + " stopped";
     if (!SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, title.c_str(), text.c_str(), nullptr))
         std::fprintf(stderr, "qilin: can't show the message: %s\n", SDL_GetError());
@@ -191,17 +230,10 @@ std::vector<const char*> vulkan_instance_extensions() {
     return {VK_KHR_SURFACE_EXTENSION_NAME, VK_EXT_METAL_SURFACE_EXTENSION_NAME};
 }
 
-uint64_t create_metal_surface(SDL_Window* window, void* instance, std::string* error) {
-    // One Metal view per window, kept as long as the window.
-    static SDL_Window* viewed = nullptr;
-    static SDL_MetalView view = nullptr;
-    if (viewed != window) {
-        view = SDL_Metal_CreateView(window);
-        if (!view) {
-            *error = std::string("can't make the window's Metal view: ") + SDL_GetError();
-            return 0;
-        }
-        viewed = window;
+uint64_t create_metal_surface(void* metal_layer, void* instance, std::string* error) {
+    if (!metal_layer) {
+        *error = "the window's Metal view has no layer";
+        return 0;
     }
     const auto gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(moltenvk_loader());
     const auto create = reinterpret_cast<PFN_vkCreateMetalSurfaceEXT>(gipa(static_cast<VkInstance>(instance), "vkCreateMetalSurfaceEXT"));
@@ -209,8 +241,9 @@ uint64_t create_metal_surface(SDL_Window* window, void* instance, std::string* e
         *error = "MoltenVK has no vkCreateMetalSurfaceEXT";
         return 0;
     }
-    VkMetalSurfaceCreateInfoEXT info{VK_STRUCTURE_TYPE_METAL_SURFACE_CREATE_INFO_EXT};
-    info.pLayer = static_cast<const CAMetalLayer*>(SDL_Metal_GetLayer(view));
+    VkMetalSurfaceCreateInfoEXT info{};
+    info.sType = VK_STRUCTURE_TYPE_METAL_SURFACE_CREATE_INFO_EXT;
+    info.pLayer = static_cast<const CAMetalLayer*>(metal_layer);
     VkSurfaceKHR surface = VK_NULL_HANDLE;
     if (const VkResult r = create(static_cast<VkInstance>(instance), &info, nullptr, &surface); r != VK_SUCCESS) {
         *error = "can't make a Vulkan surface for the window's Metal layer (VkResult " + std::to_string(int(r)) + ")";

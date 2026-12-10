@@ -9,8 +9,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
+#include <string>
 #include <string_view>
+#include <utility>
 
+#include "clock.hpp"
 #include "host.hpp"
 #include "sched.hpp"
 #include "strf.hpp"
@@ -141,6 +145,8 @@ void nt_allocate_virtual_memory(rt::Context& c) {
             status = base ? kStatusConflictingAddresses : kStatusNoMemory;
             if (!base) out_of_memory("NtAllocateVirtualMemory", size);
         } else {
+            // A commit that fails takes its reservation back with it: never
+            // success with memory that can't be used, nor a reservation orphaned.
             if ((type & kMemCommit) && !v.commit(at, bytes, protect)) {
                 v.release(at);
                 status = kStatusConflictingAddresses;
@@ -153,7 +159,7 @@ void nt_allocate_virtual_memory(rt::Context& c) {
         VirtualMemory& v = space_of(base);
         const uint32_t first = base & ~(VirtualMemory::kPage - 1);
         const uint64_t end = (uint64_t(base) + size + VirtualMemory::kPage - 1) & ~uint64_t(VirtualMemory::kPage - 1);
-        if (end > uint64_t(UINT32_MAX) || end <= first) {
+        if (end > uint64_t(UINT32_MAX) || end <= first) {  // past the address space
             status = kStatusInvalidParameter;
         } else if (&v == &virtual_memory() && !physical_room(v.uncommitted_bytes(base, size))) {
             out_of_memory("NtAllocateVirtualMemory (commit)", size);
@@ -182,8 +188,9 @@ void nt_free_virtual_memory(rt::Context& c) {
             st(c, psize, bytes);
         }
     } else if (type == kMemDecommit) {
-        if (!v.decommit(base, size)) status = kStatusMemoryNotAllocated;
-        else {
+        if (!v.decommit(base, size)) {
+            status = kStatusMemoryNotAllocated;
+        } else {  // the range decommitted, in whole pages, back to the caller
             const uint32_t first = base & ~(VirtualMemory::kPage - 1);
             const uint64_t end = size ? (uint64_t(base) + size + VirtualMemory::kPage - 1) & ~uint64_t(VirtualMemory::kPage - 1)
                                       : uint64_t(base) + v.region_size(base);
@@ -232,13 +239,68 @@ void mm_allocate_contiguous_memory_ex(rt::Context& c) {
 // PVOID MmAllocateContiguousMemory(SIZE_T NumberOfBytes) (165)
 void mm_allocate_contiguous_memory(rt::Context& c) { ret(c, contiguous(arg(c, 0), 0, 0xFFFFFFFFu, 0, 4), 4); }
 // VOID MmFreeContiguousMemory(PVOID BaseAddress) (171)
+// The address may be in either kernel window onto RAM: the XDK's Direct3D
+// keeps a resource's data as a physical address and frees it as
+// `Data | 0x80000000`, so the window's bits come off (before, such a free
+// found no allocation and the memory leaked). Anything that isn't an
+// allocation's base is logged once (the kernel would corrupt its page
+// lists); a checked build (QILIN_CHECKED_MEMORY) stops there.
 void mm_free_contiguous_memory(rt::Context& c) {
-    vm().release(arg(c, 0));
+    const uint32_t a = arg(c, 0), base = a >= 0x80000000u ? a & (kPhysicalLimit - 1) : a;
+    if (!vm().release(base)) {
+        static std::string why;
+        why = strf("MmFreeContiguousMemory(%08X): not contiguous memory's base", a);
+#if defined(QILIN_CHECKED_BUILD)
+        rt::trap(kernel_addr(171), why.c_str());
+#else
+        static bool said = false;
+        if (!std::exchange(said, true)) std::fprintf(stderr, "qilin: %s (left alone; said once)\n", why.c_str());
+#endif
+    }
     ret(c, c.eax, 4);
 }
+// ULONG_PTR MmGetPhysicalAddress(PVOID BaseAddress) (173). Contiguous memory
+// is backed by the same guest RAM at the flat address and in the two kernel
+// memory windows.
+void mm_get_physical_address(rt::Context& c) {
+    const uint32_t addr = arg(c, 0);
+    const uint64_t ram_size = std::min<uint64_t>(c.mem_size, memory_map().ram_size);
+    uint32_t physical = addr;
+    if (addr - rt::kRamCachedAlias < ram_size) {
+        physical = addr - rt::kRamCachedAlias;
+    } else if (addr >= rt::kRamWriteCombinedAlias && addr < rt::kMmioLo) {
+        physical = addr - rt::kRamWriteCombinedAlias;
+    }
+    if (physical >= ram_size) {
+        const auto page = virtual_memory().query(addr);
+        if (page && page->state == VirtualMemory::kMemCommit)
+            rt::trap(kernel_addr(173), "MmGetPhysicalAddress: committed virtual pages have no physical RAM mapping");
+        return ret(c, 0, 4);
+    }
+    const auto page = vm().query(physical);
+    ret(c, page && page->state != VirtualMemory::kMemCommit ? 0 : physical, 4);
+}
+
 // VOID MmPersistContiguousMemory(PVOID, SIZE_T, BOOLEAN) (178): keeps memory
 // across a reboot into another title. Nothing to do.
 void mm_persist_contiguous_memory(rt::Context& c) { ret(c, c.eax, 12); }
+
+// VOID MmSetAddressProtect(PVOID BaseAddress, ULONG NumberOfBytes, ULONG
+// NewProtect) (182): a range's page protection and caching (XAPI's
+// XPhysicalProtect, for write-combined contiguous memory the GPU reads). The
+// host's memory has no caching types and the runtime doesn't fault on
+// access, so read-write with any caching (PAGE_NOCACHE 0x200,
+// PAGE_WRITECOMBINE 0x400) changes nothing; anything that would make the
+// range fault stops, since the runtime wouldn't.
+void mm_set_address_protect(rt::Context& c) {
+    const uint32_t protect = arg(c, 2), access = protect & 0xFF;
+    if ((access != 0x04 && access != 0x40) || (protect & ~0x6FFu)) {
+        static std::string why;
+        why = strf("MmSetAddressProtect: protection %#x of %08X (%u bytes)", protect, arg(c, 0), arg(c, 1));
+        rt::trap(kernel_addr(182), why.c_str());
+    }
+    ret(c, c.eax, 12);
+}
 
 // NTSTATUS MmQueryStatistics(PMM_STATISTICS) (181): Length (must be 36),
 // TotalPhysicalPages, AvailablePages, VirtualMemoryBytesCommitted,
@@ -266,24 +328,6 @@ void mm_query_statistics(rt::Context& c) {
 // VOID HalRegisterShutdownNotification(PHAL_SHUTDOWN_REGISTRATION, BOOLEAN Register) (47):
 // the runtime never shuts the console down, so the routines never run.
 void hal_register_shutdown_notification(rt::Context& c) { ret(c, c.eax, 8); }
-
-// VOID HalReturnToFirmware(FIRMWARE_REENTRY Routine) (49): the console
-// restarts, into the dashboard or the title XLaunchNewImage named (XAPI
-// passes HalQuickRebootRoutine, 2, after the game's main returns). The
-// runtime has nothing to restart into, so the run ends here, cleanly: the
-// mixer joined, the device destroyed (shutdown_d3d also stops the
-// controllers' motors) and the process left as the other ways out leave it,
-// through std::exit.
-void hal_return_to_firmware(rt::Context& c) {
-    static constexpr const char* kRoutines[] = {"halt", "reboot", "quick reboot", "debugger reboot", "fatal error reboot"};
-    const uint32_t routine = arg(c, 0);
-    std::printf("qilin_run: the game left (HalReturnToFirmware: %s); the console would restart now\n",
-                routine < std::size(kRoutines) ? kRoutines[routine] : "unknown routine");
-    std::fflush(stdout);
-    shutdown_dsound();
-    shutdown_d3d();
-    std::exit(routine == 4 ? 1 : 0);
-}
 
 // ---------------------------------------------------------------- dispatcher objects
 // VOID KeInitializeDpc(PKDPC, PKDEFERRED_ROUTINE, PVOID DeferredContext) (107):
@@ -342,6 +386,34 @@ void ex_query_non_volatile_setting(rt::Context& c) {
     if (index == 0x009 && it != std::end(kSettings)) it->value = g_audio_flags;
     if (index == 0x007 && it != std::end(kSettings)) it->value = g_language;
     if (index == 0x008 && it != std::end(kSettings)) it->value = g_widescreen ? 0x00410000u : 0x00400000u;
+    if (index == 0xFF) {
+        // XC_MAX_OS: the whole user section of the settings, as the EEPROM
+        // keeps it (XAPI's GetTimeZoneInformation reads the time zone from
+        // it): checksum, time zone bias, standard and daylight names, their
+        // change dates and biases, language, video and audio flags, parental
+        // controls, and the network settings, 0x60 bytes. Built from the same
+        // values the single settings return; the time zone is UTC with no
+        // daylight saving, and what has no single setting is zero.
+        constexpr uint32_t kUserSection = 0x60;
+        if (len < kUserSection) {
+            ret(c, 0xC0000023, 20);  // STATUS_BUFFER_TOO_SMALL
+            return;
+        }
+        auto setting = [](uint32_t i) {
+            const auto s = std::ranges::find(kSettings, i, &Setting::index);
+            return s != std::end(kSettings) ? s->value : 0u;
+        };
+        for (uint32_t k = 0; k < kUserSection; k += 4) st(c, value + k, 0);
+        st(c, value + 0x30, g_language);
+        st(c, value + 0x34, g_widescreen ? 0x00410000u : 0x00400000u);
+        st(c, value + 0x38, g_audio_flags);
+        st(c, value + 0x3C, setting(0x00A));
+        st(c, value + 0x44, setting(0x00C));
+        if (ptype) st(c, ptype, 3);  // REG_BINARY
+        if (plen) st(c, plen, kUserSection);
+        ret(c, kStatusSuccess, 20);
+        return;
+    }
     if (it == std::end(kSettings)) {
         static std::string why;
         why = strf("ExQueryNonVolatileSetting: setting %#x isn't modelled yet", index);
@@ -369,25 +441,36 @@ constexpr StatusMap kDosErrors[] = {
     {0xC0000002, 1},   {0xC0000008, 6},   {0xC000000D, 87},  {0xC000000F, 2},   {0xC0000010, 1},
     {0xC0000011, 38},  {0xC0000017, 8},   {0xC0000018, 487}, {0xC0000022, 5},   {0xC0000023, 122},
     {0xC0000033, 123}, {0xC0000034, 2},   {0xC0000035, 183}, {0xC000003A, 3},   {0xC0000043, 32},
-    {0xC000007F, 112}, {0xC00000A0, 487}, {0xC00000BA, 5},   {0xC0000101, 145}, {0xC0000103, 267},
-    {0xC0000120, 995},
+    {0xC000007F, 112}, {0xC00000A0, 487}, {0xC00000A2, 19}, {0xC00000BA, 5},   {0xC0000101, 145}, {0xC0000103, 267},
+    {0xC0000120, 995}, {0xC0000005, 998},  // (a buffer outside guest memory: ERROR_NOACCESS)
     // Statuses the runtime returns only to a call made wrongly (too short a
-    // buffer, a buffer outside guest memory, a handle of another type, a
-    // mutant released by a thread that doesn't own it, a thread resumed past
-    // its limit, a write to the disc): XAPI turns them into its last error
-    // like any other.
-    {0xC0000004, 24},  {0xC0000005, 998}, {0xC0000024, 6},   {0xC0000046, 288}, {0xC000004A, 156},
-    {0xC00000A2, 19},
+    // buffer, a handle of another type, a mutant released by a thread that
+    // doesn't own it, a thread resumed past its limit): XAPI turns them into
+    // its last error like any other.
+    {0xC0000004, 24},  {0xC0000024, 6},   {0xC0000046, 288}, {0xC0000047, 298}, {0xC000004A, 156},
 };
-void rtl_nt_status_to_dos_error(rt::Context& c) {
-    const uint32_t status = arg(c, 0);
+uint32_t dos_error(uint32_t status) {
     const auto it = std::ranges::find(kDosErrors, status, &StatusMap::status);
     if (it == std::end(kDosErrors)) {
         static std::string why;
         why = strf("RtlNtStatusToDosError: status %08X isn't in the table yet", status);
         rt::trap(kernel_addr(301), why.c_str());
     }
-    ret(c, it->error, 4);
+    return it->error;
+}
+void rtl_nt_status_to_dos_error(rt::Context& c) { ret(c, dos_error(arg(c, 0)), 4); }
+
+// VOID NtUserIoApcDispatcher(PVOID ApcContext, PIO_STATUS_BLOCK, ULONG Reserved)
+// (232): the APC routine XAPI's ReadFileEx and WriteFileEx give the kernel.
+// It calls the caller's completion routine (the APC context) with the Win32
+// error (0 for success), the bytes transferred and the OVERLAPPED, whose
+// first two fields are the I/O status block.
+void nt_user_io_apc_dispatcher(rt::Context& c) {
+    const uint32_t routine = arg(c, 0), iosb = arg(c, 1);
+    const uint32_t status = ld(c, iosb), information = ld(c, iosb + 4);
+    const uint32_t error = int32_t(status) >= 0 ? 0 : dos_error(status);
+    sched::call_guest(c, routine, {error, information, iosb});
+    ret(c, 0, 12);
 }
 
 // ---------------------------------------------------------------- timers
@@ -486,12 +569,79 @@ void rtl_raise_exception(rt::Context& c) {
     rt::trap(0, why.c_str());
 }
 
+// ULONGLONG KeQueryInterruptTime(void) (125): 100 ns ticks since boot.
+void ke_query_interrupt_time(rt::Context& c) {
+    const uint64_t ticks = sched::interrupt_time();
+    c.edx = uint32_t(ticks >> 32);
+    ret(c, uint32_t(ticks), 0);
+}
+
 // VOID KeQuerySystemTime(PLARGE_INTEGER) (128): 100 ns since 1601, UTC.
 void ke_query_system_time(rt::Context& c) {
-    const int64_t unix_100ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                   std::chrono::system_clock::now().time_since_epoch()).count() / 100;
-    rt::st64(mem(c), arg(c, 0), uint64_t(unix_100ns + 116444736000000000LL), 0);
+    rt::st64(mem(c), arg(c, 0), uint64_t(clock::system_time()), 0);
     ret(c, c.eax, 4);
+}
+
+// TIME_FIELDS: Year, Month (1-12), Day, Hour, Minute, Second, Millisecond,
+// Weekday (0 Sunday), each a SHORT. Times are 100 ns since 1601-01-01, a
+// Monday, in the proleptic Gregorian calendar.
+constexpr int64_t kTicksPerMs = 10000, kMsPerDay = 86400000;
+// Days from 1601-01-01 to the given date (Howard Hinnant's civil-days algorithm, shifted).
+int64_t days_from_civil(int64_t y, unsigned m, unsigned d) {
+    y -= m <= 2;
+    const int64_t era = (y >= 0 ? y : y - 399) / 400;
+    const unsigned yoe = unsigned(y - era * 400);
+    const unsigned doy = (153 * (m > 2 ? m - 3 : m + 9) + 2) / 5 + d - 1;
+    const unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + int64_t(doe) - 584694;  // 584694: 0000-03-01 to 1601-01-01
+}
+
+// VOID RtlTimeToTimeFields(PLARGE_INTEGER Time, PTIME_FIELDS) (305)
+void rtl_time_to_time_fields(rt::Context& c) {
+    const rt::Mem m = mem(c);
+    const int64_t t = int64_t(rt::ld64(m, arg(c, 0), 0));
+    if (t < 0) rt::trap(kernel_addr(305), "RtlTimeToTimeFields: a time before 1601 isn't modelled");
+    const uint32_t f = arg(c, 1);
+    const int64_t ms = t / kTicksPerMs, days = ms / kMsPerDay;
+    const uint32_t in_day = uint32_t(ms % kMsPerDay);
+    // Civil date from days since 1601-01-01 (the same algorithm, inverted).
+    const int64_t z = days + 584694;
+    const int64_t era = z / 146097;
+    const unsigned doe = unsigned(z - era * 146097);
+    const unsigned yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    const unsigned doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    const unsigned mp = (5 * doy + 2) / 153;
+    const unsigned day = doy - (153 * mp + 2) / 5 + 1, month = mp < 10 ? mp + 3 : mp - 9;
+    const int64_t year = int64_t(yoe) + era * 400 + (month <= 2);
+    rt::st16(m, f + 0, uint16_t(year), 0);
+    rt::st16(m, f + 2, uint16_t(month), 0);
+    rt::st16(m, f + 4, uint16_t(day), 0);
+    rt::st16(m, f + 6, uint16_t(in_day / 3600000), 0);
+    rt::st16(m, f + 8, uint16_t(in_day / 60000 % 60), 0);
+    rt::st16(m, f + 10, uint16_t(in_day / 1000 % 60), 0);
+    rt::st16(m, f + 12, uint16_t(in_day % 1000), 0);
+    rt::st16(m, f + 14, uint16_t((days + 1) % 7), 0);  // 1601-01-01 was a Monday
+    ret(c, c.eax, 8);
+}
+
+// BOOLEAN RtlTimeFieldsToTime(PTIME_FIELDS, PLARGE_INTEGER Time) (304):
+// FALSE, and nothing stored, for fields that aren't a date and time.
+void rtl_time_fields_to_time(rt::Context& c) {
+    const rt::Mem m = mem(c);
+    const uint32_t f = arg(c, 0);
+    auto field = [&](uint32_t k) { return int32_t(int16_t(rt::ld16(m, f + 2 * k, 0))); };
+    const int32_t year = field(0), month = field(1), day = field(2), hour = field(3), minute = field(4), second = field(5), milli = field(6);
+    static constexpr int kDays[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    const bool leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    if (year < 1601 || month < 1 || month > 12 || day < 1 || day > kDays[month - 1] + (month == 2 && leap) || hour < 0 || hour > 23 ||
+        minute < 0 || minute > 59 || second < 0 || second > 59 || milli < 0 || milli > 999) {
+        ret(c, 0, 8);
+        return;
+    }
+    const int64_t days = days_from_civil(year, unsigned(month), unsigned(day));
+    const int64_t ms = days * kMsPerDay + int64_t(hour) * 3600000 + minute * 60000 + second * 1000 + milli;
+    rt::st64(m, arg(c, 1), uint64_t(ms * kTicksPerMs), 0);
+    ret(c, 1, 8);
 }
 
 // ---------------------------------------------------------------- XBE sections
@@ -583,7 +733,179 @@ void ke_raise_irql_to_dpc_level(rt::Context& c) {
     ret(c, (c.eax & ~0xFFu) | old, 0);
 }
 
+// ---------------------------------------------------------------- performance counter
+// LARGE_INTEGER KeQueryPerformanceCounter(VOID) (126) and
+// KeQueryPerformanceFrequency(VOID) (127), in edx:eax: what XAPI's
+// QueryPerformanceCounter and QueryPerformanceFrequency call in builds that
+// don't read rdtsc themselves. The counter is the console's ACPI timer,
+// 3.375 MHz; every caller divides by the frequency, so only the two agreeing
+// matters. It runs off the time-stamp counter, so the time the game stood
+// still under the settings menu is taken off it too, and with virtual time
+// each read costs at least one ACPI tick. Samples advance strictly (some
+// titles expect it): two host reads inside one ACPI tick wait, a bounded
+// time, for its next tick.
+constexpr uint64_t kPerformanceHz = 3375000, kTscHz = 733333333;
+constexpr std::chrono::nanoseconds kPerformanceCounterCost{300};
+uint64_t performance_counter_ticks() {
+    const uint64_t t = tsc_now();
+    return t / kTscHz * kPerformanceHz + t % kTscHz * kPerformanceHz / kTscHz;
+}
+void ke_query_performance_counter(rt::Context& c) {
+    const bool virt = clock::is_virtual();
+    if (virt) clock::spend(kPerformanceCounterCost);
+    uint64_t n = performance_counter_ticks();
+    if (!virt) {
+        static thread_local uint64_t previous = 0;
+        if (n == previous) {
+            const auto deadline = clock::Clock::now() + kPerformanceCounterCost;
+            while (n == previous && clock::Clock::now() < deadline) n = performance_counter_ticks();
+            if (n == previous) n = performance_counter_ticks();
+        }
+        previous = n;
+    }
+    c.edx = uint32_t(n >> 32);
+    ret(c, uint32_t(n), 0);
+}
+void ke_query_performance_frequency(rt::Context& c) {
+    c.edx = 0;
+    ret(c, uint32_t(kPerformanceHz), 0);
+}
+
+// PVOID MmAllocateSystemMemory(SIZE_T NumberOfBytes, ULONG Protect) (167) and
+// ULONG MmFreeSystemMemory(PVOID BaseAddress, SIZE_T NumberOfBytes) (172):
+// pages from the kernel's own pool (XAPI's CopyFileEx takes its copy buffer
+// here). Physical pages, so the same RAM as contiguous memory; the free
+// answers the pages it gave back.
+void mm_allocate_system_memory(rt::Context& c) { ret(c, contiguous(arg(c, 0), 0, 0xFFFFFFFFu, VirtualMemory::kPage, arg(c, 1)), 8); }
+void mm_free_system_memory(rt::Context& c) {
+    const uint32_t base = arg(c, 0), bytes = vm().region_size(base);
+    if (!bytes) {
+        static std::string why;
+        why = strf("MmFreeSystemMemory: %08X isn't an allocation of MmAllocateSystemMemory", base);
+        rt::trap(kernel_addr(172), why.c_str());
+    }
+    vm().release(base);
+    ret(c, bytes / VirtualMemory::kPage, 8);
+}
+
+std::map<uint32_t, uint32_t> g_kernel_stacks;  // StackLimit -> StackBase
+
+// ULONG MmQueryAllocationSize(PVOID BaseAddress) (180): the byte size of a
+// page allocation (DirectSound accounts for and clears the whole of one made
+// by MmAllocateContiguousMemoryEx with it, page padding included).
+void mm_query_allocation_size(rt::Context& c) {
+    const uint32_t addr = arg(c, 0);
+    uint32_t base = addr;
+    if (addr - rt::kRamCachedAlias < kPhysicalLimit) {
+        base -= rt::kRamCachedAlias;
+    } else if (addr >= rt::kRamWriteCombinedAlias && addr < rt::kMmioLo) {
+        base -= rt::kRamWriteCombinedAlias;
+    }
+    uint32_t size = vm().region_size(base);
+    if (!size && addr == base && g_kernel_stacks.contains(base)) {
+        const uint32_t reservation = virtual_memory().region_size(base - VirtualMemory::kPage);
+        if (reservation) size = reservation - VirtualMemory::kPage;
+    }
+    ret(c, size, 4);
+}
+
+// PVOID MmCreateKernelStack(ULONG NumberOfBytes, BOOLEAN DebuggerThread) (169):
+// the stack's top; the page below its limit has no backing (a guard). A
+// fiber allocator may subtract its size from the top to find the limit.
+void mm_create_kernel_stack(rt::Context& c) {
+    constexpr uint32_t page = VirtualMemory::kPage, read_write = 4;
+    const uint32_t bytes = arg(c, 0);
+    // Debugger stacks draw from devkit memory, which retail titles do not have.
+    if (bytes == 0 || (arg(c, 1) & 0xFF)) return ret(c, 0, 8);
+    const uint64_t committed = (uint64_t(bytes) + page - 1) & ~uint64_t(page - 1);
+    VirtualMemory& v = virtual_memory();
+    const uint32_t reservation = committed + page <= UINT32_MAX && physical_room(committed)
+                                     ? v.reserve(0, uint32_t(committed + page), read_write, true)
+                                     : 0;
+    const uint32_t limit = reservation + page;
+    if (!reservation || !v.commit(limit, uint32_t(committed), read_write)) {
+        if (reservation) v.release(reservation);
+        out_of_memory("MmCreateKernelStack", bytes);
+        return ret(c, 0, 8);
+    }
+    const uint32_t top = limit + bytes;
+    g_kernel_stacks.emplace(limit, top);
+    ret(c, top, 8);
+}
+
+// VOID MmDeleteKernelStack(PVOID StackBase, PVOID StackLimit) (170)
+void mm_delete_kernel_stack(rt::Context& c) {
+    const uint32_t top = arg(c, 0), limit = arg(c, 1);
+    const auto stack = g_kernel_stacks.find(limit);
+    if (stack == g_kernel_stacks.end() || stack->second != top || !virtual_memory().release(limit - VirtualMemory::kPage)) {
+        static std::string why;
+        why = strf("MmDeleteKernelStack: %08X..%08X is not a live kernel stack", limit, top);
+        rt::trap(kernel_addr(170), why.c_str());
+    }
+    g_kernel_stacks.erase(stack);
+    ret(c, c.eax, 8);
+}
+
+// NTSTATUS RtlAnsiStringToUnicodeString(PUNICODE_STRING Dest, PSTRING Src,
+//     BOOLEAN AllocateDestinationString) (260): XAPI's MultiByteToWideChar.
+// The kernel's code page is Latin-1: each byte is its character. A
+// destination too short for the string and its NUL gets nothing and
+// STATUS_BUFFER_OVERFLOW.
+void rtl_ansi_string_to_unicode_string(rt::Context& c) {
+    const uint32_t d = arg(c, 0), sp = arg(c, 1);
+    if (arg(c, 2) & 0xFF) rt::trap(kernel_addr(260), "RtlAnsiStringToUnicodeString: AllocateDestinationString (pool allocation) isn't modelled yet");
+    const uint32_t n = rt::ld16(mem(c), sp, 0), src = ld(c, sp + 4);
+    const uint32_t max = rt::ld16(mem(c), d + 2, 0), buf = ld(c, d + 4);
+    if (2 * n + 2 > max) return ret(c, 0x80000005, 12);  // STATUS_BUFFER_OVERFLOW
+    for (uint32_t k = 0; k < n; ++k) rt::st16(mem(c), buf + 2 * k, rt::ld8(mem(c), src + k, 0), 0);
+    rt::st16(mem(c), buf + 2 * n, 0, 0);
+    rt::st16(mem(c), d, uint16_t(2 * n), 0);
+    ret(c, kStatusSuccess, 12);
+}
+
+// VOID HalReturnToFirmware(FIRMWARE_REENTRY Routine) (49): the console
+// restarts, into the dashboard or the title XLaunchNewImage named (XAPI
+// passes HalQuickRebootRoutine, 2, and XapiBootToDash after the game's main
+// returns). The runtime has nothing to restart into, so the run ends here,
+// cleanly: the player shut down in order (shutdown_player) and the process
+// left as the other ways out leave it, through std::exit.
+void hal_return_to_firmware(rt::Context& c) {
+    static constexpr const char* kRoutines[] = {"halt", "reboot", "quick reboot", "debugger reboot", "fatal error reboot"};
+    const uint32_t routine = arg(c, 0);
+    std::printf("qilin_run: the game left (HalReturnToFirmware: %s); the console would restart now\n",
+                routine < std::size(kRoutines) ? kRoutines[routine] : "unknown routine");
+    std::fflush(stdout);
+    shutdown_player();
+    std::exit(routine == 4 ? 1 : 0);
+}
+
+// AvGetSavedDataAddress (2), AvSetSavedDataAddress (4): the display data a
+// title keeps across a reboot; AvSendTVEncoderOption (3): the analog
+// encoder's settings, which Vulkan's host display has no use for.
+uint32_t g_saved_display_data = 0;
+void av_get_saved_data_address(rt::Context& c) { ret(c, g_saved_display_data, 0); }
+void av_set_saved_data_address(rt::Context& c) {
+    g_saved_display_data = arg(c, 0);
+    ret(c, c.eax, 4);
+}
+void av_send_tv_encoder_option(rt::Context& c) {
+    const uint32_t option = arg(c, 1);
+    if (option != 9 || arg(c, 3)) rt::trap(0, "AvSendTVEncoderOption: unsupported command");
+    ret(c, c.eax, 16);
+}
+
 constexpr KernelFn kKernel[] = {
+    {"AvGetSavedDataAddress", 0, av_get_saved_data_address},
+    {"AvSetSavedDataAddress", 4, av_set_saved_data_address},
+    {"AvSendTVEncoderOption", 16, av_send_tv_encoder_option},
+    {"KeQueryPerformanceCounter", 0, ke_query_performance_counter},
+    {"KeQueryPerformanceFrequency", 0, ke_query_performance_frequency},
+    {"MmAllocateSystemMemory", 8, mm_allocate_system_memory},
+    {"MmCreateKernelStack", 8, mm_create_kernel_stack},
+    {"MmDeleteKernelStack", 8, mm_delete_kernel_stack},
+    {"MmFreeSystemMemory", 8, mm_free_system_memory},
+    {"RtlAnsiStringToUnicodeString", 12, rtl_ansi_string_to_unicode_string},
+    {"HalReturnToFirmware", 4, hal_return_to_firmware},
     {"KfRaiseIrql", 4, kf_raise_irql},
     {"KfLowerIrql", 4, kf_lower_irql},
     {"KeRaiseIrqlToDpcLevel", 0, ke_raise_irql_to_dpc_level},
@@ -594,7 +916,10 @@ constexpr KernelFn kKernel[] = {
     {"RtlUnicodeStringToAnsiString", 12, rtl_unicode_string_to_ansi_string},
     {"RtlCompareMemoryUlong", 12, rtl_compare_memory_ulong},
     {"RtlRaiseException", 4, rtl_raise_exception},
+    {"KeQueryInterruptTime", 0, ke_query_interrupt_time},
     {"KeQuerySystemTime", 4, ke_query_system_time},
+    {"RtlTimeToTimeFields", 8, rtl_time_to_time_fields},
+    {"RtlTimeFieldsToTime", 8, rtl_time_fields_to_time},
     {"RtlInitializeCriticalSection", 4, rtl_initialize_critical_section},
     {"RtlEnterCriticalSection", 4, rtl_enter_critical_section},
     {"RtlLeaveCriticalSection", 4, rtl_leave_critical_section},
@@ -605,14 +930,17 @@ constexpr KernelFn kKernel[] = {
     {"MmAllocateContiguousMemoryEx", 20, mm_allocate_contiguous_memory_ex},
     {"MmAllocateContiguousMemory", 4, mm_allocate_contiguous_memory},
     {"MmFreeContiguousMemory", 4, mm_free_contiguous_memory},
+    {"MmGetPhysicalAddress", 4, mm_get_physical_address},
     {"MmPersistContiguousMemory", 12, mm_persist_contiguous_memory},
+    {"MmQueryAllocationSize", 4, mm_query_allocation_size},
     {"MmQueryStatistics", 4, mm_query_statistics},
     {"HalRegisterShutdownNotification", 8, hal_register_shutdown_notification},
-    {"HalReturnToFirmware", 4, hal_return_to_firmware},
     {"KeInitializeDpc", 12, ke_initialize_dpc},
     {"KeInitializeTimerEx", 8, ke_initialize_timer_ex},
     {"ExQueryNonVolatileSetting", 20, ex_query_non_volatile_setting},
     {"RtlNtStatusToDosError", 4, rtl_nt_status_to_dos_error},
+    {"MmSetAddressProtect", 12, mm_set_address_protect},
+    {"NtUserIoApcDispatcher", 12, nt_user_io_apc_dispatcher},
     {"KeSetTimer", 16, ke_set_timer},
     {"KeSetTimerEx", 20, ke_set_timer_ex},
     {"KeCancelTimer", 4, ke_cancel_timer},
@@ -654,8 +982,10 @@ void preload_section(rt::Context& c, uint32_t header) {
     shared_pages(c, header, +1);
 }
 
+bool audio_surround() { return g_audio_flags != 0; }
 void set_audio_surround(bool surround) { g_audio_flags = surround ? 0x00010002u : 0u; }
 void set_console_language(uint32_t language) { g_language = language; }
+uint32_t console_language() { return g_language; }
 void set_console_widescreen(bool widescreen) { g_widescreen = widescreen; }
 
 void register_kernel() {

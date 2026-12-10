@@ -760,6 +760,7 @@ void FnEmitter::emit(const Insn& i, uint8_t live_out, uint8_t check_out) {
 
     switch (M) {
         case ZYDIS_MNEMONIC_NOP:
+        case ZYDIS_MNEMONIC_SFENCE:  // orders non-temporal stores: nothing to do for one guest thread at a time
         case ZYDIS_MNEMONIC_PREFETCHNTA: case ZYDIS_MNEMONIC_PREFETCHT0: case ZYDIS_MNEMONIC_PREFETCHT1:
         case ZYDIS_MNEMONIC_PREFETCHT2:
             return;
@@ -855,6 +856,11 @@ void FnEmitter::emit(const Insn& i, uint8_t live_out, uint8_t check_out) {
             line("}");
             return;
         }
+        case ZYDIS_MNEMONIC_BSWAP: {  // flags unchanged
+            if (width(i, d) != 32) unsupported(i, "16-bit bswap (undefined)");
+            line(write(i, d, 32, std::format("std::byteswap(uint32_t({}))", read(i, d, 32))));
+            return;
+        }
         case ZYDIS_MNEMONIC_INC: case ZYDIS_MNEMONIC_DEC: case ZYDIS_MNEMONIC_NEG: case ZYDIS_MNEMONIC_NOT: {
             const int w = width(i, d);
             const uint32_t sg = sign_of(w);
@@ -913,7 +919,22 @@ void FnEmitter::emit(const Insn& i, uint8_t live_out, uint8_t check_out) {
         case ZYDIS_MNEMONIC_IMUL: case ZYDIS_MNEMONIC_MUL: {
             const int w = width(i, d);
             if (i.nops == 1) {  // edx:eax = eax * r/m32
-                if (w != 32) unsupported(i, "8/16-bit one-operand multiply");
+                if (w == 8) {  // ax = al * r/m8; CF = OF = the product doesn't fit in al
+                    use(EAX);
+                    mark(EAX);
+                    line("{");
+                    if (M == ZYDIS_MNEMONIC_IMUL) {
+                        line(std::format("const int32_t p = int32_t(int8_t(eax)) * int32_t(int8_t({}));", read(i, d, 8)));
+                        if (need & (CF | OF)) line("cf = of = p != int32_t(int8_t(p));");
+                    } else {
+                        line(std::format("const uint32_t p = (eax & 0xFFu) * uint32_t(uint8_t({}));", read(i, d, 8)));
+                        if (need & (CF | OF)) line("cf = of = (p >> 8) != 0;");
+                    }
+                    line("eax = (eax & 0xFFFF0000u) | (uint32_t(p) & 0xFFFFu);");
+                    line("}");
+                    return;
+                }
+                if (w != 32) unsupported(i, "16-bit one-operand multiply");
                 mark(EAX);
                 mark(EDX);
                 line("{");
@@ -972,6 +993,13 @@ void FnEmitter::emit(const Insn& i, uint8_t live_out, uint8_t check_out) {
         }
         case ZYDIS_MNEMONIC_CDQ: use(EAX); mark(EDX); line("edx = uint32_t(int32_t(eax) >> 31);"); return;
         case ZYDIS_MNEMONIC_CWDE: mark(EAX); line("eax = uint32_t(int32_t(int16_t(eax)));"); return;
+        case ZYDIS_MNEMONIC_XLAT:  // al = [ebx + al]
+            if (i.address_width != 32) unsupported(i, "xlat with 16-bit addressing");
+            use(EAX);
+            use(EBX);
+            mark(EAX);
+            line(std::format("eax = (eax & ~0xFFu) | rt::ld8(m, ebx + (eax & 0xFFu), 0x{:X}u);", i.addr));
+            return;
         case ZYDIS_MNEMONIC_LAHF:
             mark(EAX);
             line("rt::set_hi8(eax, (uint32_t(sf) << 7) | (uint32_t(zf) << 6) | (uint32_t(af) << 4) | (uint32_t(pf) << 2) | 2u | uint32_t(cf));");
@@ -1078,6 +1106,16 @@ void FnEmitter::emit(const Insn& i, uint8_t live_out, uint8_t check_out) {
                 else line(std::format("{{ QILIN_TAIL(); {} }}  // tail call", tail_call(i, *t)));
                 return;
             }
+            if (const auto rj = std::ranges::find(f_.rjmps, i.addr, &RegisterJump::at); rj != f_.rjmps.end()) {
+                // A subroutine's return through a register (RegisterJump).
+                use(gpr(rj->reg)->gpr);
+                if (std::ranges::any_of(rj->targets, [&](uint32_t x) { return x <= i.addr; })) line("QILIN_TICK();");
+                line(std::format("switch ({}) {{", gpr(rj->reg)->name()));
+                for (const uint32_t x : rj->targets) line(std::format("    case 0x{:X}u: goto L_{:08X};", x, x));
+                line(std::format("    default: rt::trap(0x{:X}u, \"a jump through a register to none of its function's labels\");", i.addr));
+                line("}");
+                return;
+            }
             const auto jt = std::ranges::find(f_.jtabs, i.addr, &JumpTable::at);
             if (jt == f_.jtabs.end()) {
                 // Indirect tail call (jmp eax, jmp [eax+0x14], jmp [0x304EC4]).
@@ -1135,11 +1173,43 @@ void FnEmitter::emit(const Insn& i, uint8_t live_out, uint8_t check_out) {
                              write(i, d, 32, M == ZYDIS_MNEMONIC_BSF ? "uint32_t(std::countr_zero(v_))" : "uint32_t(31 - std::countl_zero(v_))")));
             return;
         }
+        case ZYDIS_MNEMONIC_BT: case ZYDIS_MNEMONIC_BTS: case ZYDIS_MNEMONIC_BTR: case ZYDIS_MNEMONIC_BTC: {
+            // CF = the bit; BTS/BTR/BTC then set, clear or flip it (OF, SF,
+            // AF and PF are left undefined: flag_fx takes Zydis' table; ZF
+            // is untouched). A register bit offset into memory addresses a
+            // bit string: the offset is signed and its high bits pick the
+            // dword (the C runtime's strpbrk and strcspn build a 256-bit
+            // table on the stack with `bts [esp], eax`). An immediate offset
+            // is taken modulo 32.
+            if (width(i, d) != 32) unsupported(i, "16-bit bit test");
+            const bool by_reg = s.kind == Operand::Kind::Reg;
+            line("{");
+            line(std::format("const uint32_t o_ = {};", by_reg ? read(i, s, 32) : std::format("{}u", uint32_t(s.imm) & 31u)));
+            if (d.kind == Operand::Kind::Mem) {
+                if (mmio_register(i, d, 32)) unsupported(i, "bit test of a hardware register");
+                const std::string base = addr(i, d);
+                line(std::format("const uint32_t a_ = {};", by_reg ? std::format("uint32_t({} + uint32_t(int32_t(o_) >> 5) * 4u)", base) : base));
+                line(std::format("const uint32_t v_ = rt::ld32(m, a_, 0x{:X}u);", i.addr));
+            } else {
+                line(std::format("const uint32_t v_ = {};", read(i, d, 32)));
+            }
+            line("const uint32_t b_ = 1u << (o_ & 31u);");
+            if (need & CF) line("cf = (v_ & b_) != 0;");
+            if (M != ZYDIS_MNEMONIC_BT) {
+                const char* r = M == ZYDIS_MNEMONIC_BTS ? "(v_ | b_)" : M == ZYDIS_MNEMONIC_BTR ? "(v_ & ~b_)" : "(v_ ^ b_)";
+                if (d.kind == Operand::Kind::Mem) line(std::format("rt::st32(m, a_, {}, 0x{:X}u);", r, i.addr));
+                else line(write(i, d, 32, r));
+            }
+            line("}");
+            return;
+        }
+        case ZYDIS_MNEMONIC_JCXZ:
         case ZYDIS_MNEMONIC_JECXZ: {  // flags untouched
             use(ECX);
             const uint32_t t = *i.rel_target();
-            if (idx_.contains(t)) line(std::format("if (ecx == 0u) {{ {}goto L_{:08X}; }}", tick(i, t), t));
-            else line(std::format("if (ecx == 0u) {{ QILIN_TAIL(); {} }}  // conditional tail call", tail_call(i, t)));
+            const char* counter = M == ZYDIS_MNEMONIC_JCXZ ? "(ecx & 0xFFFFu)" : "ecx";
+            if (idx_.contains(t)) line(std::format("if ({} == 0u) {{ {}goto L_{:08X}; }}", counter, tick(i, t), t));
+            else line(std::format("if ({} == 0u) {{ QILIN_TAIL(); {} }}  // conditional tail call", counter, tail_call(i, t)));
             return;
         }
         case ZYDIS_MNEMONIC_SHLD: case ZYDIS_MNEMONIC_SHRD: {
@@ -1238,7 +1308,7 @@ void FnEmitter::emit(const Insn& i, uint8_t live_out, uint8_t check_out) {
                     flags(live_out);
                     line("}");
                 } else {
-                    line("(void)ran;");
+                    line("(void)ran; (void)b;");  // rep_scan8 sets b for the flags alone
                 }
                 line("}");
             } else {
@@ -1322,6 +1392,11 @@ void FnEmitter::emit(const Insn& i, uint8_t live_out, uint8_t check_out) {
         case ZYDIS_MNEMONIC_PADDD: case ZYDIS_MNEMONIC_PSUBD: case ZYDIS_MNEMONIC_PSUBW: case ZYDIS_MNEMONIC_PSUBSW:
         case ZYDIS_MNEMONIC_PACKSSDW: case ZYDIS_MNEMONIC_PACKSSWB: case ZYDIS_MNEMONIC_PACKUSWB: case ZYDIS_MNEMONIC_PMADDWD:
         case ZYDIS_MNEMONIC_PADDB: case ZYDIS_MNEMONIC_PSUBB:
+        case ZYDIS_MNEMONIC_PCMPEQB: case ZYDIS_MNEMONIC_PCMPEQW: case ZYDIS_MNEMONIC_PCMPEQD:
+        case ZYDIS_MNEMONIC_PCMPGTB: case ZYDIS_MNEMONIC_PCMPGTW: case ZYDIS_MNEMONIC_PCMPGTD:
+        case ZYDIS_MNEMONIC_PAVGB: case ZYDIS_MNEMONIC_PAVGW: case ZYDIS_MNEMONIC_PMINUB: case ZYDIS_MNEMONIC_PMAXUB:
+        case ZYDIS_MNEMONIC_PMINSW: case ZYDIS_MNEMONIC_PMAXSW: case ZYDIS_MNEMONIC_PADDUSB: case ZYDIS_MNEMONIC_PSUBUSB:
+        case ZYDIS_MNEMONIC_PADDUSW: case ZYDIS_MNEMONIC_PADDSB: case ZYDIS_MNEMONIC_PSUBSB: case ZYDIS_MNEMONIC_PMULHUW:
         case ZYDIS_MNEMONIC_PUNPCKLBW: case ZYDIS_MNEMONIC_PUNPCKHBW: case ZYDIS_MNEMONIC_PUNPCKLDQ: case ZYDIS_MNEMONIC_PUNPCKHDQ: {
             const bool dm = d.kind == Operand::Kind::Reg && mm_index(d.reg) >= 0;
             const bool sm = s.kind == Operand::Kind::Reg && mm_index(s.reg) >= 0;
@@ -1372,6 +1447,24 @@ void FnEmitter::emit(const Insn& i, uint8_t live_out, uint8_t check_out) {
                 case ZYDIS_MNEMONIC_PACKUSWB: e = std::format("rt::mmx::packuswb({}, {})", a, src); break;
                 case ZYDIS_MNEMONIC_PMADDWD: e = std::format("rt::mmx::pmaddwd({}, {})", a, src); break;
                 case ZYDIS_MNEMONIC_PSRAD: e = std::format("rt::mmx::sar<int32_t>({}, {})", a, src); break;
+                case ZYDIS_MNEMONIC_PCMPEQB: e = std::format("rt::mmx::cmpeq<uint8_t>({}, {})", a, src); break;
+                case ZYDIS_MNEMONIC_PCMPEQW: e = std::format("rt::mmx::cmpeq<uint16_t>({}, {})", a, src); break;
+                case ZYDIS_MNEMONIC_PCMPEQD: e = std::format("rt::mmx::cmpeq<uint32_t>({}, {})", a, src); break;
+                case ZYDIS_MNEMONIC_PCMPGTB: e = std::format("rt::mmx::cmpgt<int8_t>({}, {})", a, src); break;
+                case ZYDIS_MNEMONIC_PCMPGTW: e = std::format("rt::mmx::cmpgt<int16_t>({}, {})", a, src); break;
+                case ZYDIS_MNEMONIC_PCMPGTD: e = std::format("rt::mmx::cmpgt<int32_t>({}, {})", a, src); break;
+                case ZYDIS_MNEMONIC_PAVGB: e = std::format("rt::mmx::avg<uint8_t>({}, {})", a, src); break;
+                case ZYDIS_MNEMONIC_PAVGW: e = std::format("rt::mmx::avg<uint16_t>({}, {})", a, src); break;
+                case ZYDIS_MNEMONIC_PMINUB: e = std::format("rt::mmx::min<uint8_t>({}, {})", a, src); break;
+                case ZYDIS_MNEMONIC_PMAXUB: e = std::format("rt::mmx::max<uint8_t>({}, {})", a, src); break;
+                case ZYDIS_MNEMONIC_PMINSW: e = std::format("rt::mmx::min<int16_t>({}, {})", a, src); break;
+                case ZYDIS_MNEMONIC_PMAXSW: e = std::format("rt::mmx::max<int16_t>({}, {})", a, src); break;
+                case ZYDIS_MNEMONIC_PADDUSB: e = std::format("rt::mmx::addsat<uint8_t>({}, {})", a, src); break;
+                case ZYDIS_MNEMONIC_PADDUSW: e = std::format("rt::mmx::addsat<uint16_t>({}, {})", a, src); break;
+                case ZYDIS_MNEMONIC_PADDSB: e = std::format("rt::mmx::addsat<int8_t>({}, {})", a, src); break;
+                case ZYDIS_MNEMONIC_PSUBUSB: e = std::format("rt::mmx::subsat<uint8_t>({}, {})", a, src); break;
+                case ZYDIS_MNEMONIC_PSUBSB: e = std::format("rt::mmx::subsat<int8_t>({}, {})", a, src); break;
+                case ZYDIS_MNEMONIC_PMULHUW: e = std::format("rt::mmx::pmulhuw({}, {})", a, src); break;
                 case ZYDIS_MNEMONIC_PUNPCKLBW: e = std::format("rt::mmx::unpack<uint8_t>({}, {}, false)", a, src); break;
                 case ZYDIS_MNEMONIC_PUNPCKHBW: e = std::format("rt::mmx::unpack<uint8_t>({}, {}, true)", a, src); break;
                 case ZYDIS_MNEMONIC_PUNPCKLDQ: e = std::format("rt::mmx::unpack<uint32_t>({}, {}, false)", a, src); break;
@@ -1774,8 +1867,10 @@ bool FnEmitter::emit_x87(const Insn& i, uint8_t need) {
                 line(std::format("rt::st32(m, {}, rt::fst32({}), 0x{:X}u);", maddr(i, d), st(0), i.addr));
             } else if (d.size == 64) {
                 line(std::format("rt::st64(m, {}, rt::dbits({}), 0x{:X}u);", maddr(i, d), st(0), i.addr));
+            } else if (d.size == 80 && pop) {  // fstp m80 (there is no fst m80): exact, every double is an extended real
+                line(std::format("rt::st80(m, {}, {}, 0x{:X}u);", addr(i, d), st(0), i.addr));
             } else {
-                unsupported(i, "80-bit x87 store");
+                unsupported(i, "x87 store size");
             }
             if (pop) fpop();
             return true;
@@ -1828,14 +1923,20 @@ bool FnEmitter::emit_x87(const Insn& i, uint8_t need) {
             // NaN results push like any others (only finite |x| >= 2^63 sets C2).
             line("if (rt::x87_trig_in_range(ST(0u))) {");
             if (M == ZYDIS_MNEMONIC_FSINCOS) {  // ST0 = sin, then push cos
-                line("const double x_ = ST(0u); ST(0u) = rt::fsin(x_); fpsw &= ~0x600u;");
-                fpush("rt::fcos(x_)");
+                line("double c_ = 0.0; ST(0u) = rt::fsincos(ST(0u), c_); fpsw &= ~0x600u;");
+                fpush("c_");
             } else {
                 line("ST(0u) = rt::ftan(ST(0u)); fpsw &= ~0x600u;");
                 fpush("1.0");
             }
             line("} else { fpsw = (fpsw & ~0x200u) | 0x400u; }");
             return true;
+        case ZYDIS_MNEMONIC_FPREM: {  // st0 = st0 rem st1, the quotient truncated; C0 C3 C1 = its low bits, C2 clear (done)
+            mark_fx(FPSW);
+            const std::string a = stw(0), b = st(1);
+            line(std::format("{0} = rt::fprem({0}, {1}, fpsw);", a, b));
+            return true;
+        }
         case ZYDIS_MNEMONIC_FPATAN: case ZYDIS_MNEMONIC_FYL2X: {
             const std::string a = stw(1), b = st(0);
             line(std::format("{0} = rt::{2}({0}, {1});", a, b, M == ZYDIS_MNEMONIC_FPATAN ? "fpatan" : "fyl2x"));
@@ -2340,6 +2441,8 @@ void FnEmitter::build(std::vector<std::vector<size_t>>& succ, std::vector<bool>&
                 if (idx_.contains(*t)) succ[k].push_back(idx_.at(*t));  // else a tail call: an exit
             } else if (auto jt = std::ranges::find(f_.jtabs, i.addr, &JumpTable::at); jt != f_.jtabs.end()) {
                 for (const uint32_t x : jt->targets) succ[k].push_back(need_idx(i, x));
+            } else if (auto rj = std::ranges::find(f_.rjmps, i.addr, &RegisterJump::at); rj != f_.rjmps.end()) {
+                for (const uint32_t x : rj->targets) succ[k].push_back(need_idx(i, x));
             }
             continue;
         }

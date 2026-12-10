@@ -4,11 +4,13 @@
 #include "input.hpp"
 #include "audio_out.hpp"
 #include <SDL3/SDL.h>
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <vector>
 
 namespace {
 int failures = 0;
@@ -16,6 +18,12 @@ int failures = 0;
 struct Motors { Uint16 left = 0, right = 0; };
 bool SDLCALL rumble(void* user, Uint16 left, Uint16 right) {
     *static_cast<Motors*>(user) = {left, right}; return true;
+}
+// No temporary left behind in `folder` (file_store's ".tmp." siblings).
+bool no_temporaries(const std::filesystem::path& folder) {
+    for (const auto& entry : std::filesystem::directory_iterator(folder))
+        if (entry.path().filename().u8string().find(u8".tmp.") != std::u8string::npos) return false;
+    return true;
 }
 }
 int main() {
@@ -33,6 +41,17 @@ int main() {
     CHECK(load_settings(root).sound_device == "USB interface");
     std::vector<std::string> warnings;
     CHECK(parse_settings("\xef\xbb\xbf[sound]\r\nvolume = 27\r\n", warnings).volume == 27 && warnings.empty());
+    CHECK(no_temporaries(root));
+    // A settings file that is there but can't be read (here a folder) gives
+    // the defaults and is left as it is, never replaced with them.
+    {
+        const auto locked = root / "locked";
+        fs::create_directories(settings_file(locked));
+        CHECK(load_settings(locked).volume == default_settings().volume);
+        CHECK(fs::is_directory(settings_file(locked)));
+    }
+    // Keys the program keeps (the menu, captures, full screen) can't be bound to a control.
+    CHECK(key_reserved("Escape") && key_reserved("F1") && key_reserved("F9") && key_reserved("F11") && !key_reserved("Space"));
     {
         // Texture packs: on and not dumping by default, both kept by the file.
         auto t = default_settings();
@@ -83,7 +102,8 @@ int main() {
     CHECK(fs::is_directory(blocked));
     std::string unchanged = "untouched";
     CHECK(!read_file(blocked, unchanged) && unchanged == "untouched");
-    for (const auto& entry : fs::directory_iterator(root)) CHECK(entry.path().filename().string().find(".tmp.") == std::string::npos);
+    CHECK(!read_file(root / "missing", unchanged) && unchanged == "untouched");
+    CHECK(no_temporaries(root));
     // Save-history copies stream beyond a chunk, preserve bytes and replace
     // existing destinations. Failures leave the previous destination intact.
     const auto source = root / fs::path(u8"source-é.bin"), destination = root / "snapshot.bin";
@@ -99,11 +119,11 @@ int main() {
     CHECK(read_file(destination, copied) && copied == "new version");
     CHECK(!atomic_copy(blocked, destination) && !atomic_copy(source, blocked));
     CHECK(read_file(destination, copied) && copied == "new version");
-    CHECK(atomic_copy(destination, destination));
+    CHECK(atomic_copy(destination, destination));  // onto itself: nothing changes
     CHECK(read_file(destination, copied) && copied == "new version");
     CHECK(atomic_write(source, "") && atomic_copy(source, destination));
     CHECK(fs::file_size(destination) == 0);
-    for (const auto& entry : fs::directory_iterator(root)) CHECK(entry.path().filename().string().find(".tmp.") == std::string::npos);
+    CHECK(no_temporaries(root));
     fs::remove_all(root);
 
     CHECK(SDL_Init(SDL_INIT_GAMEPAD | SDL_INIT_EVENTS));
@@ -148,11 +168,17 @@ int main() {
         for (auto& joystick : extra) joystick = SDL_AttachVirtualJoystick(&desc);
         Input input;
         CHECK(input.start() && input.connected_ports() == 15);
+        // Each port's connection has an identity until its device leaves;
+        // port 1's is the keyboard's, whatever pad is there too.
+        const uint64_t second = input.connection_id(1);
+        CHECK(input.connection_id(0) == uint64_t(1) << 32 && second != 0 && second != input.connection_id(2));
+        CHECK(input.connection_id(4) == 0);
         auto pump = [&] { SDL_Event e; while (SDL_PollEvent(&e)) input.on_event(e); };
         pump();
         CHECK(SDL_DetachVirtualJoystick(id));
         pump();
         CHECK(input.connected_ports() == 15); // fifth pad took port 0
+        CHECK(input.connection_id(0) == uint64_t(1) << 32 && input.connection_id(1) == second);
         SDL_Joystick* fifth = SDL_OpenJoystick(extra.back());
         CHECK(fifth != nullptr);
         if (fifth) {
@@ -184,6 +210,7 @@ int main() {
         for (auto joystick : extra) CHECK(SDL_DetachVirtualJoystick(joystick));
         pump();
         CHECK(input.connected_ports() == 1); // only the keyboard remains
+        CHECK(input.connection_id(1) == 0 && input.connection_id(0) == uint64_t(1) << 32);
     }
     SDL_Quit();
 
@@ -199,6 +226,19 @@ int main() {
         float samples[960] = {};
         output.push(samples, 480);
         CHECK(output.channels() == 2 && output.pushed() == 480 && output.queued_frames() >= 0);
+        // A one-second mixer catch-up keeps its newest 60 ms, not the
+        // earliest frames that happen to fill the old output queue first.
+        const uint64_t pushed = output.pushed(), dropped = output.dropped();
+        output.prepare_catch_up(48000);
+        const std::vector<float> catch_up(48000 * 2, 0.25f);
+        for (uint32_t at = 0; at < 48000; at += 256)
+            output.push(catch_up.data() + at * 2, std::min(256u, 48000 - at));
+        CHECK(output.pushed() - pushed == 2880);
+        CHECK(output.dropped() - dropped >= 45120);
+        CHECK(output.queued_frames() >= 0 && output.queued_frames() <= 2880);
+        output.prepare_catch_up(480);
+        output.push(samples, 480);
+        CHECK(output.pushed() - pushed == 3360);
     }
     CHECK(!SDL_WasInit(SDL_INIT_AUDIO)); // balanced subsystem ownership
     return failures ? 1 : 0;

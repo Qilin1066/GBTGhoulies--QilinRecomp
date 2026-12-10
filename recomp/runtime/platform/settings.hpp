@@ -23,7 +23,7 @@ enum Control : uint32_t {
 };
 const char* control_name(Control c);   // as the file names it: "left_stick_up"
 const char* control_label(Control c);  // as the menu shows it: "Left stick up"
-// Keys kept for the program: Escape and F1 (the menu), F11 (full screen).
+// Keys kept for the program: Escape and F1 (the menu), F9 (a capture), F11 (full screen).
 bool key_reserved(const std::string& sdl_key_name);
 
 struct Settings {

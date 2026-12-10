@@ -16,6 +16,9 @@ set(QILIN_MOLTENVK_STATIC "" CACHE FILEPATH "MoltenVK's libMoltenVK.a for this S
 # player's lifted code with (xcrun --sdk iphoneos clang++). The app around
 # them is the kit's Xcode project (tools/player-kit/ios).
 function(qilin_player_kit_ios)
+    if(NOT TARGET SDL3-static)
+        message(FATAL_ERROR "the iOS kit needs SDL3 built statically (-DQILIN_SYSTEM_SDL=OFF)")
+    endif()
     if(NOT CMAKE_OSX_ARCHITECTURES STREQUAL "arm64")
         message(FATAL_ERROR "the iOS kit is arm64 only: configure it with -DCMAKE_OSX_ARCHITECTURES=arm64")
     endif()

@@ -44,6 +44,32 @@ if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
     message(FATAL_ERROR "64-bit hosts only (see docs/roadmap-and-design-targets.md)")
 endif()
 
+# ---- Clang on x86-64: LLVM's X86FixupBWInsts pass off ----
+# The pass turns a byte load that fills a register's low byte into movzx of
+# the whole register when that register is also the address, losing its
+# upper bits (`mov al, [eax+0x18]`, found in The Simpsons: Road Rage).
+# guest.hpp's set_lo8/set_lo16 already keep it from that pattern; this is
+# the second line of defence, for every file Clang compiles for x86-64
+# here (QILIN_CLANG_X86_64_FLAGS) and on the player's computer (the kits'
+# build-flags.txt). AArch64, GCC and MSVC have no such pass. A universal
+# macOS build here (arm64 and x86_64 in one compile) can't give it to one
+# architecture only, so goes without; the macOS kit gives it to an Intel
+# Mac's compile (cxxflags.x86_64, tools/player-kit/macos.cmake).
+set(QILIN_CLANG_X86_64_FLAGS "")
+if(CMAKE_CXX_COMPILER_ID MATCHES "^(Clang|AppleClang)$")
+    if(CMAKE_CXX_COMPILER_ARCHITECTURE_ID)  # clang-cl: the target, by MSVC's name
+        set(qilin_target_processor "${CMAKE_CXX_COMPILER_ARCHITECTURE_ID}")
+    elseif(APPLE AND CMAKE_OSX_ARCHITECTURES)
+        set(qilin_target_processor "${CMAKE_OSX_ARCHITECTURES}")  # a list when universal: no match below
+    else()
+        set(qilin_target_processor "${CMAKE_SYSTEM_PROCESSOR}")
+    endif()
+    if(qilin_target_processor MATCHES "^(x86_64|AMD64|amd64|x64)$")
+        set(QILIN_CLANG_X86_64_FLAGS "-mllvm -fixup-byte-word-insts=false")
+        add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:SHELL:${QILIN_CLANG_X86_64_FLAGS}>")
+    endif()
+endif()
+
 option(QILIN_WERROR "Treat warnings in our own code as errors" OFF)
 # iPadOS and iOS: the game's runtime only (the iOS kit, tools/player-kit/ios.cmake),
 # for a device or the Simulator. QILIN_IOS is defined for every compile:
@@ -124,7 +150,7 @@ function(qilin_tool target)
 endfunction()
 
 # ---- The XBE loader: runtime code too ----
-add_library(qilin_xbe STATIC recomp/src/xbe.cpp)
+add_library(qilin_xbe STATIC recomp/src/xbe.cpp recomp/src/xiso.cpp recomp/src/sha256.cpp recomp/src/game_file.cpp)
 target_include_directories(qilin_xbe PUBLIC recomp/src recomp/runtime)
 target_link_libraries(qilin_xbe PRIVATE qilin_warnings)
 
@@ -167,6 +193,26 @@ if(QILIN_REQUIRE_LAUNCHER_TESTS AND CMAKE_CROSSCOMPILING)
 endif()
 set(QILIN_LAUNCHER_QILIN qilin)
 include(tools/player-kit/launcher/launcher.cmake)
+
+# The qilin tool itself, on the tests' synthetic XBE written out as a file.
+set(QILIN_TEST_XBE ${CMAKE_BINARY_DIR}/synthetic.xbe)
+add_test(NAME qilin_tool_write_xbe COMMAND qilin_tests --write-xbe ${QILIN_TEST_XBE})
+set_tests_properties(qilin_tool_write_xbe PROPERTIES FIXTURES_SETUP qilin_xbe_file)
+function(qilin_tool_test name expect)
+    add_test(NAME qilin_tool_${name} COMMAND qilin ${ARGN})
+    set_tests_properties(qilin_tool_${name} PROPERTIES FIXTURES_REQUIRED qilin_xbe_file PASS_REGULAR_EXPRESSION "${expect}")
+endfunction()
+qilin_tool_test(info "sha256: [0-9a-f]+" info ${QILIN_TEST_XBE} --any-build)
+qilin_tool_test(imports "AvGetSavedDataAddress" imports ${QILIN_TEST_XBE} --any-build)
+qilin_tool_test(cfg "functions" cfg ${QILIN_TEST_XBE} --any-build)
+qilin_tool_test(align "\\.text" align ${QILIN_TEST_XBE} --any-build)
+qilin_tool_test(lift "lifted [0-9]+ of [0-9]+ functions" lift ${QILIN_TEST_XBE} --out ${CMAKE_BINARY_DIR}/synthetic-gen --any-build)
+# Unknown bytes in a lifted region are an error: the synthetic XBE has seven.
+qilin_tool_test(coverage "unknown bytes in lifted regions: [1-9]" coverage ${QILIN_TEST_XBE} --list --any-build)
+# An executable that is not the supported build is refused unless --any-build is given.
+qilin_tool_test(other_build "this is not the supported build" info ${QILIN_TEST_XBE})
+# Not an XBE and not a disc image: refused, with the reason.
+qilin_tool_test(not_a_game "not an Xbox disc image" info ${CMAKE_CURRENT_SOURCE_DIR}/LICENSE)
 
 
 # x87 transcendentals: fast paths against slow paths on each CI platform's compiler and CPU.
@@ -312,6 +358,15 @@ add_library(qilin_ui STATIC recomp/runtime/ui/menu.cpp)
 target_include_directories(qilin_ui PUBLIC recomp/runtime/ui PRIVATE recomp/runtime)  # recomp/runtime: path.hpp
 target_link_libraries(qilin_ui PUBLIC qilin_gfx qilin_platform qilin_imgui PRIVATE qilin_warnings)
 target_compile_definitions(qilin_ui PRIVATE QILIN_VERSION="${PROJECT_VERSION}")
+if(NOT QILIN_IOS)
+    # The menu on a test card, without the game: for trying the menu and the picture settings.
+    add_executable(qilin_menu_preview recomp/runtime/ui/menu_preview.cpp)
+    target_include_directories(qilin_menu_preview PRIVATE recomp/runtime)
+    target_link_libraries(qilin_menu_preview PRIVATE qilin_ui qilin_warnings)
+    # Run for a few frames with the menu open, where there is a display and Vulkan (else skipped).
+    add_test(NAME qilin_menu_preview COMMAND qilin_menu_preview --data-dir ${CMAKE_BINARY_DIR}/preview-data --frames 30 --open-menu)
+    set_tests_properties(qilin_menu_preview PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+endif()
 
 # The downloads' launcher, `Play Ghoulies` (Windows: .exe; macOS: the app's
 # program): Dear ImGui over SDL_Renderer, with the vendored Dear ImGui's
@@ -329,6 +384,7 @@ endif()
 
 # ---- Runtime host side: native replacements (HLE) for code that isn't lifted ----
 add_library(qilin_host STATIC recomp/runtime/host/host.cpp recomp/runtime/host/xapi.cpp recomp/runtime/host/game_fixes.cpp recomp/runtime/host/kernel.cpp recomp/runtime/host/kernel_crypto.cpp recomp/runtime/host/sched.cpp
+                              recomp/runtime/host/clock.cpp recomp/runtime/host/tsc.cpp
                               recomp/runtime/host/kernel_io.cpp recomp/runtime/host/xinput.cpp recomp/runtime/host/input_script.cpp
                               recomp/runtime/host/call_guest.cpp recomp/runtime/host/d3d.cpp
                               recomp/runtime/host/dsound.cpp recomp/runtime/host/guest_ram.cpp recomp/runtime/host/aspect.cpp recomp/runtime/host/texture_packs.cpp
@@ -339,6 +395,9 @@ target_link_libraries(qilin_host PUBLIC qilin_runtime qilin_gfx qilin_audio qili
 if(WIN32)
     target_link_libraries(qilin_host PRIVATE dbghelp)  # QILIN_PROFILE's names (host/profiler.cpp)
 endif()
+add_executable(qilin_file_io_tests recomp/runtime/host/file_io_tests.cpp)
+target_link_libraries(qilin_file_io_tests PRIVATE qilin_warnings)
+add_test(NAME qilin_file_io_tests COMMAND qilin_file_io_tests)
 add_executable(qilin_host_tests recomp/runtime/host/host_tests.cpp
     recomp/runtime/dispatch.cpp tools/player-kit/link_check.cpp)
 target_link_libraries(qilin_host_tests PRIVATE qilin_host qilin_warnings)
@@ -361,6 +420,12 @@ set_tests_properties(qilin_d3d_vertex_cache_tests PROPERTIES SKIP_RETURN_CODE 77
 # access outside guest memory faults instead, and guest_ram.cpp's fault
 # handler stops the runtime naming the guest address, at no cost per access.
 option(QILIN_CHECKED_MEMORY "Bounds-check every guest memory access in lifted code" OFF)
+if(QILIN_CHECKED_MEMORY)
+    # The kernel's suspicious-but-survivable calls (a free of something that
+    # isn't an allocation's base) stop the runtime in a checked build; a
+    # release build logs them once.
+    target_compile_definitions(qilin_host PRIVATE QILIN_CHECKED_BUILD)
+endif()
 set(qilin_checked_memory $<$<BOOL:${QILIN_CHECKED_MEMORY}>:QILIN_CHECKED_MEMORY>)
 
 # Compile the complete entry point and dispatch in ordinary CI without a disc.
@@ -372,6 +437,10 @@ target_link_libraries(qilin_player_link_check PRIVATE qilin_host qilin_xbe qilin
 add_executable(qilin_platform_tests recomp/runtime/platform/platform_tests.cpp)
 target_link_libraries(qilin_platform_tests PRIVATE qilin_platform qilin_warnings)
 add_test(NAME qilin_platform_tests COMMAND qilin_platform_tests)
+add_executable(qilin_settings_tests recomp/runtime/platform/settings_tests.cpp)
+target_include_directories(qilin_settings_tests PRIVATE recomp/runtime)
+target_link_libraries(qilin_settings_tests PRIVATE qilin_platform qilin_warnings)
+add_test(NAME qilin_settings_tests COMMAND qilin_settings_tests)
 # The script a player double-clicks through the .bat files, parsed on every
 # machine with PowerShell: a syntax error there is found here, not by a player.
 find_program(QILIN_POWERSHELL NAMES pwsh powershell)
@@ -498,9 +567,16 @@ if(QILIN_PLAYER_KIT)
         # Read by the launcher (tools/player-kit/launcher/build.cpp): `name =
         # value` lines, $kit the kit's folder. The launcher adds -Igen and
         # the native line.
+        # The player compiles with the kit's own compiler family (llvm-mingw
+        # or zig's Clang for Windows, zig's for Linux): on x86-64, Clang's
+        # byte-load pass off, as here (QILIN_CLANG_X86_64_FLAGS).
+        set(kit_cxxflags "${QILIN_KIT_CXXFLAGS}")
+        if(QILIN_CLANG_X86_64_FLAGS)
+            string(APPEND kit_cxxflags " ${QILIN_CLANG_X86_64_FLAGS}")
+        endif()
         file(WRITE "${kit_dir}/build-flags.txt"
             "# Written by CMake for the player kit (QILIN_PLAYER_KIT).\n"
-            "cxxflags = ${QILIN_KIT_CXXFLAGS} -I$kit/include\n"
+            "cxxflags = ${kit_cxxflags} -I$kit/include\n"
             "${kit_native}"
             "ldflags = ${kit_ldflags}\n"
             "libs = $kit/lib/libghoulies_kit.a${kit_icon} ${kit_system_text}\n")

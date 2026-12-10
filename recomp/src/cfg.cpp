@@ -170,17 +170,43 @@ struct Cfg::Explored {
     std::set<uint32_t> leaders, calls, tails;
     std::vector<IndirectSite> icalls, ijmps;
     std::vector<JumpTable> jtabs;
+    std::vector<RegisterJump> rjmps;
     std::vector<uint32_t> bad, overlap;
     std::set<uint32_t> imms;
 };
 
-Cfg::Cfg(const Xbe& xbe, Decoder& dec, CfgConfig cfg) : xbe_(xbe), dec_(dec), cfg_(std::move(cfg)), owned_(xbe) {}
+Cfg::Cfg(const Xbe& xbe, Decoder& dec, CfgConfig cfg)
+    : xbe_(xbe), dec_(dec), cfg_(std::move(cfg)), owned_(xbe), declared_(cfg_.entries.begin(), cfg_.entries.end()) {}
 
 uint32_t Cfg::bound_of(uint32_t f) const {
     const XbeSection* s = xbe_.code_section_at(f);
     const uint32_t send = s->file_end();
     auto it = cand_.upper_bound(f);
     return it == cand_.end() ? send : std::min(*it, send);
+}
+
+// bound_of(v), past any weakly-evidenced function whose entry v's own
+// instructions, decoded straight on from v, step over: such an entry lies
+// inside one of v's instructions and is misaligned if v is real, so it
+// mustn't cut v's exploration short (the check that would remove it,
+// displaces_weak_seed, needs that exploration). Seen in this game: a data
+// word equal to 0x800F0 seeded a function in the middle of the instruction
+// at 0x800EE, and the real one at 0x800C0, known by an immediate, was lost.
+uint32_t Cfg::bound_over_misaligned(uint32_t v) const {
+    uint32_t b = bound_of(v);
+    for (int k = 0; k < 4; ++k) {
+        const auto it = funcs_.find(b);
+        if (it == funcs_.end() || it->second.origin == Origin::Reachable || it->second.origin == Origin::Eh) return b;
+        uint32_t a = v;
+        while (a < b) {
+            const Insn* i = dec_.decode(a);
+            if (!i) return b;
+            a = i->end();
+        }
+        if (a == b) return b;  // the entry is on an instruction boundary of v's: a function after v, not inside it
+        b = bound_of(b);
+    }
+    return b;
 }
 
 // hist ends with the `jmp [4*reg + table]`; out.at and out.table are set.
@@ -197,7 +223,10 @@ void Cfg::resolve_jt(const std::vector<const Insn*>& hist, const XbeSection& sec
     std::optional<uint64_t> n;  // number of valid index values
     for (auto it = hist.rbegin() + 1; it != hist.rend(); ++it) {
         const Insn& i = **it;
-        if (i.mnem == ZYDIS_MNEMONIC_MOVZX && !btable && i.nops == 2 && i.op[0].is_reg(reg) && is_flat_mem(i.op[1]) &&
+        // [ebp + T2] is SS-relative by default, and flat all the same on the
+        // Xbox (every segment's base is 0): seen in this game, an index in ebp.
+        if (i.mnem == ZYDIS_MNEMONIC_MOVZX && !btable && i.nops == 2 && i.op[0].is_reg(reg) &&
+            (is_flat_mem(i.op[1]) || (i.op[1].kind == Operand::Kind::Mem && i.op[1].seg == ZYDIS_REGISTER_SS)) &&
             i.op[1].size == 8 && is_gpr32(i.op[1].base) && i.op[1].index == ZYDIS_REGISTER_NONE && i.op[1].disp > 0) {
             btable = uint32_t(i.op[1].disp);
             idx_reg = i.op[1].base;
@@ -209,6 +238,36 @@ void Cfg::resolve_jt(const std::vector<const Insn*>& hist, const XbeSection& sec
             // The immediate is sign-extended by the decoder; the bound is unsigned at the register's width.
             n = (i.op[1].imm & width_mask(i.op[0].size)) + 1;
             out.how = "cmp";
+            break;
+        }
+        // `cmp idx, reg` with reg a constant pushed and popped just before
+        // (`push N; pop reg`), as the C runtime's formatted output does: the
+        // value-range analysis doesn't follow a value through the stack (a
+        // `mov reg, N` it does, and is left to it).
+        if (i.mnem == ZYDIS_MNEMONIC_CMP && i.nops == 2 && i.op[0].kind == Operand::Kind::Reg && index_reg_of(i.op[0].reg) == idx_reg &&
+            i.op[1].kind == Operand::Kind::Reg && is_gpr32(i.op[1].reg) && i.op[0].size == 32) {
+            const ZydisRegister k = i.op[1].reg;
+            std::optional<uint64_t> constant;
+            for (auto jt = it + 1; jt != hist.rend(); ++jt) {
+                const Insn& j = **jt;
+                if (j.mnem == ZYDIS_MNEMONIC_POP && j.nops >= 1 && j.op[0].is_reg(k)) {
+                    // The push it pops: the last one before, with nothing between that touches the stack.
+                    for (auto pj = jt + 1; pj != hist.rend(); ++pj) {
+                        const Insn& q = **pj;
+                        if (q.mnem == ZYDIS_MNEMONIC_PUSH) {
+                            if (q.op[0].kind == Operand::Kind::Imm) constant = uint64_t(q.op[0].imm) & 0xFFFFFFFFu;
+                            break;
+                        }
+                        if (q.mnem == ZYDIS_MNEMONIC_POP || q.mnem == ZYDIS_MNEMONIC_CALL || writes_reg(q, ZYDIS_REGISTER_ESP)) break;
+                    }
+                    break;
+                }
+                if (writes_reg(j, k)) break;
+            }
+            if (constant) {
+                n = *constant + 1;
+                out.how = "cmp";
+            }
             break;
         }
         if (on_idx && i.mnem == ZYDIS_MNEMONIC_AND) {
@@ -371,6 +430,12 @@ Cfg::Explored Cfg::explore_once(uint32_t f, uint32_t bound, const std::map<uint3
     const XbeSection* sec_f = xbe_.code_section_at(f);
     std::vector<const Insn*> hist;
     auto inside = [&](uint32_t t) { return !bound || (t >= f && t < bound); };
+    // Registers loaded with addresses of this function's own code, and the
+    // jumps through a register (RegisterJump): such a jump's targets are
+    // explored once the rest is, until no new label turns up.
+    std::map<ZydisRegister, std::set<uint32_t>> labels;
+    std::vector<std::pair<uint32_t, ZydisRegister>> reg_jumps;
+    for (bool more = true; more;) {
     while (!work.empty()) {
         uint32_t a = work.back();
         work.pop_back();
@@ -427,11 +492,18 @@ Cfg::Explored Cfg::explore_once(uint32_t f, uint32_t bound, const std::map<uint3
                             work.push_back(x);
                         }
                         r.jtabs.push_back(std::move(j));
+                    } else if (m.kind == Operand::Kind::Reg && is_gpr32(m.reg)) {
+                        reg_jumps.emplace_back(a, m.reg);
                     } else {
                         r.ijmps.push_back({a, dec_.format(*ins)});
                     }
                 }
                 break;
+            }
+            if (ins->mnem == ZYDIS_MNEMONIC_MOV && ins->nops >= 2 && ins->op[0].kind == Operand::Kind::Reg && is_gpr32(ins->op[0].reg) &&
+                ins->op[1].kind == Operand::Kind::Imm) {
+                const uint32_t v = uint32_t(ins->op[1].imm);
+                if (v > f && inside(v) && xbe_.code_section_at(v) == sec_f && !known_.contains(v)) labels[ins->op[0].reg].insert(v);
             }
             if (ins->is_cond_branch()) {
                 if (auto t = ins->rel_target()) {
@@ -454,6 +526,23 @@ Cfg::Explored Cfg::explore_once(uint32_t f, uint32_t bound, const std::map<uint3
             }
             a = ins->end();
         }
+    }
+    more = false;
+    for (const auto& [at, reg] : reg_jumps)
+        for (uint32_t l : labels[reg])
+            if (!r.leaders.contains(l)) {
+                r.leaders.insert(l);
+                work.push_back(l);
+                more = true;
+            }
+    }
+    for (const auto& [at, reg] : reg_jumps) {
+        const auto& ls = labels[reg];
+        if (ls.empty()) {
+            r.ijmps.push_back({at, dec_.format(*r.insns.at(at))});
+            continue;
+        }
+        r.rjmps.push_back({at, reg, {ls.begin(), ls.end()}});
     }
     return r;
 }
@@ -516,6 +605,7 @@ void Cfg::linear_seeds() {
         if (s.name != ".rdata" && s.name != ".data") continue;
         for (uint32_t k = 0; k + 3 < s.rsize; k += 4) {
             const uint32_t v = xbe_.u32(s.va + k);
+            if (std::ranges::contains(cfg_.data_pointer_exclusions, v)) continue;
             auto i = find(v);
             if (!i) continue;
             const bool prev_ok = *i == 0 || (lin[*i - 1].kind & (Pad | Ret));
@@ -550,7 +640,11 @@ void Cfg::run_queue(std::vector<uint32_t> q, Origin origin, uint8_t round) {
             if (!entry_ok(v)) continue;
             evidence_.insert(v);
             if (known_.contains(v) && !funcs_.contains(v)) q.push_back(v);
-            else if (xbe_.code_section_at(v) && !funcs_.contains(v) && !owned_.contains(v)) imm_seeds_.insert(v);
+            // Always a seed, whatever it is now: if its function is dropped
+            // later (cut short by a misaligned one: imm_round's eviction),
+            // the immediate round still has it. The round skips what's a
+            // function or owned when it runs.
+            if (xbe_.code_section_at(v)) imm_seeds_.insert(v);
         }
     }
 }
@@ -587,6 +681,7 @@ Function Cfg::make_function(uint32_t f, Origin origin, uint8_t round, Explored& 
     fn.icalls = std::move(r.icalls);
     fn.ijmps = std::move(r.ijmps);
     fn.jtabs = std::move(r.jtabs);
+    fn.rjmps = std::move(r.rjmps);
     fn.bad = std::move(r.bad);
     fn.overlap = std::move(r.overlap);
     return fn;
@@ -600,7 +695,14 @@ bool Cfg::entry_ok(uint32_t a) {
     for (auto [lo, hi] : cfg_.aligned_regions)
         if (a >= lo && a < hi && a % cfg_.alignment) return false;
     const Insn* i = dec_.decode(a);
-    return i && !i->is_pad();  // a function never starts on alignment padding
+    if (!i) return false;
+    // A function never starts on alignment padding, but a debug break does
+    // start with int3: `int3; ret` (__debugbreak(); return;).
+    if (i->mnem == ZYDIS_MNEMONIC_INT3) {
+        const Insn* n = dec_.decode(i->end());
+        return n && n->is_ret();
+    }
+    return !i->is_pad();
 }
 
 bool Cfg::plausible(const Function& f) const {
@@ -648,6 +750,7 @@ bool Cfg::falls_into(const Function& g, uint32_t f) const {
 bool Cfg::drop_labels() {
     std::set<uint32_t> called(eh_unwind_.begin(), eh_unwind_.end());
     called.insert(xbe_.entry);
+    called.insert(declared_.begin(), declared_.end());
     for (auto& [_, fn] : funcs_) called.insert(fn.calls.begin(), fn.calls.end());
     std::vector<uint32_t> drop;
     for (auto it = funcs_.begin(); it != funcs_.end(); ++it) {
@@ -684,6 +787,7 @@ bool Cfg::absorb_fragments() {
         // data values and immediates (a constant can coincide with an address).
         std::set<uint32_t> strong(eh_unwind_.begin(), eh_unwind_.end());
         strong.insert(xbe_.entry);
+        strong.insert(declared_.begin(), declared_.end());
         for (auto& [_, fn] : funcs_) {
             strong.insert(fn.calls.begin(), fn.calls.end());
             // A tail jump to an address right after int3 padding: MSVC pads with
@@ -750,6 +854,81 @@ bool Cfg::absorb_fragments() {
 // Immediates that point at code (callbacks registered with `mov [x], imm`,
 // `push imm`). Runs again in the final fixpoint, because code found late can
 // hold new ones. Returns whether any function was added.
+// v starts right after the end of something: padding or a ret anywhere, or
+// a `ret n` or an unconditional jmp of a function already found that ends
+// there (its last instruction, a loop's back edge or a tail jump) and that
+// nothing in that function jumped past (v isn't owned). Unaligned library
+// code packs functions so.
+bool Cfg::after_function_end(uint32_t v, bool any_jmp) const {
+    if (!xbe_.mapped(v - 1)) return false;
+    const uint8_t prev = xbe_.u8(v - 1);
+    if (prev == 0xCC || prev == 0x90 || prev == 0xC3) return true;
+    if (v >= 3 && xbe_.mapped(v - 3) && xbe_.u8(v - 3) == 0xC2 && owned_.contains(v - 3)) {
+        const Insn* r = dec_.decode(v - 3);
+        if (r && r->len == 3 && r->mnem == ZYDIS_MNEMONIC_RET) return true;
+    }
+    for (const uint32_t len : {2u, 5u}) {
+        if (v < len || !xbe_.mapped(v - len) || !(any_jmp || owned_.contains(v - len))) continue;
+        const Insn* j = dec_.decode(v - len);
+        if (j && j->len == len && j->mnem == ZYDIS_MNEMONIC_JMP && (xbe_.u8(v - len) == 0xEB || xbe_.u8(v - len) == 0xE9))
+            return true;
+    }
+    return false;
+}
+
+// The dword at d (in a data section) is v, a pointer into a library range,
+// with a neighbouring dword pointing into the same range: a table.
+bool Cfg::in_library_table(uint32_t d, uint32_t v) const {
+    for (auto [lo, hi] : cfg_.library_tables) {
+        if (v < lo || v >= hi) continue;
+        auto beside = [&](uint32_t n) {
+            if (!xbe_.mapped(n, 4)) return false;
+            const uint32_t w = xbe_.u32(n);
+            return w >= lo && w < hi;
+        };
+        return beside(d - 4) || beside(d + 4);
+    }
+    return false;
+}
+
+// Tables of pointers into unaligned library code (CfgConfig::library_tables),
+// which the 16-byte data-pointer rule can't see: the C runtime's fmod keeps
+// its computation and special cases in one (_trandisp, jumped through by its
+// shared dispatcher). A pointer counts when a neighbouring dword also points
+// into the same range, the target starts after another function's end and
+// explores clean to an exit through code nothing owns.
+void Cfg::library_table_round() {
+    for (int round = 0; round < 4; ++round) {
+        std::set<uint32_t> acc;
+        for (auto& s : xbe_.sections) {
+            if (s.code) continue;
+            for (uint32_t k = 0; k + 3 < s.rsize; k += 4) {
+                const uint32_t d = s.va + k, v = xbe_.u32(d);
+                if (funcs_.contains(v) || owned_.contains(v) || acc.contains(v) || !in_library_table(d, v)) continue;
+                // A jmp before it need not be anyone's: the code before a
+                // table's entry is often only reached through the table too.
+                if (!entry_ok(v) || !after_function_end(v, true)) continue;
+                Explored e = explore(v, bound_of(v));
+                bool clean = e.bad.empty() && e.overlap.empty() && !e.insns.empty(), exits = false;
+                // It may fall into a function's entry (a special case that
+                // pops its operands, then runs on into the common one).
+                const uint32_t into = bound_of(v);
+                for (auto& [ia, i] : e.insns) {
+                    if (ia >= into && funcs_.contains(into)) { exits = true; break; }
+                    if (owned_.contains(ia) || is_zero_bytes_insn(*i) || i->implausible_reason()) clean = false;
+                    if (i->is_ret() || i->is_jmp()) exits = true;
+                }
+                if (clean && exits) acc.insert(v);
+            }
+        }
+        if (acc.empty()) return;
+        evidence_.insert(acc.begin(), acc.end());
+        known_.insert(acc.begin(), acc.end());
+        cand_.insert(acc.begin(), acc.end());
+        run_queue({acc.rbegin(), acc.rend()}, Origin::DataPtr, 5);
+    }
+}
+
 bool Cfg::imm_round() {
     bool added = false;
     // Until none is left: a function found here can end where the next one,
@@ -757,32 +936,24 @@ bool Cfg::imm_round() {
     // code, each after the one before it).
     for (std::vector<uint32_t> ok;; ok.clear()) {
     for (uint32_t v : imm_seeds_) {
-        if (owned_.contains(v) || funcs_.contains(v) || !xbe_.mapped(v - 1)) continue;
-        const uint8_t prev = xbe_.u8(v - 1);
-        // After padding/ret anywhere; in the aligned regions an aligned,
-        // clean entry is evidence enough (the byte before may be a table).
-        const bool after_pad = prev == 0xCC || prev == 0x90 || prev == 0xC3;
-        // Or right after a `ret n` (an instruction of a function already
-        // found, owned_ holding instruction starts) that ends there:
-        // the previous function's end (unaligned library code packs functions so).
-        const bool after_ret_n = v >= 3 && xbe_.mapped(v - 3) && xbe_.u8(v - 3) == 0xC2 && owned_.contains(v - 3) && [&] {
-                                     const Insn* r = dec_.decode(v - 3);
-                                     return r && r->len == 3 && r->mnem == ZYDIS_MNEMONIC_RET;
-                                 }();
-        // Or right after an unconditional jmp of a function already found
-        // (its last instruction, a loop's back edge or a tail jump), which
-        // nothing in that function jumped past (v isn't owned).
-        const bool after_jmp = [&] {
-            for (const uint32_t len : {2u, 5u}) {
-                if (v < len || !xbe_.mapped(v - len) || !owned_.contains(v - len)) continue;
-                const Insn* j = dec_.decode(v - len);
-                if (j && j->len == len && j->mnem == ZYDIS_MNEMONIC_JMP && (xbe_.u8(v - len) == 0xEB || xbe_.u8(v - len) == 0xE9))
-                    return true;
-            }
-            return false;
-        }();
+        if (owned_.contains(v) || funcs_.contains(v)) continue;
+        // The first byte of a code section (a library's own section starts
+        // with a function) has nothing before it to judge by.
+        const XbeSection* sec_v = xbe_.code_section_at(v);
+        if (sec_v && sec_v->va == v) {
+            if (entry_ok(v)) ok.push_back(v);
+            continue;
+        }
+        if (!xbe_.mapped(v - 1)) continue;
         if (!entry_ok(v)) continue;
-        if (after_pad || after_ret_n || after_jmp || (in_aligned_region(v) && (clean_seed(v) || displaces_weak_seed(v)))) ok.push_back(v);
+        // In the aligned regions an aligned, clean entry is evidence enough
+        // (the byte before may be a table).
+        if (after_function_end(v) || (in_aligned_region(v) && (clean_seed(v) || displaces_weak_seed(v)))) {
+            // Accepted: clear any misaligned function in its way, once
+            // (a victim that comes back is left to the validation).
+            if (evicted_for_.insert(v).second) evict_misaligned(v);
+            ok.push_back(v);
+        }
     }
     if (ok.empty()) break;
     run_queue({ok.rbegin(), ok.rend()}, Origin::ImmPtr);
@@ -802,7 +973,7 @@ bool Cfg::imm_round() {
 // misaligned one. Accepting v lets prune_misaligned() remove it.
 bool Cfg::displaces_weak_seed(uint32_t v) {
     if (funcs_.contains(v) || owned_.contains(v)) return false;
-    Explored r = explore(v, bound_of(v));
+    Explored r = explore(v, bound_over_misaligned(v));
     if (!r.bad.empty() || !r.overlap.empty() || r.insns.size() < 3) return false;
     bool displaces = false;
     for (auto& [a, i] : r.insns) {
@@ -811,6 +982,41 @@ bool Cfg::displaces_weak_seed(uint32_t v) {
             if (it->second.origin != Origin::Reachable && it->second.origin != Origin::Eh) displaces = true;
     }
     return displaces;
+}
+
+// An immediate pointer v whose own instructions step over the entries of
+// weakly-evidenced functions (bound_over_misaligned) and which, explored
+// past them, is clean and reaches none of their instructions as its own
+// but through them: those functions start inside v's instructions and are
+// the misaligned ones. They are removed so that v can be explored whole.
+// Returns whether any was.
+bool Cfg::evict_misaligned(uint32_t v) {
+    if (funcs_.contains(v) || owned_.contains(v)) return false;
+    const uint32_t b = bound_of(v), b2 = bound_over_misaligned(v);
+    if (b2 == b) return false;
+    Explored r = explore(v, b2);
+    if (!r.bad.empty() || !r.overlap.empty() || r.insns.size() < 3) return false;
+    for (auto& [a, i] : r.insns)
+        if (is_zero_bytes_insn(*i) || i->implausible_reason()) return false;
+    std::vector<uint32_t> victims;
+    for (auto it = funcs_.lower_bound(b); it != funcs_.end() && it->first < b2; ++it) {
+        const Origin o = it->second.origin;
+        if (o == Origin::Reachable || o == Origin::Eh) return false;
+        const uint32_t w = it->first;
+        // w strictly inside one of v's instructions.
+        const bool inside = std::ranges::any_of(r.insns, [&](auto& p) { return p.first < w && w < p.second->end(); });
+        if (!inside) return false;
+        victims.push_back(w);
+    }
+    if (victims.empty()) return false;
+    for (uint32_t w : victims) {
+        funcs_.erase(w);
+        cand_.erase(w);
+        known_.erase(w);
+    }
+    absorbed_ += victims.size();
+    rebuild_owned();
+    return true;
 }
 
 // v explores cleanly, and every already-owned instruction it reaches belongs
@@ -992,18 +1198,24 @@ void Cfg::run() {
     scan_seh_tables();
     known_.insert(strong_.begin(), strong_.end());
     cand_.insert(strong_.begin(), strong_.end());
+    known_.insert(cfg_.early_entries.begin(), cfg_.early_entries.end());
+    cand_.insert(cfg_.early_entries.begin(), cfg_.early_entries.end());
+    run_queue({cfg_.early_entries.rbegin(), cfg_.early_entries.rend()}, Origin::Reachable);
     cand_.insert(weak_.begin(), weak_.end());
 
     // Aligned code pointers stored in data sections (vtables, callback tables).
     std::set<uint32_t>& dptr = dptr_;
     for (auto& s : xbe_.sections) {
-        const bool lib = s.name == cfg_.lib_data_section;
+        const bool lib = !cfg_.lib_data_section.empty() && s.name == cfg_.lib_data_section;
         if (s.name != ".rdata" && s.name != ".data" && !lib) continue;
         const uint32_t lo = lib ? cfg_.lib_dataptr_lo : cfg_.dataptr_lo, hi = lib ? cfg_.lib_dataptr_hi : cfg_.dataptr_hi;
         for (uint32_t k = 0; k + 3 < s.rsize; k += 4) {
             const uint32_t v = xbe_.u32(s.va + k);
-            if (v >= lo && v < hi && v % 16 == 0 && dec_.decode(v) && entry_ok(v) && !eh_roots_.contains(v))
+            if (std::ranges::contains(cfg_.data_pointer_exclusions, v)) continue;
+            if (v >= lo && v < hi && v % 16 == 0 && dec_.decode(v) && entry_ok(v) && !eh_roots_.contains(v)) {
                 dptr.insert(v);
+                dptr_at_[v].push_back(s.va + k);
+            }
         }
     }
 
@@ -1031,14 +1243,53 @@ void Cfg::run() {
         run_queue({acc.rbegin(), acc.rend()}, Origin::DataPtr, round);
     }
     {
+        // Short functions (one or two instructions: `mov eax, imm; ret`, an
+        // adjustor thunk `sub ecx, n; jmp f`) fail clean_seed's three-
+        // instruction minimum. One is taken when it sits in a table of
+        // functions: a neighbouring dword of the data holding the pointer is
+        // a function's entry already (a vtable's next or previous method).
+        std::vector<uint32_t> acc;
+        for (const auto& [v, at] : dptr_at_) {
+            if (funcs_.contains(v) || owned_.contains(v)) continue;
+            Explored r = explore(v, bound_of(v));
+            if (!r.bad.empty() || !r.overlap.empty() || r.insns.empty() || r.insns.size() >= 3) continue;
+            if (std::ranges::any_of(r.insns, [&](auto& p) { return owned_.contains(p.first) || is_zero_bytes_insn(*p.second); }))
+                continue;
+            const bool in_table = std::ranges::any_of(at, [&](uint32_t d) {
+                return (xbe_.mapped(d - 4, 4) && funcs_.contains(xbe_.u32(d - 4))) || (xbe_.mapped(d + 4, 4) && funcs_.contains(xbe_.u32(d + 4)));
+            });
+            if (in_table) acc.push_back(v);
+        }
+        if (!acc.empty()) {
+            known_.insert(acc.begin(), acc.end());
+            cand_.insert(acc.begin(), acc.end());
+            run_queue({acc.rbegin(), acc.rend()}, Origin::DataPtr, 4);
+        }
+    }
+    {
         std::vector<uint32_t> q;
         for (uint32_t w : weak_ | std::views::reverse)
             if (!owned_.contains(w)) q.push_back(w);
         run_queue(std::move(q), Origin::Orphan);
     }
     imm_round();
+    library_table_round();
+    {
+        // Declared entries nothing above found (no call, no pointer in a
+        // data section, no padding before them: a function right after
+        // another's ret, reached only through a table in a code section).
+        // Seeded last, so that one which is really a label of a function
+        // already found can't cut that function short: it is owned, and
+        // left for the caller to report.
+        std::vector<uint32_t> q;
+        for (uint32_t e : declared_ | std::views::reverse)
+            if (!funcs_.contains(e) && !owned_.contains(e) && xbe_.code_section_at(e)) q.push_back(e);
+        known_.insert(q.begin(), q.end());
+        run_queue(std::move(q), Origin::Reachable);
+    }
 
     for (uint32_t s : strong_) evidence_.insert(s);
+    evidence_.insert(declared_.begin(), declared_.end());
     evidence_.insert(dptr.begin(), dptr.end());
     absorb_fragments();
 
@@ -1054,60 +1305,87 @@ void Cfg::run() {
         std::ranges::sort(v);
         return v;
     };
-    auto ranges = data_ranges();
-    for (uint8_t round = 0; round < 6; ++round) {
-        std::vector<uint32_t> fresh;
-        for (auto& s : xbe_.sections) {
-            if (!s.code) continue;
-            for (uint32_t a = s.va, hi = s.file_end(); a < hi;) {
-                if (owned_.contains(a)) { a = dec_.decode(a)->end(); continue; }
-                const Insn* ins = dec_.decode(a);
-                if (!ins) { a += 1; continue; }
-                if (ins->is_pad() || is_pad_filler(*ins)) { a = ins->end(); continue; }
-                // Inside a known table? (ranges sorted by start; take the first that covers a)
-                std::optional<uint32_t> skip_to;
-                for (auto& [s0, e] : ranges) {
-                    if (s0 > a) break;
-                    if (a < e) { skip_to = e; break; }
-                }
-                if (skip_to) { a = *skip_to; continue; }
-                if (s.name == cfg_.gap_section && a % 16 == 0 && xbe_.mapped(a - 1)) {
-                    const uint8_t prevb = xbe_.u8(a - 1);
-                    // ...or right after a known table, which can end mid-alignment.
-                    const bool after_table = in_aligned_region(a) &&
-                                             std::ranges::any_of(ranges, [&](auto& r) { return r.first < a && a - 1 < r.second; });
-                    if (prevb == 0xCC || prevb == 0x90 || prevb == 0xC3 || after_table) {
-                        Explored r = explore(a, bound_of(a));
-                        bool clean = r.bad.empty() && r.overlap.empty() && r.insns.size() >= 3;
-                        bool has_exit = false;
-                        for (auto& [ia, i] : r.insns) {
-                            if (owned_.contains(ia) || is_zero_bytes_insn(*i)) clean = false;
-                            if (i->is_ret() || i->is_jmp()) has_exit = true;
-                        }
-                        if (clean && has_exit) fresh.push_back(a);
+    // Returns whether any function was added.
+    auto seed_gaps = [&] {
+        bool added = false;
+        auto ranges = data_ranges();
+        for (uint8_t round = 0; round < 6; ++round) {
+            std::vector<uint32_t> fresh;
+            for (auto& s : xbe_.sections) {
+                if (!s.code) continue;
+                for (uint32_t a = s.va, hi = s.file_end(); a < hi;) {
+                    if (owned_.contains(a)) { a = dec_.decode(a)->end(); continue; }
+                    const Insn* ins = dec_.decode(a);
+                    if (!ins) { a += 1; continue; }
+                    if (ins->is_pad() || is_pad_filler(*ins)) { a = ins->end(); continue; }
+                    // Inside a known table? (ranges sorted by start; take the first that covers a)
+                    std::optional<uint32_t> skip_to;
+                    for (auto& [s0, e] : ranges) {
+                        if (s0 > a) break;
+                        if (a < e) { skip_to = e; break; }
                     }
+                    if (skip_to) { a = *skip_to; continue; }
+                    if (s.name == cfg_.gap_section && a % 16 == 0 && xbe_.mapped(a - 1)) {
+                        const uint8_t prevb = xbe_.u8(a - 1);
+                        // ...or right after a known table, which can end mid-alignment.
+                        const bool after_table = in_aligned_region(a) &&
+                                                 std::ranges::any_of(ranges, [&](auto& r) { return r.first < a && a - 1 < r.second; });
+                        if (prevb == 0xCC || prevb == 0x90 || prevb == 0xC3 || after_table) {
+                            Explored r = explore(a, bound_of(a));
+                            bool clean = r.bad.empty() && r.overlap.empty() && r.insns.size() >= 3;
+                            bool has_exit = false;
+                            for (auto& [ia, i] : r.insns) {
+                                if (owned_.contains(ia) || is_zero_bytes_insn(*i)) clean = false;
+                                if (i->is_ret() || i->is_jmp()) has_exit = true;
+                            }
+                            if (clean && has_exit) fresh.push_back(a);
+                        }
+                    }
+                    a = (a + 4) & ~3u;
                 }
-                a = (a + 4) & ~3u;
+            }
+            std::erase_if(fresh, [&](uint32_t n) { return funcs_.contains(n); });
+            if (fresh.empty()) break;
+            added = true;
+            cand_.insert(fresh.begin(), fresh.end());
+            run_queue({fresh.rbegin(), fresh.rend()}, Origin::Gap, round);
+            ranges = data_ranges();
+        }
+        return added;
+    };
+    auto settle = [&] {
+        // Fixpoint: candidates left behind by dropped seeds still cut real
+        // functions short. Rebuild the boundaries from the surviving functions,
+        // re-explore, absorb, validate; repeat until nothing changes.
+        for (int round = 0; round < 8; ++round) {
+            const bool i = imm_round();
+            const bool a = absorb_fragments();
+            validate();
+            const bool l = drop_labels();
+            const bool r = reexplore_all();
+            if (!i && !a && !l && !r) break;
+        }
+    };
+    seed_gaps();
+    settle();
+    // A seed the validation dropped may have been hiding a real function in
+    // its gap (its bytes counted as owned while the gaps were seeded): seed
+    // the gaps again over what survived, until that finds nothing.
+    for (int pass = 0; pass < 4 && seed_gaps(); ++pass) settle();
+    compute_gaps();
+    if (!cfg_.library_tables.empty())
+        for (auto& s : xbe_.sections) {
+            if (s.code) continue;
+            for (uint32_t k = 0; k + 3 < s.rsize; k += 4) {
+                const uint32_t d = s.va + k, v = xbe_.u32(d);
+                if (owned_.contains(v) && !funcs_.contains(v) && !eh_roots_.contains(v) && in_library_table(d, v) &&
+                    !std::ranges::contains(cfg_.data_pointer_exclusions, v))
+                    table_labels_.insert(v);
             }
         }
-        std::erase_if(fresh, [&](uint32_t n) { return funcs_.contains(n); });
-        if (fresh.empty()) break;
-        cand_.insert(fresh.begin(), fresh.end());
-        run_queue({fresh.rbegin(), fresh.rend()}, Origin::Gap, round);
-        ranges = data_ranges();
-    }
-    // Fixpoint: candidates left behind by dropped seeds still cut real
-    // functions short. Rebuild the boundaries from the surviving functions,
-    // re-explore, absorb, validate; repeat until nothing changes.
-    for (int round = 0; round < 8; ++round) {
-        const bool i = imm_round();
-        const bool a = absorb_fragments();
-        validate();
-        const bool l = drop_labels();
-        const bool r = reexplore_all();
-        if (!i && !a && !l && !r) break;
-    }
-    compute_gaps();
+    for (uint32_t entry : cfg_.secondary_entries)
+        if (owned_.contains(entry) && !funcs_.contains(entry) && !eh_roots_.contains(entry))
+            table_labels_.insert(entry);
 }
 
 // Re-explore every function with boundaries taken only from the functions
@@ -1148,6 +1426,7 @@ void Cfg::validate() {
     for (;;) {
         prune_misaligned();
         std::set<uint32_t> targets{xbe_.entry};
+        targets.insert(declared_.begin(), declared_.end());
         for (auto& [_, fn] : funcs_) {
             targets.insert(fn.calls.begin(), fn.calls.end());
             targets.insert(fn.tails.begin(), fn.tails.end());

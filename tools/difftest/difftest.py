@@ -21,14 +21,20 @@ second Unicorn instance that shares the lifted side's memory. So every
 lifted function in a call tree is compared, whatever its callees are.
 
 Usage:
-  difftest.py --qilin build/qilin --xbe default.xbe [--work /tmp/qd]
+  difftest.py --qilin build/qilin --xbe default.xbe [--work DIR]
               [--trials 24] [--only ADDR] [--cxx g++-14] [--sanitize]
+              [--jobs N] [--build-jobs N]
 
-Exit status 1 if any function mismatches. Needs: pip install unicorn
+The build's settings (code pages, the C runtime's shared epilogues and x87
+helpers) come from what `qilin lift` writes and the code itself
+(settings.py), and are printed before the trials.
 
-On Windows, --cxx names a compiler that takes GCC's options and makes a DLL,
-such as Zig's ("path/to/zig.exe c++", from pip install ziglang); the
-library is libdifftest.dll.
+Written for Linux (GCC or Clang); it also runs on Windows with a Clang that
+makes DLLs: --cxx is a command and its options, such as Zig's
+("path/to/zig.exe c++", or "python -m ziglang c++"; a .bat wrapper still
+works). --work defaults to qilin-difftest in the system's temporary folder.
+
+Exit status 1 if any function mismatches. Needs: pip install unicorn mpmath
 """
 import argparse
 import concurrent.futures as cf
@@ -48,16 +54,9 @@ import time
 from collections import Counter
 
 try:
-    import resource  # POSIX only: the workers' peak memory, in their logs
+    import resource  # POSIX: the workers' peak memory in the log
 except ImportError:
     resource = None
-
-WINDOWS = os.name == "nt"
-LIB_NAME = "libdifftest.dll" if WINDOWS else "libdifftest.so"
-
-
-def peak_rss_mb():
-    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss >> 10 if resource else 0
 
 import mpmath  # pip install mpmath: the reference for x87 transcendentals (EmuFixups)
 
@@ -72,7 +71,10 @@ from unicorn.x86_const import (UC_X86_REG_CR0, UC_X86_REG_CR4, UC_X86_REG_CS, UC
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
+sys.path.insert(0, HERE)
+import settings  # noqa: E402  (this build's settings, derived from what qilin writes)
 
+LIB_NAME = "difftest.dll" if os.name == "nt" else "libdifftest.so"
 MEM_SIZE = 64 << 20
 SCRATCH = 0x01000000
 SCRATCH_SIZE = 4 << 20
@@ -87,7 +89,19 @@ GDT = 0x03F11000
 SENTINEL = 0x03FFFFF0
 MAX_INSNS = 200_000
 UC_TIMEOUT_US = 1_000_000  # rep-prefixed instructions count once; cap wall time too
-CODE_LO, CODE_HI = 0x11000, 0x202000  # .text .. XPP (page-rounded)
+# The build's settings (settings.py, from gen/conventions.json and the
+# reachable listing): set by apply_settings in the driver and in every worker.
+CODE_LO, CODE_HI = 0, 0  # the code pages: read and execute, everything else read and write
+CRT_RANGES = []          # the C runtime and XAPI in .text (EmuFixups' x87 range check)
+GLUE_POPS = {}           # shared epilogues: words of the caller's frame popped before ret
+RETURNS_PAST = set()     # helpers that can return to their caller's caller
+X87_ARGS = {}            # helpers taking that many operands on the x87 stack
+
+
+def apply_settings(s):
+    global CODE_LO, CODE_HI, CRT_RANGES, GLUE_POPS, RETURNS_PAST, X87_ARGS
+    (CODE_LO, CODE_HI), CRT_RANGES = s["code"], s["crt"]
+    GLUE_POPS, RETURNS_PAST, X87_ARGS = s["glue_pops"], s["returns_past"], s["x87_args"]
 
 GPRS = ["eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi"]
 UC_GPR = [UC_X86_REG_EAX, UC_X86_REG_ECX, UC_X86_REG_EDX, UC_X86_REG_EBX, UC_X86_REG_ESP,
@@ -149,10 +163,19 @@ def x80_exact(v):
 
 
 def correct_transcendental(mnem, x, y):
-    """The correctly rounded double of the x87 transcendental at exact operands
+    """The correctly rounded double of the x87 transcendental at the operands
     x = ST(0), y = ST(1), or None where the operands are special (zeros,
     infinities, NaNs, out of range, x <= 0 or 1 for fyl2x): there the harness
-    leaves Unicorn's answer."""
+    leaves Unicorn's answer.
+
+    The lifted registers are doubles: an operand the original holds to 64
+    bits (fldln2's ln 2, a tbyte load) is the double nearest it there, so the
+    specification is the function of the operands rounded to double."""
+    try:
+        x = None if x is None else fractions.Fraction(float(x))
+        y = None if y is None else fractions.Fraction(float(y))
+    except OverflowError:
+        return None
     if x is None or x == 0 or (mnem in ("fpatan", "fyl2x") and (y is None or y == 0)):
         return None
     if mnem in ("fsin", "fcos", "fptan") and abs(x) >= 2 ** 63:
@@ -259,15 +282,13 @@ def build(args, work):
     srcs.append(os.path.join(ROOT, "recomp", "runtime", "dispatch.cpp"))
     # Production optimisation level and FP rules; warnings are errors, so a
     # generator regression that produces sloppy C++ fails here too.
-    flags = ["-std=c++23", "-O2", "-ffp-contract=off", "-Wall", "-Wextra", "-Werror",
+    flags = ["-std=c++23", "-O2", *([] if os.name == "nt" else ["-fPIC"]), "-ffp-contract=off", "-Wall", "-Wextra", "-Werror",
              "-DQILIN_CHECKED_MEMORY", "-DQILIN_TRACE_WRITES", "-DQILIN_TEST_HOOKS",
              "-I", os.path.join(ROOT, "recomp", "runtime")]
-    if not WINDOWS:
-        flags.append("-fPIC")  # (a DLL needs none, and Clang refuses it for Windows targets)
     if args.sanitize:
         # Undefined behaviour in generated code (shifts, overflow, bad casts) aborts the run.
         flags += ["-fsanitize=undefined", "-fno-sanitize-recover=undefined"]
-    cxx = shlex.split(args.cxx, posix=not WINDOWS)  # a command and its options, such as "zig c++"
+    cxx = shlex.split(args.cxx, posix=os.name != "nt")  # a command and its options, such as "zig c++"
     objs = []
 
     def cc(src):
@@ -275,7 +296,7 @@ def build(args, work):
         subprocess.run([*cxx, *flags, "-c", src, "-o", obj], check=True)
         return obj
 
-    with cf.ThreadPoolExecutor(args.jobs) as ex:
+    with cf.ThreadPoolExecutor(args.build_jobs) as ex:
         objs = list(ex.map(cc, srcs))
     lib = os.path.join(work, LIB_NAME)
     link = ["-fsanitize=undefined"] if args.sanitize else []
@@ -283,12 +304,9 @@ def build(args, work):
     return img, lib
 
 
-# C runtime assembly with irregular contracts (recomp/src/main.cpp,
-# crt_conventions): shared epilogues that pop one word of their caller's frame
-# before returning, and helpers that take their operands on the x87 stack.
-GLUE_POPS = {0x165F80: 1, 0x16B7FE: 1, 0x16B80B: 1, 0x16B849: 1}
-X87_ARGS = {0x1673D8: 1, 0x167CB8: 2, 0x167CDC: 2, 0x167EA1: 1, 0x16B64D: 1, 0x16B70C: 1, 0x16B723: 1, 0x16B760: 1,
-            0x16B849: 1, 0x1706E0: 1, 0x1706FD: 1, 0x167500: 1, 0x16751D: 1}
+# The C runtime's assembly with irregular contracts (game.hpp's conventions)
+# isn't listed here: settings.py derives GLUE_POPS, RETURNS_PAST and X87_ARGS
+# from what `qilin lift` writes and the code itself, and prints them.
 
 
 class EmuFixups:
@@ -308,14 +326,12 @@ class EmuFixups:
         outside double's exponent range (pow's underflow and overflow paths
         rescale such values by 2^1536) is a known, documented limitation of
         the double registers: the trial is skipped. Game code never makes one;
+      - fprem with operands far apart in exponent returns a wrong remainder
+        (QEMU 5 computes it in double arithmetic): for finite operands whose
+        remainder is a double, the exact remainder and quotient bits are
+        written, a complete reduction (C2 clear), as the lifted code computes;
       - fnsave stores the last instruction and operand pointers, which the
         lifted code (like nothing but frstor) doesn't track: zeroed here;
-      - the lifted code keeps the x87 status word's condition codes and TOP,
-        not its sticky exception flags (IE, DE, ZE, OE, UE, PE, SF, ES:
-        docs/recompiler-core.md), so they are cleared before each fnstsw
-        reads them. The game only tests the condition codes (fnstsw ax, then
-        ah); the C runtime's maths epilogue tests PE, and its handler for a
-        masked inexact result returns the same value;
       - fst/fstp st(i) into an empty register leaves it tagged empty: Intel
         tags it valid (C runtime maths ends with `fstp st1` on a one-value stack);
       - fyl2x with an operand <= 0 doesn't pop: the trial is skipped;
@@ -333,10 +349,12 @@ class EmuFixups:
 
     def __init__(self, insns_path):
         self.rdtsc, self.fcomi, self.fyl2x, self.trans, self.fst_reg, self.crt_x87, self.fnsave = [], [], [], [], [], [], []
+        self.fprem = []
+        self.fnstsw = []  # (address, next, None for ax or the memory operand's address expression)
+        self.other_x87 = []  # after each x87 instruction outside the C runtime (Runner.watch_range)
+        self.trig_inf = []  # (address, next, mnemonic) of fsin, fcos and fsincos
         self.sse_aligned = []  # (address, operand text) of SSE instructions that need a 16-byte aligned m128
         self.sse_arith = []  # (address, next address, lanes, destination, source text) of add/sub/mul/div ss/ps
-        self.fnstsw = []  # where the status word is read
-        self.trig_inf = []  # (address, next, mnemonic) of fsin, fcos and fsincos
         for line in open(insns_path):
             parts = line.split(None, 3)
             a, n, m = int(parts[0], 16), int(parts[1]), parts[3].split("\t")[0]
@@ -346,19 +364,15 @@ class EmuFixups:
                 self.fcomi.append((a, a + n))
             if m == "fyl2x":
                 self.fyl2x.append(a)
-            if m.startswith("f") and 0x165C00 <= a < 0x1707B0 and m not in ("fwait", "fnstcw", "fldcw", "fnstsw"):
-                self.crt_x87.append(a + n)
-            text = parts[3].split("\t")[1] if "\t" in parts[3] else ""
+            if m.startswith("f") and m not in ("fwait", "fnstcw", "fldcw", "fnstsw"):
+                (self.crt_x87 if any(lo <= a < hi for lo, hi in CRT_RANGES) else self.other_x87).append(a + n)
+            text = parts[3].split("\t")[1].rstrip() if "\t" in parts[3] else ""  # split() leaves the newline on
             if m in ("addss", "subss", "mulss", "divss", "addps", "subps", "mulps", "divps"):
                 ops = text.split(None, 1)[1].split(", ", 1)
                 if ops[0].startswith("xmm"):
                     self.sse_arith.append((a, a + n, 1 if m.endswith("ss") else 4, int(ops[0][3:]), ops[1].strip()))
             if "xmmword ptr [" in text and m not in ("movups", "movupd", "movdqu", "lddqu"):
                 self.sse_aligned.append((a, text[text.index("xmmword ptr [") + 13:text.index("]", text.index("xmmword ptr ["))]))
-            if m in ("fnstsw", "fstsw"):
-                self.fnstsw.append(a)
-            if m in ("fsin", "fcos", "fsincos"):
-                self.trig_inf.append((a, a + n, m))
             if m == "fnsave":
                 self.fnsave.append((a, a + n))
             if m in ("fst", "fstp"):
@@ -367,7 +381,27 @@ class EmuFixups:
                     self.fst_reg.append((a, a + n, int(ops[2:])))
             if m in ("fsin", "fcos", "fptan", "fpatan", "fyl2x", "f2xm1"):
                 self.trans.append((a, a + n, m))
+            if m == "fprem":
+                self.fprem.append((a, a + n))
+            if m in ("fsin", "fcos", "fsincos"):
+                self.trig_inf.append((a, a + n, m))
+            if m == "fnstsw":  # `fnstsw ax` or `fnstsw word ptr [...]`
+                if text == "fnstsw ax":
+                    self.fnstsw.append((a, a + n, None))
+                elif text.startswith("fnstsw word ptr [") and text.endswith("]"):
+                    self.fnstsw.append((a, a + n, text[len("fnstsw word ptr ["):-1]))
+                else:
+                    raise SystemExit(f"difftest: fnstsw operand form at {a:08X} not handled: {text}")
         self.quirk = ""
+
+    def check_range(self, u, a):
+        fx = x87_read(u)
+        for p in range(8):
+            if fx["valid"] >> p & 1:
+                mant, se = fx["regs"][p]
+                e = se & 0x7FFF
+                if mant and e != 0x7FFF and not (16383 - 1074 <= e <= 16383 + 1023):
+                    self.quirk = f"x87 value outside double's range after {a:08X}"
 
     def install(self, uc):
         state = {"tsc": 0, "fix_at": None}
@@ -427,11 +461,6 @@ class EmuFixups:
                 state["fnsave"] = None
                 if f[1] is not None:
                     u.mem_write(f[1] + 12, bytes(16))
-        def on_fnstsw(u, a, size, ud):  # the sticky exception flags, which the lifted code doesn't keep
-            u.reg_write(UC_X86_REG_FPSW, u.reg_read(UC_X86_REG_FPSW) & ~0x00FF)
-        for a in self.fnstsw:
-            uc.hook_add(UC_HOOK_CODE, on_fnstsw, None, a, a)
-
         for a, nxt in self.fnsave:
             uc.hook_add(UC_HOOK_CODE, on_fnsave, None, a, a)
             uc.hook_add(UC_HOOK_CODE, after_fnsave, None, nxt, nxt)
@@ -439,7 +468,7 @@ class EmuFixups:
         regs = {"eax": UC_X86_REG_EAX, "ecx": UC_X86_REG_ECX, "edx": UC_X86_REG_EDX, "ebx": UC_X86_REG_EBX,
                 "esp": UC_X86_REG_ESP, "ebp": UC_X86_REG_EBP, "esi": UC_X86_REG_ESI, "edi": UC_X86_REG_EDI}
 
-        def on_sse_aligned(u, a, size, expr):
+        def address(u, expr):
             ea = 0
             for term in expr.replace("-", "+-").split("+"):
                 term = term.strip()
@@ -455,6 +484,10 @@ class EmuFixups:
                 else:
                     v = int(term, 16)
                 ea += -v if neg else v
+            return ea & 0xFFFFFFFF
+
+        def on_sse_aligned(u, a, size, expr):
+            ea = address(u, expr)
             if ea & 15:
                 u.reg_write(UC_X86_REG_EIP, 0xFFFFF000)  # #GP stand-in: fetch from an unmapped page
         for a, expr in self.sse_aligned:
@@ -486,24 +519,8 @@ class EmuFixups:
             if src[:3] == "xmm" and src[3:].isdigit():  # a register (not "xmmword ptr [...]")
                 s = u.reg_read(UC_X86_REG_XMM0 + int(src[3:]))
             else:
-                expr = src[src.index("[") + 1:src.index("]")]
-                ea = 0
-                for term in expr.replace("-", "+-").split("+"):
-                    term = term.strip()
-                    if not term:
-                        continue
-                    neg = term.startswith("-")
-                    term = term.lstrip("-")
-                    if "*" in term:
-                        r, k = term.split("*")
-                        v = u.reg_read(regs[r]) * int(k, 0)
-                    elif term in regs:
-                        v = u.reg_read(regs[term])
-                    else:
-                        v = int(term, 16)
-                    ea += -v if neg else v
                 try:
-                    s = int.from_bytes(bytes(u.mem_read(ea & 0xFFFFFFFF, 4 * lanes)), "little")
+                    s = int.from_bytes(bytes(u.mem_read(address(u, src[src.index("[") + 1:src.index("]")]), 4 * lanes)), "little")
                 except UcError:
                     return  # the instruction faults on its own
             fix = {}
@@ -516,14 +533,33 @@ class EmuFixups:
         for a in sorted({ins[0] for ins in self.sse_arith} | {ins[1] for ins in self.sse_arith}):
             uc.hook_add(UC_HOOK_CODE, on_sse_arith, None, a, a)
 
+        # The x87's sticky exception bits (status word bits 0-5: invalid,
+        # denormal, zero divide, overflow, underflow, precision) aren't
+        # modelled: the lifted fpsw holds the condition codes (and C2's
+        # range flag), never those. So what fnstsw stores is compared as
+        # `sw & 0xFFC0`: the original's exception bits are cleared where it
+        # stores them, in ax or in memory, and code after it (the C
+        # runtime's `and ax, 0x20` precision checks) sees what the lifted
+        # code sees. docs/recompiler-core.md, Differential test.
+        def on_fnstsw(u, a, size, expr):
+            state["fnstsw"] = (a + size, None if expr is None else address(u, expr))
+
+        def after_fnstsw(u, a, size, ud):
+            f = state.get("fnstsw")
+            if f and f[0] == a:
+                state["fnstsw"] = None
+                if f[1] is None:
+                    u.reg_write(UC_X86_REG_EAX, u.reg_read(UC_X86_REG_EAX) & ~0x3F)
+                else:
+                    w = struct.unpack("<H", bytes(u.mem_read(f[1], 2)))[0]
+                    u.mem_write(f[1], struct.pack("<H", w & 0xFFC0))
+        for a, nxt, expr in self.fnstsw:
+            uc.hook_add(UC_HOOK_CODE, on_fnstsw, expr, a, a)
+            uc.hook_add(UC_HOOK_CODE, after_fnstsw, None, nxt, nxt)
+
         def after_crt_x87(u, a, size, ud):
-            fx = x87_read(u)
-            for p in range(8):
-                if fx["valid"] >> p & 1:
-                    mant, se = fx["regs"][p]
-                    e = se & 0x7FFF
-                    if mant and e != 0x7FFF and not (16383 - 1074 <= e <= 16383 + 1023):
-                        self_.quirk = f"x87 value outside double's range after {a:08X}"
+            self_.check_range(u, a)
+        self.after_x87 = after_crt_x87
         for a in self.crt_x87:
             uc.hook_add(UC_HOOK_CODE, after_crt_x87, None, a, a)
 
@@ -582,6 +618,33 @@ class EmuFixups:
         for a, nxt, m in self.trig_inf:
             uc.hook_add(UC_HOOK_CODE, on_trig, m, a, a)
             uc.hook_add(UC_HOOK_CODE, after_trig, None, nxt, nxt)
+
+        def on_fprem(u, a, size, ud):
+            top = (u.reg_read(UC_X86_REG_FPSW) >> 11) & 7
+            raw = u.reg_read(UC_X86_REG_FP0 + top)
+            x = x80_exact(raw)
+            y = x80_exact(u.reg_read(UC_X86_REG_FP0 + ((top + 1) & 7)))
+            state["fprem"] = None
+            if x is None or y is None or y == 0:
+                return
+            q = int(abs(x) / abs(y))  # truncated, as fprem
+            r = x - (q if (x < 0) == (y < 0) else -q) * y
+            if r != fractions.Fraction(float(r)):
+                return  # wider than a double: leave Unicorn's answer
+            # A zero remainder has the dividend's sign (the sign bit: x may be -0).
+            state["fprem"] = (a + size, top, math.copysign(0.0, -1.0 if raw[1] >> 15 else 1.0) if r == 0 else float(r), q & 7)
+
+        def after_fprem(u, a, size, ud):
+            t = state.get("fprem")
+            if t and t[0] == a:
+                state["fprem"] = None
+                u.reg_write(UC_X86_REG_FP0 + t[1], d2x80(t[2]))
+                q = t[3]  # C0 = Q2, C3 = Q1, C1 = Q0; C2 = 0: the reduction is complete
+                sw = u.reg_read(UC_X86_REG_FPSW) & ~0x4700
+                u.reg_write(UC_X86_REG_FPSW, sw | (q >> 2 & 1) << 8 | (q >> 1 & 1) << 14 | (q & 1) << 9)
+        for a, nxt in self.fprem:
+            uc.hook_add(UC_HOOK_CODE, on_fprem, None, a, a)
+            uc.hook_add(UC_HOOK_CODE, after_fprem, None, nxt, nxt)
         return state
 
 
@@ -651,23 +714,18 @@ class Runner:
         self.write_both(self.base, self.image)
         # Code is read-only: a random pointer that would overwrite the running
         # code makes the trial meaningless (the lifted code can't see it).
-        self.uc.mem_protect(CODE_LO, CODE_HI - CODE_LO, UC_PROT_READ | UC_PROT_EXEC)
+        # Everything else can't be executed: a jump or return to a random
+        # address faults at that address, as the lifted code traps there. Run
+        # on through data, the original could store through instructions
+        # whose writes Unicorn's hooks don't report (its helpers), leaving
+        # the two memories different for later trials.
+        protect_code(self.uc)
 
         # Callee emulator: runs the original bytes of callees that have no
         # lifted body, on the lifted side's memory.
         self.uc2 = Uc(UC_ARCH_X86, UC_MODE_32)
         self.uc2.mem_map_ptr(0, MEM_SIZE, UC_PROT_ALL, C.addressof(self.hmem))
-        self.uc2.mem_protect(CODE_LO, CODE_HI - CODE_LO, UC_PROT_READ | UC_PROT_EXEC)
-        # Only the code runs. A trial whose random frame sends the original
-        # into data (an entry inside a function that returns through its
-        # parent's frame, as the C runtime's SEH handlers do) faults fetching
-        # there, where the lifted code's return check traps, instead of
-        # running the data as code. The sentinel's page stays executable:
-        # Unicorn stops at an address when it translates the block there.
-        for u in (self.uc, self.uc2):
-            u.mem_protect(0, CODE_LO, UC_PROT_READ | UC_PROT_WRITE)
-            u.mem_protect(CODE_HI, MEM_SIZE - CODE_HI, UC_PROT_READ | UC_PROT_WRITE)
-            u.mem_protect(SENTINEL & ~0xFFF, 0x1000, UC_PROT_ALL)
+        protect_code(self.uc2)
         enable_sse(self.uc2)
         self.uc2_writes = []
         self.uc2.hook_add(UC_HOOK_MEM_WRITE, lambda uc, acc, a, sz, v, ud: self.uc2_writes.append((a, sz)))
@@ -697,6 +755,19 @@ class Runner:
         reset_fp(self.uc2)
         self.uc_clean = self.uc.context_save()
         self.uc2_clean = self.uc2.context_save()
+
+    def watch_range(self, lo, hi):
+        """Check, after each x87 instruction in [lo, hi) (the function under
+        test, outside the C runtime, whose hooks are permanent), that no
+        register value has left double's exponent range: random heap doubles
+        near 1e-154 square to values the original's 15-bit exponent keeps and
+        the lifted doubles can't. Such a trial is skipped, as in the C
+        runtime. Real game data never comes near."""
+        for h in getattr(self, "range_hooks", []):
+            self.uc.hook_del(h)
+        fx = self.fixups
+        self.range_hooks = [self.uc.hook_add(UC_HOOK_CODE, lambda u, a, size, ud: fx.check_range(u, a), None, a, a)
+                            for a in fx.other_x87 if lo < a <= hi]
 
     def run_unlifted(self, cp, target, tail_esp):
         """rt::call_unlifted: run the callee's original bytes until it returns to its caller.
@@ -786,7 +857,7 @@ class Runner:
             self.write_both(a, self.pristine_bytes(a, n))
 
     def trial(self, addr, rng, args=None, setup=()):
-        """One trial. A targeted check (tools/check/crt_printf.py) passes the
+        """One trial. A targeted check (the sister project's crt_printf.py) passes the
         stack arguments and (address, bytes) blocks to place in memory first."""
         regs = [rand_word(rng) for _ in GPRS]
         regs[4] = STACK_TOP
@@ -795,6 +866,8 @@ class Runner:
         glue = [rand_word(rng) for _ in range(GLUE_POPS.get(addr, 0))]
         words = list(args or [])
         words += [rand_word(rng) for _ in range(max(0, 16 - len(words)))]
+        if addr in RETURNS_PAST and not args:
+            words[0] = SENTINEL  # its error path returns to its caller's caller: there too the trial ends
         stack = struct.pack(f"<{len(glue)}I", *glue) + struct.pack("<I", SENTINEL) + struct.pack(f"<{len(words)}I", *words)
         self.write_both(STACK_TOP, stack)
         for a, data in setup:
@@ -827,7 +900,7 @@ class Runner:
         x87_write(uc, self.fpcw, 0, ftop, fvalid, fst)
         self.wide_from_unlifted = self.wide_reg = False
         for st in (self.fix_uc, self.fix_uc2):
-            st["tsc"], st["fix_at"], st["trans"], st["sse_nan"], st["trig"] = 0, None, None, None, None
+            st["tsc"], st["fix_at"], st["trans"], st["fprem"], st["sse_nan"] = 0, None, None, None, None
         self.fixups.quirk = ""
         self.uc_writes = []
         self.uc2_writes = []
@@ -882,8 +955,8 @@ class Runner:
         elif rc == 0 and status == "fault" and ctx.ret_to != SENTINEL and uc_eip(uc) == ctx.ret_to:
             # Both overwrote their own return address (random arguments that
             # overrun a local buffer) and went to the same place: the
-            # original faulted fetching there, the lifted code's caller
-            # would trap at the return check.
+            # original faulted fetching there (nothing outside the code is
+            # executable), the lifted code's caller would trap at the return check.
             result = "fault-both"
         elif rc == 0 and ctx.ret_to != SENTINEL:
             result, detail = "fail", (f"returns to {ctx.ret_to:08X} instead of its caller (stack imbalance: not a whole function?)"
@@ -932,6 +1005,9 @@ class Runner:
                 for p in range(8):
                     if uc_fx["valid"] >> p & 1 and d2x80(ctx.st[p]) != tuple(uc_fx["regs"][p]):
                         o, exact = x802d(uc_fx["regs"][p])
+                        if o != o and ctx.st[p] != ctx.st[p]:
+                            nan_only = True  # NaN against NaN: Unicorn's sign and payload aren't the hardware's
+                            continue
                         if not exact and d2x80(o) == d2x80(ctx.st[p]):
                             self.wide_reg = True  # the original holds more than 53 bits
                             continue
@@ -959,13 +1035,21 @@ class Runner:
                     break
             if diffs:
                 wide = " [a 64-bit x87 value was involved]" if (self.wide_reg or self.wide_from_unlifted) else ""
-                result, detail = "fail", "; ".join(diffs[:4]) + wide
+                given = " ".join(f"st{k}={fst[(ftop + k) & 7]!r}" for k in range(8) if fvalid >> ((ftop + k) & 7) & 1)
+                result, detail = "fail", "; ".join(diffs[:4]) + wide + (f" [x87 given: {given}]" if given else "")
             elif nan_only:
                 result = "pass-nan"
             elif self.wide_reg:
                 result = "pass-x87wide"  # equal once the original's 64-bit register value is rounded to double
         self.restore(uc_w + h_w + [(STACK_TOP, len(stack))] + setup_ranges)
         return result, detail, regs
+
+
+def protect_code(uc):
+    """The code pages read and execute, everything else read and write."""
+    uc.mem_protect(0, CODE_LO, UC_PROT_READ | UC_PROT_WRITE)
+    uc.mem_protect(CODE_LO, CODE_HI - CODE_LO, UC_PROT_READ | UC_PROT_EXEC)
+    uc.mem_protect(CODE_HI, MEM_SIZE - CODE_HI, UC_PROT_READ | UC_PROT_WRITE)
 
 
 def uc_eip(uc):
@@ -987,20 +1071,62 @@ def merge(ranges):
     return [(a, b - a) for a, b in out if b <= MEM_SIZE]
 
 
+def borrowed_frames(gen, insns_path):
+    """Functions that run in another function's frame, from the lists `qilin
+    lift` writes (recomp/src/main.cpp): every entry inside a lifted function,
+    and those targets only ever jumped to whose fall-through path from the entry
+    addresses memory through ebp before setting or saving it (a parent's code past a __finally block the CFG split off)."""
+    def read(name):
+        try:
+            return {int(x, 16) for x in open(os.path.join(gen, name)).read().split()}
+        except FileNotFoundError:
+            return set()
+    out, tail_only = read("secondary.txt"), read("tail_only.txt")
+    if not tail_only:
+        return out
+    insns = {}
+    for line in open(insns_path):
+        parts = line.split(None, 3)
+        insns[int(parts[0], 16)] = (int(parts[1]), parts[3].split("\t")[-1])
+    for t in tail_only:
+        a = t
+        for _ in range(64):
+            if a not in insns:
+                break
+            n, text = insns[a]
+            if "[ebp" in text:  # a read or write through the frame pointer it was given
+                out.add(t)
+                break
+            if "ebp" in text or text.startswith(("ret", "jmp", "call")):
+                break  # sets or saves ebp, or leaves the fall-through path
+            a += n
+    return out
+
+
 def worker(job):
     """Run all trials for a slice of functions in this process, on a thread
     with a large stack: lifted code recurses on the host stack as deeply as
     the guest does, and the harness stops runaway recursion at a fixed depth."""
-    threading.stack_size((255 if WINDOWS else 512) << 20)  # Python on Windows takes less than 256 MiB
-    out = []
-    t = threading.Thread(target=lambda: out.append(worker_body(job)))
+    threading.stack_size((255 if os.name == "nt" else 512) << 20)  # Python on Windows: under 256 MB
+    out, err = [], []
+
+    def body():
+        try:
+            out.append(worker_body(job))
+        except BaseException as e:  # raised again below, in the pool's process
+            err.append(e)
+
+    t = threading.Thread(target=body)
     t.start()
     t.join()
+    if err:
+        raise err[0]
     return out[0]
 
 
 def worker_body(job):
-    img, lib, funcs, args, wid = job
+    img, lib, funcs, args, wid, secondary, nexts, build_settings = job
+    apply_settings(build_settings)
     R = Runner(img, lib)
     per = {f: Counter() for f in funcs}
     first_fail = {}
@@ -1012,11 +1138,17 @@ def worker_body(job):
         # The game's x87 control word (24-bit precision) and the C runtime's (53-bit).
         R.fpcw = 0x007F if v % 2 == 0 else 0x027F
         for n, f in enumerate(funcs):
+            R.watch_range(f, nexts.get(f, f + 0x1000))
             t0 = time.time()
             for k in range(per_variant):
                 rng = random.Random(f"{args.seed}:{f}:{v}:{k}")
                 before = R.unlifted_calls
                 res, detail, regs = R.trial(f, rng)
+                if res == "fail" and f in secondary and detail.startswith("returns to "):
+                    # A secondary entry point (a shared `call __SEH_epilog; ret`
+                    # jumped into from another function) returns through its
+                    # caller's frame, which a trial can't build.
+                    res = "fragment"
                 per[f][res] += 1
                 if res == "pass" and R.unlifted_calls != before:
                     per[f]["pass-via-unlifted"] += 1  # passed through original code of an unlifted callee
@@ -1025,7 +1157,7 @@ def worker_body(job):
                 if time.time() - t0 > args.fn_seconds:
                     per[f]["timeout"] += 1
                     break
-            log.write(f"{f:08X} v{v} {dict(per[f])} rss={peak_rss_mb()}MB\n")
+            log.write(f"{f:08X} v{v} {dict(per[f])} rss={resource.getrusage(resource.RUSAGE_SELF).ru_maxrss >> 10 if resource else '?'}MB\n")
             log.flush()
     return per, first_fail
 
@@ -1044,6 +1176,8 @@ def main():
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--limit", type=int, default=0, help="test only the first N functions")
     ap.add_argument("--jobs", type=int, default=os.cpu_count() or 1)
+    ap.add_argument("--build-jobs", type=int, default=os.cpu_count() or 1,
+                    help="parallel compiles of the lifted code (each can take a gigabyte or more)")
     ap.add_argument("--fn-seconds", type=float, default=3.0, help="time cap per function per variant")
     ap.add_argument("--sanitize", action="store_true", help="build the lifted code with UBSan (use GCC)")
     args = ap.parse_args()
@@ -1052,9 +1186,13 @@ def main():
     img = os.path.join(args.work, "image.bin")
     if not (args.reuse and os.path.exists(lib) and os.path.exists(img)):
         img, lib = build(args, args.work)
+    build_settings = settings.derive(os.path.join(args.work, "gen"), os.path.join(args.work, "insns.txt"))
+    print(settings.describe(build_settings))
+    apply_settings(build_settings)
     probe = C.CDLL(lib)
     probe.qd_function_addr.restype = C.c_uint32
     funcs = [probe.qd_function_addr(i) for i in range(probe.qd_function_count())]
+    range_bounds = list(funcs)  # every lifted entry, before any filter
     if args.test:
         want = {int(x, 16) for x in args.test.split(",")}
         funcs = [f for f in funcs if f in want]
@@ -1063,7 +1201,12 @@ def main():
     # Chunks of functions, each in a fresh process: the emulators' translation
     # caches grow with every function run, so long-lived workers run out of memory.
     chunk = 120
-    jobs = [(img, lib, funcs[k:k + chunk], args, k // chunk) for k in range(0, len(funcs), chunk)]
+    secondary = borrowed_frames(os.path.join(args.work, "gen"), os.path.join(args.work, "insns.txt"))
+    allf = sorted(set(funcs) | set(range_bounds))
+    nexts = {f: n for f, n in zip(allf, allf[1:])}  # each function's span: up to the next lifted entry
+    jobs = [(img, lib, funcs[k:k + chunk], args, k // chunk, secondary, {f: nexts.get(f, f + 0x1000) for f in funcs[k:k + chunk]},
+             build_settings)
+            for k in range(0, len(funcs), chunk)]
     per, first_fail = {}, {}
     with cf.ProcessPoolExecutor(args.jobs, max_tasks_per_child=1) as ex:
         for p, ff in ex.map(worker, jobs):
@@ -1075,13 +1218,15 @@ def main():
     failing = sorted(f for f, c in per.items() if c["fail"])
     exercised = sum(1 for c in per.values() if c["pass"])
     only_fault = sum(1 for c in per.values() if not c["pass"] and not c["fail"])
-    counted = ("pass", "pass-nan", "pass-x87wide", "fail", "fault-both", "skip")
+    counted = ("pass", "pass-nan", "pass-x87wide", "fail", "fault-both", "skip", "fragment")
     print(f"functions: {len(funcs)}  trials: {sum(tot[k] for k in counted)}  {dict(tot)}")
     print(f"functions with >=1 completed matching trial: {exercised}")
     if tot["pass-x87wide"]:
         print(f"trials matching once a 64-bit x87 register value is rounded to double: {tot['pass-x87wide']}")
     if tot["pass-nan"]:
-        print(f"trials matching except NaN against NaN (Unicorn's x87-style SSE NaN propagation): {tot['pass-nan']}")
+        print(f"trials matching except NaN against NaN (Unicorn's NaN signs and payloads, x87 and SSE): {tot['pass-nan']}")
+    if tot["fragment"]:
+        print(f"trials of secondary entry points returning through a caller's frame the trial can't build: {tot['fragment']}")
     print(f"functions where every trial faulted or hit the budget (not exercised): {only_fault}")
     print(f"functions with a mismatch: {len(failing)}")
     for f in failing[:60]:

@@ -1,0 +1,179 @@
+// The settings file: what is written reads back the same, every key is
+// there, and a line that can't be read is named and left at its default.
+// No window, no game files. (platform_tests has the settings file's
+// replacement, the HUD's placement, the dead zone and the rumble's strength.)
+// From BarbieWildHorseRescue-QilinRecomp's settings_tests.
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+
+#include "path.hpp"
+#include "settings.hpp"
+
+using namespace qilin::platform;
+
+namespace {
+
+int failures = 0;
+#define CHECK(cond)                                                                       \
+    do {                                                                                  \
+        if (!(cond)) {                                                                    \
+            std::fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #cond); \
+            ++failures;                                                                   \
+        }                                                                                 \
+    } while (0)
+
+bool has(const std::string& text, const char* what) { return text.find(what) != std::string::npos; }
+
+}  // namespace
+
+int main() {
+    // The defaults: written, read back, written again: the same text, no warnings.
+    {
+        const Settings d = default_settings();
+        const std::string text = settings_text(d);
+        std::vector<std::string> warnings;
+        const Settings back = parse_settings(text, warnings);
+        CHECK(warnings.empty());
+        CHECK(settings_text(back) == text);
+        for (const char* section : {"[display]", "[controls]", "[sound]", "[console]"}) CHECK(has(text, section));
+        for (const char* key : {"fullscreen =", "scaling =", "smooth =", "fsr =", "sharpness =", "antialiasing =", "performance_overlay =", "look =",
+                                "scanlines =", "mask =", "vsync =", "frame_rate =", "low_latency =", "anisotropy =", "texture_packs =",
+                                "dump_textures =", "aspect =", "resolution =", "hud =", "hud_placement =", "hud_inset_x =", "hud_inset_y =",
+                                "rumble =", "rumble_strength =", "stick_deadzone =", "volume =", "mute_unfocused =", "channels =", "device =",
+                                "language ="})
+            CHECK(has(text, key));
+        // Every control of the Xbox controller has a line, and the defaults give the keyboard the face buttons.
+        for (uint32_t c = 0; c < kControlCount; ++c) CHECK(has(text, control_name(Control(c))));
+        CHECK(!d.keys[kCtlA].empty() && !d.keys[kCtlStart].empty());
+        CHECK(has(text, "Grabbed by the Ghoulies"));
+        CHECK(settings_file("folder").filename() == "ghoulies.ini");
+    }
+    // Everything changed from its default survives the round trip.
+    {
+        Settings s = default_settings();
+        s.fullscreen = true;
+        s.scaling = Settings::Scaling::Integer;
+        s.smooth = true;
+        s.fsr = true;
+        s.sharpness = 35;
+        s.smaa = true;
+        s.look = Settings::Look::Crt;
+        s.scanlines = 10;
+        s.mask = 90;
+        s.vsync = false;
+        s.frame_rate = Settings::FrameRate::Unlimited;
+        s.low_latency = false;
+        s.performance_overlay = true;
+        s.anisotropy = 16;
+        s.texture_packs = false, s.dump_textures = true;
+        s.aspect_w = 21, s.aspect_h = 9;
+        s.resolution = 3;
+        s.hud = Settings::Hud::Middle;
+        s.hud_placement = Settings::HudPlacement::Custom;
+        s.hud_inset_x = 5;
+        s.hud_inset_y = 25;
+        s.rumble = false;
+        s.rumble_strength = 35;
+        s.stick_deadzone = 12;
+        s.keys[kCtlA] = {"Z", "Return"};
+        s.keys[kCtlBlack].clear();
+        s.volume = 5;
+        s.mute_unfocused = true;
+        s.channels = 6;
+        s.sound_device = "USB interface";
+        s.language = 4;
+        std::vector<std::string> warnings;
+        const Settings b = parse_settings(std::string("\xEF\xBB\xBF") + settings_text(s), warnings);  // read past an editor's byte-order mark
+        CHECK(warnings.empty());
+        CHECK(b.fullscreen && b.scaling == Settings::Scaling::Integer && b.smooth && b.fsr && b.sharpness == 35 && b.smaa);
+        CHECK(b.look == Settings::Look::Crt && b.scanlines == 10 && b.mask == 90 && !b.vsync);
+        CHECK(b.frame_rate == Settings::FrameRate::Unlimited && !b.low_latency && b.performance_overlay && b.anisotropy == 16);
+        CHECK(!b.texture_packs && b.dump_textures);
+        CHECK(b.aspect_w == 21 && b.aspect_h == 9 && b.resolution == 3 && b.hud == Settings::Hud::Middle);
+        CHECK(b.hud_placement == Settings::HudPlacement::Custom && b.hud_inset_x == 5 && b.hud_inset_y == 25);
+        CHECK(!b.rumble && b.rumble_strength == 35 && b.stick_deadzone == 12);
+        CHECK(b.keys[kCtlA] == std::vector<std::string>({"Z", "Return"}) && b.keys[kCtlBlack].empty());
+        CHECK(b.volume == 5 && b.mute_unfocused && b.channels == 6 && b.sound_device == "USB interface" && b.language == 4);
+        CHECK(settings_text(b) == settings_text(s));
+    }
+    // Lines that can't be read: each named, each left at its default, the rest still read.
+    {
+        std::vector<std::string> warnings;
+        const Settings d = default_settings();
+        const Settings s = parse_settings("[display]\nvsync = maybe\nanisotropy = 99\nnonsense\nsharpness = 50\n"
+                                          "[sound]\nvolume = 101\nchannels = 4\n[console]\nlanguage = 9\n[nowhere]\nkey = 1\n",
+                                          warnings);
+        CHECK(warnings.size() == 7);
+        CHECK(s.vsync == d.vsync && s.anisotropy == d.anisotropy && s.volume == d.volume && s.channels == d.channels && s.language == d.language);
+        CHECK(s.sharpness == 50);
+        for (const std::string& w : warnings) CHECK(w.starts_with("line "));
+    }
+    // The picture's shape and the render resolution.
+    {
+        Settings s = default_settings();
+        CHECK(aspect_ratio(s, 2.0f) == 2.0f);  // auto: the screen's own
+        s.aspect_w = 4, s.aspect_h = 3;
+        CHECK(aspect_ratio(s, 2.0f) > 1.33f && aspect_ratio(s, 2.0f) < 1.34f);
+        uint32_t x = 0, y = 0;
+        s.resolution = 2;
+        resolution_scale(s, 4.0f / 3.0f, 1440, &x, &y);
+        CHECK(x == 2 && y == 2);
+        s.resolution = 0;  // auto: the nearest whole multiple of 480 lines to what is shown
+        resolution_scale(s, 4.0f / 3.0f, 1440, &x, &y);
+        CHECK(y == 3 && x >= 3);
+    }
+    // The keys the program keeps for itself can't be given to the game, even from the file.
+    CHECK(key_reserved("Escape") && key_reserved("F1") && key_reserved("F9") && key_reserved("F11") && !key_reserved("Space"));
+    {
+        std::vector<std::string> warnings;
+        const Settings s = parse_settings("[controls]\na = F9, Z\n", warnings);
+        CHECK(warnings.empty() && s.keys[kCtlA] == std::vector<std::string>({"Z"}));
+    }
+
+    // A data folder outside the code page (on Windows, a Japanese or accented
+    // user name in LOCALAPPDATA, which host/run.cpp's data folder starts
+    // from): the settings are saved there and read back, and a log written
+    // there reads back.
+    {
+        namespace fs = std::filesystem;
+        const fs::path base = fs::temp_directory_path() / fs::path(u8"qilin-ghoulies-テスト-éè");
+        std::error_code ec;
+        fs::remove_all(base, ec);
+        const fs::path folder = base / "qilin" / "ghoulies";
+        Settings s = default_settings();
+        s.volume = 5;
+        s.sharpness = 35;
+        s.hud_placement = Settings::HudPlacement::Custom;
+        s.hud_inset_x = 7;
+        s.hud_inset_y = 9;
+        CHECK(save_settings(folder, s));  // the folders made on the way
+        CHECK(fs::is_regular_file(settings_file(folder), ec));
+        const Settings b = load_settings(folder);
+        CHECK(b.volume == 5 && b.sharpness == 35);
+        CHECK(b.hud_placement == Settings::HudPlacement::Custom && b.hud_inset_x == 7 && b.hud_inset_y == 9);
+        if (std::FILE* f = qilin::open_file(folder / "run.log", "wb")) {
+            CHECK(std::fputs("a log line\n", f) >= 0);
+            std::fclose(f);
+        } else {
+            CHECK(!"the log opens");
+        }
+        std::string line;
+        std::getline(std::ifstream(folder / "run.log", std::ios::binary), line);
+        CHECK(line == "a log line");
+        // A missing settings file is written with the defaults at the first start.
+        const fs::path fresh = base / "fresh";
+        CHECK(load_settings(fresh).volume == default_settings().volume && fs::is_regular_file(settings_file(fresh), ec));
+        CHECK(fs::exists(base, ec));
+        fs::remove_all(base, ec);
+    }
+    if (failures) {
+        std::fprintf(stderr, "%d check(s) failed\n", failures);
+        return 1;
+    }
+    std::printf("all settings tests passed\n");
+    return 0;
+}

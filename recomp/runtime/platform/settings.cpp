@@ -80,7 +80,7 @@ bool read_aspect(const std::string& v, uint32_t* w, uint32_t* h) {
 
 const char* control_name(Control c) { return info(c).name; }
 const char* control_label(Control c) { return info(c).label; }
-bool key_reserved(const std::string& name) { return name == "Escape" || name == "F1" || name == "F11"; }
+bool key_reserved(const std::string& name) { return name == "Escape" || name == "F1" || name == "F9" || name == "F11"; }
 
 void default_keys(Settings& s) {
     for (uint32_t c = 0; c < kControlCount; ++c) s.keys[c] = info(Control(c)).keys;

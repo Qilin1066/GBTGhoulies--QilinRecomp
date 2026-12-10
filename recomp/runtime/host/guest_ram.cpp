@@ -28,6 +28,7 @@
 #include <string>
 #include <vector>
 
+#include "fatal.hpp"
 #include "host.hpp"
 
 #if defined(_WIN32)
@@ -278,6 +279,7 @@ void stop_at(uintptr_t host_address) {
 #else
     [[maybe_unused]] const ssize_t written = write(2, line, n);
 #endif
+    qilin::keep_stop(line + 16, n - 17);  // shown at the next start where nobody sees the log (fatal.hpp): from "guest memory", less the line's end
     std::_Exit(3);
 }
 

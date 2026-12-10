@@ -100,6 +100,7 @@ bool atomic_write(const std::filesystem::path& destination, std::string_view tex
 bool atomic_copy(const std::filesystem::path& source, const std::filesystem::path& destination) {
     std::error_code ec;
     if (!std::filesystem::is_regular_file(source, ec) || ec) return false;
+    if (std::filesystem::equivalent(source, destination, ec) && !ec) return true;  // onto itself: nothing to do
     std::ifstream input(source, std::ios::binary);
     if (!input) return false;
     return replace_file(destination, [&](std::FILE* file) {
@@ -110,7 +111,7 @@ bool atomic_copy(const std::filesystem::path& source, const std::filesystem::pat
             if (input.bad() || (input.fail() && !input.eof()) || std::fwrite(buffer.data(), 1, count, file) != count) return false;
             if (input.eof()) break;
         }
-        // Close before replacement, including when source == destination on Windows.
+        // Closed before the replacement (Windows won't rename over an open file).
         input.clear(); input.close();
         return !input.fail();
     });

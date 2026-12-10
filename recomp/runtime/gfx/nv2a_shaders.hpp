@@ -47,8 +47,8 @@ struct CombinerSetup {
     uint32_t texture_modes = 0;   // PSTextureModes: 5 bits a stage
     uint32_t input_texture = 0, dot_mapping = 0, compare_mode = 0;
     uint32_t alpha_func = 0;      // 0 none (alpha test off), else D3DCMP_* (0x200 + n)
-    // The fog unit: 0 off (the fog register's alpha is the interpolated fog
-    // value), else the NV2A's mode: 0x2601 linear, 0x800 exp, 0x801 exp2,
+    // The fog unit: 0 off (the fog register's alpha is 1), else the NV2A's
+    // mode: 0x2601 linear, 0x800 exp, 0x801 exp2,
     // computed per pixel from the fog coordinate with kFsFogParams.
     uint32_t fog_mode = 0;
     uint8_t texture_dims[4] = {}; // per stage: 0 none bound, 2 2D, 3 3D, 6 cube

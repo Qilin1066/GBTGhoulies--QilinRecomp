@@ -798,11 +798,7 @@ bool wav_seek(std::FILE* file, uint64_t offset) {
 }  // namespace
 
 WavWriter::WavWriter(const std::string& path) {
-#ifdef _WIN32
-    file_ = _wfopen(qilin::native_path(path).c_str(), L"wb");  // a UTF-8 name
-#else
-    file_ = std::fopen(path.c_str(), "wb");
-#endif
+    file_ = qilin::open_file(qilin::native_path(path), "wb");  // a UTF-8 name
     if (!file_) fail("cannot open WAV capture");
     else finish();
 }

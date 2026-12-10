@@ -23,15 +23,18 @@ using Clock = std::chrono::steady_clock;
 // so the library doesn't need lifted code linked).
 using GuestCall = void (*)(rt::Context&, uint32_t, std::initializer_list<uint32_t>);
 void init_main(rt::Context& c, uint32_t kthread, GuestCall call);
+// A guest function called from kernel code (an APC's routine), through the
+// call init_main was given, so the kernel needs no lifted code to link.
+void call_guest(rt::Context& c, uint32_t fn, std::initializer_list<uint32_t> args);
 bool started();
 bool on_main_thread();  // the host thread the runtime started on (SDL's events go there)
 
 // The calling guest thread gives up the processor until `t` (Swap's vblank
 // wait, which blocks the thread on the console), letting others run.
 void sleep_until(Clock::time_point t);
-// The same, but over as soon as no other guest thread is ready to run (and
-// no DPC waits): giving way to the others without idling the processor
-// once they're done (frame_pacing's late frames).
+// The same as sleep_until, but over as soon as no other guest thread is
+// ready to run (and no DPC waits): giving way to the others without idling
+// the processor once they're done (frame_pacing's late frames).
 void yield_until(Clock::time_point t);
 // sleep_until for a frame's wait (frame_pacing): at `t` the thread takes the
 // processor from one of its own priority at once rather than at that one's
@@ -40,7 +43,13 @@ void yield_until(Clock::time_point t);
 void pace_until(Clock::time_point t);
 // Waits on the host until `t`, holding the processor, to within a few
 // microseconds (a high-resolution timer, then a short spin): the last
-// stretch of a frame's wait, after sleep_until has let the others run.
+// stretch of a frame's wait, after pace_until has let the others run.
+// In precise_wait.cpp.
+//
+// Under virtual time (clock::is_virtual) none of the three changes a
+// thing: yield_until and pace_until are sleep_until, and
+// precise_wait_until returns at once (the clock moves only as the guest
+// does, so a run stays the same frame for frame).
 void precise_wait_until(Clock::time_point t);
 // Windows: the process at above-normal priority (QILIN_PRIORITY=normal
 // leaves it), so a busy machine's other programs (a build, say) don't take
@@ -50,9 +59,13 @@ void precise_wait_until(Clock::time_point t);
 void run_above_background();
 
 // Sets a KEVENT in guest memory from runtime code (a DirectSound packet's
-// completion event, a critical section's hand-over), waking what waits on
-// it, as KeSetEvent with that priority increment.
+// completion event, a critical section's hand-over, an I/O's completion),
+// waking what waits on it, as KeSetEvent with that priority increment.
 void set_event(uint32_t event, int increment);
+
+// A user-mode APC for the calling guest thread (an I/O completion routine),
+// run the next time it waits alertably: as NtQueueApcThread on itself.
+void queue_apc_self(uint32_t routine, uint32_t context, uint32_t arg1, uint32_t arg2);
 
 // The interrupt clock: 100 ns since the runtime started.
 uint64_t interrupt_time();
@@ -67,6 +80,10 @@ bool cancel_timer(rt::Context& c, uint32_t timer);
 // A wait from runtime code on behalf of the calling guest thread (a
 // critical section's event): KeWaitForSingleObject with no timeout.
 void wait_object(uint32_t object);
+
+// The kernel object a handle names (an event's KEVENT), or 0: what
+// ObReferenceObjectByHandle would give a library that keeps the object.
+uint32_t handle_object(uint32_t handle);
 
 // NtClose on a kernel object's handle: true if it was one.
 bool close_handle(uint32_t handle);

@@ -2,10 +2,13 @@
 // frame's time within a few microseconds (sched.hpp).
 #include "sched.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <thread>
+
+#include "clock.hpp"
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
@@ -17,6 +20,8 @@ namespace qilin::host::sched {
 
 void precise_wait_until(Clock::time_point t) {
     using namespace std::chrono;
+    // Virtual time moves only as the guest does: nothing to wait for here.
+    if (clock::is_virtual()) return;
     // Most of it asleep (a high-resolution timer on Windows, whose ordinary
     // sleeps end on the system's timer tick), the last 2 ms spinning: the
     // timer's short waits still ended up to 1.7 ms late in the self test.

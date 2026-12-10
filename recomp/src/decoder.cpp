@@ -29,7 +29,8 @@ const char* Insn::implausible_reason() const {
     if (too_many_operands) return "more than three operands (VEX/EVEX)";
     if (branch == ZYDIS_BRANCH_TYPE_FAR) return "far control transfer";
     if (attributes & ZYDIS_ATTRIB_IS_PRIVILEGED) return "privileged instruction";
-    if (address_width == 16) return "16-bit addressing";
+    // JCXZ uses the address-size prefix to select CX. It has no memory operand.
+    if (address_width == 16 && mnem != ZYDIS_MNEMONIC_JCXZ) return "16-bit addressing";
     switch (mnem) {
         case ZYDIS_MNEMONIC_INT1: case ZYDIS_MNEMONIC_INTO: case ZYDIS_MNEMONIC_INT:
         case ZYDIS_MNEMONIC_IRET: case ZYDIS_MNEMONIC_IRETD:
@@ -54,6 +55,12 @@ const char* Insn::implausible_reason() const {
     if (nops >= 1 && op[0].kind == Operand::Kind::Reg && op[0].reg >= ZYDIS_REGISTER_ES &&
         op[0].reg <= ZYDIS_REGISTER_GS && (mnem == ZYDIS_MNEMONIC_MOV || mnem == ZYDIS_MNEMONIC_POP))
         return "segment register write";
+    // Reads of a segment register into a register or memory (mov r/m, sreg; push sreg):
+    // nothing in a title's code does it.
+    if (mnem == ZYDIS_MNEMONIC_MOV || mnem == ZYDIS_MNEMONIC_PUSH)
+        for (int k = 0; k < nops; ++k)
+            if (op[k].kind == Operand::Kind::Reg && op[k].reg >= ZYDIS_REGISTER_ES && op[k].reg <= ZYDIS_REGISTER_GS)
+                return "segment register read";
     // Undocumented shift alias: C0/C1/D0-D3 with ModRM.reg = 6 (SAL /6).
     if (opcode_map == ZYDIS_OPCODE_MAP_DEFAULT && (opcode == 0xC0 || opcode == 0xC1 || (opcode >= 0xD0 && opcode <= 0xD3)) &&
         modrm_reg == 6)

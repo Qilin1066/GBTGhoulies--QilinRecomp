@@ -48,8 +48,9 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq g++-14 ${{ startsWith(matrix.cc, 'clang') && matrix.cc || '' }}
-          # Mesa's software Vulkan driver (llvmpipe) and the validation layer, so the renderer test runs.
-          sudo apt-get install -y -qq mesa-vulkan-drivers vulkan-validationlayers
+          # Mesa's software Vulkan driver (llvmpipe) and the validation layer, so the renderer tests run;
+          # a virtual display, so the menu's preview does.
+          sudo apt-get install -y -qq mesa-vulkan-drivers vulkan-validationlayers xvfb
           # SDL3's window, input and audio back ends (the build fetches SDL itself).
           sudo apt-get install -y -qq libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev \
             libxtst-dev libwayland-dev libxkbcommon-dev wayland-protocols libdecor-0-dev libegl-dev libasound2-dev \
@@ -68,6 +69,10 @@ jobs:
       - name: Build
         run: cmake --build build --config Release --parallel
       - name: Test
-        env:
-          QILIN_REQUIRE_VULKAN: ${{ runner.os == 'Linux' && '1' || '' }}
-        run: ctest --test-dir build -C Release --output-on-failure
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            xvfb-run -a env QILIN_REQUIRE_VULKAN=1 ctest --test-dir build -C Release --output-on-failure
+          else
+            ctest --test-dir build -C Release --output-on-failure
+          fi

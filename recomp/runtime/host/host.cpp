@@ -1,4 +1,5 @@
 #include "host.hpp"
+#include "clock.hpp"
 #include "fatal.hpp"
 #include "strf.hpp"
 
@@ -70,7 +71,7 @@ void ret(rt::Context& c, uint32_t eax, uint32_t arg_bytes) {
 
 // Physical addresses are 28 bits on the Xbox (D3D masks resource addresses to
 // them), so contiguous memory stays below 256 MB whatever the RAM size.
-uint32_t contiguous(uint32_t bytes, uint32_t lowest, uint32_t highest, uint32_t align, uint32_t protect) {
+uint32_t contiguous(uint32_t bytes, uint32_t lowest, uint32_t highest, uint32_t align, uint32_t protect, bool report_failure) {
     VirtualMemory& v = vm();
     const uint32_t a = std::max<uint32_t>(align, VirtualMemory::kPage);
     uint32_t at = physical_room((uint64_t(bytes) + VirtualMemory::kPage - 1) & ~uint64_t(VirtualMemory::kPage - 1))
@@ -78,7 +79,7 @@ uint32_t contiguous(uint32_t bytes, uint32_t lowest, uint32_t highest, uint32_t 
                                   std::min<uint32_t>(highest, kPhysicalLimit - 1))
                       : 0;
     if (at) v.commit(at, v.region_size(at), protect);
-    else out_of_memory("contiguous memory", bytes);
+    else if (report_failure) out_of_memory("contiguous memory", bytes);
     return at;
 }
 
@@ -301,6 +302,20 @@ std::atomic<uint64_t> g_frames_shown{0};
 uint64_t frames_shown() { return g_frames_shown.load(std::memory_order_relaxed); }
 void frame_shown() { g_frames_shown.fetch_add(1, std::memory_order_relaxed); }
 
+int xdk_ret_bytes(std::string_view name) {
+    struct Pops {
+        const char* name;
+        int bytes;
+    };
+    static constexpr Pops kPops[] = {
+        {"", -1},
+#include "xdk_ret_bytes.inc"
+    };
+    for (const Pops& p : kPops)
+        if (name == p.name) return p.bytes;
+    return -1;
+}
+
 }  // namespace qilin::host
 
 namespace qilin::rt {
@@ -391,8 +406,8 @@ std::vector<void (*)(rt::Context&)>& idle_hooks() {
 void add_idle_hook(void (*hook)(rt::Context&)) { idle_hooks().push_back(hook); }
 
 void idle(rt::Context& c) {
-    static auto last = std::chrono::steady_clock::now();
-    const auto now = std::chrono::steady_clock::now();
+    static auto last = clock::now();
+    const auto now = clock::now();
     if (now - last < std::chrono::milliseconds(16)) return;
     last = now;
     for (auto hook : idle_hooks()) hook(c);

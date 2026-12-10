@@ -42,10 +42,13 @@ function(qilin_player_kit_macos)
     # Mac's own processor (host_architecture()). The game is compiled for the
     # player's Mac only: its processor's architecture and its CPU (Apple
     # clang's -mcpu=native on Apple silicon, -march=native on Intel), and for
-    # the macOS it runs (clang's default, the SDK's).
+    # the macOS it runs (clang's default, the SDK's). On Intel, Clang's
+    # X86FixupBWInsts pass off (QILIN_CLANG_X86_64_FLAGS in CMakeLists.txt),
+    # in cxxflags.x86_64 so a player's own -march choice keeps it.
     file(WRITE "${kit_dir}/build-flags.txt"
         "# Written by CMake for the player kit (QILIN_PLAYER_KIT), macOS: universal.\n"
         "cxxflags = ${QILIN_KIT_CXXFLAGS} -I$kit/include\n"
+        "cxxflags.x86_64 = -mllvm -fixup-byte-word-insts=false\n"
         "native.arm64 = -arch arm64 -mcpu=native\n"
         "native.x86_64 = -arch x86_64 -march=native\n"
         "ldflags = -O2\n"

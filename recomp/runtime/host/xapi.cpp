@@ -2,32 +2,22 @@
 // their address in this XBE (the rest of XAPI is lifted; qilin lift's
 // kNative list says why each of these isn't). Each documents what it
 // replaces; the XAPI originals were identified from their disassembly.
-#include <chrono>
 #include <cstdio>
 #include <string>
 
+#include "clock.hpp"
 #include "host.hpp"
 
 namespace qilin::host {
 namespace {
 
-constexpr uint64_t kTscHz = 733333333;  // the Xbox's Pentium III clock, what XAPI's counter counts
-
-}  // namespace
-
-// BOOL QueryPerformanceCounter(LARGE_INTEGER*) at 0x14C29C: XAPI reads rdtsc.
-// Host time, scaled to the Xbox's 733 MHz.
-uint64_t tsc_now() {
-    static const auto start = std::chrono::steady_clock::now();
-    const uint64_t ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
-    return ns / 1000000000u * kTscHz + ns % 1000000000u * kTscHz / 1000000000u;
-}
-
-namespace {
-
+// BOOL QueryPerformanceCounter(LARGE_INTEGER*) at 0x14C29C: XAPI reads rdtsc,
+// the time-stamp counter (tsc.cpp: host time scaled to the Xbox's 733 MHz,
+// less the time the game stood still under the settings menu; with virtual
+// time, each read is a little work).
 void query_performance_counter(rt::Context& c) {
     idle(c);
-    const uint64_t ticks = tsc_now();
+    const uint64_t ticks = tsc_now(clock::kRdtscCost);
     const rt::Mem m{c.mem, c.mem_size};
     const uint32_t out = arg(c, 0);
     rt::st32(m, out, uint32_t(ticks), 0);
@@ -75,7 +65,3 @@ void register_xapi() {
 }
 
 }  // namespace qilin::host
-
-namespace qilin::rt {
-uint64_t rdtsc(uint32_t) { return host::tsc_now(); }
-}  // namespace qilin::rt

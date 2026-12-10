@@ -32,6 +32,16 @@ namespace qilin {
 
 struct IndexFact;  // vrange.hpp
 
+// An indirect jump through a register the function loads only with its own
+// labels: `mov ebx, label; jmp sub` … `sub: … jmp ebx`, a subroutine inside
+// a hand-written function that returns through a register. Its targets are
+// every such label (a value it isn't is a trap in the lifted code).
+struct RegisterJump {
+    uint32_t at = 0;
+    ZydisRegister reg = ZYDIS_REGISTER_NONE;
+    std::vector<uint32_t> targets;  // sorted
+};
+
 struct JumpTable {
     uint32_t at = 0;                // the jmp [4*reg + table]
     uint32_t table = 0;             // table address
@@ -69,6 +79,7 @@ struct Function {
     std::vector<IndirectSite> icalls;
     std::vector<IndirectSite> ijmps; // unresolved indirect jumps
     std::vector<JumpTable> jtabs;
+    std::vector<RegisterJump> rjmps;
     std::vector<uint32_t> bad;       // addresses that failed to decode / left the section
     std::vector<uint32_t> overlap;   // instructions overlapping an earlier one
     uint32_t bytes = 0;
@@ -77,26 +88,48 @@ struct Function {
     std::string tag() const;         // "reachable", "dataptr0", "orphan", "imm-ptr", "gap0", "eh", ...
 };
 
+// What the pass is told about the build it reads (game.hpp fills this in for
+// the game; the defaults assume nothing).
 struct CfgConfig {
-    // Range in which 16-byte-aligned pointers in .rdata/.data are treated as
-    // candidate code pointers (game code + Rare libs for Ghoulies).
-    uint32_t dataptr_lo = 0x11000;
-    uint32_t dataptr_hi = 0x165C00;
-    // A library's own data section holding tables of its functions: Bink's
-    // blitter tables in BINKDATA point into the BINK… sections.
-    std::string lib_data_section = "BINKDATA";
-    uint32_t lib_dataptr_lo = 0x1A59E0, lib_dataptr_hi = 0x1BABA0;
+    // Range in which aligned pointers stored in .rdata/.data are treated as
+    // candidate code pointers.
+    uint32_t dataptr_lo = 0;
+    uint32_t dataptr_hi = 0;
+    // Known data values that happen to equal a code address (neither seeds
+    // nor library-table entries). Control-flow discovery still follows
+    // branches to these addresses within functions.
+    std::vector<uint32_t> data_pointer_exclusions;
+    // A library's own data section holding tables of its functions, and the
+    // range those point into ("" for none).
+    std::string lib_data_section;
+    uint32_t lib_dataptr_lo = 0, lib_dataptr_hi = 0;
     std::string gap_section = ".text";
-    // Regions where every function entry is aligned (MSVC /Gy + the game's
-    // build settings): Ghoulies game code and Rare libs, 16 bytes. Verified:
-    // all 4,041 directly-called functions there are 16-byte aligned. A
-    // misaligned entry in these regions needs a direct call to count.
-    std::vector<std::pair<uint32_t, uint32_t>> aligned_regions = {{0x11000, 0x14A840}, {0x152780, 0x165C00}};
+    // Regions where every function entry is aligned (MSVC /Gy and the game's
+    // build settings). A misaligned entry in these regions needs a direct
+    // call to count.
+    std::vector<std::pair<uint32_t, uint32_t>> aligned_regions;
     uint32_t alignment = 16;
-    // Regions of .text for the coverage report (regions.hpp); other code
-    // sections are reported per section, as replaced libraries.
+    // Regions of .text for the coverage report; other code sections are
+    // reported per section, as replaced libraries.
     using Region = TextRegion;
-    std::vector<Region> text_regions = kTextRegions;
+    std::vector<Region> text_regions;
+    // Entry points the analysis declares (game.hpp's start-up roots and the
+    // library functions lifted one by one): each is a function, kept by the
+    // validation, whatever the heuristics say. For code nothing else finds,
+    // such as a function reached only through a table inside a code section
+    // (Direct3D's complex render-state setters). One that turns out to be
+    // inside another function is left alone, for the caller to report.
+    std::vector<uint32_t> entries;
+    // Verified independent functions in entries that need to be discovered
+    // before heuristic seeds can split their bodies.
+    std::vector<uint32_t> early_entries;
+    // Verified dispatch targets that enter an already discovered function.
+    std::vector<uint32_t> secondary_entries;
+    // Unaligned library code (the C runtime): a pointer in .rdata/.data into
+    // one of these ranges, beside another such pointer (a table: fmod's
+    // dispatch table), that starts right after another function's end and
+    // explores clean, is a function.
+    std::vector<std::pair<uint32_t, uint32_t>> library_tables;
 };
 
 struct Gap {
@@ -171,6 +204,11 @@ public:
     // there to the containing function's end. Empty if `a` isn't an
     // instruction of some function.
     std::optional<Function> entry_inside(uint32_t a);
+    // Pointers in a library table (CfgConfig::library_tables) to an
+    // instruction inside a function: entries that share their function's
+    // tail (fmod's special cases), for `qilin lift` to lift as secondary
+    // entries.
+    const std::set<uint32_t>& table_labels() const { return table_labels_; }
 
 private:
     struct Explored;
@@ -182,15 +220,22 @@ private:
     void run_queue(std::vector<uint32_t> q, Origin origin, uint8_t round = 0);
     bool clean_seed(uint32_t v);
     bool displaces_weak_seed(uint32_t v);
+    bool evict_misaligned(uint32_t v);
+    std::set<uint32_t> evicted_for_;  // immediate pointers that have evicted misaligned functions once
     bool take_over(uint32_t v, Origin origin);
     bool jumps_over_filler(const Function& g, uint32_t c) const;
     bool falls_into(const Function& g, uint32_t f) const;
     bool drop_labels();
     uint32_t bound_of(uint32_t f) const;
+    uint32_t bound_over_misaligned(uint32_t v) const;
     void rebuild_owned();
     void validate();
     bool absorb_fragments();
     bool imm_round();
+    bool after_function_end(uint32_t v, bool any_jmp = false) const;
+    bool in_library_table(uint32_t d, uint32_t v) const;
+    void library_table_round();
+    std::set<uint32_t> table_labels_;
     bool reexplore_all();
     void scan_eh_tables();
     void scan_seh_tables();
@@ -213,8 +258,10 @@ private:
     AddrSet owned_;
     std::set<uint32_t> imm_seeds_;
     std::set<uint32_t> dptr_;
+    std::map<uint32_t, std::vector<uint32_t>> dptr_at_;  // each data pointer's addresses in the data
     std::set<uint32_t> unprovable_;    // table jumps the range analysis can't bound (not retried)          // 16-aligned code pointers found in .rdata/.data
     std::set<uint32_t> evidence_;      // addresses with independent evidence of being a function entry
+    std::set<uint32_t> declared_;      // CfgConfig::entries
     size_t absorbed_ = 0;              // fragments merged back into their parent
     // MSVC C++ exception metadata (FuncInfo in .rdata): unwind funclets are
     // functions of their own; catch handlers and the continuations they return

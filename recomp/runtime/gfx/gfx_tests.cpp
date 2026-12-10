@@ -100,6 +100,11 @@ void graphics_regressions(gfx::Renderer& r, const gfx::Config& cfg) {
     d.blend = true; d.src_color = gfx::BlendFactor::SrcAlpha; d.dst_color = gfx::BlendFactor::OneMinusSrcAlpha;
     check(cs, 0, 0, 0, 0); d.blend = false;
     cs.final_efgh = 0x20201F00; check(cs, 255, 255, 255, 0);
+    // A pixel shader's fog mux still selects its original colour with fog disabled.
+    cs = {}; cs.final_abcd = 0x13040300; cs.final_efgh = 0x1400;
+    fsu[gfx::nv2a::kFsFogColor * 4] = 1;
+    front0[0] = 0; check(cs, 0, 255, 255, 255); front0[0] = 1;
+    fsu[gfx::nv2a::kFsFogColor * 4] = 0;
     cs = {}; cs.two_sided = 1; cs.final_abcd = 4; cs.final_efgh = 0x1400;
     front0[1] = front0[2] = 0;
     check(cs, 255, 0, 0, 255);
@@ -858,6 +863,35 @@ mad oPos.xyz, oPos.xyzz, r1.x, c-37.xyzz
                     const bool facing = (flip == 0) == (mode == 1);
                     CHECK(pixel_is(r->read_back_buffer(), 5, 5, facing ? 255 : 0, facing ? 0 : 255, 0, 255));
                 }
+            }
+            // Unwritten back outputs retain (0,0,0,1); a masked write must
+            // retain the defaults of the other components, including alpha.
+            for (uint32_t partial = 0; partial < 2; ++partial) {
+                gfx::vsh::Program defaults;
+                gfx::vsh::Instruction last = mov_d0;
+                defaults.code = {mov_pos, last};
+                if (partial) {
+                    defaults.code.back().final = false;
+                    last = mov_b0;
+                    last.out_mask = 4;  // green only
+                    defaults.code.push_back(last);
+                }
+                const auto defaults_vs = gfx::nv2a::vertex_program(defaults, 0b11001);
+                gfx::nv2a::CombinerSetup defaults_cs = cs;
+                defaults_cs.two_sided = 1;
+                const auto defaults_fs = gfx::nv2a::combiners(defaults_cs);
+                gfx::DrawCmd defaults_draw = d;
+                defaults_draw.vs_key = 0xC001 + partial;
+                defaults_draw.vs_code = &defaults_vs;
+                defaults_draw.fs_key = 11;
+                defaults_draw.fs_code = &defaults_fs;
+                defaults_draw.inputs = 0b11001;
+                defaults_draw.attributes[0] = &reversed[0][0];  // the back face
+                defaults_draw.attributes[3] = &front_col[0][0];
+                defaults_draw.attributes[4] = &back_col[0][0];
+                r->clear(nullptr, 0, gfx::kClearColor, black, 1, 0);
+                r->draw(defaults_draw);
+                CHECK(pixel_is(r->read_back_buffer(), 5, 5, 0, partial ? 255 : 0, 0, 255));
             }
         }
         // A texture: a 2x2 checker sampled by PASSTHRU-free PROJECT2D at texel centres.

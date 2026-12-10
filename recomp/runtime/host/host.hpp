@@ -9,6 +9,7 @@
 // stops the game with a report naming it and its caller.
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <initializer_list>
 #include <filesystem>
@@ -142,12 +143,14 @@ void register_xapi();
 void register_game_fixes();
 // Nanoseconds spent reading the game's files since the last call (the long-frame log's).
 uint64_t take_file_read_ns();
-// Until the files the game closed are closed on the host, and the save
-// history's copies written (both on a thread of their own: kernel_io.cpp).
+// The files the game wrote are closed on a thread of their own (a close can
+// wait seconds on an antivirus); this waits for every close and save-history
+// copy under way, before the process ends (shutdown_player).
 void finish_file_work();
 // Direct3D (d3d.cpp), over the Vulkan renderer.
 struct D3dConfig {
     std::string dump_dir;     // write each presented frame there as frame_NNNNN.png (--dump-frames)
+    uint64_t dump_every = 1;  // with dump_dir, only every this many frames (--dump-every)
     uint64_t max_frames = 0;  // stop after this many frames, 0 for never (--frames)
     int gpu = -1;             // Vulkan device index, -1 for the best one (--gpu)
     std::string pipeline_cache;  // the renderer's compiled pipelines between runs, in the data directory
@@ -157,15 +160,28 @@ struct D3dConfig {
     std::string settings_folder;             // where it's kept
 };
 void register_d3d(const D3dConfig& config);
-void shutdown_d3d(); // destroy menu/renderer and join cache workers before the window goes away
+// The Direct3D device destroyed (the menu, then the renderer: the GPU idle,
+// the pipeline cache saved, the surface gone before the window). Safe to
+// call again, and before any device.
+void shutdown_d3d();
+// The player's orderly end, on every way a run stops (the window or the
+// menu's Quit, --frames, the game leaving through HalReturnToFirmware, main
+// returning) before the process ends: the controllers' motors stopped, the
+// mixer joined and a --dump-audio file finished (shutdown_dsound), then
+// shutdown_d3d, then the files the game wrote closed
+// (finish_file_work); the window, controllers and sound device go after it.
+// Safe to call again.
+void shutdown_player();
 const D3dConfig& d3d_config();
 
 // The console's audio setting the game reads (ExQueryNonVolatileSetting):
 // surround with Dolby Digital when the output is 5.1, else stereo.
 void set_audio_surround(bool surround);
+bool audio_surround();
 // The console's language the game reads (XC_LANGUAGE: 1 English, 3 German,
 // 4 French, 5 Spanish, 6 Italian).
 void set_console_language(uint32_t language);
+uint32_t console_language();
 // The console's widescreen setting (16:9) the game reads.
 void set_console_widescreen(bool widescreen);
 // The shape the game draws for (aspect.cpp): 4:3 is the console's 4:3
@@ -194,19 +210,30 @@ void pump_audio(rt::Context& c);
 void idle(rt::Context& c);
 // The Xbox's time-stamp counter (rdtsc, 733 MHz), from the host's clock: what
 // XAPI's QueryPerformanceCounter reads.
-uint64_t tsc_now();
+// With virtual time, `work` is what the read costs (clock.hpp).
+uint64_t tsc_now(std::chrono::nanoseconds work = {});
+// The game's clocks stand still under the settings menu: the time-stamp
+// counter and KeTickCount (the game's frame timer and its waits' times)
+// leave out the time from game_clock_pause(true) to (false), so the game
+// sees no jump when the menu closes. game_clock_stopped: the time left out
+// up to `now` (tsc.cpp).
+void game_clock_pause(bool on);
+std::chrono::nanoseconds game_clock_stopped(std::chrono::steady_clock::time_point now);
 void add_idle_hook(void (*hook)(rt::Context&));
 
 // XInput (xinput.cpp): the controller ports, over `input` (null: nothing plugged in).
 void register_xinput(platform::Input* input);
 
-// Scripted controller presses (qilin_run --press), on port 1 over whatever
+// Scripted controller presses (qilin_run --press), on a port over whatever
 // a real controller there does: comma-separated FRAME:BUTTONS[/FRAMES],
 // BUTTONS one or more of a b x y black white lt rt up down left right
 // start back ls rs, or a thumbstick pushed fully (lu ld ll lr, ru rd rl
 // rr), joined by +, held from frame FRAME (counted as frames
 // are shown) for FRAMES (default 6). False, with why, if it doesn't parse.
-bool set_input_script(std::string_view script, std::string* why);
+// Prefix the whole script with "ms:" for elapsed milliseconds instead
+// of frames, starting at the port's first poll (default hold: 100 ms).
+// `port`: 0 to 3 (--press-port N is port N - 1).
+bool set_input_script(std::string_view script, std::string* why, uint32_t port = 0);
 // Port `port`'s state with the script's presses for the frame now shown
 // added, and the ports the script plugs in (bit n: port n).
 platform::PadState with_script(uint32_t port, platform::PadState s);
@@ -242,7 +269,10 @@ void preload_section(rt::Context& c, uint32_t header);
 // Contiguous memory (MmAllocateContiguousMemory and the runtime's own guest
 // objects): committed, top-down, below kPhysicalLimit; 0 if there's no room.
 inline constexpr uint32_t kPhysicalLimit = 0x10000000u;
-uint32_t contiguous(uint32_t bytes, uint32_t lowest, uint32_t highest, uint32_t align, uint32_t protect);
+// report_failure false: a failure the caller expects and handles (it frees a
+// cache and asks again) isn't logged.
+uint32_t contiguous(uint32_t bytes, uint32_t lowest, uint32_t highest, uint32_t align, uint32_t protect,
+                    bool report_failure = true);
 
 // ---- Threads. fs points at the KPCR, whose PrcbData.CurrentThread (+0x28)
 // is the running thread's KTHREAD (kernel.cpp).
@@ -281,6 +311,11 @@ struct XdkSymbol {
 };
 const XdkSymbol* xdk_symbol(uint32_t guest_addr);
 const XdkSymbol* xdk_symbol(std::string_view name);  // the first symbol of that name
+// The argument bytes a named library function pops when it returns in this
+// build (xdk_ret_bytes.inc, read from its code by tools/gen/xdk_ret_bytes.py),
+// or -1 where that isn't known: what a replacement registered by name must
+// pop too.
+int xdk_ret_bytes(std::string_view name);
 
 // ---- Reports.
 struct Region {

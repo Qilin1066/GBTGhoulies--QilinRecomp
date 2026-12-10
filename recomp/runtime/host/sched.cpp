@@ -1,4 +1,3 @@
-#include "time.hpp"
 // The kernel's threads, waits, timers and DPCs (see sched.hpp).
 //
 // One mutex guards the scheduler. The guest thread holding the processor
@@ -7,6 +6,12 @@
 // fires timers, updates KeTickCount every millisecond, ends quanta, and
 // when no guest thread runs, runs DPCs and hands the processor on.
 //
+// With virtual time (clock.hpp) there is no clock thread: the thread that
+// leaves the processor idle moves the time on to the next wait's end or
+// timer and does the clock's work itself, and lifted code's preemption
+// points, which then always call preempt(), spend time and do it when
+// something is due. Everything happens in an order the guest decides.
+//
 // Dispatcher objects stay in guest memory in the kernel's layout (the
 // DISPATCHER_HEADER's Type and SignalState are what decide a wait), as
 // XAPI and the game read them; who waits on what is kept here, so the
@@ -14,6 +19,7 @@
 #include "sched.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstdio>
@@ -23,17 +29,20 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <thread>
 #include <vector>
+#if defined(QILIN_IOS)
+#include <cstdlib>
+#include <functional>
+#include <pthread.h>
+#endif
 
+#include "clock.hpp"
 #include "host.hpp"
 #include "strf.hpp"
-
-#if defined(QILIN_IOS)
-#include <pthread.h>
-#include <cstdlib>
-#endif
+#include "time.hpp"
 
 namespace qilin::rt {
 void preempt();
@@ -42,47 +51,21 @@ void preempt();
 namespace qilin::host::sched {
 namespace {
 
-#if defined(QILIN_IOS)
-// A guest thread's host thread. iOS gives a new thread 512 KB of stack, too
-// little for lifted code, which nests as deeply as the guest's calls: 16 MB,
-// as Windows' game threads get (and the main thread, platform/ios.cpp).
-template <class Body>
-void start_host_thread(Body body) {
-    pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setstacksize(&attr, size_t(16) << 20);
-    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    auto* held = new Body(std::move(body));
-    pthread_t thread;
-    const int failed = pthread_create(&thread, &attr, [](void* p) -> void* {
-        std::unique_ptr<Body> b(static_cast<Body*>(p));
-        (*b)();
-        return nullptr;
-    }, held);
-    pthread_attr_destroy(&attr);
-    if (failed) {
-        std::fprintf(stderr, "qilin: can't start a guest thread: %s\n", std::strerror(failed));
-        std::abort();
-    }
-}
-#else
-template <class Body>
-void start_host_thread(Body body) { std::thread(std::move(body)).detach(); }
-#endif
-
 rt::Mem mem(const rt::Context& c) { return rt::Mem{c.mem, c.mem_size}; }
 uint32_t ld(const rt::Context& c, uint32_t a) { return rt::ld32(mem(c), a, 0); }
 void st(const rt::Context& c, uint32_t a, uint32_t v) { rt::st32(mem(c), a, v, 0); }
 
 constexpr uint32_t kStatusSuccess = 0, kStatusTimeout = 0x102, kStatusAbandoned = 0x80, kStatusNoYield = 0x40000024,
                    kStatusInvalidHandle = 0xC0000008, kStatusInvalidParameter = 0xC000000D, kStatusNoMemory = 0xC0000017,
-                   kStatusTypeMismatch = 0xC0000024, kStatusMutantNotOwned = 0xC0000046, kStatusSuspendCountExceeded = 0xC000004A;
+                   kStatusTypeMismatch = 0xC0000024, kStatusMutantNotOwned = 0xC0000046, kStatusSemaphoreLimitExceeded = 0xC0000047,
+                   kStatusSuspendCountExceeded = 0xC000004A, kStatusUserApc = 0xC0;
 
 // DISPATCHER_HEADER.Type
 enum : uint8_t { kNotificationEvent = 0, kSynchronizationEvent = 1, kMutant = 2, kSemaphore = 5, kThreadObject = 6,
                  kNotificationTimer = 8, kSynchronizationTimer = 9 };
 
-constexpr uint32_t kMutantOwner = 0x18, kMutantAbandoned = 0x1C;  // (the game imports no semaphore calls: no limit to keep)
+constexpr uint32_t kMutantOwner = 0x18, kMutantAbandoned = 0x1C;
+constexpr uint32_t kSemaphoreLimit = 0x10;
 // KTHREAD/ETHREAD fields this keeps: the header, StackBase (+0x1C),
 // StackLimit (+0x20), TlsData (+0x28), Priority (+0x8C, the kernel's byte),
 // and ETHREAD.UniqueThread (+0x12C), which GetCurrentThreadId reads.
@@ -92,6 +75,37 @@ constexpr uint8_t kDispatchLevel = 2;
 // The quantum: 20 ms, the Xbox kernel's (60 quantum units, 3 a clock tick
 // of 1 ms).
 constexpr auto kQuantum = std::chrono::milliseconds(20);
+constexpr uint32_t kMaxWaitObjects = 64;
+
+// A guest thread's host thread, detached. Lifted calls nest as deeply as
+// the guest's, so on iPadOS and iOS, whose threads get 512 KB, it has a
+// 16 MB stack (what Windows gives every thread of the desktop game);
+// elsewhere a std::thread, as before.
+template <class F>
+void start_host_thread(F body) {
+#if defined(QILIN_IOS)
+    auto* fn = new std::function<void()>(std::move(body));
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, size_t(16) << 20);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_t id;
+    const int r = pthread_create(&id, &attr, [](void* p) -> void* {
+        std::unique_ptr<std::function<void()>> f(static_cast<std::function<void()>*>(p));
+        (*f)();
+        return nullptr;
+    }, fn);
+    pthread_attr_destroy(&attr);
+    if (r != 0) {
+        delete fn;
+        std::fprintf(stderr, "qilin_run: can't start a thread (%s)\n", std::strerror(r));
+        std::fflush(nullptr);
+        std::abort();
+    }
+#else
+    std::thread(std::move(body)).detach();
+#endif
+}
 
 struct ThreadExit {};  // unwinds a terminated thread's host stack
 
@@ -107,10 +121,15 @@ struct Thread {
     std::condition_variable cv;
     // A wait: the objects, any or all, until when; the status it ends with.
     bool waiting = false, wait_all = false;
-    std::vector<uint32_t> objects;
+    std::array<uint32_t, kMaxWaitObjects> objects;
+    size_t object_count = 0;
     Clock::time_point deadline = Clock::time_point::max();
     uint32_t result = 0;
     std::vector<uint32_t> owned_mutants;
+    // User-mode APCs queued to it (NtQueueApcThread): {routine, context, two
+    // arguments}, run in order the next time it waits alertably in user mode.
+    std::deque<std::array<uint32_t, 4>> apcs;
+    bool alertable = false;  // in such a wait now
     // The NT_TIB fields the processor's KPCR holds for the running thread.
     uint32_t exception_list = 0xFFFFFFFFu, stack_base = 0, stack_limit = 0;
     uint8_t irql = 0;  // the KPCR's Irql while it runs (switches happen below DISPATCH_LEVEL)
@@ -140,7 +159,8 @@ struct State {
              file_type = 0;
     uint32_t next_id = 1;
     std::thread::id main_host;
-    Clock::time_point start = Clock::now();
+    Clock::time_point start, next_ms;  // the clock's start (init_main); KeTickCount's last update
+    bool idling = false;               // idle_advance is moving virtual time on
     // Kernel objects by handle: the object's guest address.
     std::map<uint32_t, uint32_t> handles;
     uint32_t next_handle = 0x40000;
@@ -152,6 +172,22 @@ State& s() {
     return *st;
 }
 thread_local Thread* t_self = nullptr;
+
+// Virtual time: when the running thread next has something to do in
+// preempt() (a wait's end, a timer, the quantum, the next tick), and
+// whether a switch is wanted before then (a thread readied, a DPC queued).
+std::atomic<Clock::rep> g_due{Clock::time_point::max().time_since_epoch().count()};
+std::atomic<bool> g_switch{false};
+void note_due(Clock::time_point t) {
+    Clock::rep cur = g_due.load(std::memory_order_relaxed);
+    const Clock::rep v = t.time_since_epoch().count();
+    while (v < cur && !g_due.compare_exchange_weak(cur, v, std::memory_order_relaxed)) {
+    }
+}
+void request_preempt() {
+    rt::g_preempt.store(true, std::memory_order_relaxed);
+    g_switch.store(true, std::memory_order_relaxed);
+}
 
 rt::Context& mc() { return *s().main; }
 uint32_t kpcr() { return memory_map().kpcr(); }
@@ -177,7 +213,8 @@ void run(Thread* t) {
     st(c, kpcr() + 0x08, t->stack_limit);
     st(c, kpcr() + 0x28, t->kthread);
     rt::st8(mem(c), kpcr() + 0x24, t->irql, 0);
-    s().quantum_end = Clock::now() + kQuantum;
+    s().quantum_end = clock::now() + kQuantum;
+    note_due(s().quantum_end);
     t->cv.notify_one();
 }
 
@@ -192,6 +229,7 @@ void dispatch() {
     // Nothing else to run: a thread giving way (yield_until) has the
     // processor back now rather than at its deadline. DPCs first: the
     // clock thread runs them on an idle processor, then dispatches again.
+    // (Real time only: under virtual time yield_until is a plain wait.)
     if (!s().dpcs.empty()) return;
     for (auto it = s().waiting.begin(); it != s().waiting.end(); ++it) {
         Thread* t = *it;
@@ -210,9 +248,11 @@ void make_ready(Thread* t) {
     s().ready[t->priority].push_back(t);
     t->ready = true;
     if (!s().current) dispatch();
-    else if (t->priority > s().current->priority) rt::g_preempt.store(true, std::memory_order_relaxed);
+    else if (t->priority > s().current->priority) request_preempt();
     s().clock_cv.notify_one();
 }
+
+void idle_advance(std::unique_lock<std::mutex>& lk);
 
 // The running thread gives up the processor; returns when it has it again.
 void switch_out(Thread* me, std::unique_lock<std::mutex>& lk) {
@@ -223,6 +263,7 @@ void switch_out(Thread* me, std::unique_lock<std::mutex>& lk) {
         s().current = nullptr;
         dispatch();
     }
+    if (clock::is_virtual() && !s().current) idle_advance(lk);
     s().clock_cv.notify_one();
     me->cv.wait(lk, [&] { return me->running; });
     set_current(&(me == s().threads.front().get() ? mc() : me->ctx));
@@ -261,15 +302,16 @@ uint32_t acquire(uint32_t o, Thread* t) {
 }
 // A wait is satisfied: any, the first signalled (STATUS_WAIT_0 + index); all, every one.
 std::optional<uint32_t> try_satisfy(Thread* t) {
+    const auto objects = std::span(t->objects).first(t->object_count);
     if (t->wait_all) {
-        for (uint32_t o : t->objects)
+        for (uint32_t o : objects)
             if (!signalled(o, t)) return std::nullopt;
         uint32_t extra = 0;
-        for (uint32_t o : t->objects) extra |= acquire(o, t);
-        return t->objects.empty() ? std::nullopt : std::optional<uint32_t>(extra);
+        for (uint32_t o : objects) extra |= acquire(o, t);
+        return objects.empty() ? std::nullopt : std::optional<uint32_t>(extra);
     }
-    for (size_t i = 0; i < t->objects.size(); ++i)
-        if (signalled(t->objects[i], t)) return acquire(t->objects[i], t) + uint32_t(i);
+    for (size_t i = 0; i < objects.size(); ++i)
+        if (signalled(objects[i], t)) return acquire(objects[i], t) + uint32_t(i);
     return std::nullopt;
 }
 int priority_for(int increment);
@@ -277,10 +319,9 @@ int priority_for(int increment);
 // at its base priority plus the signaller's increment (KeSetEvent's, 1 for
 // NtSetEvent's EVENT_INCREMENT), up to 15, if that's higher than it has;
 // each quantum it then ends running takes one step off, down to its base
-// (decay). So a thread woken by another of its own priority runs at once,
-// as on the console, instead of after the waker's quantum (a loader that
-// wakes its file thread for each read and then polls for the result
-// without waiting got one read per quantum).
+// (decay). So a thread woken by another of its own priority runs at once:
+// the game's file thread, woken for each read by a thread that then polls
+// for the result without waiting, gets the processor as on the console.
 void boost(Thread* t, int increment) {
     const int base = priority_for(t->increment);
     const int p = std::min(base + increment, 15);
@@ -318,27 +359,58 @@ void signalled_changed(int increment = 0) {
 }
 
 // The calling guest thread waits (KeWaitForMultipleObjects's semantics).
-uint32_t wait(std::vector<uint32_t> objects, bool all, std::optional<Clock::time_point> until) {
+// An alertable user-mode wait ends with STATUS_USER_APC when an APC is
+// queued (or already is); the caller then runs them (deliver_apcs).
+uint32_t wait(std::span<const uint32_t> objects, bool all, std::optional<Clock::time_point> until, bool alertable = false) {
     Thread* me = t_self;
     if (!me) rt::trap(0, "a kernel wait outside a guest thread");
     std::unique_lock lk(s().mu);
-    me->objects = std::move(objects);
+    if (alertable && !me->apcs.empty()) return kStatusUserApc;
+    me->alertable = alertable;
+    std::ranges::copy(objects, me->objects.begin());
+    me->object_count = objects.size();
     me->wait_all = all;
     if (auto r = try_satisfy(me)) return *r;
-    if (until && *until <= Clock::now()) return kStatusTimeout;
+    if (until && *until <= clock::now()) return kStatusTimeout;
     if (irql() >= kDispatchLevel) rt::trap(0, "a kernel wait at DISPATCH_LEVEL or above (a bug check on the Xbox)");
     me->waiting = true;
     me->deadline = until.value_or(Clock::time_point::max());
     s().waiting.push_back(me);
+    note_due(me->deadline);
     switch_out(me, lk);
+    me->alertable = false;
     return me->result;
+}
+
+uint32_t wait_single(uint32_t object, std::optional<Clock::time_point> until, bool alertable = false) {
+    return wait(std::span(&object, 1), false, until, alertable);
+}
+
+// The calling thread's queued APCs, run in order on its own registers (as
+// the kernel does on the way out of the wait), then the wait's status.
+uint32_t deliver_apcs(rt::Context& c, uint32_t status) {
+    if (status != kStatusUserApc) return status;
+    Thread* me = t_self;
+    for (;;) {
+        std::array<uint32_t, 4> apc;
+        {
+            std::lock_guard lk(s().mu);
+            if (me->apcs.empty()) break;
+            apc = me->apcs.front();
+            me->apcs.pop_front();
+        }
+        s().call(c, apc[0], {apc[1], apc[2], apc[3]});
+    }
+    return status;
 }
 
 // LARGE_INTEGER* timeout: null forever, negative relative, else an absolute system time.
 std::optional<Clock::time_point> timeout_at(const rt::Context& c, uint32_t p) {
     if (!p) return std::nullopt;
     const int64_t v = int64_t(uint64_t(ld(c, p + 4)) << 32 | ld(c, p));
-    return time::deadline(Clock::now(), time::interval_ticks(v, time::system_ticks()));
+    // Relative (negative) or a system time (100 ns since 1601, against the
+    // runtime's clock), saturating: INT64_MIN or a far date is a wait without end.
+    return time::deadline(clock::now(), time::interval_ticks(v, uint64_t(clock::system_time())));
 }
 
 // ------------------------------------------------------------ DPCs
@@ -371,78 +443,119 @@ void fire_timer(uint32_t t, State::Timer tm) {
     set_state(t, 1);
     signalled_changed();
     if (tm.dpc && !rt::ld8(mem(mc()), tm.dpc + 2, 0)) {
-        const uint64_t sys = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count() / 100 +
-                             116444736000000000ULL;
+        const uint64_t sys = uint64_t(clock::system_time());
         rt::st8(mem(mc()), tm.dpc + 2, 1, 0);
         st(mc(), tm.dpc + 0x14, uint32_t(sys));
         st(mc(), tm.dpc + 0x18, uint32_t(sys >> 32));
         s().dpcs.push_back(tm.dpc);
-        rt::g_preempt.store(true, std::memory_order_relaxed);
+        request_preempt();
     }
+}
+
+// KeTickCount at `now`: milliseconds since the runtime started, less the
+// time the game stood still under the settings menu. Only forward: the
+// game's frame loop compares it unsigned.
+void write_tick_count(Clock::time_point now) {
+    if (!s().tick_count) return;
+    const uint32_t ms = uint32_t(std::chrono::duration_cast<std::chrono::milliseconds>(now - s().start - game_clock_stopped(now)).count());
+    if (int32_t(ms - ld(mc(), s().tick_count)) > 0) st(mc(), s().tick_count, ms);
+}
+
+// The clock's work at `now`: KeTickCount (milliseconds since the runtime
+// started), waits whose time is up, timers that are due, the quantum, and
+// on an idle processor the DPCs, then whoever is ready.
+void process_time(std::unique_lock<std::mutex>& lk, Clock::time_point now) {
+    // KeTickCount: milliseconds since the runtime started, less the time the
+    // game stood still under the settings menu (it stays put meanwhile).
+    if (now >= s().next_ms + std::chrono::milliseconds(1)) {
+        s().next_ms = now;
+        write_tick_count(now);
+    }
+    // Waits whose time is up.
+    for (auto it = s().waiting.begin(); it != s().waiting.end();) {
+        Thread* t = *it;
+        if (t->deadline <= now) {
+            t->result = kStatusTimeout;
+            t->waiting = false;
+            it = s().waiting.erase(it);
+            make_ready(t);
+            if (t->pacing && t->ready) {
+                auto& q = s().ready[t->priority];  // first of its priority
+                q.erase(std::find(q.begin(), q.end(), t));
+                q.push_front(t);
+                s().prompt = t;
+                if (s().current && t->priority >= s().current->priority) request_preempt();
+            }
+        } else {
+            ++it;
+        }
+    }
+    // Timers that are due.
+    const uint64_t it_now = interrupt_time();
+    for (auto it = s().timers.begin(); it != s().timers.end();) {
+        if (it->second.due > it_now) { ++it; continue; }
+        const uint32_t t = it->first;
+        State::Timer tm = it->second;
+        if (tm.period) {
+            it->second.due = time::next_period(tm.due, uint64_t(tm.period) * 10000, it_now);
+            ++it;
+        } else {
+            rt::st8(mem(mc()), t + 3, 0, 0);  // no longer inserted
+            it = s().timers.erase(it);
+        }
+        fire_timer(t, tm);
+    }
+    // The quantum: another thread of the running one's priority goes next.
+    if (Thread* cur = s().current; cur && now >= s().quantum_end) {
+        decay(cur);
+        if (Thread* r = best_ready(); r && r->priority >= cur->priority) request_preempt();
+        else s().quantum_end = now + kQuantum;
+    }
+    // An idle processor runs the DPCs, then whoever is ready.
+    if (!s().current && !s().dpcs.empty() && !s().dpc_running) {
+        s().dpc_running = true;
+        run_dpcs(lk);
+        s().dpc_running = false;
+        dispatch();
+    }
+    if (!s().current) dispatch();
+}
+
+// Virtual time: when preempt() next has work (see g_due).
+void update_due() {
+    Clock::time_point t = s().next_ms + std::chrono::milliseconds(1);
+    for (Thread* w : s().waiting) t = std::min(t, w->deadline);
+    for (const auto& [addr, tm] : s().timers) t = std::min(t, s().start + std::chrono::nanoseconds(tm.due * 100));
+    if (s().current) t = std::min(t, s().quantum_end);
+    g_due.store(t.time_since_epoch().count(), std::memory_order_relaxed);
+}
+
+// Virtual time, the processor idle: on to the next wait's end or timer,
+// doing the clock's work there, until a thread has the processor.
+void idle_advance(std::unique_lock<std::mutex>& lk) {
+    if (s().idling) return;
+    s().idling = true;
+    while (!s().current) {
+        if (s().dpcs.empty()) {
+            Clock::time_point next = Clock::time_point::max();
+            for (Thread* w : s().waiting) next = std::min(next, w->deadline);
+            for (const auto& [addr, tm] : s().timers) next = std::min(next, s().start + std::chrono::nanoseconds(tm.due * 100));
+            if (next == Clock::time_point::max()) rt::trap(0, "every guest thread waits with nothing to wake it (virtual time)");
+            clock::advance_to(next);
+        }
+        process_time(lk, clock::now());
+    }
+    s().idling = false;
+    update_due();
 }
 
 void clock_thread() {
     std::unique_lock lk(s().mu);
-    auto next_ms = Clock::now();
     for (;;) {
-        Clock::time_point next = next_ms + std::chrono::milliseconds(1);
+        Clock::time_point next = s().next_ms + std::chrono::milliseconds(1);
         for (Thread* t : s().waiting) next = std::min(next, t->deadline);
         s().clock_cv.wait_until(lk, next);
-        const auto now = Clock::now();
-        // KeTickCount: milliseconds since the runtime started.
-        if (now >= next_ms + std::chrono::milliseconds(1)) {
-            next_ms = now;
-            if (s().tick_count)
-                st(mc(), s().tick_count, uint32_t(std::chrono::duration_cast<std::chrono::milliseconds>(now - s().start).count()));
-        }
-        // Waits whose time is up.
-        for (auto it = s().waiting.begin(); it != s().waiting.end();) {
-            Thread* t = *it;
-            if (t->deadline <= now) {
-                t->result = kStatusTimeout;
-                t->waiting = false;
-                it = s().waiting.erase(it);
-                make_ready(t);
-                if (t->pacing && t->ready) {
-                    auto& q = s().ready[t->priority];  // first of its priority
-                    q.erase(std::find(q.begin(), q.end(), t));
-                    q.push_front(t);
-                    s().prompt = t;
-                    if (s().current && t->priority >= s().current->priority) rt::g_preempt.store(true, std::memory_order_relaxed);
-                }
-            } else {
-                ++it;
-            }
-        }
-        // Timers that are due.
-        const uint64_t it_now = interrupt_time();
-        for (auto it = s().timers.begin(); it != s().timers.end();) {
-            if (it->second.due > it_now) { ++it; continue; }
-            const uint32_t t = it->first;
-            State::Timer tm = it->second;
-            if (tm.period) {
-                it->second.due = time::next_period(tm.due, uint64_t(tm.period) * 10000, it_now);
-                ++it;
-            } else {
-                rt::st8(mem(mc()), t + 3, 0, 0);  // no longer inserted
-                it = s().timers.erase(it);
-            }
-            fire_timer(t, tm);
-        }
-        // The quantum: another thread of the running one's priority goes next.
-        if (Thread* cur = s().current; cur && now >= s().quantum_end) {
-            decay(cur);
-            if (Thread* r = best_ready(); r && r->priority >= cur->priority) rt::g_preempt.store(true, std::memory_order_relaxed);
-            else s().quantum_end = now + kQuantum;
-        }
-        // An idle processor runs the DPCs, then whoever is ready.
-        if (!s().current && !s().dpcs.empty() && !s().dpc_running) {
-            s().dpc_running = true;
-            run_dpcs(lk);
-            s().dpc_running = false;
-            dispatch();
-        }
-        if (!s().current) dispatch();
+        process_time(lk, clock::now());
     }
 }
 
@@ -473,7 +586,7 @@ void terminate(Thread* me, std::unique_lock<std::mutex>& lk) {
         s().current = nullptr;
         dispatch();
     }
-    (void)lk;
+    if (clock::is_virtual() && !s().current) idle_advance(lk);
 }
 
 uint32_t pool_alloc(uint32_t bytes);
@@ -631,16 +744,51 @@ void ps_terminate_system_thread(rt::Context& c) {
 }
 
 // NTSTATUS NtCreateEvent(PHANDLE, POBJECT_ATTRIBUTES, EVENT_TYPE, BOOLEAN InitialState) (189)
+// Named events (OBJECT_ATTRIBUTES: RootDirectory, ObjectName, Attributes):
+// kept by their directory and name, lower-cased. Creating one that exists
+// opens it: a handle to the same object, with STATUS_OBJECT_NAME_EXISTS, as
+// the kernel answers (Win32's CreateEvent then reports ERROR_ALREADY_EXISTS).
+// Objects are never freed here, so a name stays for the run.
+constexpr uint32_t kStatusObjectNameExists = 0x40000000;
+std::map<std::string, uint32_t>& named_objects() {  // under s().mu
+    static std::map<std::string, uint32_t> m;
+    return m;
+}
+std::string object_key(rt::Context& c, uint32_t oa) {
+    const rt::Mem m{c.mem, c.mem_size};
+    const uint32_t name = ld(c, oa + 4), len = rt::ld16(m, name, 0), buf = ld(c, name + 4);
+    std::string key = strf("%08X:", ld(c, oa));
+    for (uint32_t k = 0; k < len; ++k) {
+        const char ch = char(rt::ld8(m, buf + k, 0));
+        key += ch >= 'A' && ch <= 'Z' ? char(ch - 'A' + 'a') : ch;
+    }
+    return key;
+}
+
 void nt_create_event(rt::Context& c) {
     const uint32_t ph = arg(c, 0), oa = arg(c, 1), type = arg(c, 2), initial = arg(c, 3) & 0xFF;
-    if (oa && ld(c, oa + 4)) unsupported(189, "NtCreateEvent: a named event");
-    uint32_t o;
+    const uint8_t kind = uint8_t(type ? kSynchronizationEvent : kNotificationEvent);
+    const bool named = oa && ld(c, oa + 4);
+    const std::string key = named ? object_key(c, oa) : std::string();
+    uint32_t o, existing = 0;
     {
         std::lock_guard lk(s().mu);
-        o = pool_alloc(16);
+        if (named)
+            if (const auto it = named_objects().find(key); it != named_objects().end()) existing = it->second;
+        o = existing;
+        if (!o) {
+            o = pool_alloc(16);
+            if (!o) return ret(c, kStatusNoMemory, 16);
+            init_header(o, kind, 4, initial ? 1 : 0);
+            if (named) named_objects()[key] = o;
+        }
     }
-    if (!o) return ret(c, kStatusNoMemory, 16);
-    init_header(o, uint8_t(type ? kSynchronizationEvent : kNotificationEvent), 4, initial ? 1 : 0);
+    if (existing) {
+        if (rt::ld8(rt::Mem{c.mem, c.mem_size}, existing, 0) != kind) unsupported(189, "NtCreateEvent: the name belongs to an object of another type");
+        st(c, ph, new_handle(existing));
+        ret(c, kStatusObjectNameExists, 16);
+        return;
+    }
     st(c, ph, new_handle(o));
     ret(c, kStatusSuccess, 16);
 }
@@ -648,42 +796,96 @@ void nt_create_event(rt::Context& c) {
 // NTSTATUS NtCreateMutant(PHANDLE, POBJECT_ATTRIBUTES, BOOLEAN InitialOwner) (192)
 void nt_create_mutant(rt::Context& c) {
     const uint32_t ph = arg(c, 0), oa = arg(c, 1), owner = arg(c, 2) & 0xFF;
-    if (oa && ld(c, oa + 4)) unsupported(192, "NtCreateMutant: a named mutant");
-    uint32_t o;
+    const bool named = oa && ld(c, oa + 4);
+    const std::string key = named ? object_key(c, oa) : std::string();
+    uint32_t o, existing = 0;
     {
         std::lock_guard lk(s().mu);
-        o = pool_alloc(0x20);
-        if (!o) return ret(c, kStatusNoMemory, 12);
-        init_header(o, kMutant, 8, owner ? 0 : 1);
-        st(c, o + kMutantOwner, owner && t_self ? t_self->kthread : 0);
-        if (owner && t_self) t_self->owned_mutants.push_back(o);
+        if (named)
+            if (const auto it = named_objects().find(key); it != named_objects().end()) existing = it->second;
+        o = existing;
+        if (!o) {
+            o = pool_alloc(0x20);
+            if (!o) return ret(c, kStatusNoMemory, 12);
+            init_header(o, kMutant, 8, 1);
+            if (owner && t_self) acquire(o, t_self);
+            if (named) named_objects()[key] = o;
+        }
+    }
+    if (existing) {  // opened, not created: the caller doesn't own it, whatever it asked
+        if (rt::ld8(rt::Mem{c.mem, c.mem_size}, existing, 0) != kMutant) unsupported(192, "NtCreateMutant: the name belongs to an object of another type");
+        st(c, ph, new_handle(existing));
+        ret(c, kStatusObjectNameExists, 12);
+        return;
     }
     st(c, ph, new_handle(o));
     ret(c, kStatusSuccess, 12);
 }
 
-// Releases a mutant the caller owns; returns the previous count.
-uint32_t release_mutant(uint32_t o, int32_t* prev) {
+// NTSTATUS NtReleaseMutant(HANDLE, PLONG PreviousCount) (221)
+void nt_release_mutant(rt::Context& c) {
     std::lock_guard lk(s().mu);
-    if (type_of(o) != kMutant) return kStatusTypeMismatch;
-    if (!t_self || ld(mc(), o + kMutantOwner) != t_self->kthread) return kStatusMutantNotOwned;
-    *prev = state_of(o);
-    set_state(o, *prev + 1);
-    if (*prev == 0) {
+    const uint32_t o = object_of(arg(c, 0)), pp = arg(c, 1);
+    if (!o) return ret(c, kStatusInvalidHandle, 8);
+    if (type_of(o) != kMutant) return ret(c, kStatusTypeMismatch, 8);
+    if (!t_self || ld(mc(), o + kMutantOwner) != t_self->kthread) return ret(c, kStatusMutantNotOwned, 8);
+    const int32_t prev = state_of(o);
+    set_state(o, prev + 1);
+    if (prev == 0) {
         st(mc(), o + kMutantOwner, 0);
         std::erase(t_self->owned_mutants, o);
         signalled_changed(1);  // MUTANT_INCREMENT
     }
-    return kStatusSuccess;
+    if (pp) st(c, pp, uint32_t(prev));
+    ret(c, kStatusSuccess, 8);
 }
-// NTSTATUS NtReleaseMutant(HANDLE, PLONG PreviousCount) (206)
-void nt_release_mutant(rt::Context& c) {
-    const uint32_t o = object_of(arg(c, 0)), pp = arg(c, 1);
-    if (!o) return ret(c, kStatusInvalidHandle, 8);
-    int32_t prev = 0;
-    const uint32_t r = release_mutant(o, &prev);
-    if (pp && !r) st(c, pp, uint32_t(prev));
-    ret(c, r, 8);
+
+// NTSTATUS NtCreateSemaphore(PHANDLE, POBJECT_ATTRIBUTES, LONG InitialCount, LONG MaximumCount) (193)
+void nt_create_semaphore(rt::Context& c) {
+    const uint32_t ph = arg(c, 0), oa = arg(c, 1);
+    const int32_t initial = int32_t(arg(c, 2)), maximum = int32_t(arg(c, 3));
+    if (maximum <= 0 || initial < 0 || initial > maximum) return ret(c, kStatusInvalidParameter, 16);
+    const bool named = oa && ld(c, oa + 4);
+    const std::string key = named ? object_key(c, oa) : std::string();
+    uint32_t o = 0;
+    uint32_t status = kStatusSuccess;
+    {
+        std::lock_guard lk(s().mu);
+        if (named) {
+            if (const auto it = named_objects().find(key); it != named_objects().end()) {
+                o = it->second;
+                if (type_of(o) != kSemaphore) return ret(c, kStatusTypeMismatch, 16);
+                status = kStatusObjectNameExists;
+            }
+        }
+        if (!o) {
+            o = pool_alloc(kSemaphoreLimit + 4);
+            if (!o) return ret(c, kStatusNoMemory, 16);
+            init_header(o, kSemaphore, (kSemaphoreLimit + 4) / 4, initial);
+            st(c, o + kSemaphoreLimit, uint32_t(maximum));
+            if (named) named_objects()[key] = o;
+        }
+    }
+    st(c, ph, new_handle(o));
+    ret(c, status, 16);
+}
+
+// NTSTATUS NtReleaseSemaphore(HANDLE, LONG ReleaseCount, PLONG PreviousCount) (222)
+void nt_release_semaphore(rt::Context& c) {
+    const uint32_t h = arg(c, 0), pp = arg(c, 2);
+    const int32_t count = int32_t(arg(c, 1));
+    if (count <= 0) return ret(c, kStatusInvalidParameter, 12);
+    std::lock_guard lk(s().mu);
+    const uint32_t o = object_of(h);
+    if (!o) return ret(c, kStatusInvalidHandle, 12);
+    if (type_of(o) != kSemaphore) return ret(c, kStatusTypeMismatch, 12);
+    const int32_t previous = state_of(o);
+    const int64_t next = int64_t(previous) + count;
+    if (next > int32_t(ld(c, o + kSemaphoreLimit))) return ret(c, kStatusSemaphoreLimitExceeded, 12);
+    set_state(o, int32_t(next));
+    if (!previous) signalled_changed(1);  // SEMAPHORE_INCREMENT
+    if (pp) st(c, pp, uint32_t(previous));
+    ret(c, kStatusSuccess, 12);
 }
 
 // LONG KeSetEvent(PRKEVENT, KPRIORITY Increment, BOOLEAN Wait) (145)
@@ -709,49 +911,130 @@ void nt_set_event(rt::Context& c) {
     ret(c, kStatusSuccess, 8);
 }
 
+// NTSTATUS NtClearEvent(HANDLE) (186)
+void nt_clear_event(rt::Context& c) {
+    std::lock_guard lk(s().mu);
+    const uint32_t o = object_of(arg(c, 0));
+    if (!o) return ret(c, kStatusInvalidHandle, 4);
+    const uint8_t type = type_of(o);
+    if (type != kNotificationEvent && type != kSynchronizationEvent) return ret(c, kStatusTypeMismatch, 4);
+    set_state(o, 0);
+    ret(c, kStatusSuccess, 4);
+}
+
 // NTSTATUS KeWaitForSingleObject(PVOID Object, KWAIT_REASON, KPROCESSOR_MODE,
 //     BOOLEAN Alertable, PLARGE_INTEGER Timeout) (159). Nothing queues APCs
 // (I/O completes at once), so an alertable wait is an ordinary one.
 void ke_wait_for_single_object(rt::Context& c) {
     const uint32_t o = arg(c, 0), timeout = arg(c, 4);
-    ret(c, wait({o}, false, timeout_at(c, timeout)), 20);
+    const bool alertable = arg(c, 2) == 1 && (arg(c, 3) & 0xFF);
+    const uint32_t r = deliver_apcs(c, wait_single(o, timeout_at(c, timeout), alertable));
+    ret(c, r, 20);
+}
+
+// NTSTATUS KeWaitForMultipleObjects(ULONG Count, PVOID Object[], WAIT_TYPE,
+//     KWAIT_REASON, KPROCESSOR_MODE, BOOLEAN Alertable, PLARGE_INTEGER Timeout,
+//     PKWAIT_BLOCK WaitBlockArray) (158). Without a wait block array the
+// kernel's own three blocks hold at most three objects.
+void ke_wait_for_multiple_objects(rt::Context& c) {
+    constexpr uint32_t inline_wait_blocks = 3, wait_block_size = 24;
+    const uint32_t count = arg(c, 0), array = arg(c, 1), type = arg(c, 2), mode = arg(c, 4) & 0xFF;
+    const uint32_t timeout = arg(c, 6), blocks = arg(c, 7);
+    if (!count || count > kMaxWaitObjects || type > 1 || mode > 1 || !array || uint64_t(array) + 4 * count > c.mem_size ||
+        (timeout && uint64_t(timeout) + 8 > c.mem_size) || (!blocks && count > inline_wait_blocks) ||
+        (blocks && uint64_t(blocks) + wait_block_size * count > c.mem_size))
+        return ret(c, kStatusInvalidParameter, 32);
+
+    std::array<uint32_t, kMaxWaitObjects> objects;
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t object = ld(c, array + 4 * i);
+        if (!object || uint64_t(object) + 8 > c.mem_size) return ret(c, kStatusInvalidParameter, 32);
+        switch (type_of(object)) {
+            case kMutant:
+                if (uint64_t(object) + 0x1D > c.mem_size) return ret(c, kStatusInvalidParameter, 32);
+                break;
+            case kNotificationEvent: case kSynchronizationEvent: case kSemaphore: case kThreadObject:
+            case kNotificationTimer: case kSynchronizationTimer: break;
+            default: return ret(c, kStatusTypeMismatch, 32);
+        }
+        const auto prior = std::span(objects).first(i);
+        if (type == 0 && std::ranges::find(prior, object) != prior.end()) return ret(c, kStatusInvalidParameter, 32);
+        objects[i] = object;
+    }
+    // The scheduler holds its own wait records. Only an alertable user
+    // wait can deliver the queued guest user APCs.
+    const bool alertable = mode == 1 && (arg(c, 5) & 0xFF);
+    const uint32_t status = deliver_apcs(c, wait(std::span(objects).first(count), type == 0, timeout_at(c, timeout), alertable));
+    ret(c, status, 32);
 }
 // NTSTATUS NtWaitForSingleObjectEx(HANDLE, KPROCESSOR_MODE, BOOLEAN Alertable, PLARGE_INTEGER) (235)
 void nt_wait_for_single_object_ex(rt::Context& c) {
     const uint32_t o = object_of(arg(c, 0));
     if (!o) return ret(c, kStatusInvalidHandle, 16);
-    ret(c, wait({o}, false, timeout_at(c, arg(c, 3))), 16);
+    const bool alertable = arg(c, 1) == 1 && (arg(c, 2) & 0xFF);
+    const uint32_t r = deliver_apcs(c, wait_single(o, timeout_at(c, arg(c, 3)), alertable));
+    ret(c, r, 16);
 }
 // NTSTATUS NtWaitForSingleObject(HANDLE, BOOLEAN Alertable, PLARGE_INTEGER) (234)
 void nt_wait_for_single_object(rt::Context& c) {
     const uint32_t o = object_of(arg(c, 0));
     if (!o) return ret(c, kStatusInvalidHandle, 12);
-    ret(c, wait({o}, false, timeout_at(c, arg(c, 2))), 12);
+    const uint32_t r = deliver_apcs(c, wait_single(o, timeout_at(c, arg(c, 2)), (arg(c, 1) & 0xFF) != 0));  // user mode
+    ret(c, r, 12);
 }
 // NTSTATUS NtWaitForMultipleObjectsEx(ULONG Count, HANDLE[], WAIT_TYPE (0 all,
 //     1 any), KPROCESSOR_MODE, BOOLEAN Alertable, PLARGE_INTEGER) (233)
 void nt_wait_for_multiple_objects_ex(rt::Context& c) {
     const uint32_t n = arg(c, 0), hs = arg(c, 1), type = arg(c, 2);
-    if (n == 0 || n > 64) return ret(c, kStatusInvalidParameter, 24);
-    std::vector<uint32_t> objs;
+    if (n == 0 || n > kMaxWaitObjects) return ret(c, kStatusInvalidParameter, 24);
+    std::array<uint32_t, kMaxWaitObjects> objects;
     for (uint32_t i = 0; i < n; ++i) {
         const uint32_t o = object_of(ld(c, hs + 4 * i));
         if (!o) return ret(c, kStatusInvalidHandle, 24);
-        objs.push_back(o);
+        objects[i] = o;
     }
-    ret(c, wait(std::move(objs), type == 0, timeout_at(c, arg(c, 5))), 24);
+    const bool alertable = arg(c, 3) == 1 && (arg(c, 4) & 0xFF);
+    const uint32_t r = deliver_apcs(c, wait(std::span(objects).first(n), type == 0, timeout_at(c, arg(c, 5)), alertable));
+    ret(c, r, 24);
 }
 
 // NTSTATUS KeDelayExecutionThread(KPROCESSOR_MODE, BOOLEAN Alertable, PLARGE_INTEGER Interval) (99)
 uint32_t yield();
 void ke_delay_execution_thread(rt::Context& c) {
     const auto until = timeout_at(c, arg(c, 2));
-    if (!until || *until <= Clock::now()) {
+    const bool alertable = arg(c, 0) == 1 && (arg(c, 1) & 0xFF);
+    uint32_t r = kStatusSuccess;
+    if (alertable && (!until || *until > clock::now())) {
+        r = deliver_apcs(c, wait({}, false, until, true));
+        if (r == kStatusTimeout) r = kStatusSuccess;
+    } else if (!until || *until <= clock::now()) {
         yield();
     } else {
         wait({}, false, until);
     }
-    ret(c, kStatusSuccess, 12);
+    ret(c, r, 12);
+}
+
+// NTSTATUS NtQueueApcThread(HANDLE Thread, PIO_APC_ROUTINE, PVOID ApcRoutineContext,
+//     PIO_STATUS_BLOCK, ULONG ApcReserved) (206): a user-mode APC, run with those
+// three arguments the next time the thread waits alertably (XAPI's
+// QueueUserAPC passes its own trampoline, the function and its argument).
+// A thread already in such a wait leaves it with STATUS_USER_APC.
+void nt_queue_apc_thread(rt::Context& c) {
+    const uint32_t o = object_of(arg(c, 0));
+    if (!o) return ret(c, kStatusInvalidHandle, 20);
+    std::lock_guard lk(s().mu);
+    Thread* t = thread_of(o);
+    if (!t) return ret(c, kStatusTypeMismatch, 20);
+    if (t->terminated) return ret(c, kStatusInvalidHandle, 20);
+    t->apcs.push_back({arg(c, 1), arg(c, 2), arg(c, 3), arg(c, 4)});
+    if (t->waiting && t->alertable) {
+        std::erase(s().waiting, t);
+        t->waiting = false;
+        t->result = kStatusUserApc;
+        make_ready(t);
+    }
+    ret(c, kStatusSuccess, 20);
 }
 
 // Another ready thread of the caller's priority or above goes first.
@@ -794,7 +1077,7 @@ void ke_set_base_priority_thread(rt::Context& c) {
         t->priority = p;
         rt::st8(mem(mc()), kt + kThreadPriority, uint8_t(p), 0);
         if (Thread* cur = s().current; cur && best_ready() && best_ready()->priority > cur->priority)
-            rt::g_preempt.store(true, std::memory_order_relaxed);
+            request_preempt();
     }
     ret(c, uint32_t(old), 8);
 }
@@ -860,7 +1143,7 @@ void ke_insert_queue_dpc(rt::Context& c) {
     st(c, dpc + 0x14, arg(c, 1));
     st(c, dpc + 0x18, arg(c, 2));
     s().dpcs.push_back(dpc);
-    rt::g_preempt.store(true, std::memory_order_relaxed);
+    request_preempt();
     s().clock_cv.notify_one();
     ret(c, 1, 12);
 }
@@ -897,8 +1180,12 @@ void ex_query_pool_block_size(rt::Context& c) {
 void ke_save_fp(rt::Context& c) { ret(c, kStatusSuccess, 4); }
 // VOID KeStallExecutionProcessor(ULONG MicroSeconds) (151): busy, no switch.
 void ke_stall_execution_processor(rt::Context& c) {
-    const auto until = Clock::now() + std::chrono::microseconds(arg(c, 0));
-    while (Clock::now() < until) {
+    if (clock::is_virtual()) {
+        clock::spend(std::chrono::microseconds(arg(c, 0)));
+    } else {
+        const auto until = clock::now() + std::chrono::microseconds(arg(c, 0));
+        while (clock::now() < until) {
+        }
     }
     ret(c, c.eax, 4);
 }
@@ -918,13 +1205,18 @@ constexpr Fn kFns[] = {
     {"NtCreateEvent", 16, nt_create_event},
     {"NtCreateMutant", 12, nt_create_mutant},
     {"NtReleaseMutant", 8, nt_release_mutant},
+    {"NtCreateSemaphore", 16, nt_create_semaphore},
+    {"NtReleaseSemaphore", 12, nt_release_semaphore},
     {"NtSetEvent", 8, nt_set_event},
+    {"NtClearEvent", 4, nt_clear_event},
     {"KeSetEvent", 12, ke_set_event},
     {"KeWaitForSingleObject", 20, ke_wait_for_single_object},
+    {"KeWaitForMultipleObjects", 32, ke_wait_for_multiple_objects},
     {"NtWaitForSingleObject", 12, nt_wait_for_single_object},
     {"NtWaitForSingleObjectEx", 16, nt_wait_for_single_object_ex},
     {"NtWaitForMultipleObjectsEx", 24, nt_wait_for_multiple_objects_ex},
     {"KeDelayExecutionThread", 12, ke_delay_execution_thread},
+    {"NtQueueApcThread", 20, nt_queue_apc_thread},
     {"NtYieldExecution", 0, nt_yield_execution},
     {"KeSetBasePriorityThread", 8, ke_set_base_priority_thread},
     {"NtSuspendThread", 8, nt_suspend_thread},
@@ -961,14 +1253,21 @@ void init_main(rt::Context& c, uint32_t kthread, GuestCall call) {
     init_header(kthread, kThreadObject, uint8_t(kKThreadSize / 4), 0);
     t_self = t.get();
     st_.current = t.get();
-    st_.quantum_end = Clock::now() + kQuantum;
+    st_.start = st_.next_ms = clock::now();
+    st_.quantum_end = st_.start + kQuantum;
     // DPCs' registers and a 64 KB stack of their own; new threads start from the same state.
     st_.dpc_ctx = c;
     st_.start_ctx = c;
     const uint32_t dpc_stack = contiguous(0x10000, 0, 0xFFFFFFFFu, 0x1000, 4);
     st_.dpc_ctx.esp = dpc_stack + 0x10000 - 16;
     st_.threads.push_back(std::move(t));
-    std::thread(clock_thread).detach();
+    if (clock::is_virtual()) {
+        rt::g_preempt.store(true);  // every preemption point counts (preempt())
+        std::lock_guard lk(st_.mu);
+        update_due();
+    } else {
+        std::thread(clock_thread).detach();
+    }
 }
 
 bool started() { return s().main != nullptr; }
@@ -982,10 +1281,13 @@ void sleep_until(Clock::time_point t) {
     wait({}, false, t);
 }
 
+// Under virtual time both are the plain wait above: time moves only as the
+// guest does, so there's no late wake-up to correct and no idle processor
+// to hand back early, and a run stays the same frame for frame.
 void pace_until(Clock::time_point t) {
     Thread* me = t_self;
-    if (!me || !started()) {
-        std::this_thread::sleep_until(t);
+    if (!me || !started() || clock::is_virtual()) {
+        sleep_until(t);
         return;
     }
     {
@@ -1000,18 +1302,20 @@ void pace_until(Clock::time_point t) {
 
 void yield_until(Clock::time_point t) {
     Thread* me = t_self;
-    if (!me || !started()) {
-        std::this_thread::sleep_until(t);
+    if (!me || !started() || clock::is_virtual()) {
+        sleep_until(t);
         return;
     }
     std::unique_lock lk(s().mu);
-    if (t <= Clock::now()) return;
-    me->objects.clear();
+    if (t <= clock::now()) return;
+    me->object_count = 0;
     me->wait_all = false;
+    me->alertable = false;
     me->waiting = true;
     me->yielding = true;
     me->deadline = t;
     s().waiting.push_back(me);
+    note_due(me->deadline);
     switch_out(me, lk);
     me->yielding = false;  // (its deadline may have ended it first)
 }
@@ -1021,13 +1325,26 @@ void set_event(uint32_t event, int increment) {
     set_event_locked(event, increment);
 }
 
-void wait_object(uint32_t object) { wait({object}, false, std::nullopt); }
+void wait_object(uint32_t object) { wait_single(object, std::nullopt); }
+
+void call_guest(rt::Context& c, uint32_t fn, std::initializer_list<uint32_t> args) {
+    if (!s().call) rt::trap(fn, "a guest call from the kernel before the scheduler started");
+    s().call(c, fn, args);
+}
+
+void queue_apc_self(uint32_t routine, uint32_t context, uint32_t arg1, uint32_t arg2) {
+    Thread* me = t_self;
+    if (!me) rt::trap(0, "an APC queued outside a guest thread");
+    std::lock_guard lk(s().mu);
+    me->apcs.push_back({routine, context, arg1, arg2});
+}
 
 uint64_t interrupt_time() {
-    // Initialise State before sampling now: operand evaluation order otherwise
-    // permits now to precede State::start on the very first call.
-    const auto start = s().start;
-    return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count() / 100);
+    // The state made before the clock is read: in one expression the two
+    // could be evaluated the other way round, and the first call's start
+    // come after its now (an elapsed time wrapped to centuries).
+    const Clock::time_point start = s().start;
+    return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now() - start).count() / 100);
 }
 
 void set_data_export(uint32_t ordinal, uint32_t addr) {
@@ -1045,12 +1362,15 @@ void set_data_export(uint32_t ordinal, uint32_t addr) {
 
 uint32_t set_timer(rt::Context& c, uint32_t t, int64_t due, uint32_t period, uint32_t dpc) {
     const uint64_t now = interrupt_time();
-    const uint64_t at = time::add(now, time::interval_ticks(due, time::system_ticks()));
+    // Relative (negative), or a system time (100 ns since 1601) turned into
+    // the interrupt clock's, which counts from the runtime's start.
+    const uint64_t at = time::add(now, time::interval_ticks(due, uint64_t(clock::system_time())));
     std::lock_guard lk(s().mu);
     const bool was = s().timers.erase(t) != 0;
     s().timers[t] = State::Timer{at, period, dpc};
+    note_due(time::deadline(s().start, at));
     rt::st8(mem(c), t + 3, 1, 0);  // Header.Inserted
-    st(c, t + 4, 0);
+    st(c, t + 4, 0);  // SignalState, through the caller's context (the same memory)
     st(c, t + 0x10, uint32_t(at));
     st(c, t + 0x14, uint32_t(at >> 32));
     st(c, t + 0x20, dpc);
@@ -1066,6 +1386,11 @@ bool cancel_timer(rt::Context& c, uint32_t t) {
     return was;
 }
 
+uint32_t handle_object(uint32_t h) {
+    std::lock_guard lk(s().mu);
+    auto it = s().handles.find(h);
+    return it == s().handles.end() ? 0 : it->second;
+}
 bool close_handle(uint32_t h) {
     std::lock_guard lk(s().mu);
     return s().handles.erase(h) != 0;
@@ -1091,22 +1416,39 @@ void register_kernel_sched() {
 namespace qilin::rt {
 using namespace qilin::host::sched;
 void preempt() {
-    auto& S = s();
+    // (A thread of the scheduler's means it has started: init_main sets
+    // main before the first; the state is looked at only past the quick
+    // return, which with virtual time is nearly every call.)
     Thread* me = t_self;
-    if (!me || !S.main) return;
+    if (!me) return;
+    const bool virt = host::clock::is_virtual();
+    if (virt) {  // a little work done; on only when something is due
+        host::clock::spend(host::clock::kPollCost);
+        if (!g_switch.load(std::memory_order_relaxed) &&
+            host::clock::now().time_since_epoch().count() < g_due.load(std::memory_order_relaxed))
+            return;
+    }
+    auto& S = s();
+    if (!S.main) return;
     std::unique_lock lk(S.mu);
     if (irql() >= kDispatchLevel) return;
-    g_preempt.store(false, std::memory_order_relaxed);
+    if (virt) {
+        g_switch.store(false, std::memory_order_relaxed);
+        process_time(lk, host::clock::now());
+        update_due();
+    } else {
+        g_preempt.store(false, std::memory_order_relaxed);
+    }
     if (!S.dpcs.empty() && !S.dpc_running) {
         S.dpc_running = true;
         run_dpcs(lk);
         S.dpc_running = false;
     }
-    if (S.current == me && Clock::now() >= S.quantum_end) decay(me);
+    if (S.current == me && host::clock::now() >= S.quantum_end) decay(me);
     Thread* r = best_ready();
     if (!r || S.current != me) return;
     const bool higher = r->priority > me->priority;
-    const bool turn = r->priority >= me->priority && (Clock::now() >= S.quantum_end || r == S.prompt);
+    const bool turn = r->priority >= me->priority && (host::clock::now() >= S.quantum_end || r == S.prompt);
     if (!higher && !turn) return;
     me->running = false;
     S.current = nullptr;

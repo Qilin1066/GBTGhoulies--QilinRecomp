@@ -13,6 +13,11 @@
 #include <cstdlib>
 
 #if defined(QILIN_IOS)
+#include <SDL3/SDL_metal.h>
+
+#include <atomic>
+#include <chrono>
+
 #include "ios.hpp"
 #endif
 
@@ -36,6 +41,43 @@ bool start_video(std::string* error) {
     return true;
 }
 
+#if defined(QILIN_IOS)
+std::atomic<bool> g_background{false}, g_parked{false};
+std::atomic<void (*)()> g_park_pause{nullptr};
+
+// Called by SDL as the system's callbacks arrive (on the main thread, from
+// UIKit's app delegate), before the events are queued: the background is
+// known at once, not at the game's next look at the queue.
+bool SDLCALL on_app_event(void*, SDL_Event* e) {
+    switch (e->type) {
+    case SDL_EVENT_WILL_ENTER_BACKGROUND:
+        if (!g_background.exchange(true)) {
+            std::printf("qilin_run: the app went to the background: the game is paused\n");
+            std::fflush(stdout);
+        }
+        break;
+    case SDL_EVENT_DID_ENTER_BACKGROUND: {
+        // The game parks (d3d.cpp); no GPU work after this returns. A
+        // second at most: what can't park by then parks at its next look.
+        g_background.store(true);
+        void (*const pause)() = g_park_pause.load();
+        if (!pause) break;  // nothing draws yet
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+        while (!g_parked.load() && std::chrono::steady_clock::now() < until) pause();
+        break;
+    }
+    case SDL_EVENT_DID_ENTER_FOREGROUND:
+        if (g_background.exchange(false)) {
+            std::printf("qilin_run: the app is in front again: the game goes on\n");
+            std::fflush(stdout);
+        }
+        break;
+    default: break;
+    }
+    return true;
+}
+#endif
+
 }  // namespace
 
 std::unique_ptr<Window> Window::create(const std::string& title, uint32_t width, uint32_t height, bool fullscreen,
@@ -44,6 +86,8 @@ std::unique_ptr<Window> Window::create(const std::string& title, uint32_t width,
 #if defined(QILIN_IOS)
     // The whole screen, always: a Metal window, whose layer the Vulkan
     // surface is made from (ios.cpp), so SDL never looks for a Vulkan library.
+    // The view is made here, on the main thread, as UIKit wants (the
+    // renderer may make the surface on another).
     (void)width, (void)height, (void)fullscreen;
     SDL_Rect screen{0, 0, 1024, 768};
     SDL_GetDisplayBounds(SDL_GetPrimaryDisplay(), &screen);
@@ -53,6 +97,12 @@ std::unique_ptr<Window> Window::create(const std::string& title, uint32_t width,
         *error = std::string("can't open a window: ") + SDL_GetError();
         return nullptr;
     }
+    w->metal_view_ = SDL_Metal_CreateView(w->window_);
+    if (!w->metal_view_) {
+        *error = std::string("can't make a Metal view for the window: ") + SDL_GetError();
+        return nullptr;
+    }
+    SDL_AddEventWatch(on_app_event, nullptr);
     return w;
 #else
     SDL_WindowFlags flags = SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
@@ -78,6 +128,14 @@ std::unique_ptr<Window> Window::create(const std::string& title, uint32_t width,
 }
 
 Window::~Window() {
+#if defined(QILIN_IOS)
+    if (metal_view_) {
+        SDL_RemoveEventWatch(on_app_event, nullptr);
+        SDL_Metal_DestroyView(static_cast<SDL_MetalView>(metal_view_));
+    }
+    g_park_pause.store(nullptr);
+    g_parked.store(false);
+#endif
     if (window_) SDL_DestroyWindow(window_);
 }
 
@@ -99,7 +157,7 @@ void* Window::vulkan_loader() const { return reinterpret_cast<void*>(SDL_Vulkan_
 
 uint64_t Window::create_surface(void* instance, std::string* error) const {
 #if defined(QILIN_IOS)
-    return ios::create_metal_surface(window_, instance, error);
+    return ios::create_metal_surface(SDL_Metal_GetLayer(static_cast<SDL_MetalView>(metal_view_)), instance, error);
 #else
     VkSurfaceKHR surface{};
     if (!SDL_Vulkan_CreateSurface(window_, static_cast<VkInstance>(instance), nullptr, &surface)) {
@@ -136,12 +194,16 @@ void Window::pixel_size(uint32_t* width, uint32_t* height) const {
     *height = uint32_t(h > 0 ? h : 0);
 }
 
-bool Window::minimized() const { return (SDL_GetWindowFlags(window_) & SDL_WINDOW_MINIMIZED) != 0; }
-
 #if defined(QILIN_IOS)
+// In the background the window shows nothing: the renderer presents nothing.
+bool Window::minimized() const { return g_background.load(); }
+bool Window::background() const { return g_background.load(); }
+void Window::set_parked(bool parked) { g_parked.store(parked); }
+void Window::set_park_pause(void (*pause)()) { g_park_pause.store(pause); }
 bool Window::fullscreen() const { return true; }  // always, on iPadOS
 void Window::set_fullscreen(bool) {}
 #else
+bool Window::minimized() const { return (SDL_GetWindowFlags(window_) & SDL_WINDOW_MINIMIZED) != 0; }
 bool Window::fullscreen() const { return (SDL_GetWindowFlags(window_) & SDL_WINDOW_FULLSCREEN) != 0; }
 void Window::set_fullscreen(bool on) {
     if (on != fullscreen()) SDL_SetWindowFullscreen(window_, on);
@@ -177,19 +239,7 @@ void Window::pump(Input* input, const std::function<bool(const SDL_Event&)>& hoo
             break;
         case SDL_EVENT_QUIT:
         case SDL_EVENT_WINDOW_CLOSE_REQUESTED: quit_ = true; break;
-#if defined(QILIN_IOS)
-        // The app leaving the front (the home screen, the app switcher, a
-        // call) and coming back: the game parks in between (d3d.cpp).
-        case SDL_EVENT_WILL_ENTER_BACKGROUND:
-        case SDL_EVENT_DID_ENTER_BACKGROUND:
-            if (!background_) std::printf("qilin_run: the app went to the background\n");
-            background_ = true;
-            break;
-        case SDL_EVENT_DID_ENTER_FOREGROUND:
-            if (background_) std::printf("qilin_run: the app is in front again\n");
-            background_ = false;
-            break;
-#else
+#if !defined(QILIN_IOS)  // (iPadOS: always the whole screen; the background is on_app_event's)
         case SDL_EVENT_KEY_DOWN:
             if (!e.key.repeat && (e.key.key == SDLK_F11 || (e.key.key == SDLK_RETURN && (e.key.mod & SDL_KMOD_ALT)))) {
                 fullscreen_asked_ = !(SDL_GetWindowFlags(window_) & SDL_WINDOW_FULLSCREEN);

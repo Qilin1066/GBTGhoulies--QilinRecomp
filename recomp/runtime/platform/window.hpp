@@ -60,16 +60,31 @@ public:
     bool take_fullscreen_switch(bool* on);
     ::SDL_Window* sdl() const { return window_; }
     bool quit_requested() const { return quit_; }
-    // iPadOS: the app isn't in front (from SDL's "will enter background" to
-    // its "did enter foreground"), where it may do no GPU work. Never on the desktops.
-    bool background() const { return background_; }
+#if defined(QILIN_IOS)
+    // iPadOS allows no GPU work in the background: from SDL's "will enter
+    // background" (the app no longer in front: Control Centre, a call, the
+    // home screen) until "did enter foreground" this is true, and the game
+    // parks (d3d.cpp). The system's callbacks reach SDL on the main thread,
+    // inside the events' pump, before the events are queued; "did enter
+    // background" waits (a second at most) for the game to say it has
+    // parked, with set_parked, calling `pause` between its looks: what
+    // parks may need the main thread to get there (d3d.cpp). Until a pause
+    // is set nothing draws, and nothing is waited for.
+    bool background() const;
+    void set_parked(bool parked);
+    void set_park_pause(void (*pause)());
+#else
+    bool background() const { return false; }  // never on the desktops
+#endif
 
 private:
     Window() = default;
     ::SDL_Window* window_ = nullptr;
     bool quit_ = false;
     bool fullscreen_switched_ = false, fullscreen_asked_ = false;  // (take_fullscreen_switch)
-    bool background_ = false;
+#if defined(QILIN_IOS)
+    void* metal_view_ = nullptr;  // SDL_MetalView, its layer the surface's (create_surface)
+#endif
 };
 
 }  // namespace qilin::platform

@@ -4,14 +4,19 @@
 // loader, decoder, CFG and lifter over it, and exercise the runtime helpers.
 // No game files required (runs in CI).
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <iterator>
 #include <print>
+#include <span>
+#include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -24,8 +29,12 @@
 #include "guest.hpp"
 #include "identify.hpp"
 #include "json.hpp"
+#include "game.hpp"
+#include "game_file.hpp"
 #include "lifter.hpp"
+#include "sha256.hpp"
 #include "xbe.hpp"
+#include "xiso.hpp"
 
 using namespace qilin;
 
@@ -68,6 +77,7 @@ std::vector<uint8_t> make_xbe() {
     sect(1, 2, 0x12000, 0x200, 0x1400, 0x308);
     std::memcpy(&d[0x300], ".text", 6);
     std::memcpy(&d[0x308], ".rdata", 7);
+    put32(d, 0x400, 0x1D0);  // certificate size
     put32(d, 0x408, 0x4D530053);
     const char16_t title[] = u"T\U0001F600";  // 'T' + a surrogate pair
     std::memcpy(&d[0x40C], title, sizeof title);
@@ -284,6 +294,18 @@ std::vector<uint8_t> make_xbe() {
         0xC3,                          // 12089 ret
     };
     std::memcpy(&d[0x1470], x87depth, sizeof x87depth);
+    // 120C0: the bit tests (the C runtime's strpbrk: `bts [esp], eax`).
+    const uint8_t bitops[] = {
+        0x0F, 0xAB, 0x04, 0x24,              // 120C0 bts dword ptr [esp], eax
+        0x0F, 0xA3, 0x04, 0x24,              // 120C4 bt dword ptr [esp], eax
+        0x0F, 0xBA, 0x6C, 0x24, 0x04, 0x25,  // 120C8 bts dword ptr [esp+4], 0x25
+        0x0F, 0xB3, 0xC8,                    // 120CE btr eax, ecx
+        0x0F, 0xBB, 0xC8,                    // 120D1 btc eax, ecx
+        0x72, 0x01,                          // 120D4 jb 120D7
+        0x40,                                // 120D6 inc eax
+        0xC3,                                // 120D7 ret
+    };
+    std::memcpy(&d[0x14C0], bitops, sizeof bitops);
     // 120E0: x87 operands in .rdata, a read-only section: constants the
     // lifter reads at lift time, but for the kernel thunk table (12000),
     // which the loader fills in.
@@ -331,6 +353,151 @@ std::vector<uint8_t> make_xbe() {
     return d;
 }
 
+
+// A synthetic Xbox disc image: a volume descriptor in sector 32 and
+// directory tables as binary trees, at `partition` bytes into the image.
+struct DiscEntry {
+    std::string name;
+    uint16_t left, right;  // offsets in the table, in four-byte units (0: none)
+    uint32_t sector, size;
+    uint8_t attr;
+};
+void put_dir(std::vector<uint8_t>& img, uint64_t partition, uint32_t sector, const std::vector<std::pair<uint32_t, DiscEntry>>& entries) {
+    const size_t base = size_t(partition) + size_t(sector) * 2048;
+    std::memset(&img[base], 0xFF, 2048);
+    for (auto& [off, e] : entries) {
+        uint8_t* p = &img[base + off];
+        p[0] = uint8_t(e.left), p[1] = uint8_t(e.left >> 8), p[2] = uint8_t(e.right), p[3] = uint8_t(e.right >> 8);
+        std::memcpy(p + 4, &e.sector, 4);
+        std::memcpy(p + 8, &e.size, 4);
+        p[12] = e.attr;
+        p[13] = uint8_t(e.name.size());
+        std::memcpy(p + 14, e.name.data(), e.name.size());
+    }
+}
+std::vector<uint8_t> make_disc() {
+    const uint64_t partition = 0;
+    std::vector<uint8_t> img(40 * 2048, 0);
+    uint8_t* vd = &img[32 * 2048];
+    std::memcpy(vd, "MICROSOFT*XBOX*MEDIA", 20);
+    const uint32_t root_sector = 33, root_size = 2048;
+    std::memcpy(vd + 20, &root_sector, 4);
+    std::memcpy(vd + 24, &root_size, 4);
+    std::memcpy(vd + 2048 - 20, "MICROSOFT*XBOX*MEDIA", 20);
+    // Root: "default.xbe" at the tree's root, "audio" (a directory) to its
+    // left, "media.dat" (empty) to its right.
+    put_dir(img, partition, 33, {{0, {"default.xbe", 8, 16, 36, 5, 0x20}}, {32, {"audio", 0, 0, 34, 2048, 0x10}}, {64, {"media.dat", 0, 0, 0, 0, 0x20}}});
+    put_dir(img, partition, 34, {{0, {"Track01.wma", 0, 0, 37, 3, 0x20}}});
+    std::memcpy(&img[36 * 2048], "XBEH!", 5);
+    std::memcpy(&img[37 * 2048], "wma", 3);
+    return img;
+}
+// The image as a file would give it, with `partition` bytes of zeros before
+// it (a full-disc dump's video partition), which are never allocated.
+Xiso::ReadFn reader(const std::vector<uint8_t>& img, uint64_t partition = 0) {
+    return [&img, partition](uint64_t off, std::span<uint8_t> out) {
+        if (off + out.size() > partition + img.size()) return false;
+        for (size_t k = 0; k < out.size(); ++k) out[k] = off + k < partition ? uint8_t(0) : img[size_t(off + k - partition)];
+        return true;
+    };
+}
+
+#include "input_cases.inc"
+
+// The MMX lane helpers the lifter emits (rt::mmx), against values worked by hand.
+void test_mmx() {
+    using namespace qilin::rt::mmx;
+    const uint64_t a = 0x7F80FF0001FE8000ull, b = 0x7F7F01000180FF7Full;
+    CHECK(cmpeq<uint8_t>(a, b) == 0xFF0000FFFF000000ull);
+    CHECK(cmpeq<uint16_t>(a, b) == 0);
+    CHECK(cmpgt<int8_t>(a, b) == 0x0000000000FF0000ull);  // signed: only 0xFE (-2) > 0x80 (-128)
+    CHECK(cmpgt<int16_t>(0x0001FFFF80007FFFull, 0x00008000FFFF7FFEull) == 0xFFFFFFFF0000FFFFull);
+    CHECK(avg<uint8_t>(0x00FF0102ull, 0x00FF0203ull) == 0x00FF0203ull);  // (x + y + 1) >> 1
+    CHECK(avg<uint16_t>(0xFFFFull, 0xFFFEull) == 0xFFFFull);
+    CHECK(min<uint8_t>(0x80017F00ull, 0x7F028001ull) == 0x7F017F00ull);
+    CHECK(max<int16_t>(0x8000000100000000ull, 0x7FFFFFFF0000FFFFull) == 0x7FFF000100000000ull);
+    CHECK(addsat<uint8_t>(0xF0010000ull, 0x20020000ull) == 0xFF030000ull);
+    CHECK(addsat<int8_t>(0x7F80ull, 0x01FFull) == 0x7F80ull);
+    CHECK(subsat<uint8_t>(0x10200000ull, 0x20100000ull) == 0x00100000ull);
+    CHECK(subsat<int8_t>(0x807Full, 0x01FFull) == 0x807Full);
+    CHECK(pmulhuw(0xFFFF0002ull, 0xFFFF8000ull) == 0xFFFE0001ull);
+}
+
+void test_xiso() {
+    for (uint64_t partition : {uint64_t(0), uint64_t(0x18300000)}) {
+        const std::vector<uint8_t> img = make_disc();
+        auto iso = Xiso::open(reader(img, partition), partition + img.size());
+        CHECK(iso.has_value());
+        if (!iso) continue;
+        CHECK(iso->partition_offset() == partition);
+        auto& fs = iso->files();
+        // Name order within a directory, a directory before its contents.
+        CHECK(fs.size() == 4 && fs[0].path == "audio" && fs[0].directory && fs[1].path == "audio/Track01.wma" &&
+              fs[2].path == "default.xbe" && fs[3].path == "media.dat" && fs[3].size == 0);
+        const XisoFile* xbe = iso->find("DEFAULT.XBE");
+        CHECK(xbe && xbe->size == 5 && xbe->offset == partition + 36 * 2048);
+        if (xbe) {
+            auto data = iso->read(*xbe);
+            CHECK(data && data->size() == 5 && std::memcmp(data->data(), "XBEH!", 5) == 0);
+        }
+        const XisoFile* wma = iso->find("audio/track01.wma");
+        CHECK(wma && iso->read(*wma) && iso->read(*wma)->size() == 3);
+        CHECK(iso->find("nothing") == nullptr);
+        CHECK(!iso->read(fs[0]));  // a directory is not a file
+    }
+    std::vector<uint8_t> img = make_disc();
+    const std::vector<uint8_t> good = img;
+    // Not a disc image at all.
+    {
+        std::vector<uint8_t> junk(40 * 2048, 0x5A);
+        CHECK(!Xiso::open(reader(junk), junk.size()));
+        std::vector<uint8_t> tiny(100, 0);
+        CHECK(!Xiso::open(reader(tiny), tiny.size()));
+    }
+    // The closing signature missing.
+    img[32 * 2048 + 2047] ^= 1;
+    CHECK(!Xiso::open(reader(img), img.size()));
+    img = good;
+    // A file running past the image's end.
+    {
+        const uint32_t too_big = 0x7FFFFFFF;
+        std::memcpy(&img[33 * 2048 + 8], &too_big, 4);
+        auto r = Xiso::open(reader(img), img.size());
+        CHECK(!r && r.error().contains("default.xbe"));
+        img = good;
+    }
+    // A tree that loops: the right child of "media.dat" is an entry already walked.
+    {
+        img[33 * 2048 + 64 + 2] = 8;  // offset 32: "audio", already walked
+        auto r = Xiso::open(reader(img), img.size());
+        CHECK(!r && r.error().contains("loops"));
+        img = good;
+    }
+    // An entry offset past the table, and a name running past it.
+    {
+        img[33 * 2048 + 2] = 0xF0, img[33 * 2048 + 3] = 0x01;  // right child at 0x7C0: inside the table, but its name runs past the end
+        auto r = Xiso::open(reader(img), img.size());
+        CHECK(!r);
+        img = good;
+        img[33 * 2048 + 2] = 0xFE, img[33 * 2048 + 3] = 0x7F;  // right child far outside the table
+        CHECK(!Xiso::open(reader(img), img.size()));
+        img = good;
+    }
+    // A directory table outside the image.
+    {
+        const uint32_t distant = 5000;
+        std::memcpy(&img[33 * 2048 + 32 + 4], &distant, 4);
+        auto r = Xiso::open(reader(img), img.size());
+        CHECK(!r && r.error().contains("audio"));
+        img = good;
+    }
+    // A name that would leave the folder it is extracted to.
+    {
+        std::memcpy(&img[33 * 2048 + 64 + 14], "../a.dat ", 9);
+        CHECK(!Xiso::open(reader(img), img.size()));
+    }
+}
+
 }  // namespace
 
 // The runtime's fail-loudly hook: tests turn traps into exceptions.
@@ -338,7 +505,18 @@ namespace qilin::rt {
 void trap(uint32_t, const char* why) { throw std::runtime_error(why); }
 }  // namespace qilin::rt
 
-int main() {
+int main(int argc, char** argv) {
+    // `qilin_tests --write-xbe <file>`: the synthetic XBE as a file, for the
+    // tests that run the qilin tool itself (CMakeLists.txt).
+    if (argc == 3 && std::string_view(argv[1]) == "--write-xbe") {
+        const std::vector<uint8_t> d = make_xbe();
+        std::FILE* f = std::fopen(argv[2], "wb");
+        if (!f || std::fwrite(d.data(), 1, d.size(), f) != d.size() || std::fclose(f) != 0) {
+            std::println(stderr, "cannot write {}", argv[2]);
+            return 1;
+        }
+        return 0;
+    }
     {
         const auto path = std::filesystem::temp_directory_path() / std::filesystem::path(u8"ghoulies-é-保存.xbe");
         const auto bytes = make_xbe();
@@ -376,6 +554,29 @@ int main() {
         CHECK(!Xbe::parse(truncated).has_value());
     }
 
+    {
+        // An exclusive end at 4 GiB cannot fit the loader's uint32_t ranges.
+        // Keep raw size zero here so the old loader's bug is an acceptance
+        // failure rather than an out-of-bounds write in this regression test.
+        auto malformed = make_xbe();
+        put32(malformed, 0x11C, 3);
+        const size_t section = 0x200 + 2 * 56;
+        put32(malformed, section + 4, 0xFFFFE000);
+        put32(malformed, section + 8, 0x2000);
+        put32(malformed, section + 20, kBase + 0x308);
+        const auto result = Xbe::parse(malformed);
+        CHECK(!result && result.error().contains("address space"));
+        // File-backed data must be refused before any image copy is attempted.
+        put32(malformed, section + 16, 1);
+        CHECK(!Xbe::parse(malformed));
+        put32(malformed, section + 8, 0x2001);
+        CHECK(!Xbe::parse(malformed));
+        malformed = make_xbe();
+        put32(malformed, 0x104, 0xFFFFF000);
+        const auto headers = Xbe::parse(malformed);
+        CHECK(!headers && headers.error().contains("headers wrap"));
+    }
+
     // ---------------------------------------------------------------- decoder
     Decoder dec(x);
     const Insn* call = dec.decode(0x11000);
@@ -389,7 +590,14 @@ int main() {
     CHECK(dec.decode(0x11000)->implausible_reason() == nullptr);
 
     // ---------------------------------------------------------------- CFG
-    Cfg cfg(x, dec);
+    // The settings a build's analysis would give (game.hpp): pointers into
+    // .text, 16-byte function alignment there, one lifted region.
+    CfgConfig cc;
+    cc.dataptr_lo = 0x11000;
+    cc.dataptr_hi = 0x11400;
+    cc.aligned_regions = {{0x11000, 0x11400}};
+    cc.text_regions = {{"game", 0x11000, 0x11400, true}};
+    Cfg cfg(x, dec, cc);
     cfg.run();
     auto& f = cfg.functions();
     CHECK(f.contains(0x11000) && f.contains(0x11010) && f.contains(0x11100) && f.contains(0x11130));
@@ -431,6 +639,66 @@ int main() {
         }
         CHECK(!cov.empty() && code > 0);
         CHECK(unknown == 7 && (spans == std::vector<std::pair<uint32_t, uint32_t>>{{0x113EBu, 7u}}));
+    }
+    {
+        // Declared entries (game.hpp's start-up roots and lifted library
+        // functions): a function right after another's ret, with no padding
+        // and no pointer to it outside its code section (Direct3D's complex
+        // render-state setters, reached only through a table in D3D's own
+        // code), is found only when declared; a declared address that is a
+        // label of another function doesn't split that function.
+        auto bytes = make_xbe();
+        const uint8_t after_ret[] = {0xB8, 0x07, 0x00, 0x00, 0x00, 0xC3};  // 11132 mov eax, 7; ret
+        std::memcpy(&bytes[0x1132], after_ret, sizeof after_ret);
+        put32(bytes, 0x1138, 0x11132);  // the table holding it, in .text
+        auto x3 = Xbe::parse(bytes);
+        CHECK(x3.has_value());
+        if (x3) {
+            Decoder d3(*x3);
+            Cfg plain(*x3, d3, cc);
+            plain.run();
+            CHECK(!plain.functions().contains(0x11132));
+            CfgConfig declared = cc;
+            declared.entries = {0x11132, 0x112B0};
+            Cfg withd(*x3, d3, declared);
+            withd.run();
+            const auto& g = withd.functions();
+            CHECK(g.contains(0x11132) && g.at(0x11132).insns == (std::vector<uint32_t>{0x11132, 0x11137}));
+            CHECK(!g.contains(0x112B0));
+            if (g.contains(0x112A0)) CHECK(std::ranges::binary_search(g.at(0x112A0).insns, 0x112B0u));
+            else CHECK(false);
+            CHECK(g.size() == plain.functions().size() + 1);
+        }
+    }
+    {
+        // A table of pointers into unaligned library code (fmod's dispatch
+        // table): an entry right after a jmp nothing owns is found only so
+        // (one right after a ret already was, by the data-pointer sweep).
+        auto bytes = make_xbe();
+        const uint8_t lib[] = {
+            0xEB, 0x0E,                          // 11140 jmp 11150 (only reached through the table, if at all)
+            0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3,  // 11142 mov eax, 1; ret
+            0xB8, 0x02, 0x00, 0x00, 0x00, 0xC3,  // 11148 mov eax, 2; ret
+        };
+        std::memcpy(&bytes[0x1140], lib, sizeof lib);
+        put32(bytes, 0x1430, 0x11142);  // .rdata 12030: the table
+        put32(bytes, 0x1434, 0x11148);
+        auto x4 = Xbe::parse(bytes);
+        CHECK(x4.has_value());
+        if (x4) {
+            Decoder d4(*x4);
+            CfgConfig lc = cc;
+            lc.aligned_regions = {{0x11000, 0x11140}, {0x11160, 0x11400}};
+            Cfg plain(*x4, d4, lc);
+            plain.run();
+            CHECK(!plain.functions().contains(0x11142) && plain.functions().contains(0x11148));
+            lc.library_tables = {{0x11140, 0x11160}};
+            Cfg tables(*x4, d4, lc);
+            tables.run();
+            const auto& g = tables.functions();
+            CHECK(g.contains(0x11142) && g.contains(0x11148));
+            CHECK(g.size() == plain.functions().size() + 1);
+        }
     }
     if (f.contains(0x11010)) {
         auto& fn = f.at(0x11010);
@@ -661,6 +929,18 @@ int main() {
                 if (fcom_codes(0x0200u, a, f32_cmp(u)) != fcom_codes(0x0200u, a, l)) ++bad;
             }
             CHECK(bad == 0);
+            // fsincos from one reduction: fsin's and fcos's bits, near multiples of pi/2 too (in range: below 2^63).
+            int bad_sc = 0;
+            for (int t = 0; t < 20000; ++t) {
+                const double xs = t % 3 == 0 ? value()
+                                 : t % 3 == 1 ? double(int(next() % 64) - 32) * 0x1.921fb54442d18p+0 + dfrom(next() & 0x3E0FFFFFFFFFFFFFull)
+                                              : dfrom(((next() % 0x7Eull) + 0x3C0ull) << 52 | (next() & 0x800FFFFFFFFFFFFFull));
+                if (!x87_trig_in_range(xs) || (finite64(xs) && std::fabs(xs) >= 0x1p63)) continue;
+                double cv = 0.0;
+                const double sv = fsincos(xs, cv);
+                if (!same(sv, fsin(xs)) || !same(cv, fcos(xs))) ++bad_sc;
+            }
+            CHECK(bad_sc == 0);
         }
         // Compares and integer stores.
         CHECK(fcom_codes(0, 1.0, 2.0) == 0x0100u && fcom_codes(0, 2.0, 1.0) == 0u && fcom_codes(0, 1.0, 1.0) == 0x4000u);
@@ -732,6 +1012,25 @@ int main() {
             CHECK(r->contains("rt::st64(m, uint32_t(esp + 0xFFFFFFF8u), rt::fist64(fpcw, ST(0u)), 0x113D8u);"));
         }
     } else CHECK(false);
+    // A 32-bit title can explicitly branch on CX with the address-size prefix.
+    {
+        auto bytes = make_xbe();
+        constexpr std::array<uint8_t, 5> code = {0x67, 0xE3, 0x01, 0xC3, 0xC3};
+        std::copy(code.begin(), code.end(), bytes.begin() + 0x1000);
+        auto image = Xbe::parse(bytes);
+        CHECK(image.has_value());
+        if (image) {
+            Decoder cx_decoder(*image);
+            const Insn* branch = cx_decoder.decode(0x11000);
+            CHECK(branch && branch->mnem == ZYDIS_MNEMONIC_JCXZ && branch->implausible_reason() == nullptr &&
+                  branch->rel_target() == 0x11004u);
+            Function fn;
+            fn.start = 0x11000;
+            fn.insns = {0x11000, 0x11003, 0x11004};
+            auto lifted = Lifter(cx_decoder).lift(fn);
+            CHECK(lifted.has_value() && lifted->contains("if ((ecx & 0xFFFFu) == 0u) { goto L_00011004; }"));
+        }
+    }
     // The displacement form of the memory helpers is the 32-bit sum's access.
     {
         std::vector<uint8_t> mem(64);
@@ -796,7 +1095,7 @@ int main() {
         sincos.start = 0x12076;
         sincos.insns = {0x12076, 0x12078};
         r = lifter.lift(sincos);
-        CHECK(r.has_value() && r->contains("ST(0u) = rt::fsin(x_);") && r->contains("c.ftop = ftop;"));
+        CHECK(r.has_value() && r->contains("ST(0u) = rt::fsincos(ST(0u), c_);") && r->contains("c.ftop = ftop;"));
         // TOP moves at run time: the tags are physical here, relative to TOP in the Context.
         CHECK(r.has_value() && r->contains("ftag = rt::ftag_phys(c.ftag, c.ftop)") && r->contains("c.ftop = ftop; c.ftag = rt::ftag_rel(ftag, c.ftop);"));
         // Out of range is a finite |x| >= 2^63: a NaN or an infinity pushes its NaN results.
@@ -932,6 +1231,21 @@ int main() {
             CHECK(r->contains("rt::fld32(0x3F800000u)"));
             CHECK(r->contains("rt::f64_raw(0x400000003F800000ull)"));
             CHECK(r->contains("rt::fld32(rt::ld32(m, uint32_t(0x12000u), 0x120ECu))"));  // the thunk table is loaded
+        }
+    }
+    {
+        Function bits;
+        bits.start = 0x120C0;
+        bits.insns = {0x120C0, 0x120C4, 0x120C8, 0x120CE, 0x120D1, 0x120D4, 0x120D6, 0x120D7};
+        auto r = lifter.lift(bits);
+        CHECK(r.has_value());
+        if (r) {
+            // A register offset picks the dword (signed, high bits); an immediate one is modulo 32.
+            CHECK(r->contains("const uint32_t a_ = uint32_t(uint32_t(esp) + uint32_t(int32_t(o_) >> 5) * 4u);"));
+            CHECK(r->contains("rt::st32(m, a_, (v_ | b_), 0x120C0u);"));
+            CHECK(r->contains("const uint32_t o_ = 5u;") && r->contains("const uint32_t a_ = uint32_t(esp + 0x4u);"));
+            CHECK(r->contains("eax = (v_ & ~b_);") && r->contains("eax = (v_ ^ b_);"));
+            CHECK(r->contains("cf = (v_ & b_) != 0;"));  // btc's CF is read by the jb
         }
     }
     if (f.contains(0x11340)) {
@@ -1284,6 +1598,28 @@ int main() {
         CHECK(to_json(quoted) == "{\"ok\": false, \"title\": \"\", \"id\": \"\", \"version\": \"\", \"message\": \"a \\\"b\\\"\\n\"}\n");
     }
 
+    // ---------------------------------------------------------------- fprem
+    {
+        auto rem = [](double a, double b, uint32_t* codes) {
+            uint32_t sw = 0xFFFFu;
+            const double r = rt::fprem(a, b, sw);
+            *codes = sw & 0x4700u;
+            CHECK((sw | 0x4700u) == 0xFFFFu);  // nothing else in the status word changes
+            return r;
+        };
+        uint32_t codes_ = 0;
+        // C0 (0x100) C3 (0x4000) C1 (0x200) = the truncated quotient's bits 2 1 0; C2 (0x400) clear.
+        CHECK(rem(7.0, 2.0, &codes_) == 1.0 && codes_ == (0x4000u | 0x0200u));           // q = 3
+        CHECK(rem(-7.0, 2.0, &codes_) == -1.0 && codes_ == (0x4000u | 0x0200u));         // the dividend's sign, |q| = 3
+        CHECK(rem(5.5, 1.0, &codes_) == 0.5 && codes_ == (0x0100u | 0x0200u));           // q = 5
+        CHECK(rem(1.0, 3.0, &codes_) == 1.0 && codes_ == 0u);                            // q = 0
+        CHECK(rem(64.0, 8.0, &codes_) == 0.0 && codes_ == 0u);                           // q = 8: its low three bits are 0
+        CHECK(rem(1e300, 3.0, &codes_) == std::fmod(1e300, 3.0) && !(codes_ & 0x0400u)); // reduced fully in one step
+        CHECK(rem(6.0, 1.7976931348623157e308, &codes_) == 6.0 && codes_ == 0u);         // 8 * b overflows
+        const double nan = rem(1.0, 0.0, &codes_);
+        CHECK(nan != nan);
+    }
+
     // ---------------------------------------------------------------- JSON
     {
         JsonWriter j;
@@ -1292,6 +1628,40 @@ int main() {
         const std::string expected = R"({"a":7,"b":true,"s":"x\"y","n":null})";
         CHECK(j.str() == expected);
     }
+
+    // ---------------------------------------------------------------- game.hpp
+    {
+        // With nothing recorded about the build, the pass is told only what
+        // the XBE says: all of .text is one lifted region, nothing is aligned.
+        const CfgConfig g = game::cfg_config(x, false);
+        CHECK(g.dataptr_lo == 0x11000 && g.dataptr_hi == 0x11400);
+        CHECK(g.text_regions.size() == 1 && g.text_regions[0].lifted && g.text_regions[0].lo == 0x11000);
+        CHECK(g.aligned_regions.empty());
+        // The supported build's facts: regions in order, without gaps, the lifted and aligned ones among them.
+        for (size_t k = 1; k < game::kTextRegions.size(); ++k) CHECK(game::kTextRegions[k].lo == game::kTextRegions[k - 1].hi);
+        for (const game::Range& r : game::kLiftedRegions)
+            CHECK(std::ranges::any_of(game::kTextRegions, [&](const TextRegion& t) { return t.lo == r.lo && t.hi == r.hi && t.lifted; }));
+        for (const game::Range& r : game::kAlignedRegions)
+            CHECK(std::ranges::any_of(game::kTextRegions, [&](const TextRegion& t) { return t.lo == r.lo && t.hi == r.hi; }));
+        Decoder dec2(x);
+        Cfg cfg2(x, dec2, g);
+        cfg2.run();
+        CHECK(cfg2.functions().contains(0x11000) && cfg2.functions().contains(0x11010));
+        CHECK(game::kSha256.empty() || game::kSha256.size() == 64);
+    }
+
+    // ---------------------------------------------------------------- SHA-256
+    {
+        const std::string abc = "abc";
+        CHECK(sha256_hex({reinterpret_cast<const uint8_t*>(abc.data()), abc.size()}) ==
+              "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        CHECK(sha256_hex({}) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    }
+
+    // ---------------------------------------------------------------- disc image
+    test_xiso();
+    test_input_hardening();
+    test_mmx();
 
     if (failures) {
         std::println(stderr, "{} check(s) failed", failures);

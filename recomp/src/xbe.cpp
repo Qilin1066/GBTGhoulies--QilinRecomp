@@ -1,5 +1,6 @@
 #include "path.hpp"
 #include "xbe.hpp"
+#include "game_file.hpp"
 
 #include <algorithm>
 #include <array>
@@ -91,10 +92,10 @@ std::string utf16le_to_utf8(std::span<const uint8_t> p, size_t max_units) {
 
 std::expected<Xbe, std::string> Xbe::load(const std::string& path) {
     // By its name in any case: extractors write Default.xbe or DEFAULT.XBE too.
-    std::ifstream f(qilin::existing_any_case(qilin::native_path(path)), std::ios::binary);
-    if (!f) return std::unexpected("cannot open " + path);
-    std::vector<uint8_t> data((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-    return parse(data);
+    // A regular file of at most 64 MB, read whole (game_file.cpp).
+    const auto data = read_xbe_file(qilin::existing_any_case(qilin::native_path(path)));
+    if (!data) return std::unexpected(data.error());
+    return parse(*data);
 }
 
 std::expected<Xbe, std::string> Xbe::parse(std::span<const uint8_t> d) try {
@@ -121,6 +122,12 @@ std::expected<Xbe, std::string> Xbe::parse(std::span<const uint8_t> d) try {
     const uint32_t libs_addr = r.u32(0x164);
 
     if (x.size_headers > d.size()) bad("header size exceeds file size");
+    if (x.size_headers < 0x178) bad("headers are smaller than the fixed XBE header");
+    if (x.size_image < x.size_headers) bad("declared image is smaller than its headers");
+    if (x.size_image > 64u * 1024 * 1024) bad("declared image larger than 64 MB");
+    // Exclusive range ends are uint32_t throughout the loader. An end of
+    // exactly 4 GiB is unrepresentable too, even though the last byte fits.
+    if (uint64_t(x.base) + x.size_headers >= 0x100000000ull) bad("headers wrap the address space");
     // Offset of a header-area pointer, checking that n bytes from it are inside the headers.
     auto hdr = [&](uint32_t va, uint64_t n = 1) -> size_t {
         if (va < x.base || uint64_t(va - x.base) + n > x.size_headers)
@@ -130,6 +137,7 @@ std::expected<Xbe, std::string> Xbe::parse(std::span<const uint8_t> d) try {
     auto cstr = [&](uint32_t va) {
         size_t o = hdr(va);
         auto end = std::find(d.begin() + o, d.begin() + x.size_headers, uint8_t(0));
+        if (end == d.begin() + x.size_headers) bad("unterminated header string");
         return std::string(d.begin() + o, end);
     };
 
@@ -144,10 +152,16 @@ std::expected<Xbe, std::string> Xbe::parse(std::span<const uint8_t> d) try {
         s.raw = r.u32(o + 12);
         s.rsize = r.u32(o + 16);
         s.name = cstr(r.u32(o + 20));
+        if (s.name.empty()) bad("empty section name");
         if (uint64_t(s.raw) + s.rsize > d.size()) bad("section " + s.name + " extends past end of file");
         if (s.rsize > s.vsize) bad("section " + s.name + " raw size exceeds virtual size");
         if (s.va < x.base) bad("section " + s.name + " lies below the image base");
-        if (uint64_t(s.va) + s.vsize > 0x100000000ull) bad("section " + s.name + " wraps the address space");
+        if (uint64_t(s.va) + s.vsize >= 0x100000000ull) bad("section " + s.name + " wraps the address space");
+        if (uint64_t(s.va - x.base) + s.vsize > x.size_image) bad("section " + s.name + " exceeds the declared image");
+        if (s.vsize && s.va - x.base < x.size_headers) bad("section " + s.name + " overlaps the headers");
+        for (const auto& previous : x.sections)
+            if (s.vsize && previous.vsize && s.va < previous.end() && previous.va < s.end())
+                bad("overlapping virtual sections");
         s.code = !std::ranges::contains(kNonCode, std::string_view(s.name));
         x.sections.push_back(std::move(s));
     }
@@ -169,6 +183,9 @@ std::expected<Xbe, std::string> Xbe::parse(std::span<const uint8_t> d) try {
 
     {
         const size_t o = hdr(cert_addr, 0xB0);
+        const uint32_t certificate_size = r.u32(o);
+        if (certificate_size < 0xB0) bad("certificate is too short");
+        hdr(cert_addr, certificate_size);
         x.cert.title_id = r.u32(o + 0x08);
         x.cert.title_name = utf16le_to_utf8(d.subspan(o + 0x0C, 80), 40);
         x.cert.allowed_media = r.u32(o + 0x9C);

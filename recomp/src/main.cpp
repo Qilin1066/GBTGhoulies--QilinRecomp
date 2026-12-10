@@ -1,19 +1,30 @@
 #include "command_line.hpp"
 // qilin: Grabbed by the Ghoulies static recompiler (work in progress).
 //
-//   qilin info     <default.xbe> [--json out.json]   XBE headers, sections, libraries, kernel imports
-//   qilin cfg      <default.xbe> [--json out.json]   function discovery + control flow, summary
-//   qilin suspects <default.xbe>                     kept functions with problems, for review
-//   qilin insns    <default.xbe> [--linear] [-o out] instruction listing for the LLVM cross-check
-//   qilin lift     <default.xbe> --out <dir> [--range lo-hi] [--only addr] [--inline n]
-//                                                    lift to C++ (generated code: never commit it)
-//   qilin image    <default.xbe> <out.bin>           flat guest image (for the differential tests)
-//   qilin coverage <default.xbe> [--list]            byte accounting: code / tables / padding / unknown
-//   qilin identify <disc folder> --json [--build <title>]
-//                                                    what the player's extracted disc is, as one JSON
-//                                                    object (identify.hpp): exit 0 the supported build,
-//                                                    3 another game or release, 2 unreadable
+// <game> is your copy: a disc image (.iso/.xiso, the Xbox DVD file system),
+// an extracted disc's folder, or its default.xbe.
 //
+//   qilin info     <game> [--json out.json]   XBE headers, sections, libraries, kernel imports, SHA-256
+//   qilin imports  <game>                     the kernel functions it imports, by name
+//   qilin disc     <image>                    the files on a disc image
+//   qilin extract  <image> --out <dir> [--only <path>]
+//                                             files from a disc image (outside the repo, or an ignored folder)
+//   qilin cfg      <game> [--json out.json]   function discovery + control flow, summary
+//   qilin align    <game>                     how directly-called functions are aligned, per code section
+//   qilin suspects <game>                     kept functions with problems, for review
+//   qilin insns    <game> [--linear] [-o out] instruction listing for the LLVM cross-check
+//   qilin lift     <game> --out <dir> [--range lo-hi] [--only addr] [--inline n]
+//                                             lift to C++ (generated code: never commit it)
+//   qilin image    <game> <out.bin>           flat guest image (for the differential tests)
+//   qilin coverage <game> [--list]            byte accounting: code / tables / padding / unknown
+//   qilin identify <disc folder> --json [--build <title>]
+//                                             what the player's extracted disc is, as one JSON
+//                                             object (identify.hpp): exit 0 the supported build,
+//                                             3 another game or release, 2 unreadable
+//
+// Every command that reads the executable refuses a build other than the
+// supported one (build.hpp's SHA-256) unless given --any-build, which reads
+// it with none of game.hpp's facts.
 // Exit status is non-zero on any error; nothing fails silently.
 #include <array>
 #include <algorithm>
@@ -36,161 +47,56 @@
 
 #include "cfg.hpp"
 #include "decoder.hpp"
+#include "game.hpp"
+#include "game_file.hpp"
 #include "identify.hpp"
+#include "json.hpp"
 #include "lifter.hpp"
+#include "sha256.hpp"
 #include "xbe.hpp"
+#include "xiso.hpp"
 
 #ifndef QILIN_VERSION
 #define QILIN_VERSION "unknown"
 #endif
 
 using namespace qilin;
+using game::Range;
+using game::Replaced;
 
 namespace {
 
-// Ghoulies code regions that get lifted (see docs/code-analysis.md). XAPI,
-// the CRT and the XDK library sections are replaced natively instead.
-struct Range {
-    uint32_t lo, hi;
+// Everything specific to the game's build is in game.hpp, and applies only
+// to that build: another executable (--any-build) gets none of it.
+bool g_supported = false;
+template <typename T>
+const std::vector<T>& only_supported(const std::vector<T>& v) {
+    static const std::vector<T> none;
+    return g_supported ? v : none;
+}
+const std::vector<Range>& libraries() { return only_supported(game::kLibraries); }
+const std::vector<Replaced>& natives() { return only_supported(game::kNative); }
+const std::vector<Replaced>& replaced_functions() { return only_supported(game::kReplaced); }
+const std::vector<uint32_t>& startup_roots() { return only_supported(game::kStartupRoots); }
+const std::vector<uint32_t>& lifted_library_functions() { return only_supported(game::kLiftedLibraryFunctions); }
+const std::vector<Range>& lifted_regions() { return only_supported(game::kLiftedRegions); }
+
+bool is_native(uint32_t a) { return std::ranges::any_of(natives(), [&](const Replaced& r) { return r.addr == a; }); }
+
+// Xbox kernel exports by ordinal (third_party/nxdk, CC0).
+struct KernelExport {
+    uint16_t ordinal;
+    std::string_view name;
+    uint8_t arg_bytes;
+    bool data, fastcall;
 };
-constexpr Range kGameCode{0x11000, 0x14A840};  // XAPI starts with IsBadReadPtr at 0x14A840
-constexpr Range kRareLibs{0x152780, 0x165C00};
-
-// Functions inside those regions that belong to a library we replace, and
-// that only that library calls. They aren't lifted: once the library is
-// replaced, nothing calls them. `qilin lift` fails if anything it lifts could
-// reach one (see check_replaced).
-struct Replaced {
-    uint32_t addr;
-    std::string_view why;
+constexpr KernelExport kKernelExports[] = {
+#include "host/kernel_exports.inc"
 };
-// (Bink's helpers in the Rare code were here while Bink was to be replaced;
-// it's lifted now, with them.)
-constexpr std::array<Replaced, 0> kReplaced{};
-
-// The C runtime (LIBCMT) and XAPI aren't lifted as regions: only the
-// functions lifted code can reach are (library_closure), and the runtime
-// implements the kernel beneath them. The CRT's hand-written assembly breaks
-// the usual function contract in a few reviewed places (crt_conventions).
-constexpr Range kCrt{0x165C00, 0x1707B0};
-constexpr Range kXapi{0x14A840, 0x152780};
-constexpr Range kXact{0x1BABA0, 0x1C57D0};   // the XACTENG section
-constexpr Range kXgrph{0x185440, 0x1A59D8};  // the XGRPH section: XGraphics (resource headers, swizzling, maths)
-constexpr Range kD3dx{0x184600, 0x185440};   // the D3DX section: D3DX's maths helpers
-constexpr Range kBink{0x1A59E0, 0x1BABA0};   // RAD's Bink video: the BINK section and its blitters (BINK32 … BINK32M)
-// The WMADEC section: the WMA decoder XACT calls for WMA wave-bank entries,
-// pure computation over buffers (lifted as the other decoders are).
-constexpr Range kWmadec{0x1E3D20, 0x1FCD9C};
-constexpr Range kLibraries[] = {kXapi, kCrt, kXact, kXgrph, kD3dx, kBink, kWmadec};
-
-// DirectSound is replaced natively (it drives the APU), except these pure
-// helpers XACT calls, which compute without touching the hardware and are
-// lifted so their results are the original's: XAudioCalculatePitch (x87
-// log2) with its lock helpers and fyl2x core, and the PCM and Xbox ADPCM
-// WAVEFORMATEX builders (each a jump stub and its body); and its 3D
-// calculator, which XACT uses to turn listener and emitter positions into
-// voice settings (volumes, pitch, filter and HRTF coefficients): CPU maths
-// over XACT's structures, with the full-HRTF table DirectSoundUseFullHRTF
-// installs, and the four start-up initializers that point DirectSound's
-// globals at their static objects.
-constexpr uint32_t kLiftedDsound[] = {
-    0x1C5AF1, 0x1C5849, 0x1C586E, 0x1CB40D, 0x1C5B3B, 0x1C8BDF, 0x1C5B40, 0x1C8C29,
-    0x1C8100, 0x1C7446, 0x1C7DDF, 0x1C67F7,  // IDirectSound3DCalculator_Calculate3D, _GetVoiceData and their bodies
-    0x1C5AD2, 0x1C9576, 0x1C5A15,            // DirectSoundUseFullHRTF, CHRTFSource_SetFullHRTF5Channel, DirectSoundEnterCriticalSection
-    0x1C8E42, 0x1C8E8B, 0x1C8FEE, 0x1C9084, 0x1C90CF, 0x1C91E0, 0x1C9270, 0x1C933F, 0x1C93E1, 0x1C945A,  // the full-HRTF table
-    0x1C8D48, 0x1C8D53, 0x1CBAD6, 0x1CBAE1,  // initializers
-    0x1C58CB, 0x1C5918, 0x1C5941, 0x1C5978, 0x1C5998, 0x1C59CC, 0x1C59EE, 0x1C8D5E, 0x1C8D85, 0x1C8DBC,
-    0x1C8E05, 0x1CB384, 0x1CE3F6, 0x1CE3FF, 0x1CE78B, 0x1CE923,  // the maths they share
-};
-
-// Direct3D is replaced natively, except its resource code, which is pure
-// computation over the game's allocator (0xF7270): creating textures,
-// surfaces and vertex buffers, surface levels, descriptions and locks, and
-// pixel-shader objects.
-// Lifted, the headers, sizes, pitches and swizzled layouts are exactly the
-// original's. What it calls that touches the GPU or the command buffer
-// (D3D_BlockOnResource, MakeSpace, kick-offs, fences) stays native.
-constexpr uint32_t kLiftedD3d[] = {
-    0x177840,  // D3DDevice_CreateTexture2
-    0x1779C0,  // D3DDevice_CreateVertexBuffer2
-    0x175C90,  // D3DDevice_CreateSurface2
-    0x176E00,  // writes a texture's methods into a recorded push buffer (a fixup), memory only
-    0x17B5D0,  // the pixel-container header builder they share
-    0x175C00,  // a texture's surface-level header
-    0x177900,  // D3DTexture_GetSurfaceLevel2
-    0x17B300,  // a level's size, pitch and offset
-    0x177950,  // D3DTexture_LockRect
-    0x175D40,  // D3DSurface_LockRect
-    0x17B530,  // Lock2DSurface
-    0x175D20,  // D3DSurface_GetDesc
-    0x1778F0,  // D3DTexture_GetLevelDesc (a jump to Get2DSurfaceDesc)
-    0x17B240,  // Get2DSurfaceDesc
-    0x17B0F0,  // a pixel container's dimensions
-    0x17AE00,  // format tables
-    0x175A40,  // D3DResource_GetType
-    0x175930,  // whether a surface is a level of a texture
-    0x1759B0,  // D3DResource_AddRef
-    0x175300,  // D3DDevice_CreatePixelShader: {refs, created, &def, a copy of the D3DPIXELSHADERDEF}
-    0x175350,  // D3DDevice_DeletePixelShader
-    0x177980,  // D3D_AllocContiguousMemory: the game's allocator with alignment flags
-    0x173EC0,  // D3DDevice_GetTransform: reads the device's matrices
-    0x179FE0,  // the device's default state: identity transforms, render and texture-stage state defaults
-    0x1731A0,  // a vertex shader declaration's constant loads (size, or written out)
-    0x173000,  // a vertex shader declaration into the shader object's attribute slots
-    0x172F90,  // a vertex program into the shader object's push-buffer form
-    0x172EE0,  // LoadVertexShader's shadow copies (program at device +0x1098, constants at 0x180D50)
-    0x175970,  // a surface's internal reference (and its texture's)
-    0x175B90,  // dropping one (freeing the resource at none)
-    0x175890,  // D3D_DestroyResource: waits for the GPU, drops private data, frees header and data
-    0x175840,  // a resource's private data (SetPrivateData) dropped
-    0x17B080,  // a depth buffer's largest depth value, into the device (+0x944)
-    0x174080,  // a depth buffer's format bits (+0x948)
-    0x17AF60,  // the render target's anti-aliasing mode (+0x19FC)
-    0x171F40,  // D3D_CommonSetMultiSampleModeAndScale: the device's multisample scale and viewport
-    0x1782C0,  // float to int, truncating (cvttss2si)
-    0x173900,  // the fixed-function viewport program's GPU methods (into the push-buffer sink)
-    0x172DA0,  // the fixed-function vertex shader object (0x184478) for an FVF
-    0x173610,  // D3DDevice_SetStreamSource: the stream table (0x1842A0), references and dirty bits; no GPU commands
-};
-
-// Entry points the runtime calls itself: XAPI's process start-up (heap,
-// drive letters), which XAPI's main-thread procedure (0x14FA75) runs first,
-// and the D3D internals the native D3D calls (the device's default state,
-// the fixed-function shader object for an FVF).
-constexpr uint32_t kStartupRoots[] = {0x151011, 0x179FE0, 0x172DA0, 0x1731A0, 0x173000, 0x172F90, 0x172EE0, 0x1C8D48, 0x1C8D53, 0x1CBAD6, 0x1CBAE1, 0x175890, 0x1C8E42, 0x1C8E8B, 0x1C8FEE, 0x1C9084, 0x1C90CF, 0x1C91E0, 0x1C9270, 0x1C933F, 0x1C93E1, 0x1C945A, 0x175970, 0x175B90, 0x17B080, 0x174080, 0x17AF60, 0x171F40};
-
-// Functions the runtime replaces natively instead: never lifted, and the
-// closure doesn't follow them. Each needs a registered replacement.
-constexpr Replaced kNative[] = {
-    {0x12BC80, "a screen transition's update: a timer landing on exactly zero stalled it (game_fixes.cpp)"},
-    {0x12BDD0, "another screen transition type's update, with the same countdown (game_fixes.cpp)"},
-    {0x0FC030, "the game's frame clock (first thing each frame): its time step from the vblanks since the last present, or with the frame rate unlocked, from the host's clock"},
-    {0x1517B9, "XAPI start-up patch of kernel code for known kernel builds (cli; mov [kernel], …; sti)"},
-    {0x151B45, "XAPI's shutdown notification (registered with HalRegisterShutdownNotification at 0x32CF18): reloads the GDT; the runtime never shuts the console down"},
-    {0x14B924, "OutputDebugStringA: int 0x2D, the kernel debugger's print service; the runtime prints the string"},
-    {0x14C29C, "QueryPerformanceCounter: rdtsc; the runtime reads the host clock"},
-    {0x162840, "Bink's MMX probe (pushfd/popfd on the ID flag, then cpuid): the runtime answers as the Xbox's Pentium III, which has MMX"},
-};
-bool is_native(uint32_t a) { return std::ranges::any_of(kNative, [&](const Replaced& r) { return r.addr == a; }); }
-
-Conventions crt_conventions() {
-    constexpr uint8_t ZF = 8;
-    Conventions c;
-    // x87 maths: a classifier returns ZF (operand is inf/NaN), the next
-    // routine branches on it.
-    c.flags_out = {{0x16B7A5, ZF}, {0x16B7E8, ZF}};  // load-and-classify helpers
-    c.flags_in = {{0x16751D, ZF}, {0x1706FD, ZF}};    // asin / acos cores
-    c.stack_glue = {
-        0x165F80,  // strchr's shared exit: lea eax, [edx-1]; pop ebx; ret
-        0x166D58,  // __SEH_prolog: builds the caller's frame
-        0x166D93,  // __SEH_epilog: tears it down
-        0x1675FB,  // pop eax; pop ecx; xchg [esp], eax; jmp eax (calls a __finally block)
-        0x1679A8,  // __EH_prolog
-        0x16B7FE,  // x87 maths epilogues: pop the saved control word, return
-        0x16B80B,
-        0x16B849,
-    };
-    return c;
+const KernelExport* kernel_export(uint32_t ordinal) {
+    for (const KernelExport& e : kKernelExports)
+        if (e.ordinal == ordinal) return &e;
+    return nullptr;
 }
 
 struct Failure {
@@ -200,16 +106,21 @@ struct Failure {
 int usage() {
     std::print(stderr,
                "qilin " QILIN_VERSION "\n"
-               "usage:\n"
-               "  qilin info     <xbe> [--json out.json]\n"
-               "  qilin cfg      <xbe> [--json out.json]\n"
-               "  qilin suspects <xbe>\n"
-               "  qilin insns    <xbe> [--linear] [-o out.txt]\n"
-               "  qilin lift     <xbe> --out <dir> [--range lo-hi] [--only addr] [--inline n]\n"
-               "  qilin image    <xbe> <out.bin>\n"
-               "  qilin coverage <xbe> [--list]   (exit 3 while any lifted byte is unaccounted for)\n"
+               "usage (<game>: a disc image, an extracted disc's folder, or its default.xbe):\n"
+               "  qilin info     <game> [--json out.json]\n"
+               "  qilin imports  <game>\n"
+               "  qilin disc     <image>\n"
+               "  qilin extract  <image> --out <dir> [--only <path>]\n"
+               "  qilin cfg      <game> [--json out.json]\n"
+               "  qilin align    <game>\n"
+               "  qilin suspects <game>\n"
+               "  qilin insns    <game> [--linear] [-o out.txt]\n"
+               "  qilin lift     <game> --out <dir> [--range lo-hi] [--only addr] [--inline n]\n"
+               "  qilin image    <game> <out.bin>\n"
+               "  qilin coverage <game> [--list]   (exit 3 while any lifted byte is unaccounted for)\n"
                "  qilin identify <disc folder> --json [--build <title>]\n"
-               "  qilin --version\n");
+               "  qilin --version\n"
+               "  --any-build: read an executable that is not the supported build\n");
     return 2;
 }
 
@@ -235,12 +146,60 @@ std::optional<uint32_t> parse_dec(std::string_view s) {
     return v;
 }
 
+std::optional<std::string> validate_command(std::string_view command, std::span<const std::string_view> args) {
+    constexpr std::array commands = {"info", "imports", "disc", "extract", "cfg", "align", "suspects", "insns", "lift", "image", "coverage"};
+    if (!std::ranges::contains(commands, command)) return "unknown command: " + std::string(command);
+    std::set<std::string_view> seen;
+    size_t positional = 0;
+    for (size_t i = 0; i < args.size(); ++i) {
+        const auto a = args[i];
+        const bool takes_value = a == "--out" || a == "--json" || a == "--range" || a == "--only" || a == "--inline" || a == "-o";
+        const bool allowed = (a == "--any-build" && command != "disc" && command != "extract") ||
+            (a == "--json" && (command == "info" || command == "cfg")) ||
+            (a == "--out" && (command == "lift" || command == "extract")) ||
+            ((a == "--range" || a == "--inline") && command == "lift") ||
+            (a == "--only" && (command == "lift" || command == "extract")) ||
+            ((a == "-o" || a == "--linear") && command == "insns") || (a == "--list" && command == "coverage");
+        if (a.starts_with('-')) {
+            if (!allowed) return "unsupported option for " + std::string(command) + ": " + std::string(a);
+            if (!seen.insert(a).second) return "duplicate option: " + std::string(a);
+            if (takes_value) {
+                if (++i >= args.size() || args[i].empty() || args[i].starts_with('-')) return "missing value for " + std::string(a);
+                if (a == "--inline" && !parse_dec(args[i])) return "invalid inline limit";
+                if (a == "--only" && command == "lift" && !parse_hex(args[i])) return "invalid function address";
+                if (a == "--range") {
+                    const auto dash = args[i].find('-');
+                    const auto lo = parse_hex(args[i].substr(0, dash));
+                    const auto hi = dash == std::string_view::npos ? std::nullopt : parse_hex(args[i].substr(dash + 1));
+                    if (!lo || !hi || *lo >= *hi) return "range must have increasing hexadecimal bounds";
+                }
+            }
+        } else if (command != "image" || a.empty() || ++positional > 1) return "unexpected positional argument";
+    }
+    if ((command == "extract" || command == "lift") && !seen.contains("--out")) return "--out is required";
+    if (command == "image" && positional != 1) return "image requires one output path";
+    if (command == "lift" && seen.contains("--range") && seen.contains("--only")) return "--range and --only are mutually exclusive";
+    return {};
+}
+
 // A file whose text is unchanged is left alone, so a build after an update
 // recompiles only what the update changed.
 void write_file(const std::filesystem::path& path, std::string_view s) {
     {
-        std::ifstream old(path, std::ios::binary);
-        if (old && std::string(std::istreambuf_iterator<char>(old), {}) == s) return;
+        std::ifstream old(path, std::ios::binary | std::ios::ate);
+        if (old && old.tellg() == std::streamoff(s.size())) {
+            old.seekg(0);
+            std::array<char, 16384> bytes;
+            std::string_view remaining = s;
+            while (!remaining.empty()) {
+                const size_t size = std::min(bytes.size(), remaining.size());
+                if (!old.read(bytes.data(), std::streamsize(size)) ||
+                    std::string_view(bytes.data(), size) != remaining.substr(0, size))
+                    break;
+                remaining.remove_prefix(size);
+            }
+            if (remaining.empty() && old) return;
+        }
     }
     std::ofstream f(path, std::ios::binary);
     if (!f || !f.write(s.data(), std::streamsize(s.size()))) throw Failure{"cannot write " + qilin::utf8_path(path)};
@@ -269,12 +228,12 @@ void emit(FILE* out, const Decoder& dec, const Insn& i) {
 // tail call, or its address as an immediate or displacement (a function
 // pointer for an indirect call). A data section holding the address could
 // feed an indirect call from anywhere, so that counts too.
-std::vector<std::string> check_replaced(const Xbe& xbe, Decoder& dec, const Cfg& cfg, std::span<const uint32_t> lifted) {
+std::vector<std::string> check_replaced(const Xbe& xbe, Decoder& dec, const Cfg& cfg, std::span<const Function> lifted) {
     std::vector<std::string> out;
-    for (const Replaced& r : kReplaced) {
+    for (const Replaced& r : replaced_functions()) {
         if (!cfg.functions().contains(r.addr)) out.push_back(std::format("{:08X} is no longer a function", r.addr));
-        for (uint32_t a : lifted) {
-            const Function& fn = cfg.functions().at(a);
+        for (const Function& fn : lifted) {
+            const uint32_t a = fn.start;
             if (fn.calls.contains(r.addr) || fn.tails.contains(r.addr))
                 out.push_back(std::format("{:08X} calls or tail-calls {:08X}", a, r.addr));
             for (uint32_t ia : fn.insns) {
@@ -296,6 +255,27 @@ std::vector<std::string> check_replaced(const Xbe& xbe, Decoder& dec, const Cfg&
     return out;
 }
 
+// game.hpp's start-up roots and lifted library functions must each be a
+// function's entry (the CFG seeds them: CfgConfig::entries). One that isn't
+// would be left out of the lift without a word, so each is named: an address
+// inside another function (a label of it, not an entry), or not code.
+std::vector<std::string> check_declared_entries(const Cfg& cfg) {
+    std::vector<std::string> out;
+    std::set<uint32_t> declared(startup_roots().begin(), startup_roots().end());
+    declared.insert(lifted_library_functions().begin(), lifted_library_functions().end());
+    for (uint32_t a : declared) {
+        if (cfg.functions().contains(a) || is_native(a)) continue;
+        std::string where = "no function's code";
+        for (auto& [s0, fn] : cfg.functions())
+            if (a >= fn.lo && a < fn.hi && std::ranges::binary_search(fn.insns, a)) {
+                where = std::format("an instruction of the function at {:08X}", s0);
+                break;
+            }
+        out.push_back(std::format("{:08X} (game.hpp's start-up roots or lifted library functions) isn't a function's entry: it is {}", a, where));
+    }
+    return out;
+}
+
 // Library (CRT, XAPI) functions reachable from `from` and the start-up
 // roots: direct calls and tail calls, and function addresses as immediates or
 // displacements (pointers for indirect calls), followed transitively; plus
@@ -305,16 +285,17 @@ std::vector<std::string> check_replaced(const Xbe& xbe, Decoder& dec, const Cfg&
 std::vector<uint32_t> library_closure(const Xbe& xbe, Decoder& dec, const Cfg& cfg, std::span<const uint32_t> from) {
     const auto& fns = cfg.functions();
     auto in_lib = [](uint32_t a) {
-        return std::ranges::any_of(kLibraries, [&](const Range& r) { return a >= r.lo && a < r.hi; }) ||
-               std::ranges::find(kLiftedDsound, a) != std::end(kLiftedDsound) ||
-               std::ranges::find(kLiftedD3d, a) != std::end(kLiftedD3d);
+        return std::ranges::any_of(libraries(), [&](const Range& r) { return a >= r.lo && a < r.hi; }) ||
+               std::ranges::contains(lifted_library_functions(), a);
     };
+    // A function both in a lifted region and a library's list is lifted once.
+    const std::set<uint32_t> already_lifted(from.begin(), from.end());
     std::set<uint32_t> seen;
     std::vector<uint32_t> work;
     auto add = [&](uint32_t t) {
-        if (in_lib(t) && !is_native(t) && fns.contains(t) && seen.insert(t).second) work.push_back(t);
+        if (in_lib(t) && !already_lifted.contains(t) && !is_native(t) && fns.contains(t) && seen.insert(t).second) work.push_back(t);
     };
-    for (uint32_t r : kStartupRoots) add(r);
+    for (uint32_t r : startup_roots()) add(r);
     auto refs = [&](const Function& fn) {
         for (uint32_t t : fn.calls) add(t);
         for (uint32_t t : fn.tails) add(t);
@@ -395,7 +376,11 @@ std::string dispatch_table(std::span<const uint32_t> fns) {
 int cmd_lift(const Xbe& xbe, Decoder& dec, std::span<const std::string_view> args) {
     auto outdir = opt(args, "--out");
     if (!outdir) return usage();
-    std::vector<Range> ranges{kGameCode, kRareLibs};
+    // What is lifted whole: the regions the analysis has drawn, or for another build, all of .text.
+    std::vector<Range> ranges = lifted_regions();
+    if (ranges.empty())
+        for (const XbeSection& sec : xbe.sections)
+            if (sec.name == ".text") ranges.push_back({sec.va, sec.file_end()});
     if (auto r = opt(args, "--range")) {
         auto dash = r->find('-');
         auto lo = parse_hex(r->substr(0, dash)), hi = dash == std::string_view::npos ? std::nullopt : parse_hex(r->substr(dash + 1));
@@ -407,15 +392,19 @@ int cmd_lift(const Xbe& xbe, Decoder& dec, std::span<const std::string_view> arg
         only = parse_hex(*o);
         if (!only) return usage();
     }
-    auto replaced = [](uint32_t a) { return std::ranges::any_of(kReplaced, [&](const Replaced& r) { return r.addr == a; }); };
+    auto replaced = [](uint32_t a) { return std::ranges::any_of(replaced_functions(), [&](const Replaced& r) { return r.addr == a; }); };
     auto wanted = [&](uint32_t a) {
         if (only) return a == *only;
         return !replaced(a) && !is_native(a) && std::ranges::any_of(ranges, [&](const Range& r) { return a >= r.lo && a < r.hi; });
     };
 
-    Cfg cfg(xbe, dec);
+    Cfg cfg(xbe, dec, game::cfg_config(xbe, g_supported));
     cfg.run();
-    const Conventions conv = crt_conventions();
+    if (auto bad = check_declared_entries(cfg); !bad.empty()) {
+        for (auto& b : bad) std::println(stderr, "qilin: error: {}", b);
+        return 3;
+    }
+    const Conventions conv = g_supported ? game::conventions() : Conventions{};
     Lifter lifter(dec, &conv);
     const std::filesystem::path dir = qilin::native_path(*outdir);
     std::filesystem::create_directories(dir);
@@ -435,6 +424,13 @@ int cmd_lift(const Xbe& xbe, Decoder& dec, std::span<const std::string_view> arg
         in_chunk = 0;
     };
     int lib_failed = 0;
+    // For the difftest, one address per line: entries inside a lifted
+    // function (secondary.txt), and targets only ever jumped to
+    // (tail_only.txt; some are a parent's code past a __finally block the
+    // CFG split off). Those that run in another function's frame can't be
+    // given that frame by a trial.
+    std::string secondary;
+    std::set<uint32_t> direct_calls, tail_targets;
     // Two passes: the first finds what lifts and what each function's code
     // references (Lifter::Refs); the second writes them with the registers
     // a direct callee can't touch kept in the caller's locals over the call.
@@ -454,6 +450,8 @@ int cmd_lift(const Xbe& xbe, Decoder& dec, std::span<const std::string_view> arg
         done.push_back(a);
         called.insert(fn.calls.begin(), fn.calls.end());
         called.insert(fn.tails.begin(), fn.tails.end());
+        direct_calls.insert(fn.calls.begin(), fn.calls.end());
+        tail_targets.insert(fn.tails.begin(), fn.tails.end());
         return true;
     };
     for (auto& [a, fn] : cfg.functions())
@@ -465,6 +463,20 @@ int cmd_lift(const Xbe& xbe, Decoder& dec, std::span<const std::string_view> arg
         lib_n = lib.size();
         for (uint32_t a : lib)
             if (!lift_one(a, cfg.functions().at(a))) ++lib_failed;
+        // Entries a library's table holds inside a function it lifts
+        // (Cfg::table_labels: fmod's special cases sharing a tail).
+        for (uint32_t t : cfg.table_labels()) {
+            if (is_native(t) || std::ranges::find(done, t) != done.end()) continue;
+            bool inside_lifted = false;
+            for (auto& [s0, f0] : cfg.functions())
+                if (t > f0.lo && t < f0.hi && std::ranges::find(done, s0) != done.end() && std::ranges::binary_search(f0.insns, t))
+                    inside_lifted = true;
+            if (!inside_lifted) continue;
+            auto fn = cfg.entry_inside(t);
+            if (!fn) continue;
+            if (!lift_one(t, *fn)) ++lib_failed;
+            secondary += std::format("{:08x}\n", t);
+        }
         // Jumps into the middle of a lifted function (the C runtime's shared
         // exits: `call __SEH_epilog; ret` after a __finally block that the
         // CFG split off) get a function of their own from there.
@@ -483,6 +495,7 @@ int cmd_lift(const Xbe& xbe, Decoder& dec, std::span<const std::string_view> arg
                     if (t > f0.lo && t < f0.hi && std::ranges::binary_search(done, s0) && std::ranges::binary_search(f0.insns, t)) inside_lifted = true;
                 if (!inside_lifted) continue;
                 if (!lift_one(t, *fn)) ++lib_failed;
+                secondary += std::format("{:08x}\n", t);
                 more = true;
             }
         }
@@ -579,6 +592,40 @@ int cmd_lift(const Xbe& xbe, Decoder& dec, std::span<const std::string_view> arg
     table += "}  // namespace qilin::gen\n";
     write_file(dir / "table.cpp", table);
     write_file(dir / "failures.txt", failures);
+    write_file(dir / "secondary.txt", secondary);
+    std::string tail_only;
+    for (uint32_t t : tail_targets)
+        if (!direct_calls.contains(t) && std::ranges::binary_search(done, t)) tail_only += std::format("{:08x}\n", t);
+    write_file(dir / "tail_only.txt", tail_only);
+    // The build's facts the difftest needs (tools/difftest/settings.py), so
+    // that it never keeps a copy of game.hpp's: the code sections, the
+    // library ranges, the C runtime's hand-written conventions.
+    {
+        JsonWriter j(true);
+        j.begin_object().key("code").begin_array();
+        for (const XbeSection& sec : xbe.sections)
+            if (sec.code) j.begin_object().kv("name", sec.name).kv("lo", sec.va).kv("hi", sec.end()).end_object();
+        j.end_array().key("libraries").begin_array();
+        for (const Range& lib : libraries()) j.begin_array().value(lib.lo).value(lib.hi).end_array();
+        j.end_array();
+        auto addrs = [&](std::string_view name, const std::set<uint32_t>& set) {
+            j.key(name).begin_array();
+            for (uint32_t addr : set) j.value(addr);
+            j.end_array();
+        };
+        auto masks = [&](std::string_view name, const std::map<uint32_t, uint8_t>& map) {
+            j.key(name).begin_array();
+            for (auto [addr, mask] : map) j.begin_array().value(addr).value(mask).end_array();
+            j.end_array();
+        };
+        addrs("stack_glue", conv.stack_glue);
+        addrs("returns_past_caller", conv.returns_past_caller);
+        masks("flags_in", conv.flags_in);
+        masks("flags_out", conv.flags_out);
+        j.end_object();
+        write_file(dir / "conventions.json", j.str() + '\n');
+    }
+
 
     std::println("lifted {} of {} functions ({} call targets without a lifted body get stubs)", done.size(), total, stubs.size());
     if (lib_n) std::println("  {} of them are C runtime, XAPI, XACT, XGraphics, D3DX, DirectSound-helper and D3D-resource functions that lifted code can reach", lib_n);
@@ -590,10 +637,10 @@ int cmd_lift(const Xbe& xbe, Decoder& dec, std::span<const std::string_view> arg
     }
     if (!only) {
         size_t n = 0;
-        for (const Replaced& r : kReplaced)
+        for (const Replaced& r : replaced_functions())
             n += std::ranges::any_of(ranges, [&](const Range& g) { return r.addr >= g.lo && r.addr < g.hi; });
         if (n) std::println("  {} functions in these regions belong to a replaced library and aren't lifted", n);
-        if (auto bad = check_replaced(xbe, dec, cfg, done); !bad.empty()) {
+        if (auto bad = check_replaced(xbe, dec, cfg, lifted); !bad.empty()) {
             for (auto& b : bad) std::println(stderr, "qilin: error: a replaced function is reachable from lifted code: {}", b);
             return 3;
         }
@@ -602,6 +649,36 @@ int cmd_lift(const Xbe& xbe, Decoder& dec, std::span<const std::string_view> arg
     for (auto& [w, n] : buckets) rs.emplace_back(n, w);
     std::ranges::sort(rs, std::greater{});
     for (auto& [n, w] : rs | std::views::take(25)) std::println("  {:5}  {}", n, w);
+    return 0;
+}
+
+int cmd_disc(const std::string& path) {
+    auto iso = Xiso::open(path);
+    if (!iso) throw Failure{path + ": " + iso.error()};
+    uint64_t total = 0;
+    size_t nfiles = 0;
+    for (const XisoFile& f : iso->files()) {
+        if (f.directory) {
+            std::println("{:>12}  {}/", "", f.path);
+        } else {
+            std::println("{:>12}  {}", f.size, f.path);
+            total += f.size;
+            ++nfiles;
+        }
+    }
+    std::println("{} files, {} bytes; the game partition starts at {:#x}", nfiles, total, iso->partition_offset());
+    return 0;
+}
+
+int cmd_extract(const std::string& path, std::span<const std::string_view> args) {
+    auto outdir = opt(args, "--out");
+    if (!outdir) return usage();
+    auto iso = Xiso::open(path);
+    if (!iso) throw Failure{path + ": " + iso.error()};
+    const std::filesystem::path root = native_path(*outdir);
+    const auto extracted = extract_xiso(*iso, native_path(path), root, opt(args, "--only").value_or(""));
+    if (!extracted) throw Failure{path + ": " + extracted.error()};
+    std::println("extracted {} files, {} bytes, to {}", extracted->files, extracted->bytes, utf8_path(root));
     return 0;
 }
 
@@ -637,35 +714,95 @@ int cmd_identify(int argc, char** argv) {
 }
 
 int run(std::string_view cmd, const std::string& path, std::span<const std::string_view> args) {
-    auto loaded = Xbe::load(path);
+    if (cmd == "disc") return cmd_disc(path);
+    if (cmd == "extract") return cmd_extract(path, args);
+    auto bytes = load_game_executable(path);
+    if (!bytes) throw Failure{bytes.error()};
+    const std::vector<uint8_t>& file = *bytes;
+    auto loaded = Xbe::parse(file);
     if (!loaded) {
-        std::println(stderr, "qilin: error: {}", loaded.error());
+        std::println(stderr, "qilin: error: {}: {}", path, loaded.error());
         return 1;
     }
     const Xbe& xbe = *loaded;
+    const std::string hash = sha256_hex(file);
+    const bool recorded = !game::kSha256.empty(), supported = recorded && hash == game::kSha256;
+    g_supported = supported;
+    if (recorded && !supported && !flag(args, "--any-build")) {
+        std::println(stderr,
+                     "qilin: error: this is not the supported build of {} (USA).\n"
+                     "  its SHA-256:  {}\n  supported:    {}\n"
+                     "  (--any-build reads it all the same; nothing the project records is valid for it)",
+                     game::kTitle, hash, game::kSha256);
+        return 4;
+    }
     if (cmd == "info") {
         const std::string js = xbe.to_json();
-        if (auto p = opt(args, "--json")) write_file(qilin::native_path(*p), js);
+        if (auto p = opt(args, "--json")) write_file(native_path(*p), js);
         std::println("{}", js);
+        std::println("file size: {} bytes", file.size());
+        std::println("sha256: {}", hash);
+        std::println("build: {}", supported ? "the supported build" : recorded ? "NOT the supported build" : "no supported build is recorded yet (build.hpp)");
+        return 0;
+    }
+    if (cmd == "imports") {
+        int unknown = 0;
+        for (size_t k = 0; k < xbe.kernel_imports.size(); ++k) {
+            const uint32_t ord = xbe.kernel_imports[k];
+            const KernelExport* e = kernel_export(ord);
+            if (!e) ++unknown;
+            std::println("{:08x}  {:3}  {}{}", xbe.kthunk + 4 * uint32_t(k), ord, e ? e->name : std::string_view("UNKNOWN ORDINAL"),
+                         e && e->data ? "  (data)" : "");
+        }
+        std::println("{} kernel imports", xbe.kernel_imports.size());
+        if (unknown) {
+            std::println(stderr, "qilin: error: {} imports have ordinals the kernel does not export", unknown);
+            return 3;
+        }
         return 0;
     }
     if (cmd == "image") {
         if (args.empty()) return usage();
         auto img = xbe.image();
-        write_file(qilin::native_path(args[0]), std::string_view(reinterpret_cast<const char*>(img.data()), img.size()));
+        const auto output = std::ranges::find_if(args, [](std::string_view a) { return a != "--any-build"; });
+        write_file(native_path(*output), std::string_view(reinterpret_cast<const char*>(img.data()), img.size()));
         std::println("base {:08x} size {}", xbe.base, img.size());
         return 0;
     }
     Decoder dec(xbe);
+    if (cmd == "align") {
+        // Where directly-called functions start, modulo 16, per code section:
+        // what game.hpp's aligned regions are drawn from.
+        Cfg cfg(xbe, dec, game::cfg_config(xbe, g_supported));
+        cfg.run();
+        std::set<uint32_t> called;
+        for (auto& [a, fn] : cfg.functions()) called.insert(fn.calls.begin(), fn.calls.end());
+        std::map<std::string, std::array<uint32_t, 16>> hist;
+        for (uint32_t t : called)
+            if (const XbeSection* sec = xbe.code_section_at(t)) ++hist[sec->name][t % 16];
+        std::println("{:<10} {:>7}  {:>7} {:>7} {:>7}  {}", "section", "called", "16", "8", "4", "by address modulo 16");
+        for (auto& [name, h] : hist) {
+            uint32_t n = 0, a8 = 0, a4 = 0;
+            std::string mods;
+            for (uint32_t m = 0; m < 16; ++m) {
+                n += h[m];
+                if (m % 8 == 0) a8 += h[m];
+                if (m % 4 == 0) a4 += h[m];
+                mods += std::format(" {}", h[m]);
+            }
+            std::println("{:<10} {:>7}  {:>6}% {:>6}% {:>6}% {}", name, n, percent(h[0], n, 1), percent(a8, n, 1), percent(a4, n, 1), mods);
+        }
+        return 0;
+    }
     if (cmd == "cfg") {
-        Cfg cfg(xbe, dec);
+        Cfg cfg(xbe, dec, game::cfg_config(xbe, g_supported));
         cfg.run();
         std::print("{}", cfg.summary());
-        if (auto p = opt(args, "--json")) write_file(qilin::native_path(*p), cfg.to_json());
+        if (auto p = opt(args, "--json")) write_file(native_path(*p), cfg.to_json());
         return 0;
     }
     if (cmd == "suspects") {
-        Cfg cfg(xbe, dec);
+        Cfg cfg(xbe, dec, game::cfg_config(xbe, g_supported));
         cfg.run();
         for (auto& s : cfg.suspects()) {
             const XbeSection* sec = xbe.code_section_at(s.start);
@@ -695,14 +832,14 @@ int run(std::string_view cmd, const std::string& path, std::span<const std::stri
                 }
             }
         } else {
-            Cfg cfg(xbe, dec);
+            Cfg cfg(xbe, dec, game::cfg_config(xbe, g_supported));
             cfg.run();
             for (uint32_t a : cfg.all_instructions()) emit(out.get(), dec, *dec.decode(a));
         }
         return 0;
     }
     if (cmd == "coverage") {
-        Cfg cfg(xbe, dec);
+        Cfg cfg(xbe, dec, game::cfg_config(xbe, g_supported));
         cfg.run();
         const bool list = flag(args, "--list");
         std::println("{:<12} {:>7} {:>9} {:>8} {:>8} {:>8}  {:>8}", "region", "lifted", "code", "tables", "padding", "UNKNOWN", "accounted");
@@ -727,6 +864,10 @@ int run(std::string_view cmd, const std::string& path, std::span<const std::stri
 int main(int argc, char** argv) {
     const qilin::CommandLine command_line(argc, argv);
     argc = command_line.count(); argv = command_line.values();
+    if (argc == 2 && (std::string_view(argv[1]) == "--help" || std::string_view(argv[1]) == "-h")) {
+        usage();
+        return 0;
+    }
     if (argc == 2 && (std::string_view(argv[1]) == "--version" || std::string_view(argv[1]) == "version")) {
         std::println("qilin {}", QILIN_VERSION);
         return 0;
@@ -734,6 +875,10 @@ int main(int argc, char** argv) {
     if (argc >= 2 && std::string_view(argv[1]) == "identify") return cmd_identify(argc, argv);
     if (argc < 3) return usage();
     const std::vector<std::string_view> args(argv + 3, argv + argc);
+    if (const auto error = validate_command(argv[1], args)) {
+        std::println(stderr, "qilin: {}", *error);
+        return 2;
+    }
     try {
         return run(argv[1], argv[2], args);
     } catch (const Failure& f) {

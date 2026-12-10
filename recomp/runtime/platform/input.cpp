@@ -232,15 +232,21 @@ bool Input::any_sdl_pad() const {
 uint32_t Input::connected_ports() const {
     uint32_t mask = 0;
     for (uint32_t n = 0; n < kPorts; ++n)
-        if (ports_[n].id) mask |= 1u << n;
+        if (connection_id(n)) mask |= 1u << n;
+    return mask;
+}
+
+uint64_t Input::connection_id(uint32_t port) const {
+    if (port >= kPorts) return 0;
+    if (port == 0) return uint64_t(1) << 32;  // the keyboard is always on port 1, with whatever pad joins it
+    if (ports_[port].id) return ports_[port].id;  // SDL's joystick id: new for every connection
 #ifdef _WIN32
     if (!any_sdl_pad()) {
         XiState st{};
-        for (uint32_t n = 0; n < kPorts; ++n)
-            if (xinput().read(n, &st)) mask |= 1u << n;
+        if (xinput().read(port, &st)) return (uint64_t(1) << 32) + port;
     }
 #endif
-    return mask | 1u;  // the keyboard is always on port 1
+    return 0;
 }
 
 PadState Input::state(uint32_t port) const {

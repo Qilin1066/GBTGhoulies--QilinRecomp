@@ -34,6 +34,7 @@
 #include <unordered_map>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <thread>
 #include <tuple>
@@ -42,8 +43,10 @@
 
 #include "gfx.hpp"
 #include "nv2a_shaders.hpp"
+#include "spirv.hpp"
 #include "texture.hpp"
 #include "vsh.hpp"
+#include "clock.hpp"
 #include "host.hpp"
 #include "hud_placement.hpp"
 #include "profiler.hpp"
@@ -198,6 +201,13 @@ struct Device {
     // Programs that place vertices by one matrix, oPos = (v0·c[n], …, v0·c[n+3])
     // as the first four instructions: n (0-191), or -1 (flat_overlay).
     std::unordered_map<uint64_t, int> position_matrix;
+    // Each stage's palette as last read, with its hash (stage_texture).
+    struct StagePalette {
+        std::array<uint8_t, 256 * 4> bytes{};
+        uint32_t entries = 0;
+        uint64_t hash = 0;
+    };
+    std::array<StagePalette, 4> stage_palettes;
     struct CachedTexture {
         uint32_t id = 0;
         std::vector<uint8_t> texels;  // the guest's texels when uploaded, compared byte for byte
@@ -325,6 +335,7 @@ struct Device {
     // targets, by the guest address of their data.
     struct DepthTarget {
         uint32_t id = 0, width = 0, height = 0;
+        uint32_t pitch = 0;  // bytes a row, for a linear one
         bool linear = false;
         uint64_t drawn = 0;   // bumped each time it's bound: what it holds may have changed
         uint64_t guest = 0;   // hash of its guest memory, which the GPU never writes
@@ -352,6 +363,27 @@ struct Device {
     TexturePacks packs;  // replacements and dumps (texture_packs.hpp; the settings' texture_packs and dump_textures)
 };
 Device* g_device = nullptr;
+#if defined(QILIN_IOS)
+// iPadOS: the drawing parked (what was submitted finished on the GPU) or
+// going on again, said to the window, whose "did enter background" waits
+// for it (window.hpp).
+bool g_drawing_parked = false;
+bool g_pumping = false;  // in pump_window's w->pump: where SDL's app callbacks come
+void park_drawing(Device& d, bool parked) {
+    if (parked == g_drawing_parked || !d.renderer) return;
+    g_drawing_parked = parked;
+    d.renderer->park(parked);
+    if (d.config.window) d.config.window->set_parked(parked);
+}
+// The window's wait in "did enter background": it comes on the main thread
+// inside the events' pump, which is where this runtime parks (pump_window),
+// so the drawing parks there and then, before UIKit's callback returns.
+// Anywhere else (a message box's own loop) it only waits.
+void park_from_pump() {
+    if (g_pumping && g_device) park_drawing(*g_device, true);
+    else std::this_thread::sleep_for(std::chrono::milliseconds(1));
+}
+#endif
 void apply_settings(Device& d, const platform::Settings& s);
 // A trace of what the game draws, for finding rendering bugs (docs/graphics.md):
 // QILIN_TRACE_DRAWS=N[,M] logs every clear, draw and copy of frames N to M
@@ -448,7 +480,7 @@ uint32_t add_ref(rt::Context& c, uint32_t r) {  // D3DResource_AddRef, as the or
 constexpr double kVblankHz = 60000.0 / 1001.0;
 
 uint32_t vblanks_elapsed(const Device& d) {
-    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - d.epoch).count();
+    const double s = std::chrono::duration<double>(host::clock::now() - d.epoch).count();
     return uint32_t(s * kVblankHz);
 }
 
@@ -490,7 +522,7 @@ void frame_clock(rt::Context& c) {
     float step;
     const bool unlocked = dp && dp->frame_rate != platform::Settings::FrameRate::Original;
     if (unlocked) {
-        const auto now = std::chrono::steady_clock::now();
+        const auto now = host::clock::now();
         const auto last = std::exchange(dp->clock_last, now);
         // The first frame: two vblanks, as the console's first.
         step = last.time_since_epoch().count() ? std::chrono::duration<float>(now - last).count() : 2.0f / float(rate);
@@ -551,10 +583,13 @@ constexpr auto kYield = std::chrono::milliseconds(2);
 // processor: the others have the rest of the frame). The scheduler's sleep
 // wakes on the clock thread's next look, a millisecond or two late, which
 // made frames at 60 fps 16.7 ms and 17.7 ms by turns (the self test's 90th
-// percentile was 17.6 ms) and, catching up, shorter ones after.
+// percentile was 17.6 ms) and, catching up, shorter ones after. With virtual
+// time (--virtual-time) the wait is the scheduler's plain sleep: the clock
+// moves only as the guest does, and a run goes the same way every time.
 constexpr auto kFinish = std::chrono::microseconds(2500);  // the scheduler gave the thread back up to 2.1 ms late
 void pace_to(std::chrono::steady_clock::time_point t) {
     using Clock = std::chrono::steady_clock;
+    if (host::clock::is_virtual()) return host::sched::sleep_until(t);
     auto ms = [](Clock::duration x) { return std::chrono::duration<double, std::milli>(x).count(); };
     double sched_late = 0;
     if (t - Clock::now() > kFinish) {
@@ -579,14 +614,16 @@ void frame_pacing(rt::Context& c, Device& d) {
     if (hz < 24.0f || hz > 1000.0f) hz = float(kVblankHz);
     if (d.frame_rate == Rate::Sixty) hz = std::min(hz, float(kVblankHz));
     const auto period = std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(1.0 / hz));
-    const auto now = Clock::now();
+    const auto now = host::clock::now();
     bool by_display = false;
     // A frame with time to spare waits for its time, the guest's other
     // threads running meanwhile. One that's late gives way for up to kYield
     // only while they have something to do: a mansion frame of 15 ms of work
     // then made 18 with an idle processor and missed its time (the self
-    // test's 99th percentile, at 60 fps, was 18.1 ms).
+    // test's 99th percentile, at 60 fps, was 18.1 ms). In virtual time, a
+    // sleep for kYield at least.
     auto give_way = [&](Clock::time_point wake) {
+        if (host::clock::is_virtual()) return host::sched::sleep_until(std::max(now + kYield, wake));
         if (wake >= now + kYield) return pace_to(wake);
         if (wake > now) pace_to(wake);
         host::sched::yield_until(now + kYield);
@@ -604,6 +641,8 @@ void frame_pacing(rt::Context& c, Device& d) {
             if (d.next_frame < now - period || d.next_frame > now + 2 * period) d.next_frame = now;  // fell behind, or a new start
             wake = std::max(wake, d.next_frame);
             give_way(d.next_frame);
+        } else if (host::clock::is_virtual()) {
+            host::sched::sleep_until(wake);
         } else {
             // Unlimited: the others have up to kYield, but only while one of
             // them is ready. A sleep of kYield, ending on the clock thread's
@@ -621,7 +660,7 @@ void deliver_frame(Device& d) {
     host::frame_shown();  // (--press counts them)
     const uint64_t n = d.renderer->frames_presented();
     static const char* trace_dir = std::getenv("QILIN_TRACE_DUMP");
-    if (!d.config.dump_dir.empty() || g_capture.log || (trace_dir && trace_draws(d) && std::exchange(g_trace_matched, false))) {
+    if ((!d.config.dump_dir.empty() && n % d.config.dump_every == 0) || g_capture.log || (trace_dir && trace_draws(d) && std::exchange(g_trace_matched, false))) {
         gfx::Image im = d.renderer->read_front_buffer();
         for (size_t i = 0; i < im.rgba.size(); i += 4) {  // as the TV gets it: through the gamma ramp, alpha unused
             for (int k = 0; k < 3; ++k) im.rgba[i + k] = d.gamma[k][im.rgba[i + k]];
@@ -645,9 +684,7 @@ void deliver_frame(Device& d) {
         std::fflush(stderr);
         std::printf("qilin_run: %llu frames presented; stopping as asked (--frames)\n", (unsigned long long)n);
         std::fflush(stdout);
-        if (d.config.input) d.config.input->stop_rumble();
-        host::shutdown_dsound();
-        host::shutdown_d3d();
+        host::shutdown_player();
         std::exit(0);
     }
 }
@@ -735,9 +772,7 @@ void create_device(rt::Context& c) {
         std::fflush(stdout);
         std::fprintf(stderr, "qilin: can't start the renderer: %s\n", error.c_str());
         qilin::report_fatal(("Can't start the renderer: " + error).c_str());  // shown on iPadOS (fatal.hpp)
-        if (d->config.input) d->config.input->stop_rumble();
-        host::shutdown_dsound();
-        host::shutdown_d3d();
+        host::shutdown_player();
         std::exit(3);
     }
     // Its work on a thread of its own (gfx::make_threaded): this thread
@@ -753,6 +788,10 @@ void create_device(rt::Context& c) {
 #endif
         if (threaded) d->renderer = gfx::make_threaded(std::move(d->renderer));
     }
+#if defined(QILIN_IOS)
+    // From here the app's going to the background waits for the drawing to park.
+    if (platform::Window* w = d->config.window) w->set_park_pause(park_from_pump);
+#endif
     for (int k = 0; k < 3; ++k)
         for (int i = 0; i < 256; ++i) d->gamma[k][i] = uint8_t(i);
     if (d->config.settings) apply_settings(*d, *d->config.settings);
@@ -764,7 +803,7 @@ void create_device(rt::Context& c) {
     for (uint32_t i = 0; i < count + 1; ++i) d->frame_buffers.push_back(make_surface(c, *d, linear, width, height, 4));
     if (auto_depth) d->depth = make_surface(c, *d, kFmtLinD24S8, width, height, 4);
     d->vblank_data = guest_alloc(*d, 12);
-    d->epoch = std::chrono::steady_clock::now();
+    d->epoch = host::clock::now();
 
     std::printf("qilin_run: D3D device %ux%u, %u back buffer%s, %s, presentation interval %u, multisample type %#x; Vulkan on %s\n",
                 width, height, count, count == 1 ? "" : "s", auto_depth ? "D24S8 depth" : "no depth buffer", d->interval,
@@ -1180,15 +1219,63 @@ void pack_capture(const std::filesystem::path& dir) {
     std::filesystem::remove_all(dir, ec);
 }
 
+// Vulkan's attachment clears write all four channels: a partial clear is a
+// triangle drawn over each rectangle through the channels' write mask.
+void clear_color_channels(gfx::Renderer& renderer, std::span<const gfx::Rect> rects, uint8_t mask, const float rgba[4]) {
+    static const auto vertex = [] {
+        gfx::spv::Builder shader(gfx::spv::Stage::Vertex);
+        const auto vec4 = shader.t_vec(4);
+        const auto position = shader.input(vec4, 0), color = shader.input(vec4, 1);
+        const auto dst = shader.builtin_var(gfx::spv::Storage::Output, vec4, gfx::spv::builtin::Position);
+        const auto varying = shader.output(vec4, 0);
+        shader.store(dst, shader.load(vec4, position));
+        shader.store(varying, shader.load(vec4, color));
+        return shader.finish({position, color, dst, varying});
+    }();
+    static const auto fragment = [] {
+        gfx::spv::Builder shader(gfx::spv::Stage::Fragment);
+        const auto vec4 = shader.t_vec(4);
+        const auto color = shader.input(vec4, 0), dst = shader.output(vec4, 0);
+        shader.store(dst, shader.load(vec4, color));
+        return shader.finish({color, dst});
+    }();
+    static constexpr float triangle[] = {-1, -1, 0, 1, 3, -1, 0, 1, -1, 3, 0, 1};
+    static constexpr float vs_uniforms[gfx::nv2a::kVsUniformVec4s * 4]{};
+    static constexpr float fs_uniforms[gfx::nv2a::kFsUniformVec4s * 4]{};
+    gfx::DrawCmd cmd;
+    cmd.vs_key = 0x436C6561725F5653ull;  // "Clear_VS"
+    cmd.fs_key = 0x436C6561725F4653ull;  // "Clear_FS"
+    cmd.vs_code = &vertex;
+    cmd.fs_code = &fragment;
+    cmd.vs_uniforms = vs_uniforms;
+    cmd.fs_uniforms = fs_uniforms;
+    cmd.inputs = 3;
+    cmd.constant_inputs = 2;
+    cmd.attributes[0] = triangle;
+    cmd.attributes[1] = rgba;
+    cmd.vertex_count = 3;
+    cmd.write_mask = mask;
+    for (const gfx::Rect& rect : rects) {
+        cmd.scissor = rect;
+        renderer.draw(cmd);
+    }
+}
+
 void clear(rt::Context& c) {
     Device& d = device("D3DDevice_Clear");
-    const uint32_t count = arg(c, 0), rects = arg(c, 1), flags = arg(c, 2), color = arg(c, 3), stencil = arg(c, 5);
+    const uint32_t count = arg(c, 0), rects = arg(c, 1), color = arg(c, 3), stencil = arg(c, 5);
+    uint32_t flags = arg(c, 2);
     const uint32_t zbits = arg(c, 4);
     float z;
     std::memcpy(&z, &zbits, 4);
-    if ((flags & kClearTarget) && (flags & kClearTarget) != kClearTarget)
-        unmodelled("D3DDevice_Clear", strf("clearing some colour channels only (flags %#x)", flags));
     if (flags & ~(kClearTarget | kClearZBuffer | kClearStencil)) unmodelled("D3DDevice_Clear", strf("flags %#x", flags));
+    // No depth surface set: nothing for the depth and stencil flags to clear
+    // (the renderer's device depth stays as a later SetRenderTarget finds it).
+    if (!ld(c, kDeviceStorage + kDevDepth)) flags &= ~(kClearZBuffer | kClearStencil);
+    if (!flags) {
+        ret(c, 0, 24);
+        return;
+    }
     const int32_t vx1 = int32_t(ld(c, kDeviceStorage + kDevViewport)), vy1 = int32_t(ld(c, kDeviceStorage + kDevViewport + 4));
     const int32_t vx2 = vx1 + int32_t(ld(c, kDeviceStorage + kDevViewport + 8)), vy2 = vy1 + int32_t(ld(c, kDeviceStorage + kDevViewport + 12));
     std::vector<gfx::Rect> list;
@@ -1206,7 +1293,9 @@ void clear(rt::Context& c) {
         return;
     }
     uint32_t f = 0;
-    if (flags & kClearTarget) f |= gfx::kClearColor;
+    // D3DCLEAR_TARGET's bits are the channels, R (0x10), G, B, A (0x80): the write mask's order.
+    const uint8_t mask = uint8_t((flags & kClearTarget) >> 4);
+    if (mask == 0xF) f |= gfx::kClearColor;
     if (flags & kClearZBuffer) f |= gfx::kClearDepth;
     if (flags & kClearStencil) f |= gfx::kClearStencil;
     const float rgba[4] = {float((color >> 16) & 0xFF) / 255.0f, float((color >> 8) & 0xFF) / 255.0f, float(color & 0xFF) / 255.0f,
@@ -1216,8 +1305,9 @@ void clear(rt::Context& c) {
         trace_line(strf("clear %u rt=%08X flags=%x color=%08X z=%g s=%u rects=%zu first=%d,%d %ux%u\n", d.swaps,
                      ld(c, ld(c, kDeviceStorage + kDevRenderTarget) + 4), flags, color, double(z), stencil & 0xFF, list.size(), list[0].x, list[0].y,
                      list[0].w, list[0].h));
-    d.renderer->clear(list.data(), uint32_t(list.size()), f, rgba, z, stencil & 0xFF);
-    if ((f & gfx::kClearColor) && !d.targets.empty()) {
+    if (f) d.renderer->clear(list.data(), uint32_t(list.size()), f, rgba, z, stencil & 0xFF);
+    if (mask && mask != 0xF) clear_color_channels(*d.renderer, list, mask, rgba);
+    if ((flags & kClearTarget) && !d.targets.empty()) {
         const uint32_t data = ld(c, ld(c, kDeviceStorage + kDevRenderTarget) + 4);
         if (auto target = d.targets.find(data); target != d.targets.end()) target->second.guest_current = false;
     }
@@ -1249,7 +1339,8 @@ void apply_settings(Device& d, const platform::Settings& s) {
     p.mask = float(s.mask) / 100.0f;
     p.vsync = s.vsync;
     p.low_latency = s.low_latency;
-    d.frame_rate = s.frame_rate;
+    // Virtual time paces frames by the console's vblanks only.
+    d.frame_rate = host::clock::is_virtual() ? platform::Settings::FrameRate::Original : s.frame_rate;
     p.aspect = d.aspect ? d.aspect : 16.0f / 9.0f;  // a new shape comes with the game's next frame (update_aspect)
     d.renderer->set_picture(p);
     d.renderer->set_anisotropy(s.anisotropy);
@@ -1310,15 +1401,19 @@ void park_in_background(Device& d);
 void pump_window(Device& d) {
     platform::Window* w = d.config.window;
     if (!w || !host::sched::on_main_thread()) return;  // SDL's events belong to the first thread (macOS)
+#if defined(QILIN_IOS)
+    g_pumping = true;
+#endif
     if (ui::Menu* m = d.menu.get()) w->pump(d.config.input, [m](const SDL_Event& e) { return m->handle(e); });
     else w->pump(d.config.input);
+#if defined(QILIN_IOS)
+    g_pumping = false;
+#endif
     if (w->quit_requested() || (d.menu && d.menu->quit_requested())) {
         std::fflush(stderr);
         std::printf("qilin_run: the window was closed after %u frames\n", d.swaps);
         std::fflush(stdout);
-        if (d.config.input) d.config.input->stop_rumble();
-        host::shutdown_dsound();
-        host::shutdown_d3d();
+        host::shutdown_player();
         std::exit(0);
     }
 #if defined(QILIN_IOS)
@@ -1342,26 +1437,27 @@ void park_in_background(Device& d) {
     parked = true;
     const bool under_menu = d.menu && d.menu->open();
     if (d.config.input) d.config.input->stop_rumble();
-    const auto from = std::chrono::steady_clock::now();
-    d.renderer->park(true);
-    if (!under_menu) pause_audio(true);
+    const auto from = host::clock::now();
+    park_drawing(d, true);
+    if (!under_menu) pause_audio(true), host::game_clock_pause(true);
     std::printf("qilin_run: parked in the background after %u frames\n", d.swaps);
     std::fflush(stdout);
     while (w->background()) {
         pump_window(d);
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
-    d.renderer->park(false);
+    park_drawing(d, false);
     if (!under_menu) {
+        host::game_clock_pause(false);
         pause_audio(false);
-        const auto away = std::chrono::steady_clock::now() - from;
+        const auto away = host::clock::now() - from;
         d.epoch += away;
         d.clock_last += away;  // the unlocked clock too
         d.last_shown = {};
         if (d.menu) d.menu->restart_frame_times();
         d.frame_began = {};
     }
-    std::printf("qilin_run: back from the background after %.1f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - from).count());
+    std::printf("qilin_run: back from the background after %.1f s\n", std::chrono::duration<double>(host::clock::now() - from).count());
     std::fflush(stdout);
     parked = false;
 }
@@ -1422,7 +1518,7 @@ struct TestStep {
 void test_run(Device& d) {
     static std::vector<TestStep> steps;
     static size_t next = 0;
-    static const auto began = std::chrono::steady_clock::now();
+    static const auto began = host::clock::now();  // (with virtual time, the run's own clock: the same steps every run)
     static const bool loaded = [&] {
         const std::filesystem::path file = qilin::native_path(d.config.settings_folder) / "selftest.txt";
         std::ifstream in(file);
@@ -1466,7 +1562,7 @@ void test_run(Device& d) {
     // capture_step, which runs after this, clears g_capture_holds_step then.
     static auto last = began;
     static double now = 0;
-    const auto tick = std::chrono::steady_clock::now();
+    const auto tick = host::clock::now();
     if (!g_capture_holds_step) now += std::chrono::duration<double>(tick - last).count();
     last = tick;
     for (; next < steps.size() && steps[next].at <= now; ++next) {
@@ -1481,9 +1577,7 @@ void test_run(Device& d) {
                 std::fflush(stderr);
                 std::printf("qilin_run: the test run ended after %u frames\n", d.swaps);
                 std::fflush(stdout);
-                if (d.config.input) d.config.input->stop_rumble();
-                host::shutdown_dsound();
-                host::shutdown_d3d();
+                host::shutdown_player();
                 std::exit(0);
         }
     }
@@ -1537,11 +1631,19 @@ void capture_step(rt::Context& c, Device& d) {
 }
 
 // DWORD D3DDevice_Swap(DWORD Flags): shows the frame at the vblank the
-// presentation interval asks for (D3DSWAP_DEFAULT) and returns the swap count.
+// presentation interval asks for and returns the swap count. Flags 0
+// (D3DSWAP_DEFAULT) is D3DSWAP_COPY | D3DSWAP_FINISH (5); with a flipping
+// device (the only kind CreateDevice makes here) COPY and BYPASSCOPY do
+// nothing (the copy is for a copy-swap device's separate front buffer) and
+// FINISH flips, so a swap without FINISH only returns the count.
 void swap(rt::Context& c) {
     Device& d = device("D3DDevice_Swap");
-    const uint32_t flags = arg(c, 0);
-    if (flags & ~4u) unmodelled("D3DDevice_Swap", strf("flags %#x", flags));  // D3DSWAP_FINISH (4) only waits
+    const uint32_t flags = arg(c, 0) ? arg(c, 0) : 5u;
+    if (flags & ~7u) unmodelled("D3DDevice_Swap", strf("flags %#x", flags));
+    if (!(flags & 4u)) {
+        ret(c, d.swaps, 4);
+        return;
+    }
     const uint32_t old_back = d.frame_buffers[d.renderer->back_index()];
     if (!d.cpu_frames.empty()) flush_cpu_frames(c, d);
     d.cpu_frames.clear();  // a lock lasts until the next Swap
@@ -1585,17 +1687,20 @@ void swap(rt::Context& c) {
     // the game's clock (its vblanks) and the sound's, so nothing jumps.
     if (d.menu && d.menu->open()) {
         if (d.config.input) d.config.input->stop_rumble();
-        const auto paused = std::chrono::steady_clock::now();
+        const auto paused = host::clock::now();
         pause_audio(true);
+        host::game_clock_pause(true);  // the time-stamp counter and KeTickCount: the game's timers stand still too
         while (d.menu->open()) {
             pump_window(d);
             d.menu->tick();
             d.renderer->present_again();
             std::this_thread::sleep_for(std::chrono::milliseconds(15));
         }
+        host::game_clock_pause(false);
         pause_audio(false);
-        d.epoch += std::chrono::steady_clock::now() - paused;
-        d.clock_last += std::chrono::steady_clock::now() - paused;  // the unlocked clock too
+        const auto away = host::clock::now() - paused;
+        d.epoch += away;
+        d.clock_last += away;  // the unlocked clock too
         d.last_shown = {};
         d.menu->restart_frame_times();
         d.frame_began = {};
@@ -1715,8 +1820,13 @@ void copy_rects(rt::Context& c) {
     struct Move {
         int32_t l, t, r, b, x, y;
     };
-    std::vector<Move> moves;
-    for (uint32_t k = 0; k < (rects ? count : 1); ++k) {
+    // (One rectangle, the usual call, without an allocation.)
+    const uint32_t move_count = rects ? count : 1;
+    std::array<Move, 1> single;
+    std::vector<Move> multiple;
+    if (move_count > 1) multiple.resize(move_count);
+    const std::span<Move> moves = move_count == 1 ? std::span<Move>{single} : std::span<Move>{multiple};
+    for (uint32_t k = 0; k < move_count; ++k) {
         Move mv{0, 0, int32_t(from.width), int32_t(from.height), 0, 0};
         if (rects) {
             mv.l = int32_t(ld(c, rects + 16 * k)), mv.t = int32_t(ld(c, rects + 16 * k + 4));
@@ -1728,7 +1838,7 @@ void copy_rects(rt::Context& c) {
             mv.y < 0 || mv.x + (mv.r - mv.l) > int32_t(to.width) || mv.y + (mv.b - mv.t) > int32_t(to.height))
             unmodelled(fn, strf("a rectangle (%d,%d)-(%d,%d) to (%d,%d) outside a surface (%ux%u to %ux%u)", mv.l, mv.t, mv.r, mv.b, mv.x, mv.y,
                                 from.width, from.height, to.width, to.height));
-        moves.push_back(mv);
+        moves[k] = mv;
     }
     // The frame into a texture (the page turns and the pause screen, every
     // frame they run): on the GPU, from the frame buffer's image into the
@@ -1739,11 +1849,14 @@ void copy_rects(rt::Context& c) {
     const uint32_t parent = ld(c, dst + 0x14);
     const uint32_t parent_levels = parent ? std::max(1u, ld(c, parent + 12) >> 16 & 0xF) : 1;
     const uint32_t frame = uint32_t(from.frame_buffer);
+    // Frames the CPU wrote (cpu_frame_to_guest's) reach the renderer's image
+    // before it's read, on the GPU's way or the CPU's.
+    if (from.frame_buffer >= 0 && !d.cpu_frames.empty()) flush_cpu_frames(c, d);
     if (from.frame_buffer >= 0 && parent_levels == 1 && (frame == d.renderer->back_index() || frame == d.renderer->front_index())) {
-        if (!d.cpu_frames.empty()) flush_cpu_frames(c, d);
         const uint32_t dst_fmt = (ld(c, dst + 12) >> 8) & 0xFF;
         Device::TargetTexture& t = texture_target(c, d, to.data, to.width, to.height, dst_fmt, to.pitch);
         std::vector<gfx::Renderer::CopyRegion> regions;
+        regions.reserve(moves.size());
         for (const Move& mv : moves)
             regions.push_back({uint32_t(mv.l), uint32_t(mv.t), uint32_t(mv.r - mv.l), uint32_t(mv.b - mv.t), uint32_t(mv.x), uint32_t(mv.y)});
         d.renderer->copy_frame_to_target(frame, t.texture.id, regions);
@@ -1758,6 +1871,30 @@ void copy_rects(rt::Context& c) {
     hand_back_target(c, d, from.data);
     hand_back_target(c, d, to.data);
 
+    const rt::Mem m = mem(c);
+    // Linear surfaces to linear ones copy whole rows; swizzled layouts and
+    // overlapping memory pixel by pixel.
+    if (from.frame_buffer < 0 && from.linear && to.linear) {
+        const uint64_t from_end = uint64_t(from.data) + uint64_t(from.pitch) * from.height;
+        const uint64_t to_end = uint64_t(to.data) + uint64_t(to.pitch) * to.height;
+        const bool disjoint = from_end <= to.data || to_end <= from.data;
+        if (disjoint && from_end <= c.mem_size && to_end <= c.mem_size && from.pitch >= from.width * 4 && to.pitch >= to.width * 4) {
+            for (const Move& mv : moves) {
+                const uint32_t bytes = uint32_t(mv.r - mv.l) * 4;
+                if (!bytes) continue;
+                uint32_t src_row = from.data + pixel_offset(from, uint32_t(mv.l), uint32_t(mv.t));
+                uint32_t dst_row = to.data + pixel_offset(to, uint32_t(mv.x), uint32_t(mv.y));
+                for (int32_t y = mv.t; y < mv.b; ++y) {
+                    rt::traced(dst_row, bytes);
+                    std::memcpy(m.base + dst_row, m.base + src_row, bytes);
+                    src_row += from.pitch;
+                    dst_row += to.pitch;
+                }
+            }
+            ret(c, 0, 20);
+            return;
+        }
+    }
     std::vector<uint32_t> source;  // only for a frame buffer
     if (from.frame_buffer >= 0) {
         const uint32_t i = uint32_t(from.frame_buffer);
@@ -1770,7 +1907,6 @@ void copy_rects(rt::Context& c) {
             source[k] = uint32_t(im.rgba[4 * k + 2]) | uint32_t(im.rgba[4 * k + 1]) << 8 | uint32_t(im.rgba[4 * k]) << 16 |
                         uint32_t(im.rgba[4 * k + 3]) << 24;
     }
-    const rt::Mem m = mem(c);
     auto read = [&](uint32_t x, uint32_t y) {
         return from.frame_buffer >= 0 ? source[size_t(y) * from.width + x] : rt::ld32(m, from.data + pixel_offset(from, x, y), 0);
     };
@@ -2485,7 +2621,8 @@ const Device::CachedTexture* depth_texture(rt::Context& c, Device& d, uint32_t t
 // A palettized (P8) texture reads the stage's palette, which the device
 // keeps at +0xF88 (SetPalette is inline: the game stores it there): 256
 // A8R8G8B8 entries at most (D3DPalette's size code: 256 >> code), part of
-// what the cached texture is made from.
+// what the cached texture is made from. Kept per stage with its hash, made
+// again only when its bytes differ (1 KB hashed at every draw before).
 // A texture's shape by its format and size words, through a small cache of
 // the pairs seen last (a draw's textures are nearly always the last draw's).
 const gfx::TextureShape& texture_shape_of(const char* fn, uint32_t format, uint32_t size) {
@@ -2524,16 +2661,25 @@ const Device::CachedTexture* stage_texture(rt::Context& c, Device& d, const char
     const uint32_t format = ld(c, tex + 12), size = ld(c, tex + 16), data = ld(c, tex + 4);
     const gfx::TextureShape shape = texture_shape_of(fn, format, size);
     if (size_t(data) + shape.bytes > c.mem_size) unmodelled(fn, strf("a texture past the end of memory (%08X)", data));
-    thread_local uint8_t palette[256 * 4];  // filled for a palettized texture, the only kind that reads it (no clearing at every draw)
+    const uint8_t* palette = nullptr;  // for a palettized texture, the only kind that reads one
     uint64_t palette_hash = 0;
     if (shape.palettized) {
         const uint32_t pal = ld(c, kDeviceStorage + 0xF88 + 4 * stage);
         if (!pal) unmodelled(fn, strf("a palettized texture on stage %u with no palette", stage));
         const uint32_t entries = 256u >> ((ld(c, pal) >> 30) & 3), pdata = ld(c, pal + 4);
-        std::memcpy(palette, c.mem + pdata, entries * 4);
-        std::memset(palette + entries * 4, 0, sizeof palette - entries * 4);
-        palette_hash = hash_bytes(palette, sizeof palette) | 1;
+        const size_t bytes = size_t(entries) * 4;
+        if (uint64_t(pdata) + bytes > c.mem_size) unmodelled(fn, "a palette outside guest memory");
+        Device::StagePalette& cached = d.stage_palettes[stage & 3];
+        if (cached.entries != entries || std::memcmp(cached.bytes.data(), c.mem + pdata, bytes) != 0) {
+            std::memcpy(cached.bytes.data(), c.mem + pdata, bytes);
+            std::memset(cached.bytes.data() + bytes, 0, cached.bytes.size() - bytes);
+            cached.entries = entries;
+            cached.hash = hash_bytes(cached.bytes.data(), cached.bytes.size()) | 1;
+        }
+        palette = cached.bytes.data();
+        palette_hash = cached.hash;
     }
+    constexpr size_t kPaletteBytes = 256 * 4;
     const uint64_t key = (uint64_t(data) << 32 ^ uint64_t(format) * 0x9E3779B1u ^ size) + palette_hash * 31;
     Device::CachedTexture& e = cached_texture(d, key);
     const uint8_t* texels = c.mem + data;
@@ -2566,7 +2712,7 @@ const Device::CachedTexture* stage_texture(rt::Context& c, Device& d, const char
         // quarter or an eighth of the memory, and no decoding here).
         gfx::TextureData t = shape.compressed && shape.depth == 1 && d.renderer->takes_blocks()
                                  ? gfx::texture_blocks(shape, texels)
-                                 : gfx::decode_texture(shape, texels, shape.palettized ? palette : nullptr);
+                                 : gfx::decode_texture(shape, texels, palette);
         // Texture packs: a 2D texture the hardware addresses by normalised
         // coordinates (not a cube, volume or linear one), by the hash of its
         // texels, header words and palette: drawn as its replacement once
@@ -2575,7 +2721,7 @@ const Device::CachedTexture* stage_texture(rt::Context& c, Device& d, const char
         if (e.id && !packs_again) e.pack_churn = d.swaps - e.pack_changed <= 30 ? e.pack_churn + 1 : 0, e.pack_changed = d.swaps;
         if (d.packs.active() && t.faces == 1 && t.depth == 1 && !t.linear) {
             const std::string name =
-                pack_name(t.width, t.height, pack_key(pack_bytes_hash(texels, shape.bytes), format, size, shape.palettized ? pack_bytes_hash(palette, sizeof palette) : 0));
+                pack_name(t.width, t.height, pack_key(pack_bytes_hash(texels, shape.bytes), format, size, palette ? pack_bytes_hash(palette, kPaletteBytes) : 0));
             if (d.packs.has(name)) {
                 if (const PackImage* p = d.packs.replacement(name, t.levels > 1)) {
                     // (Every level, one after the other, as TextureData lays them out.)
@@ -2843,11 +2989,16 @@ uint32_t resolve_depth(rt::Context& c, Device& d, const char* fn, uint32_t depth
                 dt.id = d.renderer->create_depth_target(dw, dh), dt.width = dw, dt.height = dh;
                 dt.checked_swap = ~0u;
             }
-            dt.linear = dfmt == kFmtLinD24S8;
+            // Its memory hashed as it's laid out: a linear one's rows at its pitch.
+            const bool linear_depth = dfmt == kFmtLinD24S8;
+            const uint32_t depth_pitch = linear_depth ? ((ld(c, depth + 16) >> 24) + 1) * 64 : dw * 4;
+            if (dt.linear != linear_depth || dt.pitch != depth_pitch) dt.checked_swap = ~0u;
+            dt.linear = linear_depth;
+            dt.pitch = depth_pitch;
             ++dt.drawn;
             if (dt.checked_swap != d.swaps || dt.checked_epoch != d.memory_epoch) {
-                if (size_t(ddata) + size_t(dw) * dh * 4 <= c.mem_size)
-                    dt.guest = hash_bytes(c.mem + ddata, size_t(dw) * dh * 4, 0x9E3779B97F4A7C15ull);
+                if (SurfaceMemory{dw, dh, dt.pitch, dt.linear}.fits(ddata, c.mem_size))
+                    dt.guest = surface_hash(c, ddata, dw, dh, dt.linear, dt.pitch);
                 dt.checked_swap = d.swaps, dt.checked_epoch = d.memory_epoch;
             }
             depth_id = dt.id;
@@ -2903,8 +3054,8 @@ const Device::CachedTexture* depth_texture(rt::Context& c, Device& d, uint32_t t
     const auto [w, h] = surface_size(c, tex);
     if (w > dt.width || h > dt.height) return nullptr;
     if (dt.checked_swap != d.swaps || dt.checked_epoch != d.memory_epoch) {
-        const bool cpu_wrote = size_t(data) + size_t(dt.width) * dt.height * 4 > c.mem_size ||
-                               hash_bytes(c.mem + data, size_t(dt.width) * dt.height * 4, 0x9E3779B97F4A7C15ull) != dt.guest;
+        const bool cpu_wrote = !SurfaceMemory{dt.width, dt.height, dt.pitch, dt.linear}.fits(data, c.mem_size) ||
+                               surface_hash(c, data, dt.width, dt.height, dt.linear, dt.pitch) != dt.guest;
         if (cpu_wrote) {  // the memory holds something else now
             if (trace_draws(d)) trace_line(strf("dropped %u depth=%08X\n", d.swaps, data));
             d.renderer->destroy_texture(dt.id);
@@ -3251,6 +3402,7 @@ void fixed_function_combiners(rt::Context& c, const char* fn, gfx::nv2a::Combine
     for (uint32_t stage = 0; stage < 4; ++stage) {
         if (ts(stage, kTsColorOp) == 1) break;  // D3DTOP_DISABLE: this stage and all after it
         const uint32_t tex = ld(c, kDeviceStorage + 0xF78 + 4 * stage);
+        bool missing = false;  // an argument is the stage's texture, and it has none
         // An argument as a combiner input: the register, alpha replicated
         // (D3DTA_ALPHAREPLICATE, or the alpha portion), complemented.
         auto arg = [&](uint32_t a, bool alpha) -> uint32_t {
@@ -3258,9 +3410,9 @@ void fixed_function_combiners(rt::Context& c, const char* fn, gfx::nv2a::Combine
             switch (a & 0xF) {
                 case 0: reg = 4; break;                    // D3DTA_DIFFUSE
                 case 1: reg = stage ? 12 : 4; break;      // D3DTA_CURRENT: the diffuse colour at stage 0
-                case 2:                                    // D3DTA_TEXTURE
-                    if (!tex) unmodelled(fn, strf("stage %u reads a texture, and none is set", stage));
+                case 2:  // D3DTA_TEXTURE (with none set: below)
                     reg = 8 + stage;
+                    missing |= !tex;
                     break;
                 case 3: reg = 1; break;                    // D3DTA_TFACTOR: C0
                 case 4: reg = 5; break;                    // D3DTA_SPECULAR
@@ -3271,13 +3423,17 @@ void fixed_function_combiners(rt::Context& c, const char* fn, gfx::nv2a::Combine
             return reg | ((alpha || (a & 0x20)) ? 0x10u : 0u) | ((a & 0x10) ? 0x20u : 0u);
         };
         auto operation = [&](bool alpha, uint32_t& inputs, uint32_t& outputs) {
+            missing = false;
             const uint32_t base = alpha ? kTsAlphaOp : kTsColorOp;
             uint32_t op = ts(stage, base);
             const uint32_t a1 = ts(stage, base + 2), a2 = ts(stage, base + 3);
             if (alpha && op == 1) op = 2, inputs = 0;  // alpha disabled with colour on: current's alpha
-            const uint32_t result = ts(stage, kTsResultArg) == 5 ? 13u : 12u;  // D3DTA_TEMP, else current
-            if (ts(stage, kTsResultArg) != 1 && ts(stage, kTsResultArg) != 5)
-                unmodelled(fn, strf("stage %u's result argument %#x", stage, ts(stage, kTsResultArg)));
+            // D3DTA_TEMP is r1, else current (r0), an unset (zero) result
+            // argument included, as the XDK's flush selects them.
+            const uint32_t result_arg = ts(stage, kTsResultArg);
+            const uint32_t result = result_arg == 5 ? 13u : 12u;
+            if (result_arg != 0 && result_arg != 1 && result_arg != 5)
+                unmodelled(fn, strf("stage %u's result argument %#x", stage, result_arg));
             auto ab = [&](uint32_t a, uint32_t b) { return a << 24 | b << 16; };
             switch (op) {
                 case 2: inputs = ab(alpha && ts(stage, base) == 1 ? (stage ? 0x1Cu : 0x14u) : arg(a1, alpha), kOne); outputs = result << 4; break;  // SELECTARG1
@@ -3288,6 +3444,12 @@ void fixed_function_combiners(rt::Context& c, const char* fn, gfx::nv2a::Combine
                 case 7: inputs = ab(arg(a1, alpha), kOne) | arg(a2, alpha) << 8 | kOne; outputs = result << 8; break;  // ADD
                 default: unmodelled(fn, strf("stage %u's %s operation %u", stage, alpha ? "alpha" : "colour", op));
             }
+            // A stage that reads a texture it hasn't got passes the current
+            // colour (the diffuse at stage 0) through, its operation's
+            // output kept, as the XDK's flush makes it (such an argument's
+            // register becomes -1 there, and the inputs current × 1). The
+            // texture unit itself would read (0, 0, 0, 1): black.
+            if (missing) inputs = ab((stage ? 12u : 4u) | (alpha ? 0x10u : 0u), kOne);
         };
         operation(false, cs.rgb_inputs[stage], cs.rgb_outputs[stage]);
         operation(true, cs.alpha_inputs[stage], cs.alpha_outputs[stage]);
@@ -5133,6 +5295,13 @@ void shutdown_d3d() {
     // waits for the GPU, then finalises caches and releases GPU resources.
 }
 
+void shutdown_player() {
+    if (platform::Input* input = config_storage().input) input->stop_rumble();
+    shutdown_dsound();  // the mixer joined and a --dump-audio file finished, before the sound device goes
+    shutdown_d3d();     // before the window and the controllers
+    finish_file_work();  // the files the game wrote, closed (kernel_io.cpp's Closer)
+}
+
 void register_d3d(const D3dConfig& config) {
     config_storage() = config;
     add_idle_hook([](rt::Context& c) {
@@ -5140,29 +5309,31 @@ void register_d3d(const D3dConfig& config) {
         Device& d = *g_device;
         pump_window(d);
         // Pixels the title writes into a frame buffer while it waits (no draws, no Swap).
-        const auto now = std::chrono::steady_clock::now();
+        const auto now = host::clock::now();
         if (!d.cpu_frames.empty() && now - d.cpu_frames_checked >= std::chrono::milliseconds(16)) {
             d.cpu_frames_checked = now;
             flush_cpu_frames(c, d);
         }
     });
     register_hle(0x0FC030, "the game's frame clock", frame_clock);
-    for (const D3dFn& f : kD3d) {
-        const XdkSymbol* s = xdk_symbol(f.name);
+    // By name, at this build's addresses. One whose arguments differ from
+    // what the replacement pops (xdk_ret_bytes, read from this build's code)
+    // would unbalance the stack, so that stops here, as a missing one does.
+    const auto place = [](const char* name, uint32_t arg_bytes, HleFn fn) {
+        const XdkSymbol* s = xdk_symbol(name);
         if (!s) {
-            std::fprintf(stderr, "qilin: D3D replacement %s has no address in this XBE\n", f.name);
+            std::fprintf(stderr, "qilin: D3D replacement %s has no address in this XBE\n", name);
             std::abort();
         }
-        register_hle(s->address, f.name, f.fn);
-    }
-    for (size_t k = 0; k < std::size(kComplexRenderStates); ++k) {
-        const XdkSymbol* s = xdk_symbol(kComplexRenderStates[k].name);
-        if (!s) {
-            std::fprintf(stderr, "qilin: D3D replacement %s has no address in this XBE\n", kComplexRenderStates[k].name);
+        const int pops = xdk_ret_bytes(name);
+        if (pops >= 0 && uint32_t(pops) != arg_bytes) {
+            std::fprintf(stderr, "qilin: D3D replacement %s pops %u argument bytes, this build's function %d\n", name, arg_bytes, pops);
             std::abort();
         }
-        register_hle(s->address, kComplexRenderStates[k].name, kComplexRenderStateFns[k]);
-    }
+        register_hle(s->address, name, fn);
+    };
+    for (const D3dFn& f : kD3d) place(f.name, f.arg_bytes, f.fn);
+    for (size_t k = 0; k < std::size(kComplexRenderStates); ++k) place(kComplexRenderStates[k].name, 4, kComplexRenderStateFns[k]);
 }
 
 }  // namespace qilin::host

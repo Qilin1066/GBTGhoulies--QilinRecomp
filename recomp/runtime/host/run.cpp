@@ -11,6 +11,9 @@
 // so its initializers run as XAPI ran them, in the same order; entries that
 // belong to libraries replaced natively (XGRPH, DSOUND) are skipped, their
 // work done by the native replacements.
+#include <algorithm>
+#include <array>
+#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -21,11 +24,14 @@
 #include <memory>
 #include <string_view>
 
-#include "regions.hpp"
+#include "build.hpp"
+#include "clock.hpp"
 #include "fatal.hpp"
+#include "game_file.hpp"
 #include "host.hpp"
 #include "settings.hpp"
 #include "sched.hpp"
+#include "sha256.hpp"
 #include "xbe.hpp"
 #include "audio.hpp"
 #include "audio_out.hpp"
@@ -154,77 +160,160 @@ int main(int argc, char** argv) {
     const char* data_dir = nullptr;
     host::D3dConfig d3d;
     std::string dump_audio;
-    bool headless = false, fullscreen = false, mute = false;
+    bool headless = false, fullscreen = false, mute = false, any_build = false;
     uint32_t audio_channels = 0;  // the device's own
     uint32_t ram_mb = host::kRetailRamMb;
+    // Options strictly: an unknown one, a missing value or a number that
+    // isn't one stops with the reason, rather than being taken for the game's
+    // path or read as 0. After "--" everything is the path.
+    bool options = true;
+    const auto number = [](const char* text, auto& value) {
+        const std::string_view input(text);
+        const auto [end, error] = std::from_chars(input.data(), input.data() + input.size(), value);
+        return !input.empty() && error == std::errc{} && end == input.data() + input.size();
+    };
     for (int k = 1; k < argc; ++k) {
         const std::string_view a = argv[k];
-        if (a == "--ram-mb" && k + 1 < argc) {
-            ram_mb = uint32_t(std::strtoul(argv[++k], nullptr, 10));
-            if (ram_mb < host::kRetailRamMb || ram_mb > host::kMaxRamMb || ram_mb % 4) {
+        if (options && a == "--") {
+            options = false;
+            continue;
+        }
+        if (!options || !a.starts_with('-')) {
+            if (path || a.empty()) {
+                std::fprintf(stderr, "qilin_run: expected one game path\n");
+                return 2;
+            }
+            path = argv[k];
+            continue;
+        }
+        constexpr std::array valued = {"--ram-mb", "--game-dir", "--data-dir", "--dump-frames", "--dump-every", "--dump-audio",
+                                       "--frames", "--press", "--press-port", "--audio-channels", "--gpu"};
+        constexpr std::array switches = {"--headless", "--mute", "--fullscreen", "--virtual-time", "--any-build"};
+        if (!std::ranges::contains(valued, a) && !std::ranges::contains(switches, a)) {
+            std::fprintf(stderr, "qilin_run: unknown option %s\n", argv[k]);
+            return 2;
+        }
+        if (std::ranges::contains(valued, a) && (k + 1 >= argc || std::string_view(argv[k + 1]).starts_with("--") ||
+                                                 (a != "--press" && std::string_view(argv[k + 1]).empty()))) {
+            std::fprintf(stderr, "qilin_run: missing value for %s\n", argv[k]);
+            return 2;
+        }
+        if (a == "--ram-mb") {
+            if (!number(argv[++k], ram_mb) || ram_mb < host::kRetailRamMb || ram_mb > host::kMaxRamMb || ram_mb % 4) {
                 std::fprintf(stderr, "qilin_run: --ram-mb takes a multiple of 4 from %u to %u\n", host::kRetailRamMb, host::kMaxRamMb);
                 return 2;
             }
-        } else if (a == "--game-dir" && k + 1 < argc) {
+        } else if (a == "--game-dir") {
             game_dir = argv[++k];
-        } else if (a == "--data-dir" && k + 1 < argc) {
+        } else if (a == "--data-dir") {
             data_dir = argv[++k];
-        } else if (a == "--dump-frames" && k + 1 < argc) {
+        } else if (a == "--dump-frames") {
             d3d.dump_dir = argv[++k];
-        } else if (a == "--dump-audio" && k + 1 < argc) {
+        } else if (a == "--dump-every") {
+            if (!number(argv[++k], d3d.dump_every) || !d3d.dump_every) {
+                std::fprintf(stderr, "qilin_run: --dump-every takes a positive number\n");
+                return 2;
+            }
+        } else if (a == "--dump-audio") {
             dump_audio = argv[++k];
-        } else if (a == "--frames" && k + 1 < argc) {
-            d3d.max_frames = std::strtoull(argv[++k], nullptr, 10);
-        } else if (a == "--press" && k + 1 < argc) {
+        } else if (a == "--frames") {
+            if (!number(argv[++k], d3d.max_frames)) {
+                std::fprintf(stderr, "qilin_run: --frames takes a number\n");
+                return 2;
+            }
+        } else if (a == "--press" || a == "--press-port") {
+            uint32_t port = 0;
+            if (a == "--press-port") {
+                const std::string_view value = argv[++k];
+                if (value.size() != 1 || value.front() < '1' || value.front() > '4' || k + 1 >= argc) {
+                    std::fprintf(stderr, "qilin_run: --press-port takes a controller port from 1 to 4, then a script\n");
+                    return 2;
+                }
+                port = uint32_t(value.front() - '1');
+            }
             std::string why;
-            if (!host::set_input_script(argv[++k], &why)) {
-                std::fprintf(stderr, "qilin_run: --press: %s\n", why.c_str());
+            if (!host::set_input_script(argv[++k], &why, port)) {
+                std::fprintf(stderr, "qilin_run: --press (port %u): %s\n", port + 1, why.c_str());
                 return 2;
             }
         } else if (a == "--headless") {
             headless = true;
         } else if (a == "--mute") {
             mute = true;
-        } else if (a == "--audio-channels" && k + 1 < argc) {
-            audio_channels = uint32_t(std::strtoul(argv[++k], nullptr, 10));
-            if (audio_channels != 2 && audio_channels != 6) {
+        } else if (a == "--virtual-time") {
+            host::clock::use_virtual();
+            mute = true;  // a sound device plays in real time
+        } else if (a == "--any-build") {
+            any_build = true;
+        } else if (a == "--audio-channels") {
+            if (!number(argv[++k], audio_channels) || (audio_channels != 2 && audio_channels != 6)) {
                 std::fprintf(stderr, "qilin_run: --audio-channels takes 2 or 6\n");
                 return 2;
             }
         } else if (a == "--fullscreen") {
             fullscreen = true;
-        } else if (a == "--gpu" && k + 1 < argc) {
-            d3d.gpu = int(std::strtol(argv[++k], nullptr, 10));
-        } else if (!path) {
-            path = argv[k];
-        } else {
-            path = nullptr;
-            break;
+        } else if (a == "--gpu") {
+            if (!number(argv[++k], d3d.gpu) || d3d.gpu < 0) {
+                std::fprintf(stderr, "qilin_run: --gpu takes a device index from 0\n");
+                return 2;
+            }
         }
     }
     if (!path) {
         std::fprintf(stderr,
-                     "usage: qilin_run [--ram-mb N] [--game-dir DIR] [--data-dir DIR] [--dump-frames DIR] [--dump-audio FILE.wav] [--frames N] [--press SCRIPT] [--gpu N] [--headless] [--fullscreen] [--mute] [--audio-channels 2|6] <default.xbe>\n"
+                     "usage: qilin_run [--ram-mb N] [--game-dir DIR] [--data-dir DIR] [--dump-frames DIR [--dump-every N]] [--dump-audio FILE.wav]\n"
+                     "                 [--frames N] [--press SCRIPT] [--press-port N SCRIPT] [--virtual-time] [--gpu N] [--headless]\n"
+                     "                 [--fullscreen] [--mute] [--audio-channels 2|6] [--any-build] [--] <game>\n"
+                     "  <game>           an extracted disc's folder, or its default.xbe\n"
                      "  --ram-mb N       guest RAM in MB (%u by default, as the retail Xbox)\n"
                      "  --game-dir DIR   the extracted disc (default: default.xbe's directory)\n"
                      "  --data-dir DIR   the hard disk: saves and caches (default: %s)\n"
                      "  --dump-frames DIR  write every frame shown there as a PNG\n"
+                     "  --dump-every N   with --dump-frames, only every Nth frame\n"
                      "  --dump-audio FILE.wav  write everything the mixer plays there\n"
                      "  --frames N       stop after N frames\n"
-                     "  --press SCRIPT   controller presses on port 1 by frame: FRAME:BUTTONS[/FRAMES],... (e.g. 2100:start/8,2400:lu/60)\n"
+                     "  --press SCRIPT   controller presses on port 1 by frame: FRAME:BUTTONS[/FRAMES],... (e.g. 2100:start/8,2400:lu/60);\n"
+                     "                   \"ms:\" before the script times it in milliseconds instead\n"
+                     "  --press-port N SCRIPT  the same for controller port N (1 to 4)\n"
+                     "  --virtual-time   time moves as the game runs, not by the host's clock: a run goes the same way every\n"
+                     "                   time, however fast the host (for --press scripts and frame comparisons; implies --mute)\n"
                      "  --gpu N          the Vulkan device to use, by index (default: the best one)\n"
                      "  --headless       no window (frames are still drawn, for --dump-frames)\n"
                      "  --fullscreen     start fullscreen (F11 or Alt+Enter switches)\n"
                      "  --mute           no sound output (--headless implies it; --dump-audio still writes)\n"
-                     "  --audio-channels 2 or 6 (5.1); by default 5.1 where the sound device has six or more speakers\n",
+                     "  --audio-channels 2 or 6 (5.1); by default 5.1 where the sound device has six or more speakers\n"
+                     "  --any-build      run an executable that is not the supported build\n",
                      host::kRetailRamMb, qilin::utf8_path(default_data_dir()).c_str());
         return 2;
     }
+    // The executable, and that it is the one the lifted code was made from.
+    if (is_disc_image(path)) {
+        std::fprintf(stderr, "qilin_run: %s is a disc image: the runtime reads an extracted disc (qilin extract <image> --out <folder>)\n", path);
+        return 2;
+    }
+    auto file = load_game_executable(path);
+    if (!file) {
+        std::fprintf(stderr, "qilin_run: %s\n", file.error().c_str());
+        return 2;
+    }
+    if (sha256_hex(*file) != game::kSha256 && !any_build) {
+        std::fprintf(stderr, "qilin_run: this is not the supported build of %s (USA): its SHA-256 is %s, not %s\n",
+                     std::string(game::kTitle).c_str(), sha256_hex(*file).c_str(), game::kSha256.c_str());
+        return 4;
+    }
+    if (!d3d.dump_dir.empty()) {
+        std::error_code error;
+        std::filesystem::create_directories(qilin::native_path(d3d.dump_dir), error);
+        if (error) {
+            std::fprintf(stderr, "qilin_run: can't make the frame folder: %s\n", error.message().c_str());
+            return 2;
+        }
+    }
     host::set_memory_map(host::MemoryMap{ram_mb << 20});
     const host::MemoryMap& mm = host::memory_map();
-    auto loaded = Xbe::load(path);
+    auto loaded = Xbe::parse(*file);
     if (!loaded) {
-        std::fprintf(stderr, "qilin_run: %s\n", loaded.error().c_str());
+        std::fprintf(stderr, "qilin_run: %s: %s\n", path, loaded.error().c_str());
         return 2;
     }
     const Xbe& xbe = *loaded;
@@ -305,7 +394,7 @@ int main(int argc, char** argv) {
 
     // Code regions, for naming what the game calls.
     std::vector<host::Region> regions;
-    for (const auto& r : kTextRegions) regions.push_back({r.lo, r.hi, r.name});
+    for (const auto& r : game::kTextRegions) regions.push_back({r.lo, r.hi, r.name});
     for (const auto& s : xbe.sections)
         if (s.code && s.name != ".text") regions.push_back({s.va, s.va + s.vsize, s.name});
     host::set_regions(std::move(regions));
@@ -358,10 +447,15 @@ int main(int argc, char** argv) {
     host::set_audio_surround(sound && sound->channels() == 6);
     host::register_dsound(dump_audio, sound.get());
     struct RuntimeLifetime {
-        ~RuntimeLifetime() { host::shutdown_dsound(); host::shutdown_d3d(); }
+        ~RuntimeLifetime() { host::shutdown_player(); }
     } runtime_lifetime; // before output, controllers and window, including normal main() return
     host::register_kernel();
-    const std::filesystem::path disc = game_dir ? qilin::native_path(game_dir) : qilin::native_path(path).parent_path();
+    // The disc: the folder given, or the game's (its default.xbe's folder).
+    const std::filesystem::path game_path = qilin::native_path(path);
+    std::error_code dir_ec;
+    const std::filesystem::path disc = game_dir                                       ? qilin::native_path(game_dir)
+                                       : std::filesystem::is_directory(game_path, dir_ec) ? game_path
+                                                                                       : game_path.parent_path();
     std::filesystem::path data = data_dir ? qilin::native_path(data_dir) : default_data_dir();
     // A test run (selftest.txt, which the Direct3D side plays) gets a hard
     // disk of its own, empty each time: the player's saves aren't touched,

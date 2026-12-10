@@ -223,11 +223,15 @@ void Menu::tick() {
     ImGui::NewFrame();
 #if defined(QILIN_IOS)
     // Clear of the screen's rounded corners and the home indicator's strip:
-    // everything here is placed in the main viewport's work area.
+    // everything here is placed in the main viewport's work area, which
+    // keeps to the part of it inside the safe area (in the viewport's
+    // coordinates).
     if (float x, y, w, h; platform::ios::safe_area(window_.sdl(), &x, &y, &w, &h)) {
         ImGuiViewport* vp = ImGui::GetMainViewport();
-        vp->WorkPos = ImVec2(x, y);
-        vp->WorkSize = ImVec2(w, h);
+        const float x0 = std::max(vp->WorkPos.x, vp->Pos.x + x), y0 = std::max(vp->WorkPos.y, vp->Pos.y + y);
+        const float x1 = std::min(vp->WorkPos.x + vp->WorkSize.x, vp->Pos.x + x + w);
+        const float y1 = std::min(vp->WorkPos.y + vp->WorkSize.y, vp->Pos.y + y + h);
+        if (x1 > x0 && y1 > y0) vp->WorkPos = ImVec2(x0, y0), vp->WorkSize = ImVec2(x1 - x0, y1 - y0);
     }
 #endif
     if (counter) draw_frame_times();
