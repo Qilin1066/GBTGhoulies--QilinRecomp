@@ -11,6 +11,8 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+## [0.52.0] - 2026-12-10
+
 ### Added
 
 - The tool checks its input as The Simpsons: Road Rage's does: the game's build is recognised by its SHA-256 (`recomp/src/build.hpp`), and with another build `qilin` stops (exit 4) unless `--any-build` is given, which then lifts all of `.text` with no game knowledge. `qilin info` prints the file's size, SHA-256 and whether it is the supported build. `qilin disc`, `qilin extract` and `qilin info` read the game's disc image (an XISO) directly; an XBE's headers are checked before anything is read from them (sizes, sections inside the image and not overlapping, the certificate), and an input over 64 MB is refused. `qilin --help`; a command given an option it doesn't take is refused.
