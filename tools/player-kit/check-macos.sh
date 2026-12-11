@@ -32,7 +32,7 @@ for f in "$mnt/README.txt" "$contents/Info.plist" "$contents/MacOS/Play $TITLE" 
          "$contents/Resources/AppIcon.icns" "$kit/qilin" "$kit/lib/libghoulies_kit.a" "$kit/include/guest.hpp" \
          "$kit/include/x87_math.hpp" "$kit/build-flags.txt" "$kit/game.txt" "$kit/files.txt" "$kit/VERSION" \
          "$lic/$PACKAGE/LICENSE.txt" "$lic/SDL3/LICENSE.txt" "$lic/Dear ImGui/LICENSE.txt" "$lic/volk/LICENSE.md" \
-         "$lic/Vulkan-Headers/LICENSE.md" "$lic/Zydis/LICENSE.txt" "$lic/FidelityFX FSR/LICENSE.txt" "$lic/SMAA/LICENSE.txt" \
+         "$lic/Vulkan-Headers/LICENSE.md" "$lic/Zydis/LICENSE.txt" "$lic/FidelityFX FSR/LICENSE.txt" "$lic/FidelityFX FSR 3/LICENSE.txt" "$lic/SMAA/LICENSE.txt" \
          "$lic/nxdk/README.txt" "$lic/XbSymbolDatabase/LICENSE.txt" \
          "$lic/MoltenVK/LICENSE.txt" "$lic/MoltenVK/SPIRV-Cross-LICENSE.txt" "$lic/MoltenVK/cereal-LICENSE.txt" \
          "$ios_kit/lib/lib${game}_ios_kit.a" "$ios_kit/include/guest.hpp" "$ios_kit/include/x87_math.hpp" \

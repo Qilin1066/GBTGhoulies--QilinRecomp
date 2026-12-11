@@ -28,6 +28,7 @@
 #include "strf.hpp"
 #include "host.hpp"
 #include "hud_placement.hpp"
+#include "scene_motion.hpp"
 #include "input.hpp"
 #include "texture_packs.hpp"
 #include "ui/frame_times.hpp"
@@ -948,6 +949,63 @@ int main() {
             CHECK(!packs.update() && !packs.ready(name) && packs.replacement(name, false) == nullptr);
         }
         std::filesystem::remove_all(dir, ec);
+    }
+
+    // FSR 3's camera motion (scene_motion.hpp): a D3D perspective camera
+    // moved and turned a little; a point of the world on this frame's screen
+    // is carried to where it was on the last frame's, its lens found again,
+    // and a turn by half the view is a cut.
+    {
+        namespace sm = host::scene_motion;
+        const double fov = 1.0, zn = 0.5, zf = 500, qz = zf / (zf - zn), cot = 1 / std::tan(fov / 2), aspect = 4.0 / 3;
+        auto camera = [&](double x, double yaw) {  // view (turned about y, moved along x) then projection: rows
+            const double c = std::cos(yaw), s = std::sin(yaw);
+            const sm::Mat view = {c, 0, -s, -c * x, 0, 1, 0, 0, s, 0, c, -s * x, 0, 0, 0, 1};
+            const sm::Mat proj = {cot / aspect, 0, 0, 0, 0, cot, 0, 0, 0, 0, qz, -qz * zn, 0, 0, 1, 0};
+            return sm::mul(proj, view);
+        };
+        const float scale[3] = {320, -240, 1}, offset[3] = {320, 240, 0};
+        auto screen = [&](const sm::Mat& clip) {
+            float f[16];
+            for (int k = 0; k < 16; ++k) f[k] = float(clip[size_t(k)]);
+            return sm::screen_matrix(f, scale, offset, 1.0f);
+        };
+        const sm::Mat before = camera(0, 0), now = camera(0.3, 0.05);
+        const sm::Camera cam = sm::find_camera(screen(before), screen(now), now, 640, 480);
+        CHECK(cam.found && !cam.cut);
+        CHECK(std::abs(cam.fov_y - 1.0f) < 1e-3f && std::abs(cam.near_plane - 0.5f) < 1e-2f && std::abs(cam.far_plane - 500.0f) < 5.0f);
+        const double world[4] = {1, 2, 10, 1};
+        auto project = [&](const sm::Mat& m, double* x, double* y, double* z) {
+            double v[4] = {};
+            for (int r = 0; r < 4; ++r)
+                for (int k = 0; k < 4; ++k) v[r] += m[size_t(r * 4 + k)] * world[k];
+            *x = v[0] / v[3], *y = v[1] / v[3], *z = v[2] / v[3];
+        };
+        double x0, y0, z0, x1, y1, z1, rx = 0, ry = 0;
+        project(screen(before), &x0, &y0, &z0);
+        project(screen(now), &x1, &y1, &z1);
+        CHECK(sm::carry(cam.reproject, x1, y1, z1, &rx, &ry));
+        CHECK(std::abs(rx - x0) < 0.01 && std::abs(ry - y0) < 0.01 && std::abs(x1 - x0) > 5);
+        CHECK(sm::find_camera(screen(before), screen(camera(0, 0.8)), before, 640, 480).cut);
+    }
+
+    // What a program's position depends on (scene_motion.hpp): the world's
+    // row and the camera's, not a constant only a colour reads; all of them
+    // through a0.
+    {
+        namespace vsh = gfx::vsh;
+        vsh::Program p;
+        vsh::Instruction world, colour, place;
+        world.mac = vsh::Mac::Dp4, world.a.kind = vsh::Src::Input, world.b.kind = vsh::Src::Const, world.constant = 2;
+        world.temp = 1, world.mac_temp_mask = 8;
+        colour.mac = vsh::Mac::Mov, colour.a.kind = vsh::Src::Const, colour.constant = 40, colour.out_mask = 15, colour.out_address = vsh::kD0;
+        place.mac = vsh::Mac::Dph, place.a.kind = vsh::Src::Temp, place.a.index = 1, place.b.kind = vsh::Src::Const, place.constant = 70;
+        place.out_mask = 8, place.out_address = vsh::kPos, place.final = true;
+        p.code = {world, colour, place};
+        const auto used = host::scene_motion::position_constants(p);
+        CHECK(used[0] == (uint64_t(1) << 2) && used[1] == (uint64_t(1) << 6) && used[2] == 0 && used[3] == 0);
+        p.code[0].relative = true;
+        CHECK(host::scene_motion::position_constants(p)[3] == ~0ull);
     }
 
     // The HUD's custom placement (hud_placement.hpp): a corner group squeezed

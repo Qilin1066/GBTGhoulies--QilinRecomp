@@ -462,14 +462,28 @@ void Menu::display_page() {
     any |= ImGui::RadioButton("Fill the window", &scaling, int(platform::Settings::Scaling::Stretch));
     if (any) s_.scaling = platform::Settings::Scaling(scaling), changed();
     if (ImGui::Checkbox("Smooth (bilinear; off: sharp pixels)", &s_.smooth)) changed();
-    if (ImGui::Checkbox("SMAA anti-aliasing", &s_.smaa)) changed();
-    ImGui::SameLine();
-    ImGui::TextDisabled("(smooths jagged edges; with a higher render resolution, smoother still)");
+    {
+        // Anti-aliasing: one of SMAA and FSR 3 (in its mode), or neither.
+        using Fsr3 = platform::Settings::Fsr3;
+        static const char* const kAa[] = {"Off", "SMAA", "AMD FSR 3: native", "AMD FSR 3: quality (1.5x)", "AMD FSR 3: balanced (1.7x)",
+                                          "AMD FSR 3: performance (2x)"};
+        int aa = s_.fsr3 != Fsr3::Off ? 1 + int(s_.fsr3) : s_.smaa ? 1 : 0;
+        if (ImGui::Combo("Anti-aliasing", &aa, kAa, 6)) s_.smaa = aa == 1, s_.fsr3 = aa >= 2 ? Fsr3(aa - 1) : Fsr3::Off, changed();
+        ImGui::SameLine();
+        ImGui::TextDisabled(aa >= 3   ? "(the 3D scene smoothed over frames, drawn smaller and upscaled)"
+                            : aa == 2 ? "(the 3D scene smoothed over frames)"
+                                      : "(smooths jagged edges; with a higher render resolution, smoother still)");
+        if (s_.fsr3 != Fsr3::Off) {
+            if (ImGui::Checkbox("FSR 3 frame generation", &s_.fsr3_fg)) changed();
+            ImGui::SameLine();
+            ImGui::TextDisabled("(a frame made between each two; best with vsync)");
+        }
+    }
     if (ImGui::Checkbox("AMD FSR 1 upscaling", &s_.fsr)) changed();
     ImGui::SameLine();
     ImGui::TextDisabled(s_.scaling == platform::Settings::Scaling::Integer ? "(not at whole multiples)"
                                                                            : "(where the picture is shown larger than it's drawn)");
-    if (s_.fsr) {
+    if (s_.fsr || s_.fsr3 != platform::Settings::Fsr3::Off) {  // FSR 1's and FSR 3's
         int sharp = int(s_.sharpness);
         if (ImGui::SliderInt("FSR sharpness", &sharp, 0, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp)) s_.sharpness = uint32_t(sharp), changed();
     }

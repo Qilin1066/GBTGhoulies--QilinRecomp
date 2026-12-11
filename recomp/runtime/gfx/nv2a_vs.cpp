@@ -24,6 +24,7 @@ struct Vs {
     Builder b{spv::Stage::Vertex};
     Id f = b.t_float(), v4 = b.t_vec(4), i32 = b.t_int(), boolean = b.t_bool();
     Id consts = b.uniform_vec4_array(kVsUniformVec4s, 0, 0);
+    Id block = consts;    // the constants the program reads (motion_vertex_program runs it on two)
     Id inputs[16] = {};
     Id temps[13] = {};    // r0-r11, r12 = oPos
     Id outputs[13] = {};  // o-registers by address (oPos is temps[12])
@@ -38,7 +39,7 @@ struct Vs {
             i = b.op(op::IAdd, i32, {a0 ? a0 : b.c_int(0), i});
             i = b.ext(glsl::SClamp, i32, {i, b.c_int(0), b.c_int(kVsConstants - 1)});
         }
-        return b.uniform_vec4(consts, i);
+        return b.uniform_vec4(block, i);
     }
 
     Id read(const vsh::Operand& o, const vsh::Instruction& in) {
@@ -93,6 +94,58 @@ struct Vs {
     Id cmp(uint16_t compare, Id a, Id c) {  // 1.0 per component where it holds, else 0.0
         const Id bv = b.t_bvec(4);
         return b.op(op::Select, v4, {b.op(compare, bv, {a, c}), b.splat(b.c_float(1)), zero4});
+    }
+
+    // The program from its start, on `block`'s constants: the registers as
+    // it leaves them (oPos in temps[12]).
+    void run(const vsh::Program& program) {
+        a0 = 0;
+        for (Id& t : temps) t = w1;
+        temps[12] = zero4;
+        for (Id& o : outputs) o = w1;
+
+        for (const vsh::Instruction& in : program.code) {
+            // Every operand is read before anything is written.
+            const Id a = read(in.a, in), bb = read(in.b, in), c = read(in.c, in);
+            Id m = 0, l = 0;
+            if (in.mac == vsh::Mac::Arl) {
+                a0 = b.op(op::ConvertFToS, i32, {b.ext(glsl::Floor, f, {x(a)})});
+            } else if (in.mac != vsh::Mac::Nop) {
+                m = mac(in, a, bb, c);
+            }
+            if (in.ilu != vsh::Ilu::Nop) l = ilu(in, c);
+            if (m && in.mac_temp_mask) temps[in.temp] = masked(temps[in.temp], m, in.mac_temp_mask);
+            if (l && in.ilu_temp_mask) temps[in.ilu_temp()] = masked(temps[in.ilu_temp()], l, in.ilu_temp_mask);
+            if (in.out_mask) {
+                const Id v = in.out_from_ilu ? l : m;
+                if (!v) throw std::runtime_error("vertex program: an output write with no operation");
+                if (in.out_is_const) throw std::runtime_error("vertex program: writes to constants aren't supported yet");
+                if (in.out_address == vsh::kPos) temps[12] = masked(temps[12], v, in.out_mask);
+                else if (in.out_address < 13) outputs[in.out_address] = masked(outputs[in.out_address], v, in.out_mask);
+            }
+            if (in.final) break;
+        }
+    }
+
+    // oPos as the rasteriser takes it, from `block`'s screen uniforms.
+    Id clip() {
+        // Screen space (what the program computes, D3D's viewport transform
+        // included) to clip space: x and y over the target, z over the depth
+        // scale, all times w, so the rasteriser divides them back.
+        const Id pos = temps[12];
+        const Id screen = b.uniform_vec4(block, b.c_int(kVsScreen));
+        const Id pw = w(pos);
+        auto axis = [&](Id v, uint32_t k, bool centred) {
+            Id t = b.op(op::FMul, f, {v, b.extract(f, screen, k)});
+            if (centred) t = b.op(op::FSub, f, {t, b.c_float(1)});
+            return b.op(op::FMul, f, {t, pw});
+        };
+        // Squeezed across about a point first (the HUD at wide shapes): z + (x - z) * y,
+        // exactly x where y is 1 and z 0.
+        const Id pixel = b.uniform_vec4(block, b.c_int(kVsPixels));
+        const Id about = b.extract(f, pixel, 2);
+        const Id across = b.op(op::FAdd, f, {about, b.op(op::FMul, f, {b.op(op::FSub, f, {x(pos), about}), b.extract(f, pixel, 1)})});
+        return b.vec4(axis(across, 0, true), axis(y(pos), 1, true), axis(z(pos), 2, false), pw);
     }
 
     Id mac(const vsh::Instruction& in, Id a, Id bb, Id c) {
@@ -184,49 +237,8 @@ std::vector<uint32_t> vertex_program(const vsh::Program& program, uint32_t input
             s.inputs[n] = s.w1;
         }
     }
-    for (Id& t : s.temps) t = s.w1;
-    s.temps[12] = s.zero4;
-    for (Id& o : s.outputs) o = s.w1;
-
-    for (const vsh::Instruction& in : program.code) {
-        // Every operand is read before anything is written.
-        const Id a = s.read(in.a, in), bb = s.read(in.b, in), c = s.read(in.c, in);
-        Id mac = 0, ilu = 0;
-        if (in.mac == vsh::Mac::Arl) {
-            s.a0 = b.op(op::ConvertFToS, s.i32, {b.ext(glsl::Floor, s.f, {s.x(a)})});
-        } else if (in.mac != vsh::Mac::Nop) {
-            mac = s.mac(in, a, bb, c);
-        }
-        if (in.ilu != vsh::Ilu::Nop) ilu = s.ilu(in, c);
-        if (mac && in.mac_temp_mask) s.temps[in.temp] = s.masked(s.temps[in.temp], mac, in.mac_temp_mask);
-        if (ilu && in.ilu_temp_mask) s.temps[in.ilu_temp()] = s.masked(s.temps[in.ilu_temp()], ilu, in.ilu_temp_mask);
-        if (in.out_mask) {
-            const Id v = in.out_from_ilu ? ilu : mac;
-            if (!v) throw std::runtime_error("vertex program: an output write with no operation");
-            if (in.out_is_const) throw std::runtime_error("vertex program: writes to constants aren't supported yet");
-            if (in.out_address == vsh::kPos) s.temps[12] = s.masked(s.temps[12], v, in.out_mask);
-            else if (in.out_address < 13) s.outputs[in.out_address] = s.masked(s.outputs[in.out_address], v, in.out_mask);
-        }
-        if (in.final) break;
-    }
-
-    // Screen space (what the program computes, D3D's viewport transform
-    // included) to clip space: x and y over the target, z over the depth
-    // scale, all times w, so the rasteriser divides them back.
-    const Id pos = s.temps[12];
-    const Id screen = b.uniform_vec4(s.consts, b.c_int(kVsScreen));
-    const Id pw = s.w(pos);
-    auto axis = [&](Id v, uint32_t k, bool centred) {
-        Id t = b.op(op::FMul, s.f, {v, b.extract(s.f, screen, k)});
-        if (centred) t = b.op(op::FSub, s.f, {t, b.c_float(1)});
-        return b.op(op::FMul, s.f, {t, pw});
-    };
-    // Squeezed across about a point first (the HUD at wide shapes): z + (x - z) * y,
-    // exactly x where y is 1 and z 0.
-    const Id pixel = b.uniform_vec4(s.consts, b.c_int(kVsPixels));
-    const Id about = b.extract(s.f, pixel, 2);
-    const Id x = b.op(op::FAdd, s.f, {about, b.op(op::FMul, s.f, {b.op(op::FSub, s.f, {s.x(pos), about}), b.extract(s.f, pixel, 1)})});
-    const Id clip = b.vec4(axis(x, 0, true), axis(s.y(pos), 1, true), axis(s.z(pos), 2, false), pw);
+    s.run(program);
+    const Id clip = s.clip();
     const Id position = b.builtin_var(spv::Storage::Output, s.v4, spv::builtin::Position);
     b.decorate(position, spv::deco::Invariant);
     b.store(position, clip);
@@ -237,6 +249,7 @@ std::vector<uint32_t> vertex_program(const vsh::Program& program, uint32_t input
     // at most the hardware's 63.875 (the 6.3 size field D3D clamps to 0x1FF).
     bool writes_size = false;
     for (const auto& in : program.code) writes_size |= in.out_mask && !in.out_is_const && in.out_address == vsh::kPts;
+    const Id screen = b.uniform_vec4(s.consts, b.c_int(kVsScreen));
     const Id size_in = writes_size ? s.x(s.outputs[vsh::kPts]) : b.extract(s.f, screen, 3);
     const Id point_size = b.builtin_var(spv::Storage::Output, s.f, spv::builtin::PointSize);
     const Id pixels = b.extract(s.f, b.uniform_vec4(s.consts, b.c_int(kVsPixels)), 0);  // the render resolution's scale
@@ -257,6 +270,40 @@ std::vector<uint32_t> vertex_program(const vsh::Program& program, uint32_t input
     for (uint32_t t = 0; t < 4; ++t) out(kVaryT0 + t, s.outputs[vsh::kT0 + t]);
     out(kVaryB0, sat(s.outputs[vsh::kB0]));
     out(kVaryB1, sat(s.outputs[vsh::kB1]));
+    return b.finish(s.interface);
+}
+
+// FSR 3's motion of a thing that moves on its own: the program run twice,
+// on this frame's constants (binding 0) and on the last frame's (binding 1),
+// placed by this frame's (the same position, rounded alike, as the draw's,
+// for its depth test against the scene's) with both positions passed on.
+std::vector<uint32_t> motion_vertex_program(const vsh::Program& program, uint32_t inputs) {
+    Vs s;
+    Builder& b = s.b;
+    b.exact_arithmetic(true);
+    for (uint32_t n = 0; n < 16; ++n) {
+        if (inputs & (1u << n)) {
+            const Id v = b.input(s.v4, n);
+            s.interface.push_back(v);
+            s.inputs[n] = b.load(s.v4, v);
+        } else {
+            s.inputs[n] = s.w1;
+        }
+    }
+    s.run(program);
+    const Id now = s.clip();
+    s.block = b.uniform_vec4_array(kVsUniformVec4s, 0, 1);
+    s.run(program);
+    const Id before = s.clip();
+    const Id position = b.builtin_var(spv::Storage::Output, s.v4, spv::builtin::Position);
+    b.decorate(position, spv::deco::Invariant);
+    b.store(position, now);
+    s.interface.push_back(position);
+    for (const auto& [location, value] : {std::pair{0u, now}, std::pair{1u, before}}) {
+        const Id v = b.output(s.v4, location);
+        b.store(v, value);
+        s.interface.push_back(v);
+    }
     return b.finish(s.interface);
 }
 

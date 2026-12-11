@@ -42,6 +42,9 @@ void apply(gfx::Renderer& r, platform::Input& input, const platform::Settings& s
     p.fsr = s.fsr;
     p.sharpness = float(s.sharpness) / 100.0f;
     p.smaa = s.smaa;
+    p.fsr3 = s.fsr3 != platform::Settings::Fsr3::Off;
+    p.fsr3_ratio = platform::fsr3_ratio(s.fsr3);
+    p.fsr3_fg = p.fsr3 && s.fsr3_fg;
     p.look = gfx::Picture::Look(uint8_t(s.look));
     p.scanlines = float(s.scanlines) / 100.0f;
     p.mask = float(s.mask) / 100.0f;

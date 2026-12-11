@@ -39,7 +39,7 @@ for f in "Play $title" README.txt kit/qilin kit/build-flags.txt kit/files.txt ki
 done
 for f in "Play $title" kit/qilin kit/toolchain/zig/zig; do [ -x "$top/$f" ] || fail "$f isn't executable"; done
 for f in GBTGhoulies--QilinRecomp/LICENSE.txt zig/LICENSE zig/lib/libcxx/LICENSE.TXT SDL3/LICENSE.txt "Dear ImGui/LICENSE.txt" \
-         volk/LICENSE.md Vulkan-Headers/LICENSE.md Zydis/LICENSE.txt Zydis/Zycore-LICENSE.txt "FidelityFX FSR/LICENSE.txt" \
+         volk/LICENSE.md Vulkan-Headers/LICENSE.md Zydis/LICENSE.txt Zydis/Zycore-LICENSE.txt "FidelityFX FSR/LICENSE.txt" "FidelityFX FSR 3/LICENSE.txt" \
          SMAA/LICENSE.txt nxdk/README.txt XbSymbolDatabase/LICENSE.txt; do
     [ -s "$top/LICENSES/$f" ] || fail "no LICENSES/$f"
 done

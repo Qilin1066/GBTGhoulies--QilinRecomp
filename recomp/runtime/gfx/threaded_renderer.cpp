@@ -93,7 +93,7 @@ private:
 enum class Op : uint8_t {
     Clear, Present, PresentAgain, ShowFront, SetPicture, SetAnisotropy, SetOverlay, WriteFrameBuffer, WriteFrameBufferRect,
     SetGammaRamp, CreateTexture, UpdateTexture, DestroyTexture, ArenaFree, Draw, CreateRenderTarget, CreateDepthTarget,
-    SetRenderTarget, PackDepth, WriteRenderTarget, CopyFrameToTarget
+    SetRenderTarget, PackDepth, WriteRenderTarget, CopyFrameToTarget, EndScene
 };
 struct Cmd {
     Op op;
@@ -110,7 +110,7 @@ struct DrawRec {
     explicit DrawRec(const DrawCmd& c) : cmd(c) {}
     DrawCmd cmd;
     size_t attributes[16];
-    size_t indices = kNone, indices_u16 = kNone, vs_uniforms = kNone, fs_uniforms = kNone;
+    size_t indices = kNone, indices_u16 = kNone, vs_uniforms = kNone, vs_uniforms_before = kNone, fs_uniforms = kNone;
 };
 
 struct Batch {
@@ -191,6 +191,11 @@ public:
         cur_->cmds.push_back(k);
     }
     const Picture& picture() const override { return picture_; }
+    void end_scene(const SceneEnd& s) override {
+        Cmd k{Op::EndScene};
+        k.at = cur_->bytes.put(&s, sizeof s);
+        cur_->cmds.push_back(k);
+    }
     void set_anisotropy(uint32_t level) override { cur_->cmds.push_back({Op::SetAnisotropy, level}); }
     uint32_t max_anisotropy() const override { return max_anisotropy_; }
     bool overlay(Overlay& out) const override {
@@ -292,15 +297,19 @@ public:
             // renderer looks at no others (put_vertex_uniforms).
             Read& read = read_[size_t(c.vs_key ^ c.vs_key >> 32) % read_.size()];
             if (!read.valid || read.key != c.vs_key) read = {true, c.vs_key, vs_uniforms_read(rec.cmd.vs_program)};
-            std::byte* to = b.bytes.take(size_t(nv2a::kVsUniformVec4s) * 16, &rec.vs_uniforms);
-            const auto* from = reinterpret_cast<const std::byte*>(c.vs_uniforms);
-            for (uint32_t w = 0; w < 4; ++w)
-                for (uint64_t bits = read.bits[w]; bits;) {
-                    const uint32_t lo = uint32_t(std::countr_zero(bits)), n = uint32_t(std::countr_one(bits >> lo));
-                    const size_t at = size_t(w) * 64 + lo, count = std::min<size_t>(n, nv2a::kVsUniformVec4s > at ? nv2a::kVsUniformVec4s - at : 0);
-                    if (count) std::memcpy(to + at * 16, from + at * 16, count * 16);
-                    bits = lo + n >= 64 ? 0 : bits & ~((uint64_t(1) << (lo + n)) - 1);
-                }
+            auto keep = [&](const float* uniforms, size_t* at_bytes) {
+                std::byte* to = b.bytes.take(size_t(nv2a::kVsUniformVec4s) * 16, at_bytes);
+                const auto* from = reinterpret_cast<const std::byte*>(uniforms);
+                for (uint32_t w = 0; w < 4; ++w)
+                    for (uint64_t bits = read.bits[w]; bits;) {
+                        const uint32_t lo = uint32_t(std::countr_zero(bits)), n = uint32_t(std::countr_one(bits >> lo));
+                        const size_t at = size_t(w) * 64 + lo, count = std::min<size_t>(n, nv2a::kVsUniformVec4s > at ? nv2a::kVsUniformVec4s - at : 0);
+                        if (count) std::memcpy(to + at * 16, from + at * 16, count * 16);
+                        bits = lo + n >= 64 ? 0 : bits & ~((uint64_t(1) << (lo + n)) - 1);
+                    }
+            };
+            keep(c.vs_uniforms, &rec.vs_uniforms);
+            if (c.vs_uniforms_before) keep(c.vs_uniforms_before, &rec.vs_uniforms_before);
         }
         if (c.fs_uniforms) {
             // The draw before's when the same (most are: their state is the
@@ -517,6 +526,12 @@ private:
                 break;
             }
             case Op::SetAnisotropy: r_->set_anisotropy(k.a); break;
+            case Op::EndScene: {
+                SceneEnd s;
+                std::memcpy(static_cast<void*>(&s), b.bytes.at(k.at), sizeof s);
+                r_->end_scene(s);
+                break;
+            }
             case Op::SetOverlay: r_->set_overlay(std::move(b.overlays[k.at])); break;
             case Op::WriteFrameBuffer: r_->write_frame_buffer(k.a, b.images[k.at]); break;
             case Op::WriteFrameBufferRect: r_->write_frame_buffer_rect(k.a, k.b, k.c, b.images[k.at]); break;
@@ -545,6 +560,7 @@ private:
                 if (rec.indices != kNone) c.indices = reinterpret_cast<const uint32_t*>(b.bytes.at(rec.indices));
                 if (rec.indices_u16 != kNone) c.indices_u16 = b.bytes.at(rec.indices_u16);
                 if (rec.vs_uniforms != kNone) c.vs_uniforms = reinterpret_cast<const float*>(b.bytes.at(rec.vs_uniforms));
+                if (rec.vs_uniforms_before != kNone) c.vs_uniforms_before = reinterpret_cast<const float*>(b.bytes.at(rec.vs_uniforms_before));
                 if (rec.fs_uniforms != kNone) c.fs_uniforms = reinterpret_cast<const float*>(b.bytes.at(rec.fs_uniforms));
                 for (uint32_t& t : c.textures) t = real(t);
                 r_->draw(c);

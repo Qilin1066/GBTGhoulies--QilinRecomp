@@ -49,6 +49,7 @@
 #include "clock.hpp"
 #include "host.hpp"
 #include "hud_placement.hpp"
+#include "scene_motion.hpp"
 #include "profiler.hpp"
 #include "sched.hpp"
 #include "window.hpp"
@@ -133,6 +134,37 @@ struct Device {
     uint32_t depth = 0;                   // guest surface, or 0
     uint32_t vblank_callback = 0, vblank_data = 0;
     uint32_t vblanks = 0, swaps = 0;
+    // FSR 3 (Picture::fsr3, docs/graphics.md "FSR 3"): this frame's 3D draws
+    // into the back buffer, each projection to the screen, and last frame's,
+    // for the lens and the reprojection (scene_motion.hpp); whether a 3D draw
+    // came yet, and whether the scene was ended (the HUD's first draw).
+    struct Scene {
+        struct Seen {
+            uint32_t draws = 0;
+            scene_motion::Mat clip{}, screen{};
+        };
+        std::unordered_map<uint64_t, Seen> cameras;  // this frame's camera matrices (with the screen's), by their floats
+        scene_motion::Mat before{};                  // last frame's camera's screen matrix
+        bool had = false;                            // last frame had one
+        float width = 640, height = 480;             // the back buffer's, the game's pixels
+        bool drawn = false, ended = false;
+        // Things that move on their own (DrawCmd::vs_uniforms_before): each
+        // 3D draw's vertex uniforms, this frame's and last frame's, by the
+        // draw (its program, primitive, vertices, indices and first texture,
+        // and how many such came before it this frame).
+        struct Object {
+            std::vector<float> now, before;
+            uint32_t swap = ~0u;  // d.swaps when `now` was written
+        };
+        std::unordered_map<uint64_t, Object> objects;
+        std::unordered_map<uint64_t, uint32_t> occurrences;               // this frame's, by the draw
+        struct Masks {
+            std::array<uint64_t, 4> compared{}, read{};  // the vec4s compared (its position's), and kept (all it reads)
+        };
+        std::unordered_map<uint64_t, Masks> masks;  // by program
+        uint32_t swept = 0;                                              // d.swaps at the last sweep of objects
+        uint32_t moved = 0;                                              // this frame's draws that moved on their own
+    } scene;
     // Bumped whenever the CPU may have changed a resource's memory: a lock
     // or a destroy (both reach D3D_BlockOnResource), or a CopyRects. A
     // render target's memory is compared again only after one of these,
@@ -207,6 +239,9 @@ struct Device {
     // Programs that place vertices by one matrix, oPos = (v0·c[n], …, v0·c[n+3])
     // as the first four instructions: n (0-191), or -1 (flat_overlay).
     std::unordered_map<uint64_t, int> position_matrix;
+    // Programs that take the eye position to clip space by four constants
+    // in a row (the projection: camera_matrix_of): the first, or -1.
+    std::unordered_map<uint64_t, int> camera_matrix;
     // Each stage's palette as last read, with its hash (stage_texture).
     struct StagePalette {
         std::array<uint8_t, 256 * 4> bytes{};
@@ -1340,6 +1375,9 @@ void apply_settings(Device& d, const platform::Settings& s) {
     p.fsr = s.fsr;
     p.sharpness = float(s.sharpness) / 100.0f;
     p.smaa = s.smaa;
+    p.fsr3 = s.fsr3 != platform::Settings::Fsr3::Off;
+    p.fsr3_ratio = platform::fsr3_ratio(s.fsr3);
+    p.fsr3_fg = p.fsr3 && s.fsr3_fg;
     p.look = gfx::Picture::Look(uint8_t(s.look));
     p.scanlines = float(s.scanlines) / 100.0f;
     p.mask = float(s.mask) / 100.0f;
@@ -1642,6 +1680,8 @@ void capture_step(rt::Context& c, Device& d) {
 // device (the only kind CreateDevice makes here) COPY and BYPASSCOPY do
 // nothing (the copy is for a copy-swap device's separate front buffer) and
 // FINISH flips, so a swap without FINISH only returns the count.
+void next_fsr3_frame(Device& d);  // FSR 3's scene, at a Swap (with issue_draw)
+
 void swap(rt::Context& c) {
     Device& d = device("D3DDevice_Swap");
     const uint32_t flags = arg(c, 0) ? arg(c, 0) : 5u;
@@ -1660,6 +1700,7 @@ void swap(rt::Context& c) {
     }
     if (d.menu) d.menu->tick();  // what's drawn over this frame (the hint, the frame rate counter, the skip prompt)
     const auto present_from = std::chrono::steady_clock::now();
+    next_fsr3_frame(d);
     d.renderer->present();
     if (d.menu && d.config.settings && d.config.settings->performance_overlay) {
         const auto now = std::chrono::steady_clock::now();
@@ -2089,6 +2130,29 @@ struct Vertices {
     uint32_t constant = 0;  // bit n: attr[n] is one vec4 for every vertex (gfx::DrawCmd::constant_inputs)
     Vertices() { std::fill_n(arena, 16, gfx::DrawCmd::kNoArena); }
 };
+
+// The constant the projection starts at in a program whose first four
+// writes of oPos are dp4 (or dph) oPos.x … oPos.w of one temporary (the
+// eye position) with four constants in a row; else -1. (The writes after
+// them are D3D's screen-space step, from r12, which oPos is.)
+int camera_matrix_of(const gfx::vsh::Program& p) {
+    int n = -1, seen = 0, temp = -1;
+    gfx::vsh::Mac mac = gfx::vsh::Mac::Nop;
+    for (const gfx::vsh::Instruction& in : p.code) {
+        if (in.out_is_const || in.out_address != gfx::vsh::kPos || !in.out_mask) continue;
+        if (seen == 15) break;
+        const int i = std::countl_zero(uint8_t(in.out_mask << 4));  // x 0 … w 3
+        const gfx::vsh::Operand& a = in.a;
+        if (in.out_from_ilu || (in.mac != gfx::vsh::Mac::Dp4 && in.mac != gfx::vsh::Mac::Dph) || std::popcount(in.out_mask) != 1 || in.relative ||
+            a.kind != gfx::vsh::Src::Temp || a.negate || a.swizzle[0] != 0 || a.swizzle[1] != 1 || a.swizzle[2] != 2 || a.swizzle[3] != 3 ||
+            in.b.kind != gfx::vsh::Src::Const || in.b.negate)
+            return -1;
+        if (i == 0) n = in.constant, seen = 0, temp = a.index, mac = in.mac;
+        if (n < 0 || in.constant != n + i || a.index != temp || in.mac != mac || (seen & (1 << i))) return -1;
+        seen |= 1 << i;
+    }
+    return seen == 15 && n + 4 <= 192 ? n : -1;
+}
 
 // The constant a program's position matrix starts at, if its first four
 // instructions are dp4 oPos.x … oPos.w of v0 with four constants in a row;
@@ -3551,6 +3615,7 @@ struct Translated {
     std::vector<float> fsu;
     bool passthrough = false, fixed_function = false;
     const int* position_at = nullptr;  // the program's position matrix (flat draws), where known
+    const int* camera_at = nullptr;    // the program's camera matrix (FSR 3), where known
     StageBinding binding;
 };
 
@@ -3640,7 +3705,7 @@ void translate_state(rt::Context& c, Device& d, const char* fn, uint32_t prim, c
             if (!prog) unmodelled(fn, "a vertex program that doesn't decode (" + error + ")");
         }
     }
-    if (prog && !passthrough) d.position_matrix[vs_key] = position_matrix_of(*prog);
+    if (prog && !passthrough) d.position_matrix[vs_key] = position_matrix_of(*prog), d.camera_matrix[vs_key] = camera_matrix_of(*prog);
     auto& vs_code = shader_code(d, vs_key);
     if (vs_code.empty()) {
         try {
@@ -3817,6 +3882,7 @@ void translate_state(rt::Context& c, Device& d, const char* fn, uint32_t prim, c
     for (uint32_t stage = 0; stage < 4; ++stage) cmd.textures[stage] = o.binding.textures[stage], cmd.samplers[stage] = o.binding.samplers[stage];
     o.passthrough = passthrough, o.fixed_function = fixed_function;
     o.position_at = passthrough ? nullptr : find_kept(d, d.position_matrix, vs_key);
+    o.camera_at = passthrough ? nullptr : find_kept(d, d.camera_matrix, vs_key);
 }
 
 // Everything translate_state reads, compared whole: the dirty flags, the
@@ -3875,7 +3941,7 @@ void compare_translations(const Device& d, const char* fn, StateCache& sc, const
                 x.fs_setup == y.fs_setup, "shaders");
     differs(a.cs == fresh.cs, "combiners");
     differs(a.fsu.size() == fresh.fsu.size() && std::memcmp(a.fsu.data(), fresh.fsu.data(), a.fsu.size() * 4) == 0, "pixel uniforms");
-    differs(a.passthrough == fresh.passthrough && a.fixed_function == fresh.fixed_function && a.position_at == fresh.position_at, "vertex program kind");
+    differs(a.passthrough == fresh.passthrough && a.fixed_function == fresh.fixed_function && a.position_at == fresh.position_at && a.camera_at == fresh.camera_at, "vertex program kind");
     differs(x.blend == y.blend && x.src_color == y.src_color && x.dst_color == y.dst_color && x.src_alpha == y.src_alpha && x.dst_alpha == y.dst_alpha &&
                 x.color_op == y.color_op && x.alpha_op == y.alpha_op && x.write_mask == y.write_mask &&
                 std::memcmp(x.blend_constant, y.blend_constant, sizeof x.blend_constant) == 0, "blending");
@@ -3896,6 +3962,44 @@ void compare_translations(const Device& d, const char* fn, StateCache& sc, const
     if (++sc.differed <= 20)
         std::fprintf(stderr, "qilin: state cache: draw %llu of frame %u (%s) kept a translation that differs in %s\n",
                      (unsigned long long)(sc.hits + sc.misses), d.swaps, fn, what.c_str());
+}
+
+// FSR 3's scene ends (Renderer::end_scene): with the reprojection and the
+// lens, from the projection most of this frame's 3D draws used and last frame's.
+void end_fsr3_scene(Device& d) {
+    d.scene.ended = true;
+    const Device::Scene::Seen* now = nullptr;
+    for (const auto& [key, seen] : d.scene.cameras)
+        if (!now || seen.draws > now->draws) now = &seen;
+    scene_motion::Camera cam;
+    if (now && d.scene.had) cam = scene_motion::find_camera(d.scene.before, now->screen, now->clip, d.scene.width, d.scene.height);
+    d.scene.had = now != nullptr;
+    if (now) d.scene.before = now->screen;
+    gfx::Renderer::SceneEnd e;
+    e.camera = cam.found;
+    e.cut = cam.cut;
+    std::copy(cam.reproject.begin(), cam.reproject.end(), e.reproject);
+    e.fov_y = cam.fov_y, e.near_plane = cam.near_plane, e.far_plane = cam.far_plane;
+    static const bool trace = std::getenv("QILIN_FSR3_TRACE") != nullptr;
+    if (trace)
+        std::fprintf(stderr, "qilin: FSR 3 frame %u: %zu camera matrices, the most drawn %u times%s%s; fov %.1f, planes %.2f to %.0f; %u draws moved on their own\n",
+                     d.swaps, d.scene.cameras.size(), now ? now->draws : 0u, cam.found ? "" : ", no motion", cam.cut ? ", a cut" : "",
+                     double(cam.fov_y) * 57.29578, double(cam.near_plane), double(cam.far_plane), d.scene.moved);
+    d.renderer->end_scene(e);
+}
+
+// FSR 3, at a Swap: the scene ended if the HUD didn't end it.
+void next_fsr3_frame(Device& d) {
+    if (d.picture.fsr3 && d.scene.drawn && !d.scene.ended) end_fsr3_scene(d);
+    if (!d.scene.drawn) d.scene.had = false;
+    d.scene.cameras.clear();
+    d.scene.occurrences.clear();
+    d.scene.moved = 0;
+    if (d.swaps >= d.scene.swept + 600) {  // the draws not seen lately forgotten
+        d.scene.swept = d.swaps;
+        std::erase_if(d.scene.objects, [&](const auto& e) { return e.second.swap + 2 < d.swaps; });
+    }
+    d.scene.drawn = d.scene.ended = false;
 }
 
 void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertices&& v, std::vector<uint32_t> seq, bool indexed,
@@ -4197,6 +4301,85 @@ void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertic
     // QILIN_NO_DRAW=1: nothing drawn (clears and presents only), so a slow
     // test machine reaches the frame rates a fast one does.
     static const bool no_draw = std::getenv("QILIN_NO_DRAW") != nullptr;
+    // FSR 3's scene: the 3D draws into the back buffer (depth tested, not
+    // flat), each program's camera matrix counted (with the screen's), until
+    // the first draw after them that's flat or isn't depth tested (the HUD,
+    // which the game draws depth tested but flat) ends it.
+    if (d.picture.fsr3 && !d.scene.ended &&
+        std::find(d.frame_buffers.begin(), d.frame_buffers.end(), ld(c, dev + kDevRenderTarget)) != d.frame_buffers.end()) {
+        if (!flat && !passthrough && cmd.depth_test) {
+            if (const int* at = tr.camera_at; at && *at >= 0) {
+                const float* m = &vsu[size_t(*at) * 4];
+                const float depth_scale = zscale > 0 ? 1.0f / zscale : 1.0f;
+                uint64_t key = 0xcbf29ce484222325ull;
+                auto mix = [&](const float* f, int n) {
+                    for (int k = 0; k < n; ++k) key = (key ^ std::bit_cast<uint32_t>(f[k])) * 0x100000001b3ull;
+                };
+                mix(m, 16), mix(&vsu[58 * 4], 3), mix(&vsu[59 * 4], 3), mix(&depth_scale, 1);
+                Device::Scene::Seen& seen = d.scene.cameras[key];
+                if (!seen.draws++) {
+                    for (int k = 0; k < 16; ++k) seen.clip[size_t(k)] = m[k];
+                    seen.screen = scene_motion::screen_matrix(m, &vsu[58 * 4], &vsu[59 * 4], depth_scale);
+                }
+                // Moved on its own: a uniform it reads differs from last
+                // frame's at the same draw, other than the camera's and the screen's.
+                uint64_t id = 0xcbf29ce484222325ull;
+                for (const uint64_t part : {cmd.vs_key, uint64_t(cmd.primitive), uint64_t(cmd.vertex_count), uint64_t(cmd.index_count),
+                                         uint64_t(uintptr_t(cmd.indices_u16)), uint64_t(cmd.arena[0]), uint64_t(cmd.textures[0])})
+                    id = (id ^ part) * 0x100000001b3ull;
+                id = (id ^ d.scene.occurrences[id]++) * 0x100000001b3ull;
+                auto [mk, fresh] = d.scene.masks.try_emplace(cmd.vs_key);
+                if (fresh) {
+                    mk->second.read = gfx::vs_uniforms_read(cmd.vs_program);
+                    std::array<uint64_t, 4>& cmp = mk->second.compared;
+                    cmp = cmd.vs_program ? scene_motion::position_constants(*cmd.vs_program) : mk->second.read;
+                    for (const int row : {*at, *at + 1, *at + 2, *at + 3, 58, 59, int(gfx::nv2a::kVsScreen), int(gfx::nv2a::kVsPixels)})
+                        cmp[size_t(row) / 64] &= ~(uint64_t(1) << (row % 64));
+                }
+                const Device::Scene::Masks& masks = mk->second;
+                // Runs of a mask's vec4s, as float offsets into the uniforms.
+                auto runs = [&](const std::array<uint64_t, 4>& mask, auto&& each) {
+                    for (uint32_t w = 0; w < 4; ++w)
+                        for (uint64_t bits = mask[w]; bits;) {
+                            const uint32_t lo = uint32_t(std::countr_zero(bits)), n = uint32_t(std::countr_one(bits >> lo));
+                            bits = lo + n >= 64 ? 0 : bits & ~((uint64_t(1) << (lo + n)) - 1);
+                            const size_t from = (size_t(w) * 64 + lo) * 4, to = std::min(vsu.size(), from + size_t(n) * 4);
+                            if (from < to && !each(from, to)) return;
+                        }
+                };
+                Device::Scene::Object& o = d.scene.objects[id];
+                if (o.swap != d.swaps) {
+                    if (o.swap + 1 == d.swaps) std::swap(o.now, o.before);
+                    else o.before.clear();
+                    // Only what the program reads (the renderer looks at no more).
+                    o.now.resize(vsu.size());
+                    runs(masks.read, [&](size_t from, size_t to) {
+                        std::memcpy(&o.now[from], &vsu[from], (to - from) * sizeof(float));
+                        return true;
+                    });
+                    o.swap = d.swaps;
+                    // By runs of the vec4s compared, the bytes first (most are
+                    // the same), then each float's change against its size
+                    // (rows the game builds again each frame differ in the last bits).
+                    bool moved = false;
+                    if (o.before.size() == vsu.size())
+                        runs(masks.compared, [&](size_t from, size_t to) {
+                            if (std::memcmp(&o.before[from], &vsu[from], (to - from) * sizeof(float)) == 0) return true;
+                            for (size_t k = from; k < to; ++k) {
+                                const float was = o.before[k], is = vsu[k], change = std::fabs(was - is);
+                                if (change > 1e-5f && change > 1e-5f * std::max(std::fabs(was), std::fabs(is))) return !(moved = true);
+                            }
+                            return true;
+                        });
+                    if (moved) cmd.vs_uniforms_before = o.before.data(), ++d.scene.moved;
+                }
+            }
+            d.scene.width = float(target_w), d.scene.height = float(target_h);
+            d.scene.drawn = true;
+        } else if (d.scene.drawn && (flat || !cmd.depth_test)) {
+            end_fsr3_scene(d);
+        }
+    }
     if (!no_draw) {
         d.renderer->draw(cmd);
         if (cmd.write_mask && !d.targets.empty()) {

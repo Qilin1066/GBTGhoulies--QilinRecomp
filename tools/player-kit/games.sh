@@ -52,14 +52,14 @@ write_game_txt() {
 # component: this project's (GPL-3.0); SDL3 (fetched by CMake into <build>);
 # and the vendored third_party/ code the kit's library and the launcher are
 # built from (third_party/README.md): Dear ImGui, Vulkan-Headers, volk,
-# Zydis with Zycore (qilin), FidelityFX FSR 1 and SMAA (the renderer's
-# passes), nxdk's kernel export list (CC0-1.0) and XbSymbolDatabase (the
+# Zydis with Zycore (qilin), FidelityFX FSR 1, FidelityFX FSR 3 and SMAA
+# (the renderer's passes), nxdk's kernel export list (CC0-1.0) and XbSymbolDatabase (the
 # XDK function names the runtime carries).
 #   common_licenses <LICENSES folder> <build folder> <repository root>
 common_licenses() {
     lic=$1 build=$2 root=$3
     mkdir -p "$lic/$PACKAGE" "$lic/SDL3" "$lic/Dear ImGui" "$lic/Vulkan-Headers" "$lic/volk" "$lic/Zydis" \
-             "$lic/FidelityFX FSR" "$lic/SMAA" "$lic/nxdk" "$lic/XbSymbolDatabase"
+             "$lic/FidelityFX FSR" "$lic/FidelityFX FSR 3" "$lic/SMAA" "$lic/nxdk" "$lic/XbSymbolDatabase"
     cp "$root/LICENSE" "$lic/$PACKAGE/LICENSE.txt"
     sdl=$(sed -n 's/^FETCHCONTENT_SOURCE_DIR_SDL3:PATH=//p' "$build/CMakeCache.txt")
     [ -n "$sdl" ] || sdl="$build/_deps/sdl3-src"
@@ -70,6 +70,7 @@ common_licenses() {
     cp "$root/third_party/zydis/LICENSE" "$lic/Zydis/LICENSE.txt"
     cp "$root/third_party/zydis/dependencies/zycore/LICENSE" "$lic/Zydis/Zycore-LICENSE.txt"
     cp "$root/third_party/fsr1/LICENSE.txt" "$lic/FidelityFX FSR/"
+    cp "$root/third_party/fsr3/LICENSE.txt" "$lic/FidelityFX FSR 3/"
     cp "$root/third_party/smaa/LICENSE.txt" "$lic/SMAA/"
     cp "$root/third_party/xbsymboldatabase/LICENSE" "$lic/XbSymbolDatabase/LICENSE.txt"
     cat > "$lic/nxdk/README.txt" <<'NXDK'

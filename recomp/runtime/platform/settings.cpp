@@ -98,6 +98,16 @@ void resolution_scale(const Settings& s, float aspect, uint32_t shown_lines, uin
     *x = std::clamp<uint32_t>(uint32_t(std::lround(float(down) * aspect * 0.75f)), 1, 8);
 }
 
+// fsr3_mode's word for each (native for off: what antialiasing = fsr3 starts with).
+static const char* fsr3_mode_name(Settings::Fsr3 f) {
+    switch (f) {
+        case Settings::Fsr3::Quality: return "quality";
+        case Settings::Fsr3::Balanced: return "balanced";
+        case Settings::Fsr3::Performance: return "performance";
+        default: return "native";
+    }
+}
+
 Settings default_settings() {
     Settings s;
     default_keys(s);
@@ -121,9 +131,17 @@ std::string settings_text(const Settings& s) {
          "# the render resolution (not at whole multiples), and its sharpening, 0-100.\n"
          "fsr = " << on(s.fsr) << "\n"
          "sharpness = " << s.sharpness << "\n"
-         "# Anti-aliasing: off, or smaa (SMAA 1x: jagged edges smoothed, at the\n"
-         "# render resolution, before any upscaling).\n"
-         "antialiasing = " << (s.smaa ? "smaa" : "off") << "\n"
+         "# Anti-aliasing: off, smaa (SMAA 1x: jagged edges smoothed, at the\n"
+         "# render resolution, before any upscaling), or fsr3 (AMD FidelityFX Super\n"
+         "# Resolution 3: the 3D scene smoothed over frames, and drawn smaller and\n"
+         "# upscaled by fsr3_mode).\n"
+         "antialiasing = " << (s.fsr3 != Settings::Fsr3::Off ? "fsr3" : s.smaa ? "smaa" : "off") << "\n"
+         "# FSR 3: native (at the render resolution), or quality, balanced or\n"
+         "# performance (drawn 1.5, 1.7 or 2 times smaller).\n"
+         "fsr3_mode = " << fsr3_mode_name(s.fsr3) << "\n"
+         "# With FSR 3, its frame generation: a frame made halfway between each two\n"
+         "# of the game's and shown between them (best with vsync).\n"
+         "fsr3_frame_generation = " << on(s.fsr3_fg) << "\n"
          "# plain, or crt: a television's raster lines and phosphor stripes.\n"
          "look = " << (s.look == Settings::Look::Crt ? "crt" : "plain") << "\n"
          "# CRT: how dark the gaps between lines are, and the stripes' strength, 0-100.\n"
@@ -208,6 +226,8 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
     std::istringstream in(text.starts_with("\xef\xbb\xbf") ? text.substr(3) : text);
     std::string line, section;
     bool aspect_given = false, widescreen = true;  // 0.36's [console] widescreen = off, without an aspect: 4:3
+    bool fsr3_on = false;                          // antialiasing = fsr3, in fsr3_mode
+    Settings::Fsr3 fsr3_mode = Settings::Fsr3::Native;
     for (int n = 1; std::getline(in, line); ++n) {
         line = trim(line.substr(0, line.find('#')));
         if (line.empty()) continue;
@@ -233,7 +253,19 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
             } else if (key == "smooth") ok = read_bool(v, &s.smooth);
             else if (key == "fsr") ok = read_bool(v, &s.fsr);
             else if (key == "sharpness") ok = read_uint(v, 0, 100, &s.sharpness);
-            else if (key == "antialiasing") ok = v == "smaa" ? (s.smaa = true) : v == "off" ? (s.smaa = false, true) : false;
+            else if (key == "antialiasing") {
+                ok = v == "smaa" || v == "off" || v == "fsr3";
+                if (ok) s.smaa = v == "smaa", fsr3_on = v == "fsr3";
+            } else if (key == "fsr3_frame_generation") {
+                ok = read_bool(v, &s.fsr3_fg);
+            } else if (key == "fsr3_mode") {
+                ok = true;
+                if (v == "native") fsr3_mode = Settings::Fsr3::Native;
+                else if (v == "quality") fsr3_mode = Settings::Fsr3::Quality;
+                else if (v == "balanced") fsr3_mode = Settings::Fsr3::Balanced;
+                else if (v == "performance") fsr3_mode = Settings::Fsr3::Performance;
+                else ok = false;
+            }
             else if (key == "look") {
                 if (v == "plain") s.look = Settings::Look::Plain;
                 else if (v == "crt") s.look = Settings::Look::Crt;
@@ -311,6 +343,7 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
         if (!ok) warn("can't read \"" + line + "\"");
     }
     if (!widescreen && !aspect_given) s.aspect_w = 4, s.aspect_h = 3;
+    s.fsr3 = fsr3_on ? fsr3_mode : Settings::Fsr3::Off;
     return s;
 }
 

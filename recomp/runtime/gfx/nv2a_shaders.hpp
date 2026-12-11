@@ -23,6 +23,10 @@ inline constexpr uint32_t kVsConstants = 192, kVsScreen = 192, kVsPixels = 193, 
 // A vertex program: `inputs` has bit n set for each attribute v[n] the draw
 // supplies (location n, vec4); the others read (0, 0, 0, 1).
 std::vector<uint32_t> vertex_program(const vsh::Program& program, uint32_t inputs);
+// FSR 3's object motion (renderer.cpp): the program on this frame's
+// constants (binding 0) and last frame's (binding 1, as binding 0), placed
+// by this frame's; out: both clip positions (locations 0 and 1).
+std::vector<uint32_t> motion_vertex_program(const vsh::Program& program, uint32_t inputs);
 
 // Fragment uniforms (set 0, binding 1).
 enum FsUniform : uint32_t {

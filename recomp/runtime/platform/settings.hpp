@@ -34,6 +34,12 @@ struct Settings {
     bool fsr = false;                  // AMD FSR 1 where the picture is shown larger than it's drawn
     uint32_t sharpness = 80;           // FSR's sharpening, 0-100
     bool smaa = false;                 // SMAA 1x anti-aliasing
+    // AMD FSR 3's temporal anti-aliasing and upscaling of the 3D scene (not
+    // with smaa): drawn at the render resolution (Native) or smaller, by
+    // 1.5 (Quality), 1.7 (Balanced) or 2 (Performance), and made whole.
+    enum class Fsr3 { Off, Native, Quality, Balanced, Performance };
+    Fsr3 fsr3 = Fsr3::Off;
+    bool fsr3_fg = false;  // with FSR 3, its frame generation: a frame made between each two
     enum class Look : uint8_t { Plain, Crt } look = Look::Plain;
     uint32_t scanlines = 60;           // CRT: the gaps between raster lines, 0-100 (percent dark)
     uint32_t mask = 30;                // CRT: the phosphor stripes, 0-100
@@ -82,6 +88,11 @@ struct Settings {
     // [console]: what the game reads as the Xbox's own settings
     uint32_t language = 1;             // XC_LANGUAGE: 1 English, 3 German, 4 French, 5 Spanish, 6 Italian
 };
+
+// How many times smaller FSR 3 draws the scene in each mode (1 off and native).
+inline float fsr3_ratio(Settings::Fsr3 f) {
+    return f == Settings::Fsr3::Quality ? 1.5f : f == Settings::Fsr3::Balanced ? 1.7f : f == Settings::Fsr3::Performance ? 2.0f : 1.0f;
+}
 // The shape asked for: width over height, or `screen` (the screen's own) for auto.
 float aspect_ratio(const Settings& s, float screen);
 // The render resolution's scale across and down, for a picture `aspect` wide

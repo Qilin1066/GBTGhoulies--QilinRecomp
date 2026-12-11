@@ -68,6 +68,17 @@ struct Picture {
     bool fsr = false;
     float sharpness = 0.8f;
     bool smaa = false;  // SMAA 1x anti-aliasing on the frame first
+    // AMD FidelityFX Super Resolution 3's temporal upscaler on the 3D scene
+    // (docs/graphics.md, "FSR 3"): its draws jittered, and drawn at the
+    // render resolution over fsr3_ratio (1: native anti-aliasing, 1.5, 1.7,
+    // 2), then made whole by FSR 3 before the HUD (Renderer::end_scene),
+    // sharpened by `sharpness`.
+    bool fsr3 = false;
+    float fsr3_ratio = 1.0f;
+    // With fsr3, FSR 3's frame generation: a frame made halfway between each
+    // two of the game's and shown between them (twice the frames shown; with
+    // vsync, each one refresh).
+    bool fsr3_fg = false;
     bool operator==(const Picture&) const = default;
 };
 
@@ -170,6 +181,9 @@ struct DrawCmd {
     const void* indices_u16 = nullptr;
     int32_t base_vertex = 0;
     const float* vs_uniforms = nullptr;
+    // FSR 3's scene: a thing that moves on its own, its vertex uniforms at
+    // the same draw last frame (Renderer::end_scene; its motion is drawn).
+    const float* vs_uniforms_before = nullptr;
     const float* fs_uniforms = nullptr;
     uint32_t textures[4] = {};  // from create_texture; 0 none
     SamplerDesc samplers[4];
@@ -369,6 +383,24 @@ public:
     // run: what it draws from (the menu's draw data) can change after that.
     // At once where presenting happens in the call itself.
     virtual void finish_overlay() {}
+
+    // FSR 3 (Picture::fsr3): the game's side says where the frame's 3D scene
+    // ends (before the HUD's first draw, or at the present), with what it
+    // knows of the camera. With FSR 3 on, a frame after one that ended a
+    // scene draws its scene into the back buffer jittered (and smaller,
+    // upscaling); here FSR 3 makes the whole frame from it, and what's drawn
+    // after is drawn as it is. Nothing otherwise.
+    struct SceneEnd {
+        // The camera's reprojection, row major: a point of the scene in this
+        // frame's screen, (x, y in the game's pixels, the depth 0 to 1, 1),
+        // to where it was in the last frame's, homogeneous. None: no motion.
+        bool camera = false;
+        double reproject[16] = {};
+        bool cut = false;  // the camera cut away: no history
+        // The camera's vertical field of view (radians) and planes.
+        float fov_y = 1.0f, near_plane = 0.1f, far_plane = 1000.0f;
+    };
+    virtual void end_scene(const SceneEnd& s) { (void)s; }
 };
 
 // The renderer's work on a thread of its own (threaded_renderer.cpp): the

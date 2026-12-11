@@ -15,7 +15,7 @@ The settings are in the game's own menu (F1 or Esc; on a controller, Back and St
 - **Widescreen and ultrawide** — 4:3, 16:10, 16:9, 21:9 and 32:9, or the screen's own shape; the cameras see more at the sides rather than stretching.
 - **HUD placement** — on screens wider than 4:3 the HUD sits at the screen's edges, in the middle 4:3 or stretched as the game draws it; or moved in from the screen's edges, each corner of it together, by insets you choose (Custom, 0–25%).
 - **Higher render resolution** — 1× to 4× the original 480 lines, or matched to the window's size.
-- **SMAA and AMD FSR 1** — SMAA anti-aliasing, and FSR 1 upscaling with adjustable sharpness.
+- **SMAA, AMD FSR 1 and FSR 3** — SMAA anti-aliasing, FSR 1 upscaling with adjustable sharpness, and FSR 3's temporal anti-aliasing and upscaling of the 3D scene (the HUD drawn whole after it).
 - **Anisotropic filtering** — up to whatever the graphics card offers, for sharper textures at an angle.
 - **CRT look** — optional scanlines and phosphor stripes, besides sharp whole-multiple scaling, fit or fill.
 - **Texture packs** — replacement textures loaded from the data folder, and the game's own textures saved out to make them.
@@ -43,7 +43,7 @@ Plays from the attract sequence and save-slot menu through Chapter 1's story and
 | Function discovery and CFG | ✅ 8,842 functions, 556 jump tables; `qilin coverage`: 0 unknown bytes in lifted code |
 | Lifter → C++ | ✅ 6,214 functions (game, Rare libraries, C runtime, XAPI); differential test: 0 mismatches |
 | Kernel and runtime | 🔨 native kernel, file system over the extracted disc and a data folder, guest threads; see `docs/runtime.md` |
-| Graphics | 🔨 Direct3D 8 on Vulkan 1.3, shaders as generated SPIR-V, SMAA, FSR 1, texture packs and dumps (`textures/` in the data folder); see `docs/graphics.md` |
+| Graphics | 🔨 Direct3D 8 on Vulkan 1.3, shaders as generated SPIR-V, SMAA, FSR 1, FSR 3, texture packs and dumps (`textures/` in the data folder); see `docs/graphics.md` |
 | Audio | 🔨 DirectSound over a software mixer, XACT lifted on top, out through SDL3; see `docs/audio.md` |
 | Input | 🔨 controllers and keyboard through SDL3, settings menu (F1); see `docs/input.md` |
 
@@ -185,7 +185,7 @@ Each difftest worker takes a few hundred MB, so keep `--jobs` low.
 | `tools/analysis/` | The Python analysis prototype (LLVM via ctypes), the reference the C++ port is checked against |
 | `tools/check/` | The LLVM decoder cross-check, the x87 checks, the C++ exception-handling report and the full local check script |
 | `tools/difftest/` | Differential test: lifted C++ against the original x86 under Unicorn |
-| `tools/gen/` | Generators for committed sources: SPIR-V for FSR, SMAA and depth packing, the kernel export list, the XDK symbol names |
+| `tools/gen/` | Generators for committed sources: SPIR-V for FSR, FSR 3's motion vectors, SMAA and depth packing, the kernel export list, the XDK symbol names |
 | `tools/player-kit/` | The downloads (Windows, Linux, macOS): packaging, their checks and READMEs, and the launcher (`launcher/`, shared with the other QilinRecomp projects) |
 | `tools/build-ghoulies.ps1` | The source build and launcher behind `Play Ghoulies.bat` and `Update Ghoulies.bat` |
 | `third_party/` | Vendored dependencies; see `third_party/README.md` |
@@ -197,7 +197,7 @@ Releases are tagged `vX.Y.Z` on GitHub, and every release is recorded in [`CHANG
 
 ## Licence
 
-All rights reserved. No license is granted for this project's own code or documentation. Previously released versions remain subject to the licenses under which they were distributed. Versions before 2026-11-21 were released under MIT, and those copies stay under MIT. The vendored code in `third_party/` keeps its own licences, listed in `third_party/README.md`: Zydis and Zycore, Dear ImGui, FSR 1, SMAA, volk and XbSymbolDatabase (MIT), the Vulkan headers (Apache-2.0 or MIT) and nxdk's kernel export list (CC0-1.0). SDL3, fetched by CMake at build time, keeps its zlib licence.
+All rights reserved. No license is granted for this project's own code or documentation. Previously released versions remain subject to the licenses under which they were distributed. Versions before 2026-11-21 were released under MIT, and those copies stay under MIT. The vendored code in `third_party/` keeps its own licences, listed in `third_party/README.md`: Zydis and Zycore, Dear ImGui, FSR 1, the FidelityFX SDK's FSR 3, SMAA, volk and XbSymbolDatabase (MIT), the Vulkan headers (Apache-2.0 or MIT) and nxdk's kernel export list (CC0-1.0). SDL3, fetched by CMake at build time, keeps its zlib licence.
 
 The game itself is Microsoft's and Rare's and is not covered by anything here: you need your own copy, and nothing built from it may be shared.
 
