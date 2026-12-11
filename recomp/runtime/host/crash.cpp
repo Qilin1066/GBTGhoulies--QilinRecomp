@@ -1,0 +1,158 @@
+// A crash in native code, or an exception nobody caught, leaves a line on
+// stderr (the launcher's run.log) saying what it was and where, before the
+// system ends the program as it would have. From ApbArcade--QilinRecomp's
+// app/crash.cpp (itself Toy Commander's and Metropolis Street Racer's) and
+// Ridge Racer 7's fault reports.
+//
+// A fault in guest memory isn't one of these: guest_ram.cpp's handler stops
+// the run over it, naming the guest address, before anything here sees it
+// (on Windows its vectored handler runs first; elsewhere it passes a fault
+// outside guest memory on to the handler installed before it, this one).
+//
+// Runtime code: no std::format.
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <exception>
+#include <initializer_list>
+
+#include "host.hpp"
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <signal.h>
+#include <unistd.h>
+
+#include <cstddef>
+#endif
+
+namespace qilin::host {
+namespace {
+
+#if defined(_WIN32)
+// The filter this one replaced: the C runtime's own. A C++ exception nobody
+// caught reaches the filter first, as a Windows exception (Microsoft's code,
+// or GCC's and Clang's "GCC" ones), and it is the runtime's filter that turns
+// it into std::terminate, where terminated() below has its message. So that
+// one is always called on, and a C++ exception is left to it without a line
+// here (a filter that returned without it ended the program before
+// std::terminate was reached).
+LPTOP_LEVEL_EXCEPTION_FILTER g_runtime_filter = nullptr;
+std::atomic<bool> g_crashed{false};
+
+LONG WINAPI crashed(EXCEPTION_POINTERS* e) {
+    const DWORD code = e->ExceptionRecord->ExceptionCode;
+    const bool cpp_exception = code == 0xE06D7363 || (code & 0x20FFFFFF) == 0x20474343;
+    if (!cpp_exception && !g_crashed.exchange(true)) {
+        // Where, as the module and the offset in it (what a debugger or the
+        // build's PDB turns into a function), and for an access violation the
+        // address it read or wrote. A stack overflow runs this on the stack's
+        // guarantee (guard_thread_stack): nothing here needs much.
+        void* const at = e->ExceptionRecord->ExceptionAddress;
+        HMODULE module = nullptr;
+        char name[MAX_PATH] = "?";
+        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, static_cast<LPCSTR>(at),
+                               &module) &&
+            module) {
+            char path[MAX_PATH];
+            if (const DWORD n = GetModuleFileNameA(module, path, MAX_PATH); n > 0 && n < MAX_PATH) {
+                const char* base = path;
+                for (const char* p = path; *p; ++p)
+                    if (*p == '\\' || *p == '/') base = p + 1;
+                std::snprintf(name, sizeof name, "%s", base);
+            }
+        }
+        const unsigned long long offset = module ? static_cast<unsigned long long>(uintptr_t(at) - uintptr_t(module)) : 0;
+        char access[96] = "";
+        if (code == EXCEPTION_ACCESS_VIOLATION && e->ExceptionRecord->NumberParameters >= 2) {
+            const ULONG_PTR kind = e->ExceptionRecord->ExceptionInformation[0];
+            std::snprintf(access, sizeof access, " (%s host address %p)", kind == 0 ? "reading" : kind == 1 ? "writing" : "executing",
+                          reinterpret_cast<void*>(e->ExceptionRecord->ExceptionInformation[1]));
+        }
+        std::fprintf(stderr, "qilin: crashed: exception %08lX%s at %p (%s+0x%llX), thread %lu\n", static_cast<unsigned long>(code),
+                     code == EXCEPTION_STACK_OVERFLOW ? " (stack overflow)" : access, at, name, offset,
+                     static_cast<unsigned long>(GetCurrentThreadId()));
+        std::fflush(stderr);
+    }
+    return g_runtime_filter ? g_runtime_filter(e) : EXCEPTION_CONTINUE_SEARCH;
+}
+#else
+// Only what a signal handler may call: the line is put together by hand and
+// written with write(). The handler is taken off as it's entered
+// (SA_RESETHAND), so returning runs the instruction again and the system
+// ends the program as it would have (with its core dump or crash report).
+void crashed(int sig, siginfo_t* info, void*) {
+    char line[160];
+    size_t n = 0;
+    const auto text = [&](const char* t) {
+        while (*t && n < sizeof line - 1) line[n++] = *t++;
+    };
+    const auto hex = [&](unsigned long long v, int digits) {
+        for (int k = digits - 1; k >= 0 && n < sizeof line - 1; --k) line[n++] = "0123456789ABCDEF"[(v >> (4 * k)) & 15u];
+    };
+    text("qilin: crashed: signal ");
+    hex(static_cast<unsigned>(sig), 2);
+    text(" (hex) at host address ");
+    hex(reinterpret_cast<unsigned long long>(info ? info->si_addr : nullptr), 16);
+    text("\n");
+    [[maybe_unused]] const ssize_t written = write(2, line, n);
+    // guest_ram.cpp's handler calls this one for a fault outside guest
+    // memory and returns: the default taken back here, so the fault, coming
+    // again, ends the process instead of coming back here.
+    signal(sig, SIG_DFL);
+}
+#endif
+
+// An exception nobody caught (a std::filesystem error, no memory): what it
+// says, before the program ends as it would have.
+[[noreturn]] void terminated() {
+    if (const std::exception_ptr e = std::current_exception()) {
+        try {
+            std::rethrow_exception(e);
+        } catch (const std::exception& x) {
+            std::fprintf(stderr, "qilin: stopped by an exception nobody caught: %s\n", x.what());
+        } catch (...) {
+            std::fprintf(stderr, "qilin: stopped by an exception nobody caught\n");
+        }
+    } else {
+        std::fprintf(stderr, "qilin: std::terminate was called\n");
+    }
+    std::fflush(nullptr);
+    std::abort();
+}
+
+}  // namespace
+
+void report_crashes() {
+    std::set_terminate(terminated);
+#if defined(_WIN32)
+    const LPTOP_LEVEL_EXCEPTION_FILTER before = SetUnhandledExceptionFilter(crashed);
+    if (before != crashed) g_runtime_filter = before;
+#else
+    struct sigaction action {};
+    action.sa_sigaction = crashed;
+    action.sa_flags = SA_SIGINFO | SA_RESETHAND;
+    sigemptyset(&action.sa_mask);
+    for (const int sig : {SIGSEGV, SIGBUS, SIGILL, SIGFPE}) sigaction(sig, &action, nullptr);
+#endif
+    guard_thread_stack();
+}
+
+void guard_thread_stack() {
+#if defined(_WIN32)
+    // Room for the filter's line when the thread's stack is used up: without
+    // it a stack overflow ends the process with nothing said.
+    ULONG size = 64 * 1024;
+    SetThreadStackGuarantee(&size);
+#endif
+}
+
+}  // namespace qilin::host

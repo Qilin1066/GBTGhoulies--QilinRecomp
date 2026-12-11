@@ -103,7 +103,10 @@ void start_host_thread(F body) {
         std::abort();
     }
 #else
-    std::thread(std::move(body)).detach();
+    std::thread([body = std::move(body)]() mutable {
+        guard_thread_stack();
+        body();
+    }).detach();
 #endif
 }
 
