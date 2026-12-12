@@ -1,0 +1,104 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "Grabbed by the Ghoulies",
+  "repo": "Qilin1066/GBTGhoulies--QilinRecomp",
+  "inputs": [
+    {
+      "id": "game",
+      "label": "Grabbed by the Ghoulies (MS-083) — USA",
+      "help": "Select the extracted Xbox disc folder containing default.xbe and the game's files.",
+      "role": "game",
+      "formats": [
+        {
+          "type": "folder"
+        }
+      ],
+      "check": {
+        "file": "default.xbe"
+      }
+    }
+  ],
+  "start": {
+    "program": [
+      "Play Grabbed by the Ghoulies.exe",
+      "Play Grabbed by the Ghoulies",
+      "Grabbed by the Ghoulies.app"
+    ],
+    "args": [
+      "--recomplauncher-play"
+    ]
+  },
+  "prepare": {
+    "program": [
+      "Play Grabbed by the Ghoulies.exe",
+      "Play Grabbed by the Ghoulies",
+      "Grabbed by the Ghoulies.app"
+    ],
+    "args": [
+      "--recomplauncher-prepare",
+      "--disc=game:{input:game}"
+    ],
+    "label": "Build the recomp from your game files",
+    "done": [
+      "{data}/work/built-with.txt",
+      "{data}/launcher-disc.txt"
+    ]
+  },
+  "config": [
+    {
+      "id": "main",
+      "format": "ini",
+      "file": [
+        {
+          "path": "{data}/ghoulies.ini"
+        }
+      ]
+    }
+  ],
+  "settings": [
+    {
+      "id": "fullscreen",
+      "label": "Fullscreen",
+      "in": "main",
+      "defaults": {
+        "display/fullscreen": "false"
+      },
+      "choices": [
+        {
+          "label": "Windowed",
+          "set": {
+            "display/fullscreen": "false"
+          }
+        },
+        {
+          "label": "Fullscreen",
+          "set": {
+            "display/fullscreen": "true"
+          }
+        }
+      ]
+    },
+    {
+      "id": "volume",
+      "label": "Volume",
+      "in": "main",
+      "slider": {
+        "key": "sound/volume",
+        "min": 0,
+        "max": 100,
+        "step": 1
+      }
+    }
+  ],
+  "saves": [
+    "{data}/partition1"
+  ],
+  "folders": {
+    "logs": [
+      {
+        "path": "{data}"
+      }
+    ]
+  }
+}

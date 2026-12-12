@@ -61,6 +61,7 @@ std::filesystem::path default_data_dir() {
 #endif
         return v && *v ? std::filesystem::path(v) : std::filesystem::path();
     };
+    if (const auto managed = env("QILIN_SAVE_DIR"); !managed.empty()) return managed;
 #if defined(_WIN32)
     std::filesystem::path base = env("LOCALAPPDATA");
 #elif defined(__APPLE__)
