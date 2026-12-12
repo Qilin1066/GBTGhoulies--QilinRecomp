@@ -959,8 +959,8 @@ int main() {
         namespace sm = host::scene_motion;
         const double fov = 1.0, zn = 0.5, zf = 500, qz = zf / (zf - zn), cot = 1 / std::tan(fov / 2), aspect = 4.0 / 3;
         auto camera = [&](double x, double yaw) {  // view (turned about y, moved along x) then projection: rows
-            const double c = std::cos(yaw), s = std::sin(yaw);
-            const sm::Mat view = {c, 0, -s, -c * x, 0, 1, 0, 0, s, 0, c, -s * x, 0, 0, 0, 1};
+            const double cy = std::cos(yaw), sy = std::sin(yaw);
+            const sm::Mat view = {cy, 0, -sy, -cy * x, 0, 1, 0, 0, sy, 0, cy, -sy * x, 0, 0, 0, 1};
             const sm::Mat proj = {cot / aspect, 0, 0, 0, 0, cot, 0, 0, 0, 0, qz, -qz * zn, 0, 0, 1, 0};
             return sm::mul(proj, view);
         };
@@ -976,10 +976,10 @@ int main() {
         CHECK(std::abs(cam.fov_y - 1.0f) < 1e-3f && std::abs(cam.near_plane - 0.5f) < 1e-2f && std::abs(cam.far_plane - 500.0f) < 5.0f);
         const double world[4] = {1, 2, 10, 1};
         auto project = [&](const sm::Mat& m, double* x, double* y, double* z) {
-            double v[4] = {};
+            double pv[4] = {};
             for (int r = 0; r < 4; ++r)
-                for (int k = 0; k < 4; ++k) v[r] += m[size_t(r * 4 + k)] * world[k];
-            *x = v[0] / v[3], *y = v[1] / v[3], *z = v[2] / v[3];
+                for (int k = 0; k < 4; ++k) pv[r] += m[size_t(r * 4 + k)] * world[k];
+            *x = pv[0] / pv[3], *y = pv[1] / pv[3], *z = pv[2] / pv[3];
         };
         double x0, y0, z0, x1, y1, z1, rx = 0, ry = 0;
         project(screen(before), &x0, &y0, &z0);
