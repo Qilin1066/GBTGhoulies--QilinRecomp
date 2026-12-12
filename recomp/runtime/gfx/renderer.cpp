@@ -91,7 +91,10 @@ constexpr uint64_t kAcquireWaitNs = 250'000'000;
     std::fprintf(stderr, "qilin: Vulkan: %s failed (VkResult %d)\n", what, int(r));
     const std::string text = std::string("Vulkan: ") + what + " failed (VkResult " + std::to_string(int(r)) + ")";
     qilin::report_fatal(text.c_str());  // shown on iPadOS (fatal.hpp)
-    std::exit(3);
+    std::fflush(stderr);
+    // At once, without exit's destructors: they wait on the render thread
+    // and the GPU, which after a lost device never answer (the window hung).
+    std::_Exit(3);
 }
 void check(VkResult r, const char* what) {
     if (r != VK_SUCCESS) fatal(what, r);

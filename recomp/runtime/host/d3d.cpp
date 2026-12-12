@@ -697,6 +697,21 @@ void frame_pacing(rt::Context& c, Device& d) {
 }
 
 // ---------------------------------------------------------------- frames out
+// A run's own end (--frames, a test run's quit), asked for from the game's
+// thread. With a window it ends on the host's first thread, which owns the
+// window (pump_window): torn down from the game's thread, the swapchain's
+// and the window's destruction wait for that thread, parked for the guest's
+// processor, and the run hung there (with vsync, not responding).
+std::atomic<bool> g_stop_asked{false};
+void stop_run(const Device& d) {
+    if (d.config.window && !host::sched::on_main_thread()) {
+        g_stop_asked = true;
+        return;
+    }
+    host::shutdown_player();
+    std::exit(0);
+}
+
 void deliver_frame(Device& d) {
     host::frame_shown();  // (--press counts them)
     const uint64_t n = d.renderer->frames_presented();
@@ -721,12 +736,11 @@ void deliver_frame(Device& d) {
             gfx::write_png_later(qilin::utf8_path(g_capture.dir) + strf("/full_%05llu.png", (unsigned long long)n), std::move(full));
         }
     }
-    if (d.config.max_frames && n >= d.config.max_frames) {
+    if (d.config.max_frames && n >= d.config.max_frames && !g_stop_asked) {
         std::fflush(stderr);
         std::printf("qilin_run: %llu frames presented; stopping as asked (--frames)\n", (unsigned long long)n);
         std::fflush(stdout);
-        host::shutdown_player();
-        std::exit(0);
+        stop_run(d);
     }
 }
 
@@ -1453,9 +1467,9 @@ void pump_window(Device& d) {
 #if defined(QILIN_IOS)
     g_pumping = false;
 #endif
-    if (w->quit_requested() || (d.menu && d.menu->quit_requested())) {
+    if (g_stop_asked || w->quit_requested() || (d.menu && d.menu->quit_requested())) {
         std::fflush(stderr);
-        std::printf("qilin_run: the window was closed after %u frames\n", d.swaps);
+        if (!g_stop_asked) std::printf("qilin_run: the window was closed after %u frames\n", d.swaps);
         std::fflush(stdout);
         host::shutdown_player();
         std::exit(0);
@@ -1621,8 +1635,8 @@ void test_run(Device& d) {
                 std::fflush(stderr);
                 std::printf("qilin_run: the test run ended after %u frames\n", d.swaps);
                 std::fflush(stdout);
-                host::shutdown_player();
-                std::exit(0);
+                stop_run(d);
+                break;
         }
     }
 }

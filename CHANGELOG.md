@@ -22,6 +22,11 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 - Less copying per draw (#2): a draw's vertex constants are copied from the device's registers only where the game wrote them since the draw before (and c0-c9, c-38 and c-37, which a draw changes for itself), not all 192 (3 KB) at every draw. In the Grand Hallway with the imps out (about 2,900 draws a frame), under `--virtual-time` with the story skipped, the game thread's work fell from 6.14 to 6.03 ms a frame (the means of four runs each, less one run of the build before that other work on the machine slowed); the frames and the sound are the same, byte for byte. The self test uncapped: 727 fps, the 1% low 169 fps, the worst frame 69 ms (686, 147 and 72 for the build before, in a run with other work on the machine).
 - `QILIN_DRAW_STATS=1` also prints the game thread's CPU time per frame (its work, not its waits) every 300 frames.
 
+### Fixed
+
+- A run in a window that ends itself (`--frames`, a test run's `quit`) no longer hangs, not responding, with vsync on: it was torn down from the game's thread, and destroying the swapchain and the window waited on the host's first thread, which owns the window and was parked for the guest's processor. It now ends there (`d3d.cpp`, `stop_run`).
+- A lost Vulkan device now ends the run at once, instead of hanging in exit's destructors, which waited on the render thread and the GPU.
+
 ## [0.52.0] - 2026-12-10
 
 ### Added
