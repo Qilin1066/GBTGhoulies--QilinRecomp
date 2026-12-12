@@ -114,7 +114,47 @@ Settings default_settings() {
     return s;
 }
 
+void set_original_display(Settings& s, bool original) {
+    if (original == bool(s.enhanced_display)) return;
+    if (original) {
+        s.enhanced_display = std::make_shared<Settings>(s);
+        s.smooth = false;
+        s.fsr = false;
+        s.smaa = false;
+        s.fsr3 = Settings::Fsr3::Off;
+        s.fsr3_fg = false;
+        s.look = Settings::Look::Plain;
+        s.frame_rate = Settings::FrameRate::Original;
+        s.anisotropy = 1;
+        s.texture_packs = false;
+        s.aspect_w = 4;
+        s.aspect_h = 3;
+        s.resolution = 1;
+        s.hud_placement = Settings::HudPlacement::Original;
+        return;
+    }
+    const auto enhanced = std::move(s.enhanced_display);
+    s.smooth = enhanced->smooth;
+    s.fsr = enhanced->fsr;
+    s.smaa = enhanced->smaa;
+    s.fsr3 = enhanced->fsr3;
+    s.fsr3_fg = enhanced->fsr3_fg;
+    s.look = enhanced->look;
+    s.frame_rate = enhanced->frame_rate;
+    s.anisotropy = enhanced->anisotropy;
+    s.texture_packs = enhanced->texture_packs;
+    s.aspect_w = enhanced->aspect_w;
+    s.aspect_h = enhanced->aspect_h;
+    s.resolution = enhanced->resolution;
+    s.hud_placement = enhanced->hud_placement;
+}
+
 std::string settings_text(const Settings& s) {
+    if (s.enhanced_display) {
+        Settings saved = s;
+        set_original_display(saved, false);
+        return settings_text(saved);
+    }
     std::ostringstream o;
     o << "# Grabbed by the Ghoulies QilinRecomp: settings. The settings menu (F1 or Esc in the\n"
          "# game, or Back and Start together on a controller) changes them and writes\n"

@@ -443,6 +443,15 @@ void Menu::aspect_combo() {
 }
 
 void Menu::display_page() {
+    bool original = bool(s_.enhanced_display);
+    if (ImGui::Checkbox("Original", &original)) {
+        set_original_display(s_, original);
+        changed();
+    }
+    if (original) {
+        ImGui::TextWrapped("Resume the game to compare. Untick Original to use your display settings.");
+        return;
+    }
 #if !defined(QILIN_IOS)  // iPadOS: always the whole screen
     ImGui::SeparatorText("Window");
     bool full = window_.fullscreen();

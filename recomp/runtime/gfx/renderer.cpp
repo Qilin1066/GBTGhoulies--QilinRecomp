@@ -2420,12 +2420,13 @@ void VulkanRenderer::record_present(Target& frame, VkImage image, VkImageView vi
     ai.pSetLayouts = &present_set_layout_;
     VkDescriptorSet set = VK_NULL_HANDLE;
     check(vkAllocateDescriptorSets(device_, &ai, &set), "vkAllocateDescriptorSets");
-    SamplerDesc linear, nearest;
-    linear.u = linear.v = nearest.u = nearest.v = Address::Clamp;
-    linear.anisotropy = nearest.anisotropy = 0;  // the present pass's own: never anisotropic
-    nearest.mag = nearest.min = Filter::Nearest;
-    const VkDescriptorImageInfo images[2] = {{sampler(linear), source.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
-                                             {sampler(nearest), textures_.at(gamma_texture_).view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
+    SamplerDesc linear;
+    linear.u = linear.v = Address::Clamp;
+    linear.anisotropy = 0;
+    const VkSampler present_sampler = sampler(linear);
+    // Interpolate gamma for colours between the ramp entries after scaling or CRT shading.
+    const VkDescriptorImageInfo images[2] = {{present_sampler, source.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+                                             {present_sampler, textures_.at(gamma_texture_).view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
     VkWriteDescriptorSet writes[2]{};
     for (uint32_t i = 0; i < 2; ++i) {
         writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
