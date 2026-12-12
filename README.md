@@ -10,6 +10,8 @@ A static recompilation of **Grabbed by the Ghoulies** (Rare / Microsoft Game Stu
 
 The settings are in the game's own menu (F1 or Esc; on a controller, Back and Start together).
 
+In F1, tick **Original** to compare the original picture with your current display settings. Untick it to restore your settings.
+
 ### Picture
 
 - **Widescreen and ultrawide** — 4:3, 16:10, 16:9, 21:9 and 32:9, or the screen's own shape; the cameras see more at the sides rather than stretching.

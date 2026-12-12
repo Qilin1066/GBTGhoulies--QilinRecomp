@@ -944,6 +944,23 @@ mad oPos.xyz, oPos.xyzz, r1.x, c-37.xyzz
             CHECK(im.rgba.size() == r->read_presented(cfg.width * 2 + 7, cfg.height * 2).rgba.size() &&
                   im.rgba != r->read_presented(cfg.width * 2 + 7, cfg.height * 2).rgba);
         }
+
+        // Smooth scaling should keep the fractional sample through the gamma pass.
+        // A steep ramp makes re-quantizing at the lookup visible in a single pixel.
+        uint8_t gamma[3][256]{};
+        for (auto& channel : gamma) std::fill(channel + 1, channel + 256, uint8_t(240));
+        for (size_t i = 0; i < frame.rgba.size(); i += 4)
+            frame.rgba[i] = frame.rgba[i + 1] = frame.rgba[i + 2] = uint8_t(i / 4 % cfg.width != 0);
+        r->write_frame_buffer(r->front_index(), frame);
+        r->set_gamma_ramp(gamma);
+        pic.smooth = true;
+        r->set_picture(pic);
+        const gfx::Image gradient = r->read_presented(cfg.width * 2, cfg.height * 2);
+        CHECK(pixel_is(gradient, 0, 10, 0, 0, 0, 255) && pixel_is(gradient, 1, 10, 60, 60, 60, 255) &&
+              pixel_is(gradient, 2, 10, 180, 180, 180, 255) && pixel_is(gradient, 3, 10, 240, 240, 240, 255));
+        for (auto& channel : gamma)
+            for (unsigned i = 0; i < 256; ++i) channel[i] = uint8_t(i);
+        r->set_gamma_ramp(gamma);
         r->set_picture({});
         std::puts("present pass drawn without a window: blocks at twice the size, bars, the CRT look and smooth scaling");
         CHECK(r->validation_errors() == 0);
