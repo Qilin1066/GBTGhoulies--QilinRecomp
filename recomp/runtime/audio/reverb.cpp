@@ -61,8 +61,24 @@ I3dl2Reverb::I3dl2Reverb() {
 }
 
 void I3dl2Reverb::set(const I3dl2Params& p) {
+    const bool enabled = p.room > kVolumeMin;
+    if (on_ && !enabled) {
+        // A disabled room must not replay its previous echo when it returns.
+        in_lp_state_ = 0;
+        pre_pos_ = 0;
+        std::fill(pre_.begin(), pre_.end(), 0.0f);
+        for (auto& diffuser : diffusers_) {
+            diffuser.pos = 0;
+            std::fill(diffuser.buf.begin(), diffuser.buf.end(), 0.0f);
+        }
+        for (auto& line : lines_) {
+            line.pos = 0;
+            line.state = 0;
+            std::fill(line.buf.begin(), line.buf.end(), 0.0f);
+        }
+    }
     p_ = p;
-    on_ = p.room > kVolumeMin;
+    on_ = enabled;
     in_gain_ = gain(p.room);
     in_lp_ = one_pole_for(gain(std::min(p.room_hf, 0)), p.hf_reference);
     // Reflections to +10 dB and reverb to +20 dB, as I3DL2 allows.

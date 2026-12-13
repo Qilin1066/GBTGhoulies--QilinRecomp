@@ -7,9 +7,13 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <string>
 #include <vector>
 
+#include <thread>
+
+#include "file_store.hpp"
 #include "path.hpp"
 #include "settings.hpp"
 
@@ -31,6 +35,37 @@ bool has(const std::string& text, const char* what) { return text.find(what) != 
 }  // namespace
 
 int main() {
+    {
+        std::vector<std::string> warnings;
+        Settings s = parse_settings("[ sound ]\nvolume = +20\nvolume = -4294967276\n[display]\naspect = 16 : 9\n", warnings);
+        CHECK(s.volume == 20 && s.aspect_w == 16 && s.aspect_h == 9);
+        CHECK(warnings.size() == 1 && warnings[0].ends_with("(ignored)"));
+        std::string numeric = "[sound]\nvolume=25";
+        numeric.push_back('\0');
+        numeric += "trailing\n";
+        warnings.clear();
+        CHECK(parse_settings(numeric, warnings).volume == default_settings().volume && warnings.size() == 1);
+
+        s.sound_device = "  USB #2 \"studio\" \\ path\nmodel\t";
+        s.keys[kCtlA] = {",", "#", "Right Shift"};
+        warnings.clear();
+        Settings back = parse_settings(settings_text(s), warnings);
+        CHECK(warnings.empty() && back.sound_device == s.sound_device && back.keys[kCtlA] == s.keys[kCtlA]);
+
+        back = parse_settings("[controls]\na = f9, escape, F1, f11, Space, space, Z\nb = I\nb = \"incomplete\n", warnings);
+        CHECK(back.keys[kCtlA] == std::vector<std::string>({"Space", "Z"}));
+        CHECK(back.keys[kCtlB] == std::vector<std::string>({"I"}));
+        CHECK(warnings.size() == 1);
+
+        uint32_t x = 0, y = 0;
+        s.resolution = 0;
+        resolution_scale(s, std::numeric_limits<float>::quiet_NaN(), UINT32_MAX, &x, &y);
+        CHECK(x == 4 && y == 4);
+        resolution_scale(s, std::numeric_limits<float>::max(), 960, &x, &y);
+        CHECK(x == 8 && y == 2);
+    }
+
+
     // The defaults: written, read back, written again: the same text, no warnings.
     {
         const Settings d = default_settings();
@@ -159,6 +194,31 @@ int main() {
         s.hud_placement = Settings::HudPlacement::Custom;
         s.hud_inset_x = 7;
         s.hud_inset_y = 9;
+        fs::create_directories(folder, ec);
+        const auto entry = settings_file(folder);
+        const auto first_contents = settings_text(s);
+        Settings other = s;
+        other.volume = 8;
+        const auto second_contents = settings_text(other);
+        bool first = false, second = false;
+        std::thread first_writer([&] { first = atomic_create(entry, first_contents); });
+        std::thread second_writer([&] { second = atomic_create(entry, second_contents); });
+        first_writer.join();
+        second_writer.join();
+        CHECK(first != second);
+        CHECK(load_settings(folder).volume == (first ? s.volume : other.volume));
+        CHECK(!atomic_create(entry, "[sound]\nvolume = 99\n"));
+        CHECK(fs::directory_iterator(folder) != fs::directory_iterator());
+        CHECK(std::distance(fs::directory_iterator(folder), fs::directory_iterator()) == 1);
+        const auto missing_target = folder / "missing_target";
+        const auto linked_folder = folder / "linked";
+        fs::create_directories(linked_folder, ec);
+        fs::create_symlink(missing_target, settings_file(linked_folder), ec);
+        if (!ec) {
+            CHECK(load_settings(linked_folder).volume == default_settings().volume);
+            CHECK(fs::is_symlink(fs::symlink_status(settings_file(linked_folder))));
+            CHECK(!fs::exists(missing_target));
+        }
         CHECK(save_settings(folder, s));  // the folders made on the way
         CHECK(fs::is_regular_file(settings_file(folder), ec));
         const Settings b = load_settings(folder);

@@ -23,6 +23,7 @@
 #include <span>
 #include <set>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace qilin {
@@ -44,7 +45,11 @@ public:
     // Reads `out.size()` bytes at `offset`; false if they aren't all there.
     using ReadFn = std::function<bool(uint64_t offset, std::span<uint8_t> out)>;
 
+    // Recognizes an Xbox volume without reading its directory tree.
+    static bool has_volume_descriptor(const std::filesystem::path& path);
+    // File-backed reads can run concurrently, including through copies of the Xiso.
     static std::expected<Xiso, std::string> open(const std::string& path);
+    // A supplied reader is responsible for its own synchronization.
     static std::expected<Xiso, std::string> open(ReadFn read, uint64_t size);
 
     uint64_t partition_offset() const { return partition_; }

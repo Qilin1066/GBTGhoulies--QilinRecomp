@@ -23,11 +23,12 @@ struct TextureData {
     // RGBA8 (or the blocks), face by face, each face its levels from the
     // largest, each level rows top to bottom (block rows, for blocks).
     std::vector<uint8_t> rgba;
+    bool has_complete_data() const;
     size_t level_bytes(uint32_t level) const;
     size_t level_offset(uint32_t face, uint32_t level) const;
-    uint32_t level_width(uint32_t l) const { return width >> l ? width >> l : 1; }
-    uint32_t level_height(uint32_t l) const { return height >> l ? height >> l : 1; }
-    uint32_t level_depth(uint32_t l) const { return depth >> l ? depth >> l : 1; }
+    uint32_t level_width(uint32_t l) const { return l < 32 && (width >> l) ? width >> l : 1; }
+    uint32_t level_height(uint32_t l) const { return l < 32 && (height >> l) ? height >> l : 1; }
+    uint32_t level_depth(uint32_t l) const { return l < 32 && (depth >> l) ? depth >> l : 1; }
     uint32_t dims() const { return faces == 6 ? 6 : depth > 1 ? 3 : 2; }
 };
 

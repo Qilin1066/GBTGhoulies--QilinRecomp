@@ -7,9 +7,10 @@
 
 #include <algorithm>
 #include <bit>
+#include <charconv>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
+#include <string_view>
 #include <system_error>
 
 #include "path.hpp"
@@ -62,12 +63,22 @@ std::string pack_name(uint32_t width, uint32_t height, uint64_t hash) {
 }
 
 bool pack_hash(const std::string& name, uint32_t& width, uint32_t& height, uint64_t& hash) {
-    unsigned w = 0, h = 0;
-    char hex[17] = {}, rest[8] = {};
-    if (std::sscanf(name.c_str(), "%5ux%5u_%16[0-9a-fA-F]%7s", &w, &h, hex, rest) != 4 || std::strlen(hex) != 16) return false;
-    const std::string ext = rest;
-    if (ext != ".png" && ext != ".PNG") return false;
-    width = w, height = h, hash = std::strtoull(hex, nullptr, 16);
+    const auto x = name.find('x'), underscore = name.find('_');
+    if (x == 0 || x > 5 || underscore <= x + 1 || underscore > x + 6 ||
+        name.size() - underscore != 21 || (!name.ends_with(".png") && !name.ends_with(".PNG")))
+        return false;
+    const auto parse = [](std::string_view text, auto& value, int base) {
+        const auto end = text.data() + text.size();
+        const auto result = std::from_chars(text.data(), end, value, base);
+        return result.ec == std::errc{} && result.ptr == end;
+    };
+    const std::string_view text = name;
+    uint32_t w = 0, h = 0;
+    uint64_t key = 0;
+    if (!parse(text.substr(0, x), w, 10) || !parse(text.substr(x + 1, underscore - x - 1), h, 10) ||
+        !parse(text.substr(underscore + 1, 16), key, 16) || !w || !h)
+        return false;
+    width = w, height = h, hash = key;
     return true;
 }
 
@@ -163,22 +174,26 @@ bool TexturePacks::update() {
             }
 
             index_.clear(), ready_.clear(), requested_.clear();
-            // The load folder's files named as pack_name names them, in it or
-            // in folders in it. (Two for one texture: the first found is used,
-            // and both are named in the log.)
+            // Index regular files recursively. For duplicate names, use a
+            // stable relative-path order independent of directory enumeration.
             std::error_code ec;
             if (!load_.empty() && std::filesystem::is_directory(load_, ec)) {
-                for (auto it = std::filesystem::recursive_directory_iterator(load_, ec); !ec && it != std::filesystem::recursive_directory_iterator();
-                     it.increment(ec)) {
-                    if (!it->is_regular_file(ec)) continue;
+                for (auto it = std::filesystem::recursive_directory_iterator(load_, std::filesystem::directory_options::skip_permission_denied, ec);
+                     !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
+                    std::error_code entry_error;
+                    if (!it->is_regular_file(entry_error)) continue;
                     uint32_t w = 0, h = 0;
                     uint64_t hash = 0;
                     const std::string file = qilin::utf8_path(it->path().filename());
                     if (!pack_hash(file, w, h, hash)) continue;
                     const std::string name = pack_name(w, h, hash);
-                    if (const auto [at, fresh] = index_.emplace(name, it->path()); !fresh)
-                        std::fprintf(stderr, "qilin: texture packs: two files for one texture: %s and %s (the first is used; remove one)\n",
-                                     qilin::utf8_path(at->second).c_str(), qilin::utf8_path(it->path()).c_str());
+                    if (const auto [at, fresh] = index_.emplace(name, it->path()); !fresh) {
+                        auto ignored = it->path();
+                        if (ignored.lexically_relative(load_).generic_u8string() < at->second.lexically_relative(load_).generic_u8string())
+                            std::swap(at->second, ignored);
+                        std::fprintf(stderr, "qilin: texture packs: using %s for %s; ignoring %s\n",
+                                     qilin::utf8_path(at->second).c_str(), name.c_str(), qilin::utf8_path(ignored).c_str());
+                    }
                 }
                 if (ec) std::fprintf(stderr, "qilin: texture packs: can't read all of %s: %s\n", qilin::utf8_path(load_).c_str(), ec.message().c_str());
                 std::fprintf(stderr, "qilin: texture packs: %zu replacements in %s\n", index_.size(), qilin::utf8_path(load_).c_str());
@@ -221,7 +236,8 @@ const PackImage* TexturePacks::replacement(const std::string& name, bool mipmapp
 }
 
 void TexturePacks::dump(const std::string& name, uint32_t width, uint32_t height, std::vector<uint32_t> rgba) {
-    if (!dumped_.insert(name).second) return;
+    if (!want_dump(name) || !width || !height || rgba.size() != uint64_t(width) * height) return;
+    dumped_.insert(name);
     {
         const std::lock_guard lock(m_);
         queue_.push_back(Job{generation_, name, dump_ / name, false, true, width, height, std::move(rgba)});

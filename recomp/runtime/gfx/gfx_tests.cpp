@@ -7,11 +7,13 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <stdexcept>
 #include <string>
 #include <utility>
 
 #include "gfx.hpp"
 #include "nv2a_shaders.hpp"
+#include "spirv.hpp"
 #include "texture.hpp"
 #include "vsh.hpp"
 
@@ -402,6 +404,26 @@ int main(int argc, char** argv) {
         CHECK(b.size() > noise.rgba.size() && b.size() < noise.rgba.size() + noise.height + 200);
         for (int i = 0; i < 4; ++i) CHECK(file(dir / ("later" + std::to_string(i) + ".png")) == (i % 2 ? b : a));
         CHECK(!gfx::write_png((dir / "none" / "x.png").string(), scene));  // no such folder
+        const gfx::Image invalid{0x80000000u, 0x80000000u, {}};
+        CHECK(!gfx::write_png((dir / "invalid.png").string(), invalid));
+        CHECK(!std::filesystem::exists(dir / "invalid.png"));
+        gfx::Image multi{520, 520, {}};
+        multi.rgba.resize(size_t(multi.width) * multi.height * 4);
+        for (uint8_t& channel : multi.rgba) channel = next();
+        CHECK(gfx::write_png((dir / "multi.png").string(), multi));
+        const std::string segmented = file(dir / "multi.png");
+        size_t chunks = 0;
+        for (size_t at = 8; at <= segmented.size() && segmented.size() - at >= 12;) {
+            uint32_t length = 0;
+            for (size_t n = 0; n < 4; ++n) length = (length << 8) | uint8_t(segmented[at + n]);
+            if (length > segmented.size() - at - 12) break;
+            if (segmented.compare(at + 4, 4, "IDAT") == 0) {
+                CHECK(length <= (1u << 20));
+                ++chunks;
+            }
+            at += 12 + length;
+        }
+        CHECK(chunks == 2);
         std::error_code ec;
         std::filesystem::remove_all(dir, ec);
     }
@@ -471,6 +493,87 @@ mad oPos.xyz, oPos.xyzz, r1.x, c-37.xyzz
         }
         const uint32_t not_vsh[] = {0x12345678u};
         CHECK(!gfx::vsh::decode(not_vsh, 1, &error).has_value());
+    }
+
+    {
+        namespace vsh = gfx::vsh;
+        const uint32_t mov[] = {0x00012078u, 0, 0x0020001bu, 0x08000000u, 0x0000f801u};
+        CHECK(!vsh::decode(nullptr, 1, nullptr));
+        CHECK(!vsh::decode(mov, 4, nullptr));
+        std::string stale = "old error";
+        const auto decoded = vsh::decode(mov, std::size(mov), &stale);
+        CHECK(decoded && stale.empty());
+        if (decoded) {
+            const auto compile = [&](const vsh::Program& p) { return gfx::nv2a::vertex_program(p, 1); };
+            const auto original = compile(*decoded);
+            auto p = *decoded;
+            p.code.front().b.index = 255;
+            p.code.front().b.kind = vsh::Src::Temp;
+            CHECK(compile(p) == original);  // An unused selector has no effect.
+
+            auto move = p.code.front();
+            move.a.kind = vsh::Src::Const;
+            move.constant = 93;
+            move.relative = true;
+            CHECK(vsh::disassemble(vsh::Program{0, {move}}) == "mov oPos, c[a0.x-3]\n");
+            move.a.swizzle[0] = 7;
+            move.ilu = static_cast<vsh::Ilu>(8);
+            move.ilu_temp_mask = 8;
+            const auto listing = vsh::disassemble(vsh::Program{0, {move}});
+            CHECK(listing.find(".?yzw") != std::string::npos && listing.find("ilu?") != std::string::npos);
+
+            move = p.code.front();
+            move.out_address = vsh::kPts;
+            move.out_mask = 8;
+            p.code.push_back(move);
+            p.code.front().b.kind = vsh::Src::Const;
+            p.code.front().relative = true;
+            p.code.back().a.kind = vsh::Src::Const;
+            p.code.back().constant = 0;
+            CHECK((gfx::vs_uniforms_read(&p) == std::array<uint64_t, 4>{0, 0, 0, 3}));
+            p.code.front().relative = false;
+            p.code.back().a.kind = vsh::Src::Input;
+            CHECK(compile(p) == original);
+            CHECK(vsh::disassemble(p) == vsh::disassemble(*decoded));
+            p.code.front().final = false;
+            CHECK(compile(p) != original);
+            p.code.back().out_mask = 4;
+            CHECK(compile(p) == original);  // oPts.y doesn't replace the render-state size.
+
+            p.code.back().out_address = vsh::kFog;
+            p.code.back().out_mask = 2;
+            const auto fog_code = compile(p);
+            bool reads_z = false;
+            for (size_t offset = 5; offset < fog_code.size(); offset += fog_code[offset] >> 16) {
+                if ((fog_code[offset] & 0xffff) == gfx::spv::op::CompositeExtract && fog_code[offset + 4] == 2)
+                    reads_z = true;
+            }
+            CHECK(reads_z);  // The fog factor must use the selected z component.
+
+            const auto rejects = [&](const vsh::Instruction& in) {
+                try {
+                    (void)compile(vsh::Program{0, {in}});
+                    return false;
+                } catch (const std::runtime_error&) {
+                    return true;
+                }
+            };
+            move = decoded->code.front();
+            move.a.kind = vsh::Src::Temp;
+            move.a.index = 13;
+            CHECK(rejects(move));
+            move.a.index = 12;
+            CHECK(!rejects(move));  // r12 mirrors oPos.
+            move.temp = 13;
+            move.mac_temp_mask = 8;
+            CHECK(rejects(move));
+            move.mac_temp_mask = 0;
+            move.a.kind = vsh::Src::Const;
+            move.constant = 192;
+            CHECK(rejects(move));  // The next uniform is renderer-owned.
+            move.constant = 191;
+            CHECK(!rejects(move));
+        }
     }
 
     // A combiner setup (one stage: r0 = t0 * v0, final r0 with alpha test), as SPIR-V.
@@ -561,6 +664,60 @@ mad oPos.xyz, oPos.xyzz, r1.x, c-37.xyzz
                 std::fclose(f);
             }
     }
+    // Reject headers whose layout cannot be decoded or uploaded.
+    {
+        gfx::TextureShape shape;
+        std::string why;
+        CHECK(!gfx::texture_shape(0xff20, 0, &shape, nullptr));
+        CHECK(!gfx::texture_shape(0x0600, 0, &shape, &why) && !why.empty());
+        CHECK(!gfx::texture_shape(0x1220, 16, &shape, nullptr));  // 17 ARGB texels, pitch 64
+        CHECK(!gfx::texture_shape(0x0624 | (2u << 20) | (1u << 24), 0, &shape, nullptr));  // 4x2 cube
+        CHECK(!gfx::texture_shape(0x0634 | (2u << 28), 0, &shape, nullptr));  // volume cube
+        CHECK(!gfx::texture_shape(0x1224, 0, &shape, nullptr));  // linear cube
+        CHECK(!gfx::texture_shape(0x0620 | (4u << 16) | (2u << 20), 0, &shape, nullptr));  // four mips of 4x1
+        CHECK(!gfx::texture_shape(0x0630 | (15u << 20) | (15u << 24) | (3u << 28), 0, &shape, nullptr));
+        CHECK(gfx::texture_shape(0x0624 | (2u << 20) | (2u << 24), 0, &shape, nullptr) && shape.cube);
+    }
+
+    // A compressed volume stores independent blocks in each depth slice.
+    {
+        gfx::TextureShape shape;
+        CHECK(gfx::texture_shape(0x0c30 | (2u << 16) | (2u << 20) | (2u << 24) | (1u << 28), 0, &shape, nullptr));
+        std::array<uint8_t, 24> blocks{};
+        blocks[1] = 0xf8;  // red in mip 0, slice 0
+        blocks[8] = 0xe0; blocks[9] = 0x07;  // green in mip 0, slice 1
+        blocks[16] = 0x1f;  // blue in mip 1
+        const auto decoded = gfx::decode_texture(shape, blocks.data());
+        CHECK(shape.bytes == blocks.size() && decoded.rgba.size() == 144);
+        for (size_t i = 0; i < 16; ++i) {
+            CHECK(decoded.rgba[4 * i] == 255 && decoded.rgba[4 * i + 1] == 0 && decoded.rgba[4 * i + 3] == 255);
+            CHECK(decoded.rgba[64 + 4 * i] == 0 && decoded.rgba[64 + 4 * i + 1] == 255 && decoded.rgba[64 + 4 * i + 3] == 255);
+        }
+        for (size_t i = 128; i < 144; i += 4)
+            CHECK(decoded.rgba[i] == 0 && decoded.rgba[i + 2] == 255 && decoded.rgba[i + 3] == 255);
+    }
+
+    // Upload payloads must match every face and mip, including a partial BC block.
+    {
+        gfx::TextureData t;
+        t.width = t.height = 2;
+        t.levels = 2;
+        t.faces = 6;
+        t.blocks = gfx::Blocks::Bc1;
+        t.rgba.resize(96);
+        CHECK(t.has_complete_data());
+        t.rgba.pop_back();
+        CHECK(!t.has_complete_data());
+        t.rgba.resize(97);
+        CHECK(!t.has_complete_data());
+        t.rgba.resize(96);
+        t.levels = 3;
+        CHECK(!t.has_complete_data());
+        t.levels = 2;
+        t.faces = 0;
+        CHECK(!t.has_complete_data());
+    }
+
     // Swizzling: a 4x4 texture interleaves x and y bits, x first.
     CHECK(gfx::swizzle_offset(1, 0, 0, 4, 4, 1) == 1 && gfx::swizzle_offset(0, 1, 0, 4, 4, 1) == 2 &&
           gfx::swizzle_offset(3, 3, 0, 4, 4, 1) == 15 && gfx::swizzle_offset(0, 1, 0, 8, 2, 1) == 2 &&
@@ -680,6 +837,51 @@ mad oPos.xyz, oPos.xyzz, r1.x, c-37.xyzz
     }
     std::printf("device: %s\n", r->device_name().c_str());
 
+    // Refuse incomplete uploads without affecting an existing GPU texture.
+    {
+        gfx::TextureData tex;
+        tex.width = tex.height = 2;
+        tex.rgba.resize(15, 0xff);
+        CHECK(!r->create_texture(tex));
+        tex.rgba.push_back(0xff);
+        CHECK(!r->update_texture(0, tex));
+        CHECK(!r->update_texture(0x7fffffffu, tex));
+        const uint32_t id = r->create_texture(tex);
+        CHECK(id);
+        tex.rgba.pop_back();
+        CHECK(!r->update_texture(id, tex));
+        tex.rgba.push_back(0xff);
+        CHECK(r->update_texture(id, tex));
+        gfx::TextureData volume;
+        volume.width = volume.height = 4;
+        volume.depth = 2;
+        volume.blocks = gfx::Blocks::Bc1;
+        volume.rgba.resize(16);
+        CHECK(volume.has_complete_data());
+        CHECK(!r->create_texture(volume));
+        CHECK(!r->update_texture(id, volume));
+        const uint32_t target = r->create_render_target(2, 2);
+        CHECK(target && !r->update_texture(target, tex));
+        r->destroy_texture(target);
+        r->destroy_texture(id);
+        CHECK(!r->update_texture(id, tex));
+    }
+
+    // A short render-target image must not read beyond its CPU pixels.
+    {
+        const uint32_t id = r->create_render_target(2, 1);
+        gfx::Image red;
+        red.width = 2, red.height = 1;
+        red.rgba = {255, 0, 0, 255, 255, 0, 0, 255};
+        r->write_render_target(id, red);
+        gfx::Image truncated = red;
+        truncated.rgba.assign(7, 0);
+        r->write_render_target(id, truncated);
+        const auto read = r->read_render_target(id);
+        CHECK(read.rgba == red.rgba);
+        r->destroy_texture(id);
+    }
+
     // Buffers start black.
     CHECK(pixel_is(r->read_back_buffer(), 0, 0, 0, 0, 0, 0));
 
@@ -694,6 +896,20 @@ mad oPos.xyz, oPos.xyzz, r1.x, c-37.xyzz
     CHECK(pixel_is(back, 48, 40, 255, 0, 0, 255));
     CHECK(pixel_is(back, 63, 47, 255, 0, 0, 255));
 
+    // Invalid or released handles are harmless in both renderer modes.
+    {
+        const uint32_t target = r->create_render_target(2, 2);
+        r->destroy_texture(target);
+        const gfx::Image patch{1, 1, {0, 255, 0, 255}};
+        r->write_frame_buffer(UINT32_MAX, patch);
+        r->write_frame_buffer_rect(UINT32_MAX, 0, 0, patch);
+        CHECK(r->read_frame_buffer(UINT32_MAX).rgba.empty());
+        r->write_render_target(target, patch);
+        CHECK(r->read_render_target(target).rgba.empty());
+        CHECK(r->read_render_target(UINT32_MAX).rgba.empty());
+        CHECK(pixel_is(r->read_back_buffer(), 0, 0, 0, 0, 255, 255));
+    }
+
     // CopyRects applies overlapping destination rectangles in list order.
     {
         const uint32_t target = r->create_render_target(4, 1);
@@ -704,6 +920,24 @@ mad oPos.xyz, oPos.xyzz, r1.x, c-37.xyzz
         CHECK(pixel_is(pixels, 2, 0, 255, 0, 0, 255) && pixel_is(pixels, 3, 0, 255, 0, 0, 255));
         r->destroy_texture(target);
     }
+
+    // Invalid copy regions leave the selected render target bound.
+    for (const uint32_t scale : {1u, 2u}) {
+        r->set_resolution_scale(scale, scale);
+        const uint32_t target = r->create_render_target(4, 2);
+        const gfx::Image patch{4, 2, std::vector<uint8_t>(4 * 2 * 4, 255)};
+        r->write_render_target(target, patch);
+        r->set_render_target(target, 0);
+        const std::vector<gfx::Renderer::CopyRegion> bad{{UINT32_MAX, 0, 2, 1, 0, 0}, {0, 0, 2, 1, UINT32_MAX, 0},
+                                                         {0, 0, 0x80000001u, 1, 0, 0}, {0, 0, 0, 1, 0, 0}};
+        r->copy_frame_to_target(r->back_index(), target, bad);
+        r->clear(nullptr, 0, gfx::kClearColor, red, 1.0f, 0);
+        CHECK(pixel_is(r->read_render_target(target), 0, 0, 255, 0, 0, 255));
+        r->set_render_target(0, gfx::Renderer::kDeviceDepth);
+        r->destroy_texture(target);
+        CHECK(pixel_is(r->read_back_buffer(), 0, 0, 0, 0, 255, 255));
+    }
+    r->set_resolution_scale(1, 1);
 
     // Present flips: the frame becomes the front buffer; the next back buffer is the other one.
     CHECK(r->back_index() == 0 && r->front_index() == 1);
@@ -728,6 +962,13 @@ mad oPos.xyz, oPos.xyzz, r1.x, c-37.xyzz
         for (size_t i = 0; i < patch.rgba.size(); i += 4) patch.rgba[i + 1] = 255, patch.rgba[i + 3] = 255;  // green
         r->write_frame_buffer_rect(r->back_index(), 10, 20, patch);
         r->write_frame_buffer_rect(r->back_index(), cfg.width - 2, 0, patch);  // past the edge: nothing
+        r->write_frame_buffer_rect(r->back_index(), UINT32_MAX, 0, patch);
+        const gfx::Image truncated{3, 2, {255, 0, 0, 255}};
+        r->write_frame_buffer_rect(r->back_index(), 0, 0, truncated);
+        gfx::Image oversized{UINT32_MAX, UINT32_MAX, {255, 0, 0, 255}};
+        r->write_frame_buffer(r->back_index(), oversized);
+        CHECK(r->read_shown(UINT32_MAX, 1).rgba.empty());
+        CHECK(r->read_shown(0, 1).rgba.empty());
         r->present();
         const gfx::Image im = r->read_front_buffer_full();
         CHECK(im.width == cfg.width * scale && im.height == cfg.height * scale);

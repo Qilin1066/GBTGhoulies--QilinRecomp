@@ -30,35 +30,53 @@ $root = Split-Path -Parent $PSScriptRoot
 $build = Join-Path $root "build-game"
 $gen = Join-Path $build "gen"
 $discFile = Join-Path $build "disc-folder.txt"
+
+function Read-GameSelection([string]$path) {
+    if (Test-Path -LiteralPath $path -PathType Leaf) {
+        return ([string](Get-Content -LiteralPath $path -Raw)).Trim()
+    }
+    return ""
+}
+
+# Start-Process joins ArgumentList into one command line. Escape backslashes
+# before the closing quote so a directory root is passed intact.
+function Quote-GamePath([string]$path) {
+    '"' + [regex]::Replace($path, '(\\+)$', '$1$1') + '"'
+}
+
 $log = Join-Path $build "run.log"
 $onWindows = ($PSVersionTable.PSEdition -eq "Desktop") -or $IsWindows   # Windows PowerShell 5.1 has no $IsWindows
 $exe = if ($onWindows) { ".exe" } else { "" }
 
 function Find-Built([string]$name) {
-    @((Join-Path $build "Release/$name$exe"), (Join-Path $build "$name$exe")) | Where-Object { Test-Path $_ } | Select-Object -First 1
+    @((Join-Path $build "Release/$name$exe"), (Join-Path $build "$name$exe")) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
 }
 
 function Start-Game([string]$game, [string]$disc) {
     $xbe = Join-Path $disc "default.xbe"
     if ($onWindows) {
-        Start-Process -FilePath $game -ArgumentList @("--game-dir", "`"$disc`"", "`"$xbe`"") `
+        Start-Process -FilePath $game -ArgumentList @("--game-dir", (Quote-GamePath $disc), (Quote-GamePath $xbe)) `
             -WorkingDirectory (Split-Path -Parent $game) -WindowStyle Hidden `
             -RedirectStandardOutput $log -RedirectStandardError (Join-Path $build "run-errors.log")
     } else {
-        Start-Process -FilePath $game -ArgumentList @("--game-dir", $disc, $xbe) -RedirectStandardOutput $log
+        Start-Process -FilePath $game -ArgumentList @("--game-dir", (Quote-GamePath $disc), (Quote-GamePath $xbe)) -RedirectStandardOutput $log
     }
     Write-Host "The game's messages go to $log"
 }
 
-if ($Play) {
+if ($Play -and -not $Disc -and -not $ChooseDisc -and -not $Pull) {
     $built = Find-Built "qilin_run"
-    if ($built -and (Test-Path $discFile)) {
-        Start-Game $built (Get-Content $discFile -Raw).Trim()
+    if ($built -and (Test-Path -LiteralPath $discFile -PathType Leaf)) {
+        $last = Read-GameSelection $discFile
+        if (-not $last -or -not (Test-Path -LiteralPath (Join-Path $last "default.xbe") -PathType Leaf)) {
+            throw "The remembered disc is incomplete or moved. Use -ChooseDisc to select it again."
+        }
+        Start-Game $built $last
         exit 0
     }
     Write-Host "Grabbed by the Ghoulies isn't built yet: building it now. The first build takes 10 to 40 minutes."
-    $Run = $true
 }
+if ($Play) { $Run = $true }
 
 function Invoke-Step([string]$what, [string]$program, [string[]]$arguments) {
     Write-Host "== $what" -ForegroundColor Cyan
@@ -98,8 +116,8 @@ if ($Pull) {
 }
 
 # The extracted disc: the one used last, else ask.
-if (-not $Disc -and -not $ChooseDisc -and (Test-Path $discFile)) { $Disc = (Get-Content $discFile -Raw).Trim() }
-while (-not $Disc -or -not (Test-Path (Join-Path $Disc "default.xbe"))) {
+if (-not $Disc -and -not $ChooseDisc) { $Disc = (Read-GameSelection $discFile) }
+while (-not $Disc -or -not (Test-Path -LiteralPath (Join-Path $Disc "default.xbe") -PathType Leaf)) {
     if ($Disc) { Write-Host "$Disc has no default.xbe: choose the extracted disc's folder (it holds default.xbe, bundles, xwavebank and the rest)." -ForegroundColor Yellow }
     if (-not $onWindows) { throw "give the extracted disc with -Disc <folder>" }
     Add-Type -AssemblyName System.Windows.Forms
@@ -109,7 +127,7 @@ while (-not $Disc -or -not (Test-Path (Join-Path $Disc "default.xbe"))) {
     if ($dialog.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) { throw "no disc folder chosen" }
     $Disc = $dialog.SelectedPath
 }
-$Disc = $Disc.TrimEnd('\')
+$Disc = (Resolve-Path -LiteralPath $Disc).ProviderPath
 $xbe = Join-Path $Disc "default.xbe"
 
 # The recompiler first, then the lift, then the game from the lifted code.

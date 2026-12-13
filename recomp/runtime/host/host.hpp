@@ -238,6 +238,7 @@ bool set_input_script(std::string_view script, std::string* why, uint32_t port =
 // added, and the ports the script plugs in (bit n: port n).
 platform::PadState with_script(uint32_t port, platform::PadState s);
 uint32_t scripted_ports();
+uint64_t scripted_connection_id(uint32_t port);
 // Frames shown so far, for the script; the Direct3D layer counts each
 // with frame_shown().
 uint64_t frames_shown();

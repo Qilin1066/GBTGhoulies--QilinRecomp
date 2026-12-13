@@ -1,7 +1,9 @@
 // The runtime's clock (see clock.hpp).
 #include "clock.hpp"
 
+#include <algorithm>
 #include <atomic>
+#include <limits>
 
 namespace qilin::host::clock {
 
@@ -9,6 +11,10 @@ namespace {
 std::atomic<bool> g_virtual{false};
 std::atomic<int64_t> g_ns{0};  // virtual time: nanoseconds since it began
 const Clock::time_point g_base = Clock::now();
+using Nanoseconds = std::chrono::nanoseconds;
+const int64_t kVirtualLimit = std::numeric_limits<int64_t>::max() -
+                              std::max<int64_t>(0, std::chrono::duration_cast<Nanoseconds>(g_base.time_since_epoch()).count());
+const Clock::time_point kLatestVirtualTime = g_base + std::chrono::duration_cast<Clock::duration>(Nanoseconds(kVirtualLimit));
 // 2001-11-15 00:00 UTC in 100 ns since 1601.
 constexpr int64_t kVirtualStart = 116444736000000000LL + 1005782400LL * 10000000;
 }  // namespace
@@ -22,14 +28,20 @@ Clock::time_point now() {
 }
 
 void advance_to(Clock::time_point t) {
-    const int64_t ns = std::chrono::duration_cast<std::chrono::nanoseconds>(t - g_base).count();
+    if (!is_virtual() || t <= g_base) return;
+    const int64_t ns = t >= kLatestVirtualTime ? kVirtualLimit : std::chrono::duration_cast<Nanoseconds>(t - g_base).count();
     int64_t cur = g_ns.load(std::memory_order_relaxed);
     while (ns > cur && !g_ns.compare_exchange_weak(cur, ns, std::memory_order_relaxed)) {
     }
 }
 
 void spend(std::chrono::nanoseconds d) {
-    if (is_virtual()) g_ns.fetch_add(d.count(), std::memory_order_relaxed);
+    if (!is_virtual() || d.count() <= 0) return;
+    int64_t cur = g_ns.load(std::memory_order_relaxed);
+    while (cur < kVirtualLimit) {
+        const int64_t next = cur + std::min(d.count(), kVirtualLimit - cur);
+        if (g_ns.compare_exchange_weak(cur, next, std::memory_order_relaxed)) break;
+    }
 }
 
 int64_t system_time() {

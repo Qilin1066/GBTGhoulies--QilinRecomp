@@ -48,8 +48,14 @@ int main() {
     offset = std::numeric_limits<uint64_t>::max() - 2;
     check(!io::write(file, offset, "bad", 3) && file.str() == "oXdnew", "invalid offset does not write");
     check(io::flush(file), "ordinary flush succeeds");
+    std::istringstream empty_file;
+    check(io::stream_size(empty_file) == 0, "empty streams report a successful zero length");
+    check(io::stream_size(file) == 6, "measures the open stream");
     file.seekg(0);
     char bytes[16]{};
+    file.read(bytes, sizeof bytes);
+    check(file.eof() && io::stream_size(file) == 6, "size query works after EOF");
+    file.seekg(0);
     file.read(bytes, sizeof bytes);
     check(file.eof() && io::flush(file), "read EOF does not turn into a flush failure");
     FlushFailure buffer;
@@ -58,6 +64,14 @@ int main() {
     broken.clear();
     offset = 0;
     check(!io::write(broken, offset, "save", 4), "write is unsuccessful if its flush fails");
+    offset = io::kAppendOffset;
+    check(!io::write(broken, offset, "save", 4) && offset == io::kAppendOffset,
+          "an unsuccessful append does not resolve the caller's requested offset");
+    offset = 0;
+    check(!io::write(file, offset, nullptr, 1) && file.str() == "oXdnew",
+          "a nonempty write requires a buffer");
+    check(io::write(file, offset, nullptr, 0) && file.str() == "oXdnew",
+          "an empty write never reads a buffer");
 
     // A header for a second voice must not evict the first voice's payload.
     std::string archive(0x18000, '\0');
@@ -95,5 +109,15 @@ int main() {
           std::memcmp(payload.data(), archive.data() + overlap_start, payload.size()) == 0,
           "read a payload across both overlapping windows");
     check(disc.reads == 4 && stream_position == lower + 0x8000, "crossing overlapping windows requires no disk read");
+    check(overlapping.read(stream, stream_position, lower, lower + 2, header, sizeof header) == 2,
+          "a cached read obeys the current logical end of file");
+    check(overlapping.read(stream, stream_position, lower, archive.size(), nullptr, sizeof header) == 0,
+          "a nonempty cache read needs a buffer");
+    uint64_t unknown = stream_position;
+    std::istream unseekable(nullptr);
+    check(overlapping.read(unseekable, unknown, 1, archive.size(), header, sizeof header) == 0 && unknown == io::kAppendOffset,
+          "a failed seek does not advertise the requested cursor");
+    check(overlapping.read(stream, stream_position, second, archive.size(), header, sizeof header) == sizeof header && disc.reads == 4,
+          "a failed seek does not discard an unrelated cached window");
     return failures ? 1 : 0;
 }

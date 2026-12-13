@@ -2,6 +2,7 @@
 #include "fsr3_inputs.hpp"
 
 #include <cstring>
+#include <utility>
 
 // Vulkan structures are zero-initialised by naming only their sType, which
 // -Wextra would flag in GCC and Clang (as in renderer.cpp).
@@ -12,6 +13,11 @@
 namespace qilin::gfx::fsr3 {
 namespace {
 #include "fsr3_motion_spirv.inc"
+
+constexpr VkImageUsageFlags kMotionUsage =
+    VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+constexpr VkImageUsageFlags kOutputUsage =
+    VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
 
 // The motion pass's push constants (fsr3_motion.comp's Motion).
 struct Push {
@@ -29,11 +35,12 @@ bool Inputs::init(VkPhysicalDevice gpu, VkDevice device, VkPipelineCache cache, 
     VkPhysicalDeviceFeatures have{};
     vkGetPhysicalDeviceFeatures(gpu, &have);
     if (!have.shaderStorageImageExtendedFormats) return *why = "no RG16F storage images", false;
-    for (VkFormat f : {VK_FORMAT_R16G16_SFLOAT, VK_FORMAT_R8G8B8A8_UNORM}) {
-        VkFormatProperties fp{};
-        vkGetPhysicalDeviceFormatProperties(gpu, f, &fp);
-        const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
-        if ((fp.optimalTilingFeatures & need) != need) return *why = "no storage images of format " + std::to_string(int(f)), false;
+    for (const auto& [format, usage] : {std::pair{VK_FORMAT_R16G16_SFLOAT, kMotionUsage},
+                                         std::pair{VK_FORMAT_R8G8B8A8_UNORM, kOutputUsage}}) {
+        VkImageFormatProperties properties{};
+        if (vkGetPhysicalDeviceImageFormatProperties(gpu, format, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
+                                                     usage, 0, &properties) != VK_SUCCESS)
+            return *why = "no FSR 3 images of format " + std::to_string(int(format)) + " with the required uses", false;
     }
     VkSamplerCreateInfo si{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
     si.magFilter = si.minFilter = VK_FILTER_NEAREST;
@@ -123,10 +130,8 @@ bool Inputs::needs_images(uint32_t render_w, uint32_t render_h, uint32_t out_w, 
 
 bool Inputs::make_images(VkCommandBuffer cmd, uint32_t render_w, uint32_t render_h, uint32_t out_w, uint32_t out_h) {
     drop(motion_), drop(output_);
-    if (!make(motion_, VK_FORMAT_R16G16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, render_w,
-              render_h) ||
-        !make(output_, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, out_w,
-              out_h)) {
+    if (!make(motion_, VK_FORMAT_R16G16_SFLOAT, kMotionUsage, render_w, render_h) ||
+        !make(output_, VK_FORMAT_R8G8B8A8_UNORM, kOutputUsage, out_w, out_h)) {
         drop(motion_), drop(output_);
         return false;
     }

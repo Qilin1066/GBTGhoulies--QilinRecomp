@@ -12,7 +12,10 @@
 #include <deque>
 #include <functional>
 #include <mutex>
+#include <new>
 #include <queue>
+#include <span>
+#include <stdexcept>
 #include <thread>
 #include <utility>
 
@@ -53,7 +56,7 @@ void be32(std::vector<uint8_t>& v, uint32_t x) {
     for (int s = 24; s >= 0; s -= 8) v.push_back(uint8_t(x >> s));
 }
 
-void chunk(std::vector<uint8_t>& out, const char* type, const std::vector<uint8_t>& data) {
+void chunk(std::vector<uint8_t>& out, const char* type, std::span<const uint8_t> data) {
     be32(out, uint32_t(data.size()));
     const size_t start = out.size();
     out.insert(out.end(), type, type + 4);
@@ -446,32 +449,44 @@ std::vector<uint8_t> zlib(const std::vector<uint8_t>& data) {
 
 }  // namespace
 
-bool write_png(const std::string& path, const Image& image) {
-    if (image.width == 0 || image.height == 0 || image.rgba.size() != size_t(image.width) * image.height * 4) return false;
+bool write_png(const std::string& path, const Image& image) try {
+    constexpr uint32_t kMaxPngDimension = 0x7fffffffu;
+    if (!image.width || !image.height || image.width > kMaxPngDimension || image.height > kMaxPngDimension) return false;
+    const uint64_t row = uint64_t(image.width) * 4;
+    // The deflater indexes its input with 32-bit offsets and a sentinel.
+    if ((row + 1) * image.height >= UINT32_MAX || row * image.height != image.rgba.size()) return false;
     std::vector<uint8_t> out{0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n'};
     std::vector<uint8_t> ihdr;
     be32(ihdr, image.width);
     be32(ihdr, image.height);
     ihdr.insert(ihdr.end(), {8, 6, 0, 0, 0});  // 8 bits, RGBA, deflate, adaptive filters, no interlace
     chunk(out, "IHDR", ihdr);
-    chunk(out, "IDAT", zlib(filter_rows(image)));
+    const auto compressed = zlib(filter_rows(image));
+    constexpr size_t kChunkSize = 1u << 20;
+    std::span<const uint8_t> remaining(compressed);
+    while (!remaining.empty()) {
+        const size_t size = std::min(remaining.size(), kChunkSize);
+        chunk(out, "IDAT", remaining.first(size));
+        remaining = remaining.subspan(size);
+    }
     chunk(out, "IEND", {});
-#ifdef _WIN32
-    std::FILE* f = _wfopen(qilin::native_path(path).c_str(), L"wb");
-#else
-    std::FILE* f = std::fopen(path.c_str(), "wb");
-#endif
+    std::FILE* f = qilin::open_file(qilin::native_path(path), "wb");  // a UTF-8 name
     if (!f) return false;
     const bool ok = std::fwrite(out.data(), 1, out.size(), f) == out.size();
     return std::fclose(f) == 0 && ok;
+} catch (const std::bad_alloc&) {
+    return false;
+} catch (const std::length_error&) {
+    return false;
+} catch (const std::filesystem::filesystem_error&) {
+    return false;
 }
 
 namespace {
 
 // One thread that writes queued images in order. Whoever queues waits only
-// while the images not yet written hold more than kMaxQueued bytes, so a run
-// that makes frames faster than they compress (--dump-frames) is slowed to
-// the writer's pace instead of filling memory.
+// when the next image would exceed the byte or image queue budget. A
+// single oversized frame can be written while the queue is otherwise idle.
 class Writer {
 public:
     static constexpr size_t kMaxQueued = size_t(256) << 20;
@@ -479,9 +494,15 @@ public:
     void add(std::string path, Image image) {
         std::unique_lock lock(mutex_);
         if (!thread_.joinable()) thread_ = std::thread([this] { run(); });
-        done_.wait(lock, [&] { return queued_bytes_ < kMaxQueued; });
-        queued_bytes_ += image.rgba.size();
+        constexpr size_t kMaxImages = 64;
+        const size_t bytes = image.rgba.size();
+        done_.wait(lock, [&] {
+            if (queue_.empty() && !busy_) return true;
+            return queue_.size() + size_t(busy_) < kMaxImages &&
+                   queued_bytes_ <= kMaxQueued && bytes <= kMaxQueued - queued_bytes_;
+        });
         queue_.emplace_back(std::move(path), std::move(image));
+        queued_bytes_ += bytes;
         work_.notify_one();
     }
     void finish() {

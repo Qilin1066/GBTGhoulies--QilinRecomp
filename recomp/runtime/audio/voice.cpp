@@ -22,8 +22,24 @@
 namespace qilin::audio {
 
 uint32_t Format::block_bytes() const {
+    if (channels != 1 && channels != 2) return 0;
     if (codec == Codec::XboxAdpcm) return 36 * channels;
-    return channels * bits / 8;
+    return bits == 8 || bits == 16 ? channels * bits / 8 : 0;
+}
+
+uint64_t Format::bytes_to_frames(uint64_t bytes) const {
+    const uint32_t block = block_bytes();
+    if (!block) return 0;
+    const uint64_t blocks = bytes / block;
+    const uint32_t frames = frames_per_block();
+    return blocks > UINT64_MAX / frames ? UINT64_MAX : blocks * frames;
+}
+
+uint64_t Format::frames_to_bytes(uint64_t frames) const {
+    const uint32_t block = block_bytes();
+    if (!block) return 0;
+    const uint64_t blocks = frames / frames_per_block();
+    return blocks > UINT64_MAX / block ? UINT64_MAX : blocks * block;
 }
 
 int32_t pitch_for_rate(uint32_t rate) {
@@ -64,6 +80,7 @@ uint32_t attenuation_gain(uint32_t att) {
 
 uint32_t attenuation_for(int64_t millibels) {
     if (millibels >= 0) return 0;
+    if (millibels <= -6400) return 0xFFF;
     return uint32_t(std::min<int64_t>((-millibels) * 64 / 100, 0xFFF));
 }
 
@@ -130,31 +147,36 @@ void Voice::set_data(uint32_t guest_addr, uint32_t bytes) {
     bytes_ = bytes;
     cached_block_ = UINT64_MAX;
     play_start_ = 0;
-    play_len_ = 0;
+    play_len_.reset();
     loop_start_ = 0;
-    loop_len_ = 0;
+    loop_len_.reset();
     pos_ = 0;
 }
 
 void Voice::set_format(const Format& f) {
     format_ = f;
-    cached_block_ = UINT64_MAX;
+    if (stream_ && packets_.empty()) {
+        reset_stream_cache();
+        pos_ = double(queued_end_);
+    } else {
+        cached_block_ = UINT64_MAX;
+    }
     pitch = pitch_for_rate(f.rate);
 }
 
 uint64_t Voice::region_end() const {
     const uint64_t total = format_.bytes_to_frames(bytes_);
-    return std::min(total, play_len_ ? play_start_ + play_len_ : total);
+    return std::min(total, play_len_ ? play_start_ + *play_len_ : total);
 }
 
 void Voice::set_play_region(uint32_t start, uint32_t length) {
     play_start_ = format_.bytes_to_frames(start);
-    play_len_ = format_.bytes_to_frames(length);
+    play_len_ = length ? std::make_optional(format_.bytes_to_frames(length)) : std::nullopt;
 }
 
 void Voice::set_loop_region(uint32_t start, uint32_t length) {
     loop_start_ = format_.bytes_to_frames(start);
-    loop_len_ = format_.bytes_to_frames(length);
+    loop_len_ = length ? std::make_optional(format_.bytes_to_frames(length)) : std::nullopt;
 }
 
 void Voice::set_position(uint32_t bytes) { pos_ = double(format_.bytes_to_frames(bytes)); }
@@ -199,7 +221,6 @@ void Voice::release() {
 }
 
 float Voice::envelope_step() {
-    constexpr uint64_t kUnit = 512;  // frames per envelope time unit
     // Each stage runs its length in frames, then hands the frame on to the
     // next (a zero-length stage takes none).
     for (;;) {
@@ -208,23 +229,23 @@ float Voice::envelope_step() {
         switch (stage_) {
             case Stage::Off: return 1.0f;
             case Stage::Delay:
-                if (n >= eg_.delay * kUnit) { next(Stage::Attack); continue; }
+                if (n >= eg_.delay * kEnvelopeUnit) { next(Stage::Attack); continue; }
                 level_ = 0.0f;
                 break;
             case Stage::Attack: {
-                const uint64_t t = eg_.attack * kUnit;
+                const uint64_t t = eg_.attack * kEnvelopeUnit;
                 if (n >= t) { level_ = 1.0f, next(Stage::Hold); continue; }
                 level_ = float(n + 1) / float(t);
                 break;
             }
             case Stage::Hold:
-                if (n >= eg_.hold * kUnit) { next(Stage::Decay); continue; }
+                if (n >= eg_.hold * kEnvelopeUnit) { next(Stage::Decay); continue; }
                 level_ = 1.0f;
                 break;
             case Stage::Decay: {
                 // To about -64 dB over the decay time (the APU's curve), or the sustain level.
                 const float sustain = float(eg_.sustain & 0xFF) / 255.0f;
-                const uint64_t t = eg_.decay * kUnit;
+                const uint64_t t = eg_.decay * kEnvelopeUnit;
                 if (n >= t) { next(Stage::Sustain); continue; }
                 level_ = std::max(sustain, math::exp(-7.34f * float(n + 1) / float(t)));
                 if (level_ <= sustain) { next(Stage::Sustain); continue; }
@@ -232,7 +253,7 @@ float Voice::envelope_step() {
             }
             case Stage::Sustain: level_ = float(eg_.sustain & 0xFF) / 255.0f; return level_;
             case Stage::Release: {
-                const uint64_t t = eg_.release * kUnit;
+                const uint64_t t = eg_.release * kEnvelopeUnit;
                 if (n + 1 >= t) {
                     level_ = 0.0f;
                     stage_ = Stage::Off;
@@ -271,7 +292,10 @@ void Voice::decode_frame(const uint8_t* mem, size_t mem_size, uint64_t frame, fl
         base = p->addr, local = frame - p->first;
     }
     if (format_.codec == Format::Codec::XboxAdpcm) {
-        const uint64_t block = frame / 64;  // packets hold whole blocks, so this numbers blocks across them
+        // A stream can switch to ADPCM after any number of PCM frames.
+        // Index the sample within its packet and key the cache by the block's first stream frame.
+        const uint32_t sample = uint32_t(local % 64);
+        const uint64_t block = frame - sample;
         const uint32_t bytes = format_.block_bytes();
         const uint64_t at = base + (local / 64) * bytes;
         if (block != cached_block_) {
@@ -291,8 +315,8 @@ void Voice::decode_frame(const uint8_t* mem, size_t mem_size, uint64_t frame, fl
             for (uint32_t c = 0; c < ch; ++c) std::copy(out[c], out[c] + 64, block_[c].begin());
             cached_block_ = block;
         }
-        lr[0] = float(block_[0][frame % 64]) / 32768.0f;
-        lr[1] = float(block_[ch - 1][frame % 64]) / 32768.0f;
+        lr[0] = float(block_[0][sample]) / 32768.0f;
+        lr[1] = float(block_[ch - 1][sample]) / 32768.0f;
         return;
     }
     const uint64_t at = base + local * format_.block_bytes();
@@ -316,6 +340,10 @@ bool right_side(uint32_t bin) { return bin == kFrontRight || bin == kBackRight |
 
 bool Voice::process(const uint8_t* mem, size_t mem_size, uint32_t frames) {
     if (!playing_ || (bytes_ == 0 && !submix_ && !stream_)) return false;
+    if (!format_.block_bytes()) {
+        playing_ = false;
+        return false;
+    }
     if (!frames) return true;  // zero-frame gain priming has no samples
     if (!stream_ && cached_block_ != UINT64_MAX &&
         (cached_block_addr_ + cached_block_bytes_ > mem_size ||
@@ -327,10 +355,12 @@ bool Voice::process(const uint8_t* mem, size_t mem_size, uint32_t frames) {
     inter_.assign(size_t(frames) * ch, 0.0f);  // (kept from block to block: no allocation for each)
     const std::vector<float>& inter = inter_;
     const float identity[2][2] = {{1, 0}, {0, 1}};
-    const int32_t own_pitch = pitch;
-    if (three_d.active) pitch += three_d.pitch_offset;
-    render(mem, mem_size, inter_.data(), ch, identity, frames);
-    pitch = own_pitch;
+    uint32_t render_frames = frames;
+    if (stage_ == Stage::Release) {
+        const uint64_t end = eg_.release * kEnvelopeUnit;
+        render_frames = static_cast<uint32_t>(std::min<uint64_t>(frames, end - std::min(end, stage_frames_)));
+    }
+    if (render_frames) render(mem, mem_size, inter_.data(), ch, identity, render_frames);
     scratch_.assign(size_t(frames) * ch, 0.0f);
     // The envelope.
     for (uint32_t i = 0; i < frames; ++i) {
@@ -403,7 +433,7 @@ bool Voice::process(const uint8_t* mem, size_t mem_size, uint32_t frames) {
     // minifloats applied as written (hrtf_tap), the far ear delayed by the
     // interaural delay.
     if (three_d.active && three_d.hrtf && ch == 1) {
-        const uint32_t itd = uint32_t(std::min(std::abs(three_d.itd), 63));
+        const uint32_t itd = uint32_t(std::abs(std::clamp(three_d.itd, -63, 63)));
         const size_t hist = 30 + 63;
         if (hrtf_history_.size() != hist) hrtf_history_.assign(hist, 0.0f);
         std::vector<float>& ext = hrtf_ext_;
@@ -551,9 +581,13 @@ void resample(uint64_t f0, double t, FrameAt&& frame_at, float s[2]) {
 }  // namespace
 
 double Voice::resample_step() {
-    if (pitch != resample_pitch_) {
-        resample_step_ = cursor_step(pitch);
-        resample_pitch_ = pitch;
+    // The APU has a signed 16-bit pitch field. Bound the effective pitch
+    // before converting to a sample step, including any Doppler adjustment.
+    const int64_t adjusted = int64_t(pitch) + (three_d.active ? three_d.pitch_offset : 0);
+    const int32_t effective_pitch = int32_t(std::clamp<int64_t>(adjusted, INT16_MIN, INT16_MAX));
+    if (effective_pitch != resample_pitch_) {
+        resample_step_ = cursor_step(effective_pitch);
+        resample_pitch_ = effective_pitch;
     }
     return resample_step_;
 }
@@ -580,12 +614,23 @@ void Voice::render(const uint8_t* mem, size_t mem_size, float* out, uint32_t dst
     const bool native_rate = step == 1.0 && pos_ == std::floor(pos_);
     const uint64_t end = region_end();
     const uint64_t loop_start = looping_ ? std::max(loop_start_, play_start_) : 0;
-    const uint64_t loop_end = looping_ ? (loop_len_ ? std::min(end, loop_start + loop_len_) : end) : end;
-    const uint64_t limit = looping_ ? loop_end : end;
+    const uint64_t loop_end = looping_ && loop_len_ ? std::min(end, loop_start + *loop_len_) : end;
+    const bool wraps = looping_ && loop_end > loop_start;
+    const uint64_t limit = wraps ? loop_end : end;
+    const auto advance_boundary = [&] {
+        if (pos_ < double(limit)) return true;
+        if (!wraps) {
+            playing_ = false;
+            pos_ = double(end);
+            return false;
+        }
+        pos_ = double(loop_start) + std::fmod(pos_ - double(loop_start), double(loop_end - loop_start));
+        return true;
+    };
     // The frames around the cursor: past the end a loop wraps, else
     // silence; before the play region's start, silence.
     auto frame_at = [&](int64_t n, float* lr) {
-        if (n >= int64_t(limit) && looping_) n = int64_t(loop_start) + (n - int64_t(loop_start)) % int64_t(loop_end - loop_start);
+        if (n >= int64_t(limit) && wraps) n = int64_t(loop_start) + (n - int64_t(loop_start)) % int64_t(loop_end - loop_start);
         if (n < int64_t(play_start_) || n >= int64_t(limit)) lr[0] = lr[1] = 0;
         else decode_frame(mem, mem_size, uint64_t(n), lr);
     };
@@ -598,14 +643,7 @@ void Voice::render(const uint8_t* mem, size_t mem_size, float* out, uint32_t dst
     bool started = false;
     window_.clear();
     for (uint32_t i = 0; i < frames; ++i) {
-        if (pos_ >= double(limit)) {
-            if (!looping_ || loop_end <= loop_start) {
-                playing_ = false;
-                pos_ = double(end);
-                return;
-            }
-            pos_ = double(loop_start) + std::fmod(pos_ - double(loop_start), double(loop_end - loop_start));
-        }
+        if (!advance_boundary()) return;
         const uint64_t f0 = uint64_t(pos_);
         const double t = pos_ - double(f0);
         if (native_rate) {
@@ -619,7 +657,9 @@ void Voice::render(const uint8_t* mem, size_t mem_size, float* out, uint32_t dst
             continue;
         }
         const int64_t from = int64_t(f0) - 3;
-        if (!started || from < wlo) wlo = whi = from, window_.clear(), started = true;
+        // Large pitch steps can leave a gap between successive windows. Only
+        // decode frames that the current interpolation window can actually use.
+        if (!started || from < wlo || from >= whi) wlo = whi = from, window_.clear(), started = true;
         for (; whi < from + 8; ++whi) {
             float lr[2];
             frame_at(whi, lr);
@@ -642,6 +682,7 @@ void Voice::render(const uint8_t* mem, size_t mem_size, float* out, uint32_t dst
             for (uint32_t d = 0; d < dst; ++d) out[dst * i + d] += s[c] * to[c][d];
         pos_ += step;
     }
+    (void)advance_boundary();
 }
 
 // ---------------------------------------------------------------- streaming
@@ -657,6 +698,7 @@ void Voice::make_stream() {
     completed_.clear();
     queued_end_ = 0;
     pos_ = 0;
+    playing_ = paused_ = discontinuity_ = false;
 }
 
 void Voice::queue_packet(uint32_t guest_addr, uint32_t bytes, uint32_t id, bool start) {
@@ -684,6 +726,10 @@ void Voice::retire_played() {
     while (!packets_.empty() && packets_.front().first + packets_.front().frames <= uint64_t(pos_)) {
         completed_.push_back({packets_.front().id, packets_.front().bytes});
         packets_.pop_front();
+    }
+    if (packets_.empty() && discontinuity_) {
+        playing_ = false;
+        discontinuity_ = false;
     }
 }
 
@@ -726,7 +772,9 @@ void Voice::render_stream(const uint8_t* mem, size_t mem_size, float* out, uint3
         resample(f0, pos_ - double(f0), frame_at, s);
         for (uint32_t c = 0; c < ch; ++c)
             for (uint32_t d = 0; d < dst; ++d) out[dst * i + d] += s[c] * to[c][d];
-        pos_ += step;
+        // The stream waits at the end of available data. A large pitch step must not consume
+        // the beginning of a packet that only arrives after this one has run out.
+        pos_ = std::min(pos_ + step, double(queued_end_));
     }
     retire_played();
 }
@@ -734,7 +782,9 @@ void Voice::render_stream(const uint8_t* mem, size_t mem_size, float* out, uint3
 // ---------------------------------------------------------------- saturation and the limiter
 void saturate(Bins& bins, uint32_t first_bin, uint32_t count) {
     constexpr float kTop = 1.0f - 1.0f / 8388608.0f;
-    for (uint32_t b = first_bin; b < first_bin + count && b < kMixBinCount; ++b) {
+    if (first_bin >= kMixBinCount) return;
+    const uint32_t end = first_bin + std::min(count, kMixBinCount - first_bin);
+    for (uint32_t b = first_bin; b < end; ++b) {
         float* x = bins.bin(b);
         for (uint32_t i = 0; i < bins.frames; ++i) {  // never pass on a NaN or an infinity (told by the exponent: a loop that vectorises)
             uint32_t u;
@@ -754,7 +804,8 @@ void Limiter::process(float* io, uint32_t frames) {
     // the window needs, snapping to unity when within 10^−5.
     constexpr double kRelease = 0.99958;  // e^(−1/(0.05 · 48000))
     for (uint32_t i = 0; i < frames; ++i) {
-        const float l = io[2 * i], r = io[2 * i + 1];
+        const float l = std::isfinite(io[2 * i]) ? io[2 * i] : 0.0f;
+        const float r = std::isfinite(io[2 * i + 1]) ? io[2 * i + 1] : 0.0f;
         const float peak = std::max(std::fabs(l), std::fabs(r));
         const float incoming = peak > 1.0f ? 1.0f / peak : 1.0f;  // goes out kLookahead frames from now
         double next = incoming < gain_ ? gain_ - (gain_ - incoming) / double(kLookahead + 1) : gain_;

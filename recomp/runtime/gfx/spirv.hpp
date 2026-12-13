@@ -86,7 +86,7 @@ public:
     Id input(Id type, uint32_t location);
     Id output(Id type, uint32_t location);
     Id builtin_var(Storage s, Id type, uint32_t which);
-    void depth_replacing() { depth_replacing_ = true; }  // a fragment shader that writes FragDepth
+    void depth_replacing();  // a fragment shader that writes FragDepth
     // A uniform block: one member, an array of `count` vec4, at set/binding.
     Id uniform_vec4_array(uint32_t count, uint32_t set, uint32_t binding);
     Id sampler(Id sampler_type, uint32_t set, uint32_t binding);

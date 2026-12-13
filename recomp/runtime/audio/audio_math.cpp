@@ -67,7 +67,8 @@ constexpr double kLog2TenMbHi = 0x1.b369690df0000p-10, kLog2TenMbLo = -0x1.1b178
 // and hi · 64 and t are exact (|hi · 64| < 2^16, and t is the difference of
 // two doubles within a factor of two of each other, or hi · 64 itself).
 inline double exp2_core(double hi, double lo) {
-    if (!(hi < 1024.0)) return hi != hi ? hi : std::numeric_limits<double>::infinity();
+    if (!(hi < 1024.0) && !(hi == 1024.0 && lo < 0.0))
+        return hi != hi ? hi : std::numeric_limits<double>::infinity();
     if (hi < -1000.0) return 0.0;
     constexpr double kShift = 0x1.8p52;
     const double h64 = hi * 64.0, shifted = h64 + kShift;
@@ -79,7 +80,10 @@ inline double exp2_core(double hi, double lo) {
     const double q = r * (kC1 + r * kC2) + r2 * (r * (kC3 + r * kC4) + r2 * (r * (kC5 + r * kC6)));
     // 2^(j/64) · 2^r = hi + (lo + hi · q), then 2^(k >> 6) exactly (the
     // result is normal: at least 2^-1001).
-    return (t.hi + (t.lo + t.hi * q)) * rt::xm::pow2(ki >> 6);
+    const double significand = t.hi + (t.lo + t.hi * q);
+    const int scale = ki >> 6;
+    if (scale == 1024) return (significand * 2.0) * rt::xm::pow2(1023);
+    return significand * rt::xm::pow2(scale);
 }
 
 }  // namespace

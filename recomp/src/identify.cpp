@@ -5,14 +5,14 @@
 #include <array>
 #include <cctype>
 #include <format>
-#include <fstream>
-#include <iterator>
 #include <optional>
 #include <system_error>
 #include <vector>
 
+#include "game_file.hpp"
 #include "path.hpp"
 #include "xbe.hpp"
+#include "xiso.hpp"
 
 namespace qilin {
 
@@ -159,30 +159,26 @@ Identity identify(const fs::path& input, std::string_view want, const SupportedB
     fs::path folder, xbe_path;
     if (fs::is_directory(status)) {
         folder = input;
-        // By this name in any case, as an extractor may have written it (the
-        // launcher's steps and the game's start find it the same way:
-        // Xbe::load, existing_any_case).
-        xbe_path = existing_any_case(folder / "default.xbe");
-        if (!fs::is_regular_file(xbe_path, ec)) return answer(2, "There's no default.xbe in this folder. " + std::string(kExtract));
+        const auto executable = find_extracted_xbe(folder);
+        if (!executable) return answer(2, executable.error());
+        if (executable->empty()) return answer(2, "There's no default.xbe in this folder. " + std::string(kExtract));
+        xbe_path = *executable;
     } else {
         // A file: default.xbe itself (its folder is the disc's), else something
         // that isn't an extracted disc, such as the disc image.
-        if (lower(utf8_path(input.filename())) != "default.xbe")
-            return answer(2, "This is a file, not a folder. If it's the disc image (an .iso), extract it first (with extract-xiso or xdvdfs, for "
-                             "example), then choose the folder that holds default.xbe.");
+        if (lower(utf8_path(input.filename())) != "default.xbe") {
+            if (Xiso::has_volume_descriptor(input))
+                return answer(2, "This is the disc image. " + std::string(kExtract));
+            return answer(2, "This is a file, not a folder. Choose the folder that holds default.xbe.");
+        }
         xbe_path = input;
         // A bare relative name (`default.xbe`): its folder is the current one.
         folder = input.parent_path();
         if (folder.empty()) folder = ".";
     }
 
-    std::vector<uint8_t> bytes;
-    {
-        std::ifstream f(xbe_path, std::ios::binary);
-        if (!f) return answer(2, "Can't read this folder's default.xbe: it may be in use, or not yours to read.");
-        bytes.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
-        if (f.bad()) return answer(2, "Can't read this folder's default.xbe to the end.");
-    }
+    const auto bytes = read_xbe_file(xbe_path);
+    if (!bytes) return answer(2, "Can't read this folder's default.xbe: " + bytes.error());
     std::string_view missing;
     for (const std::string_view needed : kDiscFolders) {
         const auto entry = find_entry(folder, needed);
@@ -191,7 +187,7 @@ Identity identify(const fs::path& input, std::string_view want, const SupportedB
             break;
         }
     }
-    return identify_xbe(bytes, missing, build);
+    return identify_xbe(*bytes, missing, build);
 }
 
 std::string to_json(const Identity& i) {

@@ -407,6 +407,10 @@ void deliver(rt::Context& c) {
             if (pk.completed_size) st(c, pk.completed_size, k.bytes);
             if (pk.status) st(c, pk.status, k.status);
             calls.push_back({pk.event, b.callback, b.context, pk.context, k.status});
+            if (!b.refs && b.packets.empty()) {
+                d.buffers.erase(it);
+                free_guest_object(k.stream);
+            }
         }
     }
     // Outside the lock: the event can switch threads, the callback is guest code.
@@ -420,21 +424,23 @@ void deliver(rt::Context& c) {
 // ---------------------------------------------------------------- formats
 // WAVEFORMATEX: wFormatTag, nChannels, nSamplesPerSec, nAvgBytesPerSec,
 // nBlockAlign, wBitsPerSample, cbSize.
-audio::Format read_format(rt::Context& c, uint32_t wfx, const char* fn) {
+std::optional<audio::Format> read_format(rt::Context& c, uint32_t wfx) {
+    if (!wfx) return std::nullopt;
     audio::Format f;
-    const uint32_t tag = ld16(c, wfx), channels = ld16(c, wfx + 2), bits = ld16(c, wfx + 14);
+    const uint32_t tag = ld16(c, wfx), bits = ld16(c, wfx + 14);
+    f.channels = ld16(c, wfx + 2);
     f.rate = ld(c, wfx + 4);
-    f.channels = channels;
-    if (channels < 1 || channels > 2) unmodelled(fn, strf("%u channels", channels));
+    if (!f.rate || f.channels < 1 || f.channels > 2) return std::nullopt;
     if (tag == 1 && (bits == 8 || bits == 16)) {
         f.codec = audio::Format::Codec::Pcm;
-        f.bits = bits;
-    } else if (tag == 0x69) {
+    } else if (tag == 0x69 && bits == 4) {
         f.codec = audio::Format::Codec::XboxAdpcm;
-        f.bits = 4;
     } else {
-        unmodelled(fn, strf("wave format tag %#x with %u bits", tag, bits));
+        return std::nullopt;
     }
+    f.bits = bits;
+    const uint32_t declared_alignment = ld16(c, wfx + 12);
+    if (declared_alignment && declared_alignment != f.block_bytes()) return std::nullopt;
     return f;
 }
 
@@ -519,10 +525,12 @@ void create_sound_buffer(rt::Context& c) {
     if (flags & 0x80000) unmodelled("IDirectSound_CreateSoundBuffer", "an effects input buffer (DSBCAPS_FXIN)");
     auto b = std::make_unique<Buffer>();
     b->flags = flags;
+    const auto format = read_format(c, wfx);
+    if (wfx && !format) return ret(c, kDsInvalidParam, 16);
     if (flags & 0x2000) {  // DSBCAPS_MIXIN: a submix destination, with the format's channels
-        b->voice.make_submix(wfx ? read_format(c, wfx, "IDirectSound_CreateSoundBuffer").channels : 1);
-    } else if (wfx) {
-        b->voice.set_format(read_format(c, wfx, "IDirectSound_CreateSoundBuffer"));
+        b->voice.make_submix(format ? format->channels : 1);
+    } else if (format) {
+        b->voice.set_format(*format);
     }
     b->voice.mix_bins = read_mix_bins(c, bins);
     b->voice.mix_bins_explicit = bins != 0;
@@ -609,7 +617,9 @@ void set_format(rt::Context& c) {
     catch_up(c);
     Buffer& b = buffer(c, arg(c, 0), "IDirectSoundBuffer_SetFormat");
     if (b.voice.submix()) unmodelled("IDirectSoundBuffer_SetFormat", "a submix buffer's format");
-    b.voice.set_format(read_format(c, arg(c, 1), "IDirectSoundBuffer_SetFormat"));
+    const auto format = read_format(c, arg(c, 1));
+    if (!format) return ret(c, kDsInvalidParam, 8);
+    b.voice.set_format(*format);
     ret(c, kDsOk, 8);
 }
 
@@ -986,7 +996,7 @@ constexpr uint32_t kStreamVtable = 0x20A038, kStreamInnerVtable = 0x20A028;
 // HRESULT IDirectSound_CreateSoundStream(LPDIRECTSOUND, LPCDSSTREAMDESC, LPDIRECTSOUNDSTREAM*, LPUNKNOWN)
 // DSSTREAMDESC: dwFlags, dwMaxAttachedPackets, lpwfxFormat, lpfnCallback, lpvContext, lpMixBins.
 // (The lock held.)
-void create_stream(rt::Context& c, const char* fn, uint32_t desc, uint32_t out) {
+uint32_t create_stream(rt::Context& c, const char* fn, uint32_t desc, uint32_t out) {
     catch_up(c);
     const uint32_t flags = ld(c, desc), max_packets = ld(c, desc + 4), wfx = ld(c, desc + 8);
     // 0x10 is DSSTREAMCAPS_CTRL3D. XACT also sets 0x20000000 and 0x00400000,
@@ -995,14 +1005,15 @@ void create_stream(rt::Context& c, const char* fn, uint32_t desc, uint32_t out) 
     // hardware. A software mixer reporting each packet as it finishes
     // playing hears the same either way. Any other flag stops the runtime.
     if (flags & ~0x20400010u) unmodelled(fn, strf("stream flags %#x", flags));
-    if (!wfx) unmodelled(fn, "a stream without a format");
+    const auto format = read_format(c, wfx);
+    if (!format) return kDsInvalidParam;
     auto b = std::make_unique<Buffer>();
     b->stream = true;
     b->flags = flags;
     b->max_packets = max_packets;
     b->callback = ld(c, desc + 12);
     b->context = ld(c, desc + 16);
-    b->voice.set_format(read_format(c, wfx, fn));
+    b->voice.set_format(*format);
     b->voice.make_stream();
     const uint32_t bins = ld(c, desc + 20);
     b->voice.mix_bins = read_mix_bins(c, bins);
@@ -1013,11 +1024,11 @@ void create_stream(rt::Context& c, const char* fn, uint32_t desc, uint32_t out) 
     st(c, obj + 4, kStreamInnerVtable);
     ds().buffers[obj] = std::move(b);
     st(c, out, obj);
+    return kDsOk;
 }
 void create_sound_stream(rt::Context& c) {
     Lock lock_(ds().m);
-    create_stream(c, "IDirectSound_CreateSoundStream", arg(c, 1), arg(c, 2));
-    ret(c, kDsOk, 16);
+    ret(c, create_stream(c, "IDirectSound_CreateSoundStream", arg(c, 1), arg(c, 2)), 16);
 }
 // HRESULT DirectSoundCreateStream(LPCDSSTREAMDESC, LPDIRECTSOUNDSTREAM*): a
 // stream on the one DirectSound object, which the title has made already
@@ -1025,8 +1036,7 @@ void create_sound_stream(rt::Context& c) {
 void direct_sound_create_stream(rt::Context& c) {
     Lock lock_(ds().m);
     if (!ds().object) unmodelled("DirectSoundCreateStream", "a stream before DirectSoundCreate");
-    create_stream(c, "DirectSoundCreateStream", arg(c, 0), arg(c, 1));
-    ret(c, kDsOk, 8);
+    ret(c, create_stream(c, "DirectSoundCreateStream", arg(c, 0), arg(c, 1)), 8);
 }
 
 Buffer& stream(rt::Context& c, uint32_t a, const char* fn) {
@@ -1038,17 +1048,26 @@ Buffer& stream(rt::Context& c, uint32_t a, const char* fn) {
 void stream_add_ref(rt::Context& c) {
     Lock lock_(ds().m); ret(c, ++stream(c, arg(c, 0), "CDirectSoundStream_AddRef").refs, 4); }
 
+void flush_stream(uint32_t address, Buffer& buffer);
+
 void stream_release(rt::Context& c) {
-    Lock lock_(ds().m);
-    const uint32_t a = arg(c, 0);
-    Buffer& b = stream(c, a, "CDirectSoundStream_Release");
-    const uint32_t refs = --b.refs;
-    if (refs == 0) {
-        catch_up(c);
-        if (!b.packets.empty()) unmodelled("CDirectSoundStream_Release", "releasing a stream with packets still attached");
-        ds().buffers.erase(a);
-        free_guest_object(a);
+    uint32_t refs;
+    {
+        Lock lock_(ds().m);
+        const uint32_t address = arg(c, 0);
+        Buffer& b = stream(c, address, "CDirectSoundStream_Release");
+        refs = --b.refs;
+        if (refs == 0) {
+            catch_up(c);
+            flush_stream(address, b);
+            if (b.packets.empty()) {
+                ds().buffers.erase(address);
+                free_guest_object(address);
+            }
+            // Pending completions retain the stream until deliver() can run.
+        }
     }
+    if (!refs) deliver(c);
     ret(c, refs, 4);
 }
 
@@ -1088,30 +1107,28 @@ void stream_process(rt::Context& c) {
     DirectSound& d = ds();
     Buffer& b = stream(c, arg(c, 0), fn);
     const uint32_t pkt = arg(c, 1);
-    if (arg(c, 2)) unmodelled(fn, "an output packet");
-    // A flush waiting on the envelope's release happens now: the stream goes
-    // on with the new sound, as the release would have ended the old one.
-    if (b.flush_after_release) {
-        b.flush_after_release = false;
-        for (const audio::Voice::Done& done : b.voice.flush()) d.completions.push_back({arg(c, 0), done.id, done.bytes, kPacketFlushed});
-    }
-    // The packets it holds: those not yet completed (a completion waiting to
-    // be reported has freed its place, as the APU's has).
-    size_t held = b.packets.size();
-    for (const Completion& k : d.completions) held -= k.stream == arg(c, 0) && b.packets.count(k.id) ? 1 : 0;
-    if (held >= b.max_packets) unmodelled(fn, strf("more than the %u packets the stream takes", b.max_packets));
+    if (!pkt || arg(c, 2) || ld(c, pkt + 20)) return ret(c, kDsInvalidParam, 12);
     const uint32_t data = ld(c, pkt), bytes = ld(c, pkt + 4);
-    if (ld(c, pkt + 20)) unmodelled(fn, "a packet with a time stamp");
-    const uint32_t block = b.voice.format().block_bytes();
-    if (bytes % block) unmodelled(fn, strf("a packet of %u bytes (not whole %u-byte blocks)", bytes, block));
+    if ((bytes && !data) || bytes % b.voice.format().block_bytes()) return ret(c, kDsInvalidParam, 12);
     const uint32_t either = ld(c, pkt + 16);
     Buffer::Packet p{ld(c, pkt + 8), ld(c, pkt + 12), 0, 0};
     if (b.callback) {
         p.context = either;
     } else if (either) {
-        p.event = sched::handle_object(either);
-        if (!p.event) unmodelled(fn, strf("a packet whose completion event handle %08X isn't an event", either));
+        p.event = sched::event_object(either);
+        if (!p.event) return ret(c, kDsInvalidParam, 12);
     }
+
+    // A valid new packet cuts off a pending release and starts the new sound.
+    if (b.flush_after_release) {
+        b.flush_after_release = false;
+        for (const audio::Voice::Done& done : b.voice.flush()) d.completions.push_back({arg(c, 0), done.id, done.bytes, kPacketFlushed});
+    }
+    size_t held = b.packets.size();
+    for (const Completion& k : d.completions) held -= k.stream == arg(c, 0) && b.packets.count(k.id) ? 1 : 0;
+    if (held >= b.max_packets) return ret(c, 0x88780032u, 12);  // DSERR_INVALIDCALL
+
+    if (p.completed_size) st(c, p.completed_size, 0);
     if (p.status) st(c, p.status, kPacketPending);
     if (p.event) st(c, p.event + 4, 0);
     const uint32_t id = d.next_packet++;
@@ -1127,8 +1144,10 @@ void stream_set_format(rt::Context& c) {
     const char* fn = "IDirectSoundStream_SetFormat";
     catch_up(c);
     Buffer& b = stream(c, arg(c, 0), fn);
-    if (!b.packets.empty()) unmodelled(fn, "changing the format with packets attached");
-    b.voice.set_format(read_format(c, arg(c, 1), fn));
+    if (!b.packets.empty()) return ret(c, 0x88780032u, 8);  // DSERR_INVALIDCALL
+    const auto format = read_format(c, arg(c, 1));
+    if (!format) return ret(c, kDsInvalidParam, 8);
+    b.voice.set_format(*format);
     ret(c, kDsOk, 8);
 }
 

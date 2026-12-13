@@ -3,12 +3,15 @@
 #include "file_store.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <iterator>
 #include <sstream>
+#include <string_view>
+#include <utility>
 
 namespace qilin::platform {
 namespace {
@@ -53,16 +56,81 @@ std::string trim(const std::string& s) {
     return a == std::string::npos ? std::string() : s.substr(a, b - a + 1);
 }
 
+// Separators inside quoted settings are data. Backslashes escape the next
+// character only inside quotes, so bare values keep their existing syntax.
+size_t separator(std::string_view s, char delimiter) {
+    bool quoted = false;
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (quoted && s[i] == '\\' && i + 1 < s.size()) ++i;
+        else if (s[i] == '"') quoted = !quoted;
+        else if (!quoted && s[i] == delimiter) return i;
+    }
+    return std::string_view::npos;
+}
+
+bool read_string(const std::string& text, std::string& result) {
+    if (!text.starts_with('"')) {
+        result = text;
+        return true;
+    }
+    std::string decoded;
+    for (size_t i = 1; i < text.size(); ++i) {
+        char ch = text[i];
+        if (ch == '"') {
+            if (i + 1 != text.size()) return false;
+            result = std::move(decoded);
+            return true;
+        }
+        if (ch == '\\') {
+            if (++i == text.size()) return false;
+            ch = text[i];
+            switch (ch) {
+                case 'n': ch = '\n'; break;
+                case 'r': ch = '\r'; break;
+                case 't': ch = '\t'; break;
+                case '"': case '\\': break;
+                default: return false;
+            }
+        }
+        decoded.push_back(ch);
+    }
+    return false;
+}
+
+std::string write_string(const std::string& text) {
+    if (text.find_first_of("#,\"\r\n") == std::string::npos && trim(text) == text) return text;
+    std::string encoded(1, '"');
+    for (char ch : text) {
+        switch (ch) {
+            case '\n': encoded += "\\n"; break;
+            case '\r': encoded += "\\r"; break;
+            case '\t': encoded += "\\t"; break;
+            case '"': case '\\': encoded.push_back('\\'); [[fallthrough]];
+            default: encoded.push_back(ch); break;
+        }
+    }
+    encoded.push_back('"');
+    return encoded;
+}
+
+bool same_key(std::string_view a, std::string_view b) {
+    const auto lower = [](char ch) { return ch >= 'A' && ch <= 'Z' ? char(ch + ('a' - 'A')) : ch; };
+    return std::ranges::equal(a, b, [&](char x, char y) { return lower(x) == lower(y); });
+}
+
 bool read_bool(const std::string& v, bool* out) {
     if (v == "on" || v == "true" || v == "yes" || v == "1") return *out = true, true;
     if (v == "off" || v == "false" || v == "no" || v == "0") return *out = false, true;
     return false;
 }
-bool read_uint(const std::string& v, uint32_t lo, uint32_t hi, uint32_t* out) {
-    char* end = nullptr;
-    const unsigned long n = std::strtoul(v.c_str(), &end, 10);
-    if (v.empty() || *end || n < lo || n > hi) return false;
-    *out = uint32_t(n);
+bool read_uint(std::string_view v, uint32_t lo, uint32_t hi, uint32_t* out) {
+    if (v.starts_with('+')) v.remove_prefix(1);
+    if (v.empty()) return false;
+    uint32_t n = 0;
+    const auto end = v.data() + v.size();
+    const auto result = std::from_chars(v.data(), end, n);
+    if (result.ec != std::errc{} || result.ptr != end || n < lo || n > hi) return false;
+    *out = n;
     return true;
 }
 const char* on(bool b) { return b ? "on" : "off"; }
@@ -71,7 +139,8 @@ bool read_aspect(const std::string& v, uint32_t* w, uint32_t* h) {
     if (v == "auto") return *w = 0, *h = 0, true;
     const size_t colon = v.find(':');
     uint32_t a = 0, b = 0;
-    if (colon == std::string::npos || !read_uint(v.substr(0, colon), 1, 10000, &a) || !read_uint(v.substr(colon + 1), 1, 10000, &b))
+    if (colon == std::string::npos || !read_uint(trim(v.substr(0, colon)), 1, 10000, &a) ||
+        !read_uint(trim(v.substr(colon + 1)), 1, 10000, &b))
         return false;
     return *w = a, *h = b, true;
 }
@@ -80,7 +149,9 @@ bool read_aspect(const std::string& v, uint32_t* w, uint32_t* h) {
 
 const char* control_name(Control c) { return info(c).name; }
 const char* control_label(Control c) { return info(c).label; }
-bool key_reserved(const std::string& name) { return name == "Escape" || name == "F1" || name == "F9" || name == "F11"; }
+bool key_reserved(const std::string& name) {
+    return same_key(name, "Escape") || same_key(name, "F1") || same_key(name, "F9") || same_key(name, "F11");
+}
 
 void default_keys(Settings& s) {
     for (uint32_t c = 0; c < kControlCount; ++c) s.keys[c] = info(Control(c)).keys;
@@ -91,11 +162,14 @@ float aspect_ratio(const Settings& s, float screen) {
 }
 
 void resolution_scale(const Settings& s, float aspect, uint32_t shown_lines, uint32_t* x, uint32_t* y) {
-    const uint32_t down = s.resolution ? s.resolution : std::clamp<uint32_t>((shown_lines + 240) / 480, 1, 4);
+    const uint32_t down = s.resolution ? std::clamp(s.resolution, 1u, 4u)
+                                       : uint32_t(std::clamp<uint64_t>((uint64_t(shown_lines) + 240) / 480, 1, 4));
     // Across: as many as the picture is wider than 4:3, so its pixels stay
     // about square on screen (the game's 640 columns are stretched to it).
     *y = down;
-    *x = std::clamp<uint32_t>(uint32_t(std::lround(float(down) * aspect * 0.75f)), 1, 8);
+    if (!std::isfinite(aspect) || aspect <= 0) aspect = 4.0f / 3.0f;
+    const float across = std::clamp(float(down) * aspect * 0.75f, 1.0f, 8.0f);
+    *x = uint32_t(std::lround(across));
 }
 
 // fsr3_mode's word for each (native for off: what antialiasing = fsr3 starts with).
@@ -241,7 +315,7 @@ std::string settings_text(const Settings& s) {
          "stick_deadzone = " << s.stick_deadzone << "\n";
     for (uint32_t c = 0; c < kControlCount; ++c) {
         o << control_name(Control(c)) << " = ";
-        for (size_t k = 0; k < s.keys[c].size(); ++k) o << (k ? ", " : "") << s.keys[c][k];
+        for (size_t k = 0; k < s.keys[c].size(); ++k) o << (k ? ", " : "") << write_string(s.keys[c][k]);
         o << "\n";
     }
     o << "\n[sound]\n"
@@ -253,7 +327,7 @@ std::string settings_text(const Settings& s) {
          "channels = " << s.channels << "\n"
          "# The playback device, by its name as the settings menu lists it; empty: the\n"
          "# system's default, followed when that changes. From the next start.\n"
-         "device = " << s.sound_device << "\n\n";
+         "device = " << write_string(s.sound_device) << "\n\n";
     o << "[console]\n"
          "# The Xbox's language, which the game uses: 1 English, 3 German, 4 French,\n"
          "# 5 Spanish, 6 Italian. From the next start.\n"
@@ -269,14 +343,14 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
     bool fsr3_on = false;                          // antialiasing = fsr3, in fsr3_mode
     Settings::Fsr3 fsr3_mode = Settings::Fsr3::Native;
     for (int n = 1; std::getline(in, line); ++n) {
-        line = trim(line.substr(0, line.find('#')));
+        line = trim(line.substr(0, separator(line, '#')));
         if (line.empty()) continue;
         if (line.front() == '[' && line.back() == ']') {
-            section = line.substr(1, line.size() - 2);
+            section = trim(line.substr(1, line.size() - 2));
             continue;
         }
         const size_t eq = line.find('=');
-        auto warn = [&](const std::string& why) { warnings.push_back("line " + std::to_string(n) + ": " + why + " (left at its default)"); };
+        auto warn = [&](const std::string& why) { warnings.push_back("line " + std::to_string(n) + ": " + why + " (ignored)"); };
         if (eq == std::string::npos) {
             warn("not a setting");
             continue;
@@ -351,10 +425,21 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
                 if (c == kControlCount) {
                     ok = false;
                 } else {
-                    s.keys[c].clear();
-                    std::istringstream list(v);
-                    for (std::string k; std::getline(list, k, ',');)
-                        if (!trim(k).empty() && !key_reserved(trim(k))) s.keys[c].push_back(trim(k));
+                    std::vector<std::string> keys;
+                    for (size_t start = 0; start < v.size();) {
+                        const size_t size = separator(std::string_view(v).substr(start), ',');
+                        std::string k;
+                        if (!read_string(trim(v.substr(start, size)), k)) {
+                            ok = false;
+                            break;
+                        }
+                        if (!k.empty() && !key_reserved(k) &&
+                            std::ranges::none_of(keys, [&](const std::string& existing) { return same_key(k, existing); }))
+                            keys.push_back(std::move(k));
+                        if (size == std::string::npos) break;
+                        start += size + 1;
+                    }
+                    if (ok) s.keys[c] = std::move(keys);
                 }
             }
         } else if (section == "sound") {
@@ -366,7 +451,7 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
                 ok = read_uint(v, 0, 6, &ch) && (ch == 0 || ch == 2 || ch == 6);
                 if (ok) s.channels = ch;
             } else if (key == "device") {
-                s.sound_device = v;
+                ok = read_string(v, s.sound_device);
             }
             else ok = false;
         } else if (section == "console") {
@@ -393,15 +478,20 @@ Settings load_settings(const std::filesystem::path& folder) {
     const std::filesystem::path path = settings_file(folder);
     std::string text;
     if (!read_file(path, text)) {
-        Settings s = default_settings();
+        const Settings defaults = default_settings();
         std::error_code ec;
-        const bool exists = std::filesystem::exists(path, ec);
-        if (!exists && !ec) {
-            if (!save_settings(folder, s)) std::printf("qilin_run: can't create the settings file\n");
-        } else {
-            std::printf("qilin_run: settings unreadable; using defaults and preserving the file\n");
+        // Check the entry itself, including dangling links.
+        const auto status = std::filesystem::symlink_status(path, ec);
+        if (status.type() == std::filesystem::file_type::not_found) {
+            std::filesystem::create_directories(folder, ec);
+            if (!ec && atomic_create(path, settings_text(defaults))) return defaults;
         }
-        return s;
+        // Another process may have published its settings while this one started.
+        if (!read_file(path, text)) {
+            std::printf("qilin_run: can't read or initialize the settings at %s; using defaults\n",
+                        qilin::utf8_path(path).c_str());
+            return defaults;
+        }
     }
     std::vector<std::string> warnings;
     Settings s = parse_settings(text, warnings);
