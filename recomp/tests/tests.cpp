@@ -17,7 +17,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <thread>
+#include <future>
 #include <tuple>
 #include <utility>
 #include <vector>

@@ -136,18 +136,18 @@ void test_input_hardening() {
             CHECK(expected.size() >= 2);
             if (expected.empty()) return;
             std::array<int, 8> successful{};
-            std::vector<std::jthread> threads;
+            std::vector<std::future<void>> reads;
             for (size_t i = 0; i < successful.size(); ++i) {
-                threads.emplace_back([&, i, copy = *parsed] {
+                reads.push_back(std::async(std::launch::async, [&, i, copy = *parsed] {
                     for (size_t attempt = 0; attempt < 500; ++attempt) {
                         const auto& [entry, contents] = expected[(attempt + i) % expected.size()];
                         const auto result = copy.read(entry);
                         if (!result || *result != contents) return;
                     }
                     successful[i] = 1;
-                });
+                }));
             }
-            threads.clear();
+            for (auto& read : reads) read.get();
             CHECK(std::ranges::all_of(successful, [](int value) { return value == 1; }));
         }
     }
