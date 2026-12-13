@@ -39,7 +39,7 @@ void spend(std::chrono::nanoseconds d) {
     if (!is_virtual() || d.count() <= 0) return;
     int64_t cur = g_ns.load(std::memory_order_relaxed);
     while (cur < kVirtualLimit) {
-        const int64_t next = cur + std::min(d.count(), kVirtualLimit - cur);
+        const int64_t next = cur + std::min<int64_t>(d.count(), kVirtualLimit - cur);
         if (g_ns.compare_exchange_weak(cur, next, std::memory_order_relaxed)) break;
     }
 }

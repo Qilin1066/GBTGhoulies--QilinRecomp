@@ -1486,8 +1486,8 @@ int main() {
             const uint32_t gamepad = host::xdk_symbol("g_DeviceType_Gamepad")->address;
             const uint32_t inserted = g.alloc(4), removed = g.alloc(4), state = g.alloc(24), feedback = g.alloc(72);
             CHECK(g.call_xdk("XGetDevices", {gamepad}) == 0);
-            const auto frame = static_cast<unsigned long long>(host::frames_shown());
-            CHECK(host::set_input_script(strf("%llu:a/2", frame), nullptr, 3));
+            const auto input_frame = static_cast<unsigned long long>(host::frames_shown());
+            CHECK(host::set_input_script(strf("%llu:a/2", input_frame), nullptr, 3));
             CHECK(g.call_xdk("XGetDeviceChanges", {gamepad, 0, removed}) == 0);
             CHECK(g.call_xdk("XGetDeviceChanges", {gamepad, inserted, removed}) == 1);
             CHECK(g.u32(inserted) == 8 && g.u32(removed) == 0);
@@ -1497,16 +1497,16 @@ int main() {
             CHECK(g.call_xdk("XInputGetState", {controller, state}) == 0 && g.u32(state) == 1);
 
             CHECK(g.call("NtCreateEvent", {out, 0, 1, 0}) == 0);
-            const uint32_t event = g.u32(out);
-            g.put32(feedback + 4, event);
+            const uint32_t feedback_event = g.u32(out);
+            g.put32(feedback + 4, feedback_event);
             CHECK(g.call_xdk("XInputSetState", {controller, feedback}) == 997 && g.u32(feedback) == 0);
-            CHECK(g.u32(feedback + 4) == event);
-            CHECK(g.call("NtWaitForSingleObject", {event, 0, immediate}) == 0);
-            CHECK(g.call("NtWaitForSingleObject", {event, 0, immediate}) == 0x102);
-            CHECK(g.call("NtClose", {event}) == 0);
+            CHECK(g.u32(feedback + 4) == feedback_event);
+            CHECK(g.call("NtWaitForSingleObject", {feedback_event, 0, immediate}) == 0);
+            CHECK(g.call("NtWaitForSingleObject", {feedback_event, 0, immediate}) == 0x102);
+            CHECK(g.call("NtClose", {feedback_event}) == 0);
 
             CHECK(host::set_input_script("", nullptr, 3));
-            CHECK(host::set_input_script(strf("%llu:b/2", frame), nullptr, 3));
+            CHECK(host::set_input_script(strf("%llu:b/2", input_frame), nullptr, 3));
             CHECK(g.call_xdk("XGetDeviceChanges", {gamepad, inserted, removed}) == 1);
             CHECK(g.u32(inserted) == 8 && g.u32(removed) == 8);
             CHECK(g.call_xdk("XInputGetState", {controller, state}) == 1167);
