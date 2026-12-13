@@ -49,11 +49,13 @@ struct XInputApi {
     bool said[4] = {};
     XInputApi() {
         for (const char* dll : {"XInput1_4.dll", "XInput1_3.dll", "XInput9_1_0.dll"}) {
-            const HMODULE lib = LoadLibraryA(dll);
+            const HMODULE lib = LoadLibraryExA(dll, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
             if (!lib) continue;
             get_state = reinterpret_cast<DWORD(WINAPI*)(DWORD, XiState*)>(reinterpret_cast<void*>(GetProcAddress(lib, "XInputGetState")));
             set_state = reinterpret_cast<DWORD(WINAPI*)(DWORD, XiVibration*)>(reinterpret_cast<void*>(GetProcAddress(lib, "XInputSetState")));
             if (get_state) break;
+            set_state = nullptr;
+            FreeLibrary(lib);
         }
     }
     // The slot's state, or false with nothing there. An empty slot costs a
@@ -73,6 +75,23 @@ struct XInputApi {
             std::printf("qilin_run: controller %u removed\n", slot + 1);
         }
         return present[slot];
+    }
+
+    bool vibrate(uint32_t slot, uint16_t left, uint16_t right) {
+        if (!set_state || slot >= 4) return false;
+        XiState state{};
+        if (!present[slot] && !read(slot, &state)) return false;
+        XiVibration vibration{left, right};
+        const DWORD result = set_state(slot, &vibration);
+        if (result == ERROR_DEVICE_NOT_CONNECTED) present[slot] = false;
+        return result == ERROR_SUCCESS;
+    }
+
+    void stop_rumble() {
+        if (!set_state) return;
+        XiVibration zero{};
+        for (uint32_t slot = 0; slot < 4; ++slot)
+            if (present[slot]) set_state(slot, &zero);
     }
 };
 XInputApi& xinput() {
@@ -95,12 +114,15 @@ int16_t stronger(int16_t a, int16_t b) { return std::abs(int(a)) >= std::abs(int
 std::array<bool, SDL_SCANCODE_COUNT> g_held{};
 
 // The keyboard, as a controller, by the settings' keys (docs/input.md has the defaults).
-PadState keyboard(const std::array<std::vector<int>, kControlCount>& keys) {
+PadState keyboard(const std::array<std::vector<int>, kControlCount>& keys, bool focused) {
     PadState k;
-    const bool* key = SDL_GetKeyboardState(nullptr);
-    if (!key) return k;
+    int key_count = 0;
+    const bool* key = focused ? SDL_GetKeyboardState(&key_count) : nullptr;
     auto down = [&](Control c) {
-        return std::ranges::any_of(keys[c], [&](int s) { return key[s] || (s >= 0 && s < int(SDL_SCANCODE_COUNT) && g_held[size_t(s)]); });
+        return std::ranges::any_of(keys[c], [&](int s) {
+            if (s <= SDL_SCANCODE_UNKNOWN || s >= SDL_SCANCODE_COUNT) return false;
+            return (key && s < key_count && key[s]) || g_held[static_cast<size_t>(s)];
+        });
     };
     auto axis = [&](Control neg, Control pos) { return int16_t((down(pos) ? 32767 : 0) - (down(neg) ? 32767 : 0)); };
     static constexpr std::pair<Control, uint16_t> kButtons[] = {
@@ -175,11 +197,17 @@ void Input::attach(uint32_t id) {
     for (uint32_t n = 0; n < kPorts; ++n) {
         Port& p = ports_[n];
         if (p.id) continue;
+#ifdef _WIN32
+        const bool switching_from_fallback = !any_sdl_pad();
+#endif
         p.pad = SDL_OpenGamepad(SDL_JoystickID(id));
         if (!p.pad) {
             std::printf("qilin_run: can't open a controller: %s\n", SDL_GetError());
             return;
         }
+#ifdef _WIN32
+        if (switching_from_fallback) xinput().stop_rumble();
+#endif
         p.id = id;
         p.left = p.right = 0;
         SDL_SetGamepadPlayerIndex(p.pad, int(n));  // the player light, where the controller has one
@@ -209,18 +237,17 @@ void Input::detach(uint32_t id) {
 }
 
 void Input::on_event(const SDL_Event& e) {
+    // The keyboard still follows focus if gamepad initialization failed.
+    if (e.type == SDL_EVENT_WINDOW_FOCUS_GAINED) focused_ = true;
+    else if (e.type == SDL_EVENT_WINDOW_FOCUS_LOST) {
+        stop_rumble();
+        focused_ = false;
+    }
     if (!started_) return;
     if (e.type == SDL_EVENT_GAMEPAD_ADDED) attach(uint32_t(e.gdevice.which));
     else if (e.type == SDL_EVENT_JOYSTICK_ADDED && SDL_IsGamepad(e.jdevice.which)) attach(uint32_t(e.jdevice.which));
     else if (e.type == SDL_EVENT_GAMEPAD_REMOVED) detach(uint32_t(e.gdevice.which));
-    else if (e.type == SDL_EVENT_WINDOW_FOCUS_GAINED) focused_ = true;
-    else if (e.type == SDL_EVENT_WINDOW_FOCUS_LOST) {
-        // Another program has the keyboard: the controllers are its too
-        // (state() reads them idle), and the motors rest until the game
-        // asks again with the focus back.
-        stop_rumble();
-        focused_ = false;
-    }
+    else if (e.type == SDL_EVENT_JOYSTICK_REMOVED) detach(uint32_t(e.jdevice.which));
 }
 
 bool Input::any_sdl_pad() const {
@@ -239,7 +266,8 @@ uint32_t Input::connected_ports() const {
 uint64_t Input::connection_id(uint32_t port) const {
     if (port >= kPorts) return 0;
     if (port == 0) return uint64_t(1) << 32;  // the keyboard is always on port 1, with whatever pad joins it
-    if (ports_[port].id) return ports_[port].id;  // SDL's joystick id: new for every connection
+    const Port& slot = ports_[port];
+    if (slot.pad && SDL_GamepadConnected(slot.pad)) return slot.id;
 #ifdef _WIN32
     if (!any_sdl_pad()) {
         XiState st{};
@@ -252,7 +280,7 @@ uint64_t Input::connection_id(uint32_t port) const {
 PadState Input::state(uint32_t port) const {
     PadState s;
     if (port >= kPorts) return s;
-    if (SDL_Gamepad* g = ports_[port].pad) {
+    if (SDL_Gamepad* g = ports_[port].pad; g && SDL_GamepadConnected(g)) {
         s.connected = true;
         auto button = [&](SDL_GamepadButton b) { return SDL_GetGamepadButton(g, b); };
         auto axis = [&](SDL_GamepadAxis a) { return SDL_GetGamepadAxis(g, a); };
@@ -311,7 +339,7 @@ PadState Input::state(uint32_t port) const {
         s.connected = connected;
     }
     if (port == 0) {
-        const PadState k = keyboard(keys_);
+        const PadState k = keyboard(keys_, focused_);
         s.connected = true;
         s.buttons |= k.buttons;
         for (int i = 0; i < 8; ++i) s.analog[i] = std::max(s.analog[i], k.analog[i]);
@@ -333,16 +361,23 @@ void Input::set_keys(const std::vector<std::string> (&names)[kControlCount]) {
 
 void Input::stop_rumble() {
 #ifdef _WIN32
-    // Also stop a fallback slot after SDL starts seeing a controller.
-    if (xinput().set_state) {
-        XiVibration zero{};
-        for (uint32_t port = 0; port < kPorts; ++port)
-            if (xinput().present[port]) xinput().set_state(port, &zero);
-    }
+    xinput().stop_rumble();
 #endif
-    for (uint32_t port = 0; port < kPorts; ++port) rumble(port, 0, 0);
+    for (Port& port : ports_) {
+        port.left = port.right = 0;
+        if (port.pad) SDL_RumbleGamepad(port.pad, 0, 0, 0);
+    }
 }
-void Input::set_rumble_strength(uint32_t percent) { rumble_strength_ = std::min(percent, 100u); }
+
+void Input::set_rumble_strength(uint32_t percent) {
+    const uint32_t strength = std::min(percent, 100u);
+    if (rumble_strength_ == strength) return;
+    rumble_strength_ = strength;
+    for (uint32_t index = 0; index < kPorts; ++index) {
+        const Port& port = ports_[index];
+        if (port.left || port.right) rumble(index, port.left, port.right);
+    }
+}
 void Input::set_stick_deadzone(uint32_t percent) { stick_deadzone_ = std::min(percent, 50u); }
 
 void stick_dead_zone(int16_t* x, int16_t* y, uint32_t percent) {
@@ -363,28 +398,30 @@ void Input::set_rumble(bool on) {
 }
 
 void Input::rumble(uint32_t port, uint16_t left, uint16_t right) {
+    if (port >= kPorts) return;
+    Port& slot = ports_[port];
     if (!rumble_on_ || !focused_) left = right = 0;
-    if (rumble_strength_ < 100) left = uint16_t(uint32_t(left) * rumble_strength_ / 100), right = uint16_t(uint32_t(right) * rumble_strength_ / 100);
+    const auto scale = [&](uint16_t speed) { return uint16_t(uint32_t(speed) * rumble_strength_ / 100); };
 #ifdef _WIN32
-    if (port < kPorts && !any_sdl_pad() && xinput().set_state && xinput().present[port]) {
-        XiVibration v{left, right};
-        xinput().set_state(port, &v);
+    if (!any_sdl_pad()) {
+        if (!xinput().vibrate(port, scale(left), scale(right))) left = right = 0;
+        slot.left = left;
+        slot.right = right;
         return;
     }
 #endif
-    if (port >= kPorts || !ports_[port].pad) return;
-    Port& p = ports_[port];
-    p.left = left;
-    p.right = right;
-    // A short lease prevents lingering vibration if the game stalls. Asked again
-    // with each change and each call (the game sends its rumble every
-    // frame), so it lasts until changed, as the Xbox's.
-    SDL_RumbleGamepad(p.pad, left, right, 250);
+    if (!slot.pad) return;
+    if (SDL_RumbleGamepad(slot.pad, scale(left), scale(right), 250)) {
+        slot.left = left;
+        slot.right = right;
+    } else {
+        slot.left = slot.right = 0;
+    }
 }
 
 bool hold_key(const std::string& name, bool down) {
     const SDL_Scancode code = SDL_GetScancodeFromName(name.c_str());
-    if (code == SDL_SCANCODE_UNKNOWN) return false;
+    if (code <= SDL_SCANCODE_UNKNOWN || code >= SDL_SCANCODE_COUNT) return false;
     g_held[size_t(code)] = down;
     return true;
 }

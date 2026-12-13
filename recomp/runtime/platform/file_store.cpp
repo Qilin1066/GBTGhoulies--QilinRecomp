@@ -41,8 +41,10 @@ bool read_file(const std::filesystem::path& path, std::string& bytes) {
 }
 
 namespace {
+enum class WriteMode { Replace, Create };
+
 template <typename Write>
-bool replace_file(const std::filesystem::path& destination, Write write) {
+bool publish_file(const std::filesystem::path& destination, WriteMode mode, Write write) {
     static std::atomic<unsigned> serial{0};
 #ifdef _WIN32
     const int pid = _getpid();
@@ -71,10 +73,21 @@ bool replace_file(const std::filesystem::path& destination, Write write) {
     if (std::fclose(file) != 0) ok = false;
     if (ok) {
 #ifdef _WIN32
-        ok = MoveFileExW(temporary.c_str(), destination.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+        DWORD flags = MOVEFILE_WRITE_THROUGH;
+        if (mode == WriteMode::Replace) flags |= MOVEFILE_REPLACE_EXISTING;
+        ok = MoveFileExW(temporary.c_str(), destination.c_str(), flags) != 0;
 #else
         std::error_code ec;
-        std::filesystem::rename(temporary, destination, ec);
+        if (mode == WriteMode::Replace) {
+            std::filesystem::rename(temporary, destination, ec);
+        } else {
+            // A link publishes all bytes at once and fails if the destination exists.
+            std::filesystem::create_hard_link(temporary, destination, ec);
+            if (!ec) {
+                std::error_code ignored;
+                std::filesystem::remove(temporary, ignored);
+            }
+        }
         ok = !ec;
         if (ok) {
             const auto parent = destination.has_parent_path() ? destination.parent_path() : std::filesystem::path(".");
@@ -92,7 +105,13 @@ bool replace_file(const std::filesystem::path& destination, Write write) {
 } // namespace
 
 bool atomic_write(const std::filesystem::path& destination, std::string_view text) {
-    return replace_file(destination, [&](std::FILE* file) {
+    return publish_file(destination, WriteMode::Replace, [&](std::FILE* file) {
+        return std::fwrite(text.data(), 1, text.size(), file) == text.size();
+    });
+}
+
+bool atomic_create(const std::filesystem::path& destination, std::string_view text) {
+    return publish_file(destination, WriteMode::Create, [&](std::FILE* file) {
         return std::fwrite(text.data(), 1, text.size(), file) == text.size();
     });
 }
@@ -103,7 +122,7 @@ bool atomic_copy(const std::filesystem::path& source, const std::filesystem::pat
     if (std::filesystem::equivalent(source, destination, ec) && !ec) return true;  // onto itself: nothing to do
     std::ifstream input(source, std::ios::binary);
     if (!input) return false;
-    return replace_file(destination, [&](std::FILE* file) {
+    return publish_file(destination, WriteMode::Replace, [&](std::FILE* file) {
         std::array<char, 65536> buffer;
         for (;;) {
             input.read(buffer.data(), buffer.size());

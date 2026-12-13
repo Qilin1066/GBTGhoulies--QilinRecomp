@@ -637,8 +637,9 @@ void Menu::game_page() {
     // The playback device: the system's default (followed when it changes:
     // a controller with a headset socket, a streaming app or a monitor can
     // take the default over while the game runs), or one by name.
-    static const std::vector<std::string> devices = platform::AudioOut::playback_devices();
     if (ImGui::BeginCombo("Sound device (from the next start)", s_.sound_device.empty() ? "The system's default" : s_.sound_device.c_str())) {
+        static std::vector<std::string> devices;
+        if (ImGui::IsWindowAppearing()) devices = platform::AudioOut::playback_devices();
         if (ImGui::Selectable("The system's default", s_.sound_device.empty())) s_.sound_device.clear(), changed();
         for (const std::string& name : devices)
             if (ImGui::Selectable(name.c_str(), s_.sound_device == name)) s_.sound_device = name, changed();

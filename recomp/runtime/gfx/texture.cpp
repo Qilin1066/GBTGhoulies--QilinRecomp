@@ -246,10 +246,10 @@ void dxt_block(Kind k, const uint8_t* b, uint8_t out[16][4]) {
 
 uint32_t swizzle_offset(uint32_t x, uint32_t y, uint32_t z, uint32_t width, uint32_t height, uint32_t depth) {
     uint32_t r = 0, bit = 0;
-    for (uint32_t m = 1; m < width || m < height || m < depth; m <<= 1) {
-        if (m < width) r |= (x & m ? 1u : 0u) << bit++;
-        if (m < height) r |= (y & m ? 1u : 0u) << bit++;
-        if (m < depth) r |= (z & m ? 1u : 0u) << bit++;
+    for (uint64_t m = 1; (m < width || m < height || m < depth) && bit < 32; m <<= 1) {
+        if (bit < 32 && m < width) r |= (x & m ? 1u : 0u) << bit++;
+        if (bit < 32 && m < height) r |= (y & m ? 1u : 0u) << bit++;
+        if (bit < 32 && m < depth) r |= (z & m ? 1u : 0u) << bit++;
     }
     return r;
 }
@@ -257,7 +257,26 @@ uint32_t swizzle_offset(uint32_t x, uint32_t y, uint32_t z, uint32_t width, uint
 size_t TextureData::level_bytes(uint32_t l) const {
     if (blocks == Blocks::None) return size_t(level_width(l)) * level_height(l) * level_depth(l) * 4;
     const size_t block = blocks == Blocks::Bc1 ? 8 : 16;
-    return size_t((level_width(l) + 3) / 4) * ((level_height(l) + 3) / 4) * level_depth(l) * block;
+    return ((size_t(level_width(l)) + 3) / 4) * ((size_t(level_height(l)) + 3) / 4) * level_depth(l) * block;
+}
+
+bool TextureData::has_complete_data() const {
+    if (!width || !height || !depth || !levels || levels > uint32_t(std::bit_width(std::max({width, height, depth}))) ||
+        (faces != 1 && faces != 6) || (faces == 6 && (depth != 1 || width != height)) ||
+        blocks > Blocks::Bc3 || rgba.size() % faces != 0)
+        return false;
+
+    size_t remaining = rgba.size() / faces;
+    const size_t bytes_per_unit = blocks == Blocks::None ? 4 : blocks == Blocks::Bc1 ? 8 : 16;
+    for (uint32_t l = 0; l < levels; ++l) {
+        const size_t w = level_width(l), h = level_height(l), d = level_depth(l);
+        const size_t units_x = blocks == Blocks::None ? w : (w + 3) / 4;
+        const size_t units_y = blocks == Blocks::None ? h : (h + 3) / 4;
+        // Check against the available bytes before multiplying dimensions.
+        if (units_x > remaining / bytes_per_unit / units_y / d) return false;
+        remaining -= units_x * units_y * d * bytes_per_unit;
+    }
+    return remaining == 0;
 }
 
 size_t TextureData::level_offset(uint32_t face, uint32_t level) const {
@@ -269,23 +288,27 @@ size_t TextureData::level_offset(uint32_t face, uint32_t level) const {
 }
 
 bool texture_shape(uint32_t format, uint32_t size, TextureShape* out, std::string* why) {
+    const auto reject = [why](const std::string& message) {
+        if (why) *why = message;
+        return false;
+    };
     TextureShape s;
     s.color_format = format >> 8 & 0xFF;
     const FormatInfo info = format_info(s.color_format);
-    if (info.kind == Kind::Unsupported) {
-        *why = strf("texture format %#x", s.color_format);
-        return false;
-    }
+    if (info.kind == Kind::Unsupported) return reject(strf("texture format %#x", s.color_format));
     s.cube = format & 4;
     const uint32_t dims = format >> 4 & 0xF;
+    if (dims != 2 && dims != 3) return reject(strf("a texture with %u dimensions", dims));
     s.linear = info.linear;
     s.compressed = info.kind == Kind::Dxt1 || info.kind == Kind::Dxt3 || info.kind == Kind::Dxt5;
     s.bits_per_texel = info.bits;
     s.palettized = info.kind == Kind::P8;
     if (s.linear) {
+        if (dims != 2) return reject("a linear texture without two dimensions");
         s.width = (size & 0xFFF) + 1;
         s.height = (size >> 12 & 0xFFF) + 1;
         s.pitch = ((size >> 24 & 0xFF) + 1) * 64;
+        if (s.pitch < s.width * info.bits / 8) return reject("a linear texture pitch shorter than its row");
         s.levels = 1;
         s.bytes = size_t(s.pitch) * s.height;
     } else {
@@ -293,6 +316,10 @@ bool texture_shape(uint32_t format, uint32_t size, TextureShape* out, std::strin
         s.height = 1u << (format >> 24 & 0xF);
         s.depth = dims == 3 ? 1u << (format >> 28 & 0xF) : 1;
         s.levels = std::max(1u, format >> 16 & 0xF);
+        if (s.levels > uint32_t(std::bit_width(std::max({s.width, s.height, s.depth}))))
+            return reject("more texture mip levels than its dimensions allow");
+        if (!s.compressed && uint64_t(s.width) * s.height * s.depth > uint64_t(UINT32_MAX) + 1)
+            return reject("a texture exceeding the swizzled address range");
         size_t face = 0;
         for (uint32_t l = 0; l < s.levels; ++l) {
             const uint32_t w = std::max(1u, s.width >> l), h = std::max(1u, s.height >> l), d = std::max(1u, s.depth >> l);
@@ -302,20 +329,17 @@ bool texture_shape(uint32_t format, uint32_t size, TextureShape* out, std::strin
         if (s.cube) face = (face + 127) & ~size_t(127);  // cube faces start on 128-byte boundaries
         s.bytes = face * (s.cube ? 6 : 1);
     }
-    if (dims != 2 && dims != 3) {
-        *why = strf("a texture with %u dimensions", dims);
-        return false;
-    }
-    if (s.linear && s.compressed) {
-        *why = "a linear compressed texture";
-        return false;
-    }
-    *out = s;
+    if (s.cube && (s.linear || s.width != s.height || dims != 2))
+        return reject("a cube texture without square two-dimensional faces in a supported layout");
+    if (s.bytes > uint64_t(UINT32_MAX) + 1) return reject("a texture exceeding guest address space");
+    if (out) *out = s;
+    if (why) why->clear();
     return true;
 }
 
 TextureData texture_blocks(const TextureShape& s, const uint8_t* data) {
     const FormatInfo info = format_info(s.color_format);
+    if (!data || (info.kind != Kind::Dxt1 && info.kind != Kind::Dxt3 && info.kind != Kind::Dxt5)) return {};
     TextureData t;
     t.width = s.width, t.height = s.height, t.depth = s.depth, t.levels = s.levels, t.faces = s.cube ? 6 : 1;
     t.blocks = info.kind == Kind::Dxt1 ? Blocks::Bc1 : info.kind == Kind::Dxt3 ? Blocks::Bc2 : Blocks::Bc3;
@@ -331,6 +355,7 @@ TextureData texture_blocks(const TextureShape& s, const uint8_t* data) {
 
 TextureData decode_texture(const TextureShape& s, const uint8_t* data, const uint8_t* palette) {
     const FormatInfo info = format_info(s.color_format);
+    if (!data || info.kind == Kind::Unsupported) return {};
     TextureData t;
     t.width = s.width, t.height = s.height, t.depth = s.depth, t.levels = s.levels, t.faces = s.cube ? 6 : 1, t.linear = s.linear;
     t.rgba.resize(t.level_offset(t.faces, 0));
@@ -359,20 +384,25 @@ TextureData decode_texture(const TextureShape& s, const uint8_t* data, const uin
             uint8_t* dst = t.rgba.data() + t.level_offset(f, l);
             if (s.compressed) {
                 const uint32_t bw = std::max(1u, w / 4), bh = std::max(1u, h / 4), block = info.bits * 2;
-                for (uint32_t by = 0; by < bh; ++by)
-                    for (uint32_t bx = 0; bx < bw; ++bx) {
-                        uint8_t px[16][4];
-                        dxt_block(info.kind, src + (size_t(by) * bw + bx) * block, px);
-                        if (w >= 4 && h >= 4) {  // the block's four rows of four
-                            for (uint32_t r = 0; r < 4; ++r) std::memcpy(dst + (size_t(by * 4 + r) * w + bx * 4) * 4, px[r * 4], 16);
-                            continue;
+                const size_t src_slice = size_t(bw) * bh * block, dst_slice = size_t(w) * h * 4;
+                for (uint32_t z = 0; z < d; ++z) {
+                    for (uint32_t by = 0; by < bh; ++by)
+                        for (uint32_t bx = 0; bx < bw; ++bx) {
+                            uint8_t px[16][4];
+                            dxt_block(info.kind, src + (size_t(by) * bw + bx) * block, px);
+                            if (w >= 4 && h >= 4) {  // the block's four rows of four
+                                for (uint32_t r = 0; r < 4; ++r)
+                                    std::memcpy(dst + (size_t(by * 4 + r) * w + bx * 4) * 4, px[r * 4], 16);
+                                continue;
+                            }
+                            for (uint32_t i = 0; i < 16; ++i) {
+                                const uint32_t x = bx * 4 + i % 4, y = by * 4 + i / 4;
+                                if (x < w && y < h) std::memcpy(dst + (size_t(y) * w + x) * 4, px[i], 4);
+                            }
                         }
-                        for (uint32_t i = 0; i < 16; ++i) {
-                            const uint32_t x = bx * 4 + i % 4, y = by * 4 + i / 4;
-                            if (x < w && y < h) std::memcpy(dst + (size_t(y) * w + x) * 4, px[i], 4);
-                        }
-                    }
-                src += size_t(bw) * bh * block * d;
+                    src += src_slice;
+                    dst += dst_slice;
+                }
             } else if (s.linear) {
                 decode(src, dst, w, h, bpp, s.pitch, nullptr, nullptr, palette);
             } else {

@@ -53,6 +53,31 @@ int main() {
         source.mix_into(mem.data(), mem.size(), target, 0);
     }
 
+    {
+        // An empty loop cannot wrap interpolation's lookahead. The enclosing
+        // play region still ends normally, with the position at its end.
+        audio::Voice boundary;
+        boundary.set_data(0, 8);
+        boundary.pitch = 2048;
+        boundary.set_loop_region(8, 0);
+        boundary.play(true);
+        (void)stereo(boundary, 4);
+        CHECK(!boundary.playing() && boundary.position_bytes() == 8);
+
+        boundary.set_data(0, 8);
+        boundary.pitch = 0;
+        boundary.set_loop_region(2, 4);
+        boundary.play(true);
+        (void)stereo(boundary, 3);
+        CHECK(boundary.playing() && boundary.position_bytes() == 2);
+
+        boundary.stop();
+        boundary.set_play_region(0, 1);
+        boundary.play(false);
+        (void)stereo(boundary, 1);
+        CHECK(!boundary.playing() && boundary.position_bytes() == 0);
+    }
+
     // A 16-bit mono PCM voice at 48 kHz: plays sample for sample to both
     // sides (default mix bins), then stops at the end of its data.
     const int16_t pcm[4] = {16384, -16384, 8192, 0};
@@ -215,6 +240,29 @@ int main() {
         CHECK(flushed.size() == 2 && flushed[0].id == 4 && flushed[0].bytes == 2 && flushed[1].bytes == 0 && !s.playing());
     }
 
+    // A drained PCM stream can change to ADPCM on a non-block-aligned
+    // cursor. Predictor changes at the packet-local boundary.
+    {
+        constexpr uint32_t data = 0x680;
+        const audio::Format adpcm{audio::Format::Codec::XboxAdpcm, 1, 48000, 4};
+        const uint32_t bytes = adpcm.block_bytes();
+        std::fill_n(mem.data() + data, 2 * bytes, uint8_t{0});
+        mem[data + 1] = 0x40;
+        mem[data + bytes + 1] = 0xc0;
+        audio::Voice stream;
+        stream.make_stream();
+        stream.queue_packet(0x400, 2, 1);
+        stereo(stream, 1);
+        CHECK(stream.take_completed().size() == 1);
+        stream.set_format(adpcm);
+        stream.queue_packet(data, 2 * bytes, 2);
+        const auto mixed = stereo(stream, 128);
+        CHECK(mixed[0] == 0.5f && mixed[2 * 63] == 0.5f);
+        CHECK(mixed[2 * 64] == -0.5f && mixed[2 * 127] == -0.5f);
+        const auto done = stream.take_completed();
+        CHECK(done.size() == 1 && done[0].id == 2 && done[0].bytes == 2 * bytes);
+    }
+
     // A flush drops interpolation history, and reinitializing the stream at
     // logical block zero must not reuse the previous packet's ADPCM decode.
     {
@@ -240,6 +288,29 @@ int main() {
         fresh.make_stream();
         fresh.queue_packet(data, format.block_bytes(), 3);
         CHECK(stereo(fresh, 1)[0] == 0.5f);
+    }
+
+    // Extreme guest pitch and Doppler values stay in the APU's pitch range.
+    {
+        constexpr uint32_t data = 0x2000;
+        const std::vector<int16_t> samples(4096, 16384);
+        std::memcpy(mem.data() + data, samples.data(), samples.size() * sizeof(samples[0]));
+        auto run_pitch = [&](int32_t pitch, int32_t doppler) {
+            audio::Voice voice;
+            voice.set_data(data, uint32_t(samples.size() * sizeof(samples[0])));
+            voice.pitch = pitch;
+            voice.three_d.active = true;
+            voice.three_d.pitch_offset = doppler;
+            voice.play(false);
+            const auto mixed = stereo(voice, 12);
+            return std::pair(mixed, voice.position_bytes());
+        };
+        const auto high = run_pitch(INT16_MAX, 0);
+        const auto low = run_pitch(INT16_MIN, 0);
+        CHECK(high.first[0] == 0.5f && high.second > 6000 && high.second < 6144);
+        CHECK(low.first[0] == 0.5f && low.second == 0);
+        CHECK(run_pitch(INT32_MAX, INT32_MAX) == high);
+        CHECK(run_pitch(INT32_MIN, INT32_MIN) == low);
     }
 
     // The envelope: release units of 512 frames, linear to silence, then the
@@ -613,6 +684,26 @@ int main() {
         CHECK(worst < 1e-15);
     }
 
+    {
+        // Disabling an environment must not pause and revive a stale echo.
+        audio::I3dl2Reverb reverb;
+        audio::I3dl2Params settings;
+        settings.room = 0;
+        reverb.set(settings);
+        audio::Bins impulse;
+        impulse.clear(64);
+        impulse.bin(audio::kI3dl2)[0] = 1.0f;
+        reverb.process(impulse);
+        settings.room = audio::kVolumeMin;
+        reverb.set(settings);
+        settings.room = 0;
+        reverb.set(settings);
+        audio::Bins silence;
+        silence.clear(audio::kOutputRate / 10);
+        reverb.process(silence);
+        CHECK(std::ranges::all_of(silence.data, [](float x) { return x == 0.0f; }));
+    }
+
     // The reverb, bit for bit on every platform: a second of noise into the
     // I3DL2 bin and four of silence (the tail decays to exactly zero: the
     // feedback is flushed below 2^-48, so no subnormal is ever kept), hashed.
@@ -717,7 +808,8 @@ int main() {
                     }
                     hash = (hash ^ voice.position_bytes()) * 0x100000001B3ull;
                 }
-        const uint64_t expected = 0xe45caba550f60755ull;
+        // The cursor is wrapped or stopped at the end of the mix block.
+        const uint64_t expected = 0xe1c0c742ec12f591ull;
         if (hash != expected) std::printf("voice battery hash %016llx\n", (unsigned long long)hash);
         CHECK(hash == expected);
     }

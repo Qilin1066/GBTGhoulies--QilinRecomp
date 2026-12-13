@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -29,8 +30,8 @@ struct Format {
     // Bytes per frame (PCM) or per block of 64 frames (ADPCM: 36 per channel).
     uint32_t block_bytes() const;
     uint32_t frames_per_block() const { return codec == Codec::XboxAdpcm ? 64 : 1; }
-    uint64_t bytes_to_frames(uint64_t bytes) const { return bytes / block_bytes() * frames_per_block(); }
-    uint64_t frames_to_bytes(uint64_t frames) const { return frames / frames_per_block() * block_bytes(); }
+    uint64_t bytes_to_frames(uint64_t bytes) const;
+    uint64_t frames_to_bytes(uint64_t frames) const;
 };
 
 // The Xbox's mix bins: the five speakers and LFE, the crosstalk
@@ -263,7 +264,8 @@ private:
 
     Format format_;
     uint32_t data_ = 0, bytes_ = 0;
-    uint64_t play_start_ = 0, play_len_ = 0, loop_start_ = 0, loop_len_ = 0;  // in frames
+    uint64_t play_start_ = 0, loop_start_ = 0;  // in frames
+    std::optional<uint64_t> play_len_, loop_len_;  // unset: use the end of the enclosing region
     double pos_ = 0;  // in frames from the buffer's start
     bool playing_ = false, looping_ = false;
     bool submix_ = false;

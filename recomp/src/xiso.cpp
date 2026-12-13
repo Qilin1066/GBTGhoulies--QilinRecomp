@@ -166,17 +166,24 @@ std::expected<Xiso, std::string> Xiso::open(ReadFn read, uint64_t size) {
     x.size_ = size;
     uint8_t vd[kSector];
     bool found = false;
+    std::string problem;
     for (uint64_t part : kPartitionOffsets) {
         const uint64_t at = part + uint64_t(kVolumeSector) * kSector;
         if (at + kSector > size) continue;
-        if (!x.read_(at, vd)) return std::unexpected(strf("cannot read the volume descriptor at %#llx", static_cast<unsigned long long>(at)));
+        if (!x.read_(at, vd)) {
+            if (problem.empty()) problem = strf("cannot read the volume descriptor at %#llx", static_cast<unsigned long long>(at));
+            continue;
+        }
         if (std::memcmp(vd, kMagic, kMagicLen) != 0) continue;
-        if (std::memcmp(vd + kSector - kMagicLen, kMagic, kMagicLen) != 0)
-            return std::unexpected(strf("the volume descriptor at %#llx has no closing signature", static_cast<unsigned long long>(at)));
+        if (std::memcmp(vd + kSector - kMagicLen, kMagic, kMagicLen) != 0) {
+            problem = strf("the volume descriptor at %#llx has no closing signature", static_cast<unsigned long long>(at));
+            continue;
+        }
         x.partition_ = part;
         found = true;
         break;
     }
+    if (!found && !problem.empty()) return std::unexpected(std::move(problem));
     if (!found) return std::unexpected(std::string("not an Xbox disc image: no volume descriptor (\"") + kMagic + "\") where one should be");
     const uint32_t root_sector = rd32(vd + 20), root_size = rd32(vd + 24);
     if (root_size != 0) {  // an empty disc has no root directory table
@@ -218,7 +225,8 @@ std::expected<void, std::string> Xiso::walk(uint32_t sector, uint32_t size, cons
         return {};
     };
     // A directory table that is empty, or whose first entry is padding, has no entries.
-    if (size < 14 || rd16(dir.data()) == 0xFFFF) return {};
+    if (size >= 2 && rd16(dir.data()) == 0xFFFF) return {};
+    if (size < 14) return std::unexpected(where + ": truncated directory table");
     while (true) {
         if (descend) {
             if (auto c = check(cur); !c) return c;
@@ -263,7 +271,8 @@ std::expected<void, std::string> Xiso::walk(uint32_t sector, uint32_t size, cons
         const std::string path = prefix.empty() ? e.name : prefix + "/" + e.name;
         const uint64_t off = partition_ + uint64_t(e.sector) * kSector;
         if (e.size != 0 && off + e.size > size_) return std::unexpected(path + strf(" (sector %u, %u bytes) is outside the image", e.sector, e.size));
-        files_.push_back({path, off, e.size, e.directory});
+        // Empty entries occupy no sectors and can carry an unused sector pointer.
+        files_.push_back({path, e.size ? off : std::min(off, size_), e.size, e.directory});
         if (e.directory && e.size != 0)
             if (auto r = walk(e.sector, e.size, path, depth + 1); !r) return r;
     }

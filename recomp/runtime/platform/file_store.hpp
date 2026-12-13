@@ -10,4 +10,6 @@ bool read_file(const std::filesystem::path& path, std::string& bytes);
 // Stream a regular file through the same checked replacement path.
 bool atomic_copy(const std::filesystem::path& source, const std::filesystem::path& destination);
 bool atomic_write(const std::filesystem::path& destination, std::string_view text);
+// Publish a complete new file only if no entry already exists at the destination.
+bool atomic_create(const std::filesystem::path& destination, std::string_view text);
 }

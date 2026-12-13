@@ -63,8 +63,8 @@ Instruction decode_instruction(const uint32_t w[4]) {
 }
 
 std::optional<Program> decode(const uint32_t* words, size_t count, std::string* error) {
-    if (count < 1) {
-        *error = "empty function";
+    if (!words || count < 1) {
+        if (error) *error = "empty function";
         return std::nullopt;
     }
     Program p;
@@ -76,13 +76,15 @@ std::optional<Program> decode(const uint32_t* words, size_t count, std::string* 
     if (type != 0x2078 && type != 0x7778 && type != 0x7378) {
         char b[64];
         std::snprintf(b, sizeof b, "unknown program type %#x", type);
-        *error = b;
+        if (error) *error = b;
         return std::nullopt;
     }
     if (n == 0 || n > 136 || 1 + 4 * size_t(n) > count) {
-        *error = "bad instruction count";
+        if (error) *error = "bad instruction count";
         return std::nullopt;
     }
+    if (error) error->clear();
+    p.code.reserve(n);
     for (uint32_t k = 0; k < n; ++k) p.code.push_back(decode_instruction(words + 1 + 4 * k));
     return p;
 }
@@ -118,19 +120,19 @@ std::string reg(const Instruction& i, const Operand& o) {
         case Src::Temp: std::snprintf(b, sizeof b, o.index == 12 ? "oPos" : "r%u", o.index); break;
         case Src::Input: std::snprintf(b, sizeof b, "v%u", o.index); break;
         case Src::Const:
-            if (i.relative) std::snprintf(b, sizeof b, "c[a0.x+%d]", int(i.constant) - 96);
+            if (i.relative) std::snprintf(b, sizeof b, "c[a0.x%+d]", int(i.constant) - 96);
             else std::snprintf(b, sizeof b, "c%d", int(i.constant) - 96);
             break;
         default: std::snprintf(b, sizeof b, "?%u", unsigned(o.kind)); break;
     }
     s += b;
-    const char xyzw[] = "xyzw";
+    const auto component = [](uint8_t index) { return index < 4 ? "xyzw"[index] : '?'; };
     const bool identity = o.swizzle[0] == 0 && o.swizzle[1] == 1 && o.swizzle[2] == 2 && o.swizzle[3] == 3;
     if (!identity) {
         s += '.';
-        if (o.swizzle[0] == o.swizzle[1] && o.swizzle[1] == o.swizzle[2] && o.swizzle[2] == o.swizzle[3]) s += xyzw[o.swizzle[0]];
+        if (o.swizzle[0] == o.swizzle[1] && o.swizzle[1] == o.swizzle[2] && o.swizzle[2] == o.swizzle[3]) s += component(o.swizzle[0]);
         else
-            for (int k = 0; k < 4; ++k) s += xyzw[o.swizzle[k]];
+            for (int k = 0; k < 4; ++k) s += component(o.swizzle[k]);
     }
     return s;
 }
@@ -173,12 +175,13 @@ std::string disassemble(const Program& p) {
                 parts.push_back(std::string(op) + " " + args(out_name(i) + mask(i.out_mask), mac_args(i.mac), false));
         }
         if (i.ilu != Ilu::Nop) {
-            const char* op = kIlu[size_t(i.ilu)];
+            const char* op = i.ilu <= Ilu::Lit ? kIlu[size_t(i.ilu)] : "ilu?";
             if (i.ilu_temp_mask) parts.push_back(std::string(op) + " " + args("r" + std::to_string(i.ilu_temp()) + mask(i.ilu_temp_mask), 1, true));
             if (i.out_mask && i.out_from_ilu) parts.push_back(std::string(op) + " " + args(out_name(i) + mask(i.out_mask), 1, true));
         }
         if (parts.empty()) parts.push_back("nop");
         for (size_t k = 0; k < parts.size(); ++k) s += (k ? "  + " : "") + parts[k] + "\n";
+        if (i.final) break;
     }
     return s;
 }

@@ -67,6 +67,20 @@ std::optional<Cond> cond_of(ZydisMnemonic m) {
     }
 }
 
+std::optional<Cond> fcmov_cond(ZydisMnemonic m) {
+    switch (m) {
+        case ZYDIS_MNEMONIC_FCMOVB: return Cond{CF, "cf"};
+        case ZYDIS_MNEMONIC_FCMOVNB: return Cond{CF, "!cf"};
+        case ZYDIS_MNEMONIC_FCMOVE: return Cond{ZF, "zf"};
+        case ZYDIS_MNEMONIC_FCMOVNE: return Cond{ZF, "!zf"};
+        case ZYDIS_MNEMONIC_FCMOVBE: return Cond{CF | ZF, "(cf || zf)"};
+        case ZYDIS_MNEMONIC_FCMOVNBE: return Cond{CF | ZF, "(!cf && !zf)"};
+        case ZYDIS_MNEMONIC_FCMOVU: return Cond{PF, "pf"};
+        case ZYDIS_MNEMONIC_FCMOVNU: return Cond{PF, "!pf"};
+        default: return std::nullopt;
+    }
+}
+
 bool is_setcc(ZydisMnemonic m) {
     switch (m) {
         case ZYDIS_MNEMONIC_SETO: case ZYDIS_MNEMONIC_SETNO: case ZYDIS_MNEMONIC_SETB: case ZYDIS_MNEMONIC_SETNB:
@@ -136,6 +150,7 @@ uint32_t shift_imm(const Insn& i) { return i.nops >= 2 ? uint32_t(i.op[1].imm & 
 FlagFx flag_fx(const Insn& i) {
     const ZydisMnemonic m = i.mnem;
     if (auto c = cond_of(m)) return {c->use, 0, 0};
+    if (auto c = fcmov_cond(m)) return {c->use, 0, 0};
     switch (m) {
         case ZYDIS_MNEMONIC_ADD: case ZYDIS_MNEMONIC_SUB: case ZYDIS_MNEMONIC_CMP: case ZYDIS_MNEMONIC_NEG:
             return {0, ALLF, ALLF};
@@ -175,9 +190,16 @@ FlagFx flag_fx(const Insn& i) {
         }
         case ZYDIS_MNEMONIC_BSF: case ZYDIS_MNEMONIC_BSR:
             return {0, ALLF, ZF};
-        case ZYDIS_MNEMONIC_RCL: case ZYDIS_MNEMONIC_RCR:
-            if (!shift_by_cl(i) && shift_imm(i) == 1) return {CF, CF | OF, CF | OF};
-            return {i.flags_read, 0, 0};  // other counts aren't lifted
+        case ZYDIS_MNEMONIC_ROL: case ZYDIS_MNEMONIC_ROR: {
+            if (shift_by_cl(i) || !shift_imm(i)) return {0, 0, 0};
+            return {0, CF | OF, uint8_t(CF | (shift_imm(i) == 1 ? OF : 0))};
+        }
+        case ZYDIS_MNEMONIC_RCL: case ZYDIS_MNEMONIC_RCR: {
+            if (shift_by_cl(i)) return {CF, 0, 0};
+            const uint32_t n = shift_imm(i);
+            if (n % (i.op[0].size + 1u) == 0) return {0, 0, 0};
+            return {CF, CF | OF, uint8_t(CF | (n == 1 ? OF : 0))};
+        }
         case ZYDIS_MNEMONIC_SCASB: case ZYDIS_MNEMONIC_SCASW: case ZYDIS_MNEMONIC_SCASD:
         case ZYDIS_MNEMONIC_CMPSB: case ZYDIS_MNEMONIC_CMPSW: case ZYDIS_MNEMONIC_CMPSD:
             // rep: with ecx = 0 nothing runs and the flags pass through.
@@ -191,13 +213,7 @@ FlagFx flag_fx(const Insn& i) {
             // rejected as unsupported, not as a read of an undefined flag.
             return {};
         default:
-            // Everything else (fcomi/fucomi, bt*, bsf/bsr, shld/shrd, rotates,
-            // cmpxchg, xadd, scas/cmps, popfd, ...): Zydis' flag table. Variable
-            // counts that may be zero leave flags untouched, so for those only
-            // the read side is trusted.
-            if (m == ZYDIS_MNEMONIC_ROL || m == ZYDIS_MNEMONIC_ROR || m == ZYDIS_MNEMONIC_RCL || m == ZYDIS_MNEMONIC_RCR ||
-                m == ZYDIS_MNEMONIC_SHLD || m == ZYDIS_MNEMONIC_SHRD)
-                return {i.flags_read, 0, 0};
+            // Other instructions use Zydis' flag table.
             if (i.has_rep()) return {i.flags_read, 0, 0};  // rep with ecx = 0 executes nothing
             return {i.flags_read, i.flags_written, i.flags_defined};
     }
@@ -734,6 +750,11 @@ void FnEmitter::emit(const Insn& i, uint8_t live_out, uint8_t check_out) {
         if (check_out & (OF | AF)) fail(i, LiftFailure::Kind::UndefinedFlag, "OF/AF read after a shift by cl");
         need = live_out & (CF | ZF | SF | PF);
     }
+    if ((i.mnem == ZYDIS_MNEMONIC_ROL || i.mnem == ZYDIS_MNEMONIC_ROR || i.mnem == ZYDIS_MNEMONIC_RCL ||
+         i.mnem == ZYDIS_MNEMONIC_RCR) && shift_by_cl(i)) {
+        if (check_out & OF) fail(i, LiftFailure::Kind::UndefinedFlag, "OF read after a rotate by cl");
+        need = live_out & CF;
+    }
 
     const Operand& d = i.op[0];
     const Operand& s = i.op[1];
@@ -753,7 +774,6 @@ void FnEmitter::emit(const Insn& i, uint8_t live_out, uint8_t check_out) {
         }
         // cmovcc: the source is read (and can fault) even when the condition is false.
         const int w = width(i, d);
-        if (w != 32) unsupported(i, "16-bit cmov");
         line(std::format("{{ uint32_t v = {}; if ({}) {{ {} }} }}", read(i, s, w), cx, write(i, d, w, "v")));
         return;
     }
@@ -782,9 +802,9 @@ void FnEmitter::emit(const Insn& i, uint8_t live_out, uint8_t check_out) {
             return;
         }
         case ZYDIS_MNEMONIC_LEA: {
-            if (width(i, d) != 32) unsupported(i, "16-bit lea");
-            if (s.seg == ZYDIS_REGISTER_FS) unsupported(i, "lea with fs:");  // lea ignores the segment base
-            line(write(i, d, 32, addr(i, s)));
+            Operand effective = s;
+            effective.seg = ZYDIS_REGISTER_NONE;  // LEA reads an offset and ignores all segment overrides.
+            line(write(i, d, width(i, d), addr(i, effective)));
             return;
         }
         case ZYDIS_MNEMONIC_XCHG: {
@@ -805,8 +825,31 @@ void FnEmitter::emit(const Insn& i, uint8_t live_out, uint8_t check_out) {
             if (need & OF) line(std::format("of = ((a ^ r) & (b ^ r) & 0x{:X}u) != 0;", sg));
             if (need & AF) line("af = ((a ^ b ^ r) & 0x10u) != 0;");
             emit_szp(need, w);
+            // A memory destination may use the source register in its address.
+            // Store it before changing that register. For identical registers,
+            // the sum is the last assignment.
+            if (d.kind == Operand::Kind::Mem) line(write(i, d, w, "r"));
             line(write(i, s, w, "a"));
-            line(write(i, d, w, "r"));
+            if (d.kind != Operand::Kind::Mem) line(write(i, d, w, "r"));
+            line("}");
+            return;
+        }
+        case ZYDIS_MNEMONIC_CMPXCHG: {
+            const int w = width(i, d);
+            mark(EAX);
+            line("{");
+            line(std::format("const uint32_t a = {}, b = {}, v = {};", masked("eax", w), read(i, d, w), read(i, s, w)));
+            line(std::format("[[maybe_unused]] const uint32_t r = {};", masked("a - b", w)));
+            if (need & CF) line("cf = a < b;");
+            if (need & OF) line(std::format("of = ((a ^ b) & (a ^ r) & 0x{:X}u) != 0;", sign_of(w)));
+            if (need & AF) line("af = ((a ^ b ^ r) & 0x10u) != 0;");
+            emit_szp(need, w);
+            line(std::format("if (a == b) {{ {} }} else {{", write(i, d, w, "v")));
+            // The memory operand has a write cycle even when the compare fails.
+            if (d.kind == Operand::Kind::Mem) line(write(i, d, w, "b"));
+            if (w == 32) line("eax = b;");
+            else line(std::format("rt::set_lo{}(eax, b);", w));
+            line("}");
             line("}");
             return;
         }
@@ -934,7 +977,21 @@ void FnEmitter::emit(const Insn& i, uint8_t live_out, uint8_t check_out) {
                     line("}");
                     return;
                 }
-                if (w != 32) unsupported(i, "16-bit one-operand multiply");
+                if (w == 16) {  // dx:ax = ax * r/m16
+                    mark(EAX);
+                    mark(EDX);
+                    line("{");
+                    if (M == ZYDIS_MNEMONIC_IMUL) {
+                        line(std::format("const int32_t p = int32_t(int16_t(eax)) * int32_t(int16_t({}));", read(i, d, 16)));
+                        if (need & (CF | OF)) line("cf = of = p != int32_t(int16_t(p));");
+                    } else {
+                        line(std::format("const uint32_t p = (eax & 0xFFFFu) * uint32_t(uint16_t({}));", read(i, d, 16)));
+                        if (need & (CF | OF)) line("cf = of = (p >> 16) != 0;");
+                    }
+                    line("rt::set_lo16(eax, uint32_t(p)); rt::set_lo16(edx, uint32_t(p) >> 16);");
+                    line("}");
+                    return;
+                }
                 mark(EAX);
                 mark(EDX);
                 line("{");
@@ -971,35 +1028,46 @@ void FnEmitter::emit(const Insn& i, uint8_t live_out, uint8_t check_out) {
             return;
         }
         case ZYDIS_MNEMONIC_DIV: case ZYDIS_MNEMONIC_IDIV: {
-            if (width(i, d) != 32) unsupported(i, "8/16-bit divide");
+            const int w = width(i, d);
+            const bool signed_divide = M == ZYDIS_MNEMONIC_IDIV;
             mark(EAX);
-            mark(EDX);
+            if (w != 8) mark(EDX);
             line("{");
-            line(std::format("const uint32_t dv = {};", read(i, d, 32)));
+            line(std::format("const uint32_t dv = {};", read(i, d, w)));
             line(std::format("if (dv == 0) rt::trap(0x{:X}u, \"divide by zero (#DE)\");", i.addr));
-            if (M == ZYDIS_MNEMONIC_DIV) {
-                line("const uint64_t n = (uint64_t(edx) << 32) | eax; const uint64_t q = n / dv;");
-                line(std::format("if (q > 0xFFFFFFFFull) rt::trap(0x{:X}u, \"divide overflow (#DE)\");", i.addr));
-                line("eax = uint32_t(q); edx = uint32_t(n % dv);");
+            const char* dividend = w == 8 ? "uint16_t(eax)" : w == 16 ? "((edx & 0xFFFFu) << 16) | (eax & 0xFFFFu)"
+                                                                 : "(uint64_t(edx) << 32) | eax";
+            const char* divisor = signed_divide ? "sd" : "dv";
+            if (!signed_divide) {
+                line(std::format("const uint64_t n = {}; const uint64_t q = n / dv;", dividend));
+                line(std::format("if (q > UINT{}_MAX) rt::trap(0x{:X}u, \"divide overflow (#DE)\");", w, i.addr));
             } else {
-                line("const int64_t n = int64_t((uint64_t(edx) << 32) | eax); const int64_t sd = int32_t(dv);");
-                line(std::format("if (n == INT64_MIN && sd == -1) rt::trap(0x{:X}u, \"divide overflow (#DE)\");", i.addr));
+                line(std::format("const int64_t n = int{}_t({}); const int64_t sd = int{}_t(dv);", 2 * w, dividend, w));
+                if (w == 32)
+                    line(std::format("if (n == INT64_MIN && sd == -1) rt::trap(0x{:X}u, \"divide overflow (#DE)\");", i.addr));
                 line("const int64_t q = n / sd;");
-                line(std::format("if (q > INT32_MAX || q < INT32_MIN) rt::trap(0x{:X}u, \"divide overflow (#DE)\");", i.addr));
-                line("eax = uint32_t(int32_t(q)); edx = uint32_t(int32_t(n % sd));");
+                line(std::format("if (q > INT{0}_MAX || q < INT{0}_MIN) rt::trap(0x{1:X}u, \"divide overflow (#DE)\");", w, i.addr));
             }
+            if (w == 8) line(std::format("rt::set_lo16(eax, uint8_t(q) | (uint32_t(uint8_t(n % {})) << 8));", divisor));
+            else if (w == 16) line(std::format("rt::set_lo16(eax, uint32_t(q)); rt::set_lo16(edx, uint32_t(n % {}));", divisor));
+            else line(std::format("eax = uint32_t(q); edx = uint32_t(n % {});", divisor));
             line("}");
             return;
         }
         case ZYDIS_MNEMONIC_CDQ: use(EAX); mark(EDX); line("edx = uint32_t(int32_t(eax) >> 31);"); return;
+        case ZYDIS_MNEMONIC_CWD: use(EAX); mark(EDX); line("rt::set_lo16(edx, uint32_t(int32_t(int16_t(eax)) >> 15));"); return;
         case ZYDIS_MNEMONIC_CWDE: mark(EAX); line("eax = uint32_t(int32_t(int16_t(eax)));"); return;
-        case ZYDIS_MNEMONIC_XLAT:  // al = [ebx + al]
+        case ZYDIS_MNEMONIC_CBW: mark(EAX); line("rt::set_lo16(eax, uint32_t(int32_t(int8_t(eax))));"); return;
+        case ZYDIS_MNEMONIC_XLAT: {  // al = [ebx + al]
             if (i.address_width != 32) unsupported(i, "xlat with 16-bit addressing");
+            if (i.attributes & ZYDIS_ATTRIB_HAS_SEGMENT_GS) unsupported(i, "xlat with gs:");
             use(EAX);
             use(EBX);
             mark(EAX);
-            line(std::format("eax = (eax & ~0xFFu) | rt::ld8(m, ebx + (eax & 0xFFu), 0x{:X}u);", i.addr));
+            const char* base = i.attributes & ZYDIS_ATTRIB_HAS_SEGMENT_FS ? "c.fs_base + " : "";
+            line(std::format("rt::set_lo8(eax, rt::ld8(m, {}ebx + (eax & 0xFFu), 0x{:X}u));", base, i.addr));
             return;
+        }
         case ZYDIS_MNEMONIC_LAHF:
             mark(EAX);
             line("rt::set_hi8(eax, (uint32_t(sf) << 7) | (uint32_t(zf) << 6) | (uint32_t(af) << 4) | (uint32_t(pf) << 2) | 2u | uint32_t(cf));");
@@ -1012,18 +1080,18 @@ void FnEmitter::emit(const Insn& i, uint8_t live_out, uint8_t check_out) {
         case ZYDIS_MNEMONIC_CLC: line("cf = false;"); return;
         case ZYDIS_MNEMONIC_CMC: line("cf = !cf;"); return;
         case ZYDIS_MNEMONIC_PUSH: {
-            const int w = d.kind == Operand::Kind::Imm ? 32 : width(i, d);
-            if (w != 32) unsupported(i, "16-bit push");
+            const int w = i.operand_width;
             mark(ESP);
             // The value is read before esp moves (push esp pushes the old value).
-            line(std::format("{{ const uint32_t v = {}; esp -= 4u; rt::st32(m, esp, v, 0x{:X}u); }}", read(i, d, 32), i.addr));
+            line(std::format("{{ const uint32_t v = {0}; esp -= {1}u; rt::st{2}(m, esp, uint{2}_t(v), 0x{3:X}u); }}",
+                             read(i, d, w), w / 8, w, i.addr));
             return;
         }
         case ZYDIS_MNEMONIC_POP: {
-            if (width(i, d) != 32) unsupported(i, "16-bit pop");
+            const int w = width(i, d);
             mark(ESP);
-            // pop m32 computes its address after esp has been incremented.
-            line(std::format("{{ const uint32_t v = rt::ld32(m, esp, 0x{:X}u); esp += 4u; {} }}", i.addr, write(i, d, 32, "v")));
+            // A memory destination is addressed after esp has been incremented.
+            line(std::format("{{ const uint32_t v = rt::ld{}(m, esp, 0x{:X}u); esp += {}u; {} }}", w, i.addr, w / 8, write(i, d, w, "v")));
             return;
         }
         case ZYDIS_MNEMONIC_LEAVE:
@@ -1140,14 +1208,15 @@ void FnEmitter::emit(const Insn& i, uint8_t live_out, uint8_t check_out) {
             return;  // the direction is resolved per string instruction at lift time
         case ZYDIS_MNEMONIC_STOSB: case ZYDIS_MNEMONIC_STOSW: case ZYDIS_MNEMONIC_STOSD: {
             const int sz = M == ZYDIS_MNEMONIC_STOSB ? 1 : M == ZYDIS_MNEMONIC_STOSW ? 2 : 4;
-            if (direction(i) != 0) unsupported(i, "stos with the direction flag set");
+            const bool back = direction(i) == 1;
             use(EAX);
             mark(EDI);
             if (i.has_rep()) {
                 mark(ECX);
-                line(std::format("rt::rep_stos{}(m, edi, ecx, eax, 0x{:X}u);", sz * 8, i.addr));
+                if (back) line(std::format("rt::rep_stos_back(m, edi, ecx, eax, {}u, 0x{:X}u);", sz, i.addr));
+                else line(std::format("rt::rep_stos{}(m, edi, ecx, eax, 0x{:X}u);", sz * 8, i.addr));
             } else {
-                line(std::format("rt::st{0}(m, edi, uint{0}_t(eax), 0x{1:X}u); edi += {2}u;", sz * 8, i.addr, sz));
+                line(std::format("rt::st{0}(m, edi, uint{0}_t(eax), 0x{1:X}u); edi {2}= {3}u;", sz * 8, i.addr, back ? '-' : '+', sz));
             }
             return;
         }
@@ -1168,9 +1237,9 @@ void FnEmitter::emit(const Insn& i, uint8_t live_out, uint8_t check_out) {
         }
         case ZYDIS_MNEMONIC_BSF: case ZYDIS_MNEMONIC_BSR: {
             // Zero source: ZF set, destination unchanged (as the Pentium III and the emulator leave it).
-            if (width(i, d) != 32) unsupported(i, "16-bit bit scan");
-            line(std::format("{{ const uint32_t v_ = {}; if (v_ == 0u) {{ zf = true; }} else {{ zf = false; {} }} }}", read(i, s, 32),
-                             write(i, d, 32, M == ZYDIS_MNEMONIC_BSF ? "uint32_t(std::countr_zero(v_))" : "uint32_t(31 - std::countl_zero(v_))")));
+            const int w = width(i, d);
+            line(std::format("{{ const uint32_t v_ = {}; if (v_ == 0u) {{ zf = true; }} else {{ zf = false; {} }} }}", read(i, s, w),
+                             write(i, d, w, M == ZYDIS_MNEMONIC_BSF ? "uint32_t(std::countr_zero(v_))" : "uint32_t(31 - std::countl_zero(v_))")));
             return;
         }
         case ZYDIS_MNEMONIC_BT: case ZYDIS_MNEMONIC_BTS: case ZYDIS_MNEMONIC_BTR: case ZYDIS_MNEMONIC_BTC: {
@@ -1263,20 +1332,25 @@ void FnEmitter::emit(const Insn& i, uint8_t live_out, uint8_t check_out) {
             return;
         }
         case ZYDIS_MNEMONIC_RCL: case ZYDIS_MNEMONIC_RCR: {
-            if (shift_by_cl(i) || shift_imm(i) != 1) unsupported(i, "rotate through carry by more than 1");
-            const int w = width(i, d);
+            const int w = width(i, d), ring_width = w + 1;
+            const bool by_cl = shift_by_cl(i), left = M == ZYDIS_MNEMONIC_RCL;
+            const uint32_t immediate = shift_imm(i) % uint32_t(ring_width);
+            if (!by_cl && !immediate) return;
+            if (by_cl) use(ECX);
+            const std::string count = by_cl ? std::format("(ecx & 31u) % {}u", ring_width) : std::format("{}u", immediate);
             line("{");
-            line(std::format("const uint32_t a = {}; const uint32_t c0 = cf ? 1u : 0u;", read(i, d, w)));
-            if (M == ZYDIS_MNEMONIC_RCR) {
-                line(std::format("const uint32_t r = {};", masked(std::format("(a >> 1) | (c0 << {})", w - 1), w)));
-                line("cf = (a & 1u) != 0;");
-                if (need & OF) line(std::format("of = (((r >> {}) ^ (r >> {})) & 1u) != 0;", w - 1, w - 2));
-            } else {
-                line(std::format("const uint32_t r = {};", masked("(a << 1) | c0", w)));
-                line(std::format("cf = ((a >> {}) & 1u) != 0;", w - 1));
-                if (need & OF) line(std::format("of = (((r >> {}) & 1u) != 0) != cf;", w - 1));
-            }
+            line(std::format("const uint32_t n = {};", count));
+            line("if (n) {");
+            line(std::format("const uint64_t bits = (uint64_t(cf) << {}) | uint64_t({});", w, read(i, d, w)));
+            const std::string result = left ? std::format("(bits << n) | (bits >> ({}u - n))", ring_width)
+                                            : std::format("(bits >> n) | (bits << ({}u - n))", ring_width);
+            line(std::format("const uint64_t rotated = {};", result));
+            line(std::format("const uint32_t r = {};", masked("uint32_t(rotated)", w)));
+            if (need & CF) line(std::format("cf = ((rotated >> {}) & 1u) != 0;", w));
+            if (need & OF)
+                line(std::format("of = (((rotated >> {}) ^ (r >> {})) & 1u) != 0;", left ? w : w - 2, w - 1));
             line(write(i, d, w, "r"));
+            line("}");
             line("}");
             return;
         }
@@ -1298,7 +1372,8 @@ void FnEmitter::emit(const Insn& i, uint8_t live_out, uint8_t check_out) {
                 mark(ECX);
                 line("{");
                 line(std::format("const uint32_t a = {}; uint32_t b = 0u; bool ran = false;", acc));
-                if (sz == 1 && step == '+' && i.has_repne())
+                const bool native = sz == 1 && step == '+' && i.has_repne();
+                if (native)
                     line(std::format("ran = ecx != 0; b = rt::rep_scan8(m, edi, ecx, uint8_t(a), 0x{:X}u);", i.addr));
                 else
                     line(std::format("while (ecx) {{ b = {}; edi {}= {}u; ecx -= 1u; ran = true; if (a {} b) break; }}", load, step, sz,
@@ -1308,7 +1383,9 @@ void FnEmitter::emit(const Insn& i, uint8_t live_out, uint8_t check_out) {
                     flags(live_out);
                     line("}");
                 } else {
-                    line("(void)ran; (void)b;");  // rep_scan8 sets b for the flags alone
+                    // The scalar loop uses b to decide when to stop. Only the
+                    // native helper's result needs an explicit unused marker.
+                    line(native ? "(void)ran; (void)b;" : "(void)ran;");
                 }
                 line("}");
             } else {
@@ -1546,6 +1623,18 @@ void FnEmitter::emit(const Insn& i, uint8_t live_out, uint8_t check_out) {
             line(std::format("xmm{0} = rt::{2}(xmm{0}, {1});", x, xmm128(i, s, true), op));
             return;
         }
+        case ZYDIS_MNEMONIC_CMPPS: case ZYDIS_MNEMONIC_CMPSS: {
+            const int x = xmm_dst(i, d);
+            const uint32_t predicate = uint32_t(i.op[2].imm) & 7u;
+            if (M == ZYDIS_MNEMONIC_CMPSS)
+                line(std::format("xmm{0}.u[0] = rt::cmpss<{1}>(xmm{0}.u[0], {2});", x, predicate, xmm_lane0(i, s)));
+            else
+                line(std::format("xmm{0} = rt::cmpps<{1}>(xmm{0}, {2});", x, predicate, xmm128(i, s, true)));
+            return;
+        }
+        case ZYDIS_MNEMONIC_MOVMSKPS:
+            line(write(i, d, 32, std::format("rt::movmskps({})", xmm128(i, s, false))));
+            return;
         case ZYDIS_MNEMONIC_SHUFPS: {
             const int x = xmm_dst(i, d);
             const uint32_t imm = uint32_t(i.op[2].imm & 0xFF);
@@ -1651,9 +1740,11 @@ void FnEmitter::emit(const Insn& i, uint8_t live_out, uint8_t check_out) {
             else unsupported(i, "MMX source operand");
             line(std::format("{{ const uint64_t v_ = {}; xmm{}.u[0] = rt::u32(float(int32_t(uint32_t(v_)))); xmm{}.u[1] = rt::u32(float(int32_t(uint32_t(v_ >> 32)))); }}",
                              src, x, x));
-            mark_fx(FTOP);
-            mark_fx(FTAG);
-            line("ftop = 0u; ftag = 0xFFu;");
+            if (s.kind == Operand::Kind::Reg) {
+                mark_fx(FTOP);
+                mark_fx(FTAG);
+                line("ftop = 0u; ftag = 0xFFu;");
+            }
             return;
         }
         case ZYDIS_MNEMONIC_CVTTSS2SI: case ZYDIS_MNEMONIC_CVTSS2SI:
@@ -1750,6 +1841,14 @@ bool FnEmitter::emit_x87(const Insn& i, uint8_t need) {
     const Operand& d = i.op[0];
     x87_ = true;
     if (!fstatic_) use_fx(FTOP);
+    if (const auto condition = fcmov_cond(M)) {
+        const int k = st_index(i, i.op[1]);
+        const bool result_narrow = narrow(0) && narrow(k);
+        const std::string src = st(k), dst = stw(0);
+        line(std::format("if ({}) {} = {};", condition->expr, dst, src));
+        set_narrow(0, result_narrow);
+        return true;
+    }
     auto int_src = [&](const Operand& o) {
         if (o.kind != Operand::Kind::Mem) unsupported(i, "x87 integer operand");
         const std::string a = maddr(i, o);
@@ -1864,7 +1963,8 @@ bool FnEmitter::emit_x87(const Insn& i, uint8_t need) {
                     }
                 }
             } else if (d.size == 32) {
-                line(std::format("rt::st32(m, {}, rt::fst32({}), 0x{:X}u);", maddr(i, d), st(0), i.addr));
+                use_fx(FPCW);
+                line(std::format("rt::st32(m, {}, rt::fst32(fpcw, {}), 0x{:X}u);", maddr(i, d), st(0), i.addr));
             } else if (d.size == 64) {
                 line(std::format("rt::st64(m, {}, rt::dbits({}), 0x{:X}u);", maddr(i, d), st(0), i.addr));
             } else if (d.size == 80 && pop) {  // fstp m80 (there is no fst m80): exact, every double is an extended real
@@ -1876,11 +1976,10 @@ bool FnEmitter::emit_x87(const Insn& i, uint8_t need) {
             return true;
         }
         case ZYDIS_MNEMONIC_FIST: case ZYDIS_MNEMONIC_FISTP:
-            if (d.kind != Operand::Kind::Mem || (d.size != 32 && !(d.size == 64 && M == ZYDIS_MNEMONIC_FISTP)))
-                unsupported(i, "fist other than 32-bit, or 64-bit fistp");
+            if (d.kind != Operand::Kind::Mem || (d.size != 16 && d.size != 32 && !(d.size == 64 && M == ZYDIS_MNEMONIC_FISTP)))
+                unsupported(i, "integer store width");
             use_fx(FPCW);
-            if (d.size == 32) line(std::format("rt::st32(m, {}, rt::fist32(fpcw, {}), 0x{:X}u);", maddr(i, d), st(0), i.addr));
-            else line(std::format("rt::st64(m, {}, rt::fist64(fpcw, {}), 0x{:X}u);", maddr(i, d), st(0), i.addr));
+            line(std::format("rt::st{0}(m, {1}, rt::fist{0}(fpcw, {2}), 0x{3:X}u);", d.size, maddr(i, d), st(0), i.addr));
             if (M == ZYDIS_MNEMONIC_FISTP) fpop();
             return true;
 
@@ -1959,17 +2058,19 @@ bool FnEmitter::emit_x87(const Insn& i, uint8_t need) {
             return true;
         }
         case ZYDIS_MNEMONIC_FCOM: case ZYDIS_MNEMONIC_FCOMP: case ZYDIS_MNEMONIC_FCOMPP:
-        case ZYDIS_MNEMONIC_FUCOM: case ZYDIS_MNEMONIC_FUCOMP: case ZYDIS_MNEMONIC_FUCOMPP: case ZYDIS_MNEMONIC_FTST: {
+        case ZYDIS_MNEMONIC_FUCOM: case ZYDIS_MNEMONIC_FUCOMP: case ZYDIS_MNEMONIC_FUCOMPP: case ZYDIS_MNEMONIC_FTST:
+        case ZYDIS_MNEMONIC_FICOM: case ZYDIS_MNEMONIC_FICOMP: {
             mark_fx(FPSW);
             std::string src;
             if (M == ZYDIS_MNEMONIC_FTST) src = "0.0";
+            else if (M == ZYDIS_MNEMONIC_FICOM || M == ZYDIS_MNEMONIC_FICOMP) src = int_src(d);
             else if (i.nops == 1 && d.kind == Operand::Kind::Mem && d.size == 32 && !read_only(d, 4))
                 src = std::format("rt::f32_cmp(rt::ld32(m, {}, 0x{:X}u))", maddr(i, d), i.addr);  // compared only: any NaN will do
             else if (i.nops == 1) src = fsrc(i, d);
             else if (i.nops == 2) src = fsrc(i, i.op[1]);
             else src = st(1);
             line(std::format("fpsw = rt::fcom_codes(fpsw, {}, {});", st(0), src));
-            const int pops = (M == ZYDIS_MNEMONIC_FCOMP || M == ZYDIS_MNEMONIC_FUCOMP) ? 1
+            const int pops = (M == ZYDIS_MNEMONIC_FCOMP || M == ZYDIS_MNEMONIC_FUCOMP || M == ZYDIS_MNEMONIC_FICOMP) ? 1
                              : (M == ZYDIS_MNEMONIC_FCOMPP || M == ZYDIS_MNEMONIC_FUCOMPP) ? 2 : 0;
             for (int k = 0; k < pops; ++k) fpop();
             return true;
@@ -1988,10 +2089,19 @@ bool FnEmitter::emit_x87(const Insn& i, uint8_t need) {
             return true;
         }
         case ZYDIS_MNEMONIC_FNSAVE: case ZYDIS_MNEMONIC_FRSTOR:
+        case ZYDIS_MNEMONIC_FNSTENV: case ZYDIS_MNEMONIC_FLDENV: {
+            const char* helper = M == ZYDIS_MNEMONIC_FNSAVE ? "fnsave" : M == ZYDIS_MNEMONIC_FRSTOR ? "frstor"
+                                 : M == ZYDIS_MNEMONIC_FNSTENV ? "fnstenv" : "fldenv";
             for (int k : {FTOP, FTAG, FPCW, FPSW}) mark_fx(k);
             x87_ = true;
-            line(std::format("rt::{}(m, {}, c.st, ftop, ftag, fpcw, fpsw, 0x{:X}u);", M == ZYDIS_MNEMONIC_FNSAVE ? "fnsave" : "frstor",
-                             addr(i, d), i.addr));
+            line(std::format("rt::{}{}(m, {}, {}ftop, ftag, fpcw, fpsw, 0x{:X}u);", helper,
+                             i.operand_width == 16 ? "<true>" : "", addr(i, d),
+                             M == ZYDIS_MNEMONIC_FLDENV ? "" : "c.st, ", i.addr));
+            return true;
+        }
+        case ZYDIS_MNEMONIC_FNINIT:
+            for (int k : {FTOP, FTAG, FPCW, FPSW}) mark_fx(k);
+            line("rt::fninit(ftop, ftag, fpcw, fpsw);");
             return true;
         case ZYDIS_MNEMONIC_FNSTCW:
             use_fx(FPCW);
@@ -2055,11 +2165,12 @@ std::optional<int> x87_depth_change(const Insn& i) {
         case ZYDIS_MNEMONIC_FADDP: case ZYDIS_MNEMONIC_FSUBP: case ZYDIS_MNEMONIC_FSUBRP: case ZYDIS_MNEMONIC_FMULP:
         case ZYDIS_MNEMONIC_FDIVP: case ZYDIS_MNEMONIC_FDIVRP: case ZYDIS_MNEMONIC_FSTP: case ZYDIS_MNEMONIC_FISTP:
         case ZYDIS_MNEMONIC_FCOMP: case ZYDIS_MNEMONIC_FUCOMP: case ZYDIS_MNEMONIC_FCOMIP: case ZYDIS_MNEMONIC_FUCOMIP:
-        case ZYDIS_MNEMONIC_FPATAN: case ZYDIS_MNEMONIC_FYL2X:
+        case ZYDIS_MNEMONIC_FICOMP: case ZYDIS_MNEMONIC_FPATAN: case ZYDIS_MNEMONIC_FYL2X:
             return -1;
         case ZYDIS_MNEMONIC_FCOMPP: case ZYDIS_MNEMONIC_FUCOMPP:
             return -2;
         case ZYDIS_MNEMONIC_FSINCOS: case ZYDIS_MNEMONIC_FPTAN: case ZYDIS_MNEMONIC_FNSAVE: case ZYDIS_MNEMONIC_FRSTOR:
+        case ZYDIS_MNEMONIC_FNSTENV: case ZYDIS_MNEMONIC_FLDENV: case ZYDIS_MNEMONIC_FNINIT:
         case ZYDIS_MNEMONIC_FINCSTP: case ZYDIS_MNEMONIC_FDECSTP:
             return std::nullopt;
         default:
@@ -2359,13 +2470,13 @@ void FnEmitter::check_stack_balance(const std::vector<std::vector<size_t>>& succ
             if (st.esp != UNK) st.esp += v;
         };
         switch (i.mnem) {
-            case ZYDIS_MNEMONIC_PUSH: add(-4); break;
+            case ZYDIS_MNEMONIC_PUSH: add(-int64_t(i.operand_width / 8)); break;
             case ZYDIS_MNEMONIC_POP:
-                if (st.esp != UNK && st.esp >= 0)
+                add(i.operand_width / 8);
+                if (st.esp != UNK && st.esp > 0)
                     fail(i, LiftFailure::Kind::Fragment, "pops its own return address");
-                add(4);
-                if (d.is_reg(ZYDIS_REGISTER_ESP)) st.esp = UNK;
-                if (d.is_reg(ZYDIS_REGISTER_EBP)) st.ebp = UNK;
+                if (d.is_reg(ZYDIS_REGISTER_ESP) || d.is_reg(ZYDIS_REGISTER_SP)) st.esp = UNK;
+                if (d.is_reg(ZYDIS_REGISTER_EBP) || d.is_reg(ZYDIS_REGISTER_BP)) st.ebp = UNK;
                 break;
             case ZYDIS_MNEMONIC_LEAVE:
                 st.esp = st.ebp == UNK ? UNK : st.ebp + 4;
@@ -2522,10 +2633,10 @@ std::optional<uint32_t> FnEmitter::stack_pops(const std::unordered_map<uint32_t,
             if (st.esp != UNK) st.esp += v;
         };
         switch (i.mnem) {
-            case ZYDIS_MNEMONIC_PUSH: add(-4); break;
+            case ZYDIS_MNEMONIC_PUSH: add(-int64_t(i.operand_width / 8)); break;
             case ZYDIS_MNEMONIC_POP:
-                if (st.esp != UNK && st.esp >= 0) proven = false;  // its own return address
-                add(4);
+                add(i.operand_width / 8);
+                if (st.esp != UNK && st.esp > 0) proven = false;  // its own return address
                 if (is_sp(d)) st.esp = UNK;
                 if (is_bp(d)) st.ebp = UNK;
                 break;

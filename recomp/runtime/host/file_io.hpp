@@ -7,6 +7,7 @@
 #include <cstring>
 #include <iostream>
 #include <limits>
+#include <optional>
 #include <vector>
 
 namespace qilin::host::file_io {
@@ -23,6 +24,17 @@ inline std::ios::openmode open_mode(WriteAccess access) {
     auto mode = std::ios::binary | std::ios::in;
     if (access != WriteAccess::None) mode |= std::ios::out;
     return mode;
+}
+
+// Measures the already open stream and leaves its underlying cursor
+// unspecified. The caller can then seek while retaining its guest cursor.
+inline std::optional<uint64_t> stream_size(std::istream& stream) {
+    stream.clear();
+    stream.seekg(0, std::ios::end);
+    const auto end = stream.tellg();
+    stream.clear();
+    if (end < 0) return std::nullopt;
+    return static_cast<uint64_t>(end);
 }
 
 constexpr uint64_t kAppendOffset = std::numeric_limits<uint64_t>::max();

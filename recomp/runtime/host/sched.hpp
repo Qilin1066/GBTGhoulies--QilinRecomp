@@ -62,6 +62,7 @@ void run_above_background();
 // completion event, a critical section's hand-over, an I/O's completion),
 // waking what waits on it, as KeSetEvent with that priority increment.
 void set_event(uint32_t event, int increment);
+bool signal_event_handle(uint32_t handle);
 
 // A user-mode APC for the calling guest thread (an I/O completion routine),
 // run the next time it waits alertably: as NtQueueApcThread on itself.
@@ -84,9 +85,14 @@ void wait_object(uint32_t object);
 // The kernel object a handle names (an event's KEVENT), or 0: what
 // ObReferenceObjectByHandle would give a library that keeps the object.
 uint32_t handle_object(uint32_t handle);
+uint32_t event_object(uint32_t handle);
 
 // NtClose on a kernel object's handle: true if it was one.
 bool close_handle(uint32_t handle);
+
+// Allocating RTL conversions use the same kernel pool as ExAllocatePoolWithTag.
+uint32_t allocate_pool(uint32_t bytes);
+void free_pool(uint32_t address);
 
 void register_kernel_sched();
 

@@ -458,6 +458,48 @@ void test_xiso() {
     img[32 * 2048 + 2047] ^= 1;
     CHECK(!Xiso::open(reader(img), img.size()));
     img = good;
+    // A damaged probe at the standalone offset must not mask a full-disc partition.
+    {
+        constexpr uint64_t full_partition = 0x18300000;
+        const auto damaged = img;
+        const auto full = reader(good, full_partition);
+        auto probe = [&](uint64_t offset, std::span<uint8_t> output) {
+            if (offset == 32 * 2048) {
+                std::memcpy(output.data(), damaged.data() + offset, output.size());
+                output.back() ^= 1;
+                return true;
+            }
+            return full(offset, output);
+        };
+        const auto parsed = Xiso::open(probe, full_partition + good.size());
+        CHECK(parsed && parsed->partition_offset() == full_partition);
+        const auto unreadable = Xiso::open([&](uint64_t offset, std::span<uint8_t> output) {
+            return offset != 32 * 2048 && full(offset, output);
+        }, full_partition + good.size());
+        CHECK(unreadable && unreadable->partition_offset() == full_partition);
+    }
+    {
+        put32(img, 32 * 2048 + 24, 13);
+        const auto truncated = Xiso::open(reader(img), img.size());
+        CHECK(!truncated && truncated.error().contains("truncated directory"));
+        img = good;
+        put32(img, 33 * 2048 + 64 + 4, UINT32_MAX);
+        const auto parsed = Xiso::open(reader(img), img.size());
+        CHECK(parsed.has_value());
+        if (parsed) {
+            const auto* empty = parsed->find("media.dat");
+            CHECK(empty != nullptr);
+            if (empty) {
+                const auto data = parsed->read(*empty);
+                CHECK(data && data->empty());
+                std::ostringstream output;
+                CHECK(parsed->copy(*empty, output, {}));
+                CHECK(output.str().empty());
+            }
+        }
+        img = good;
+    }
+
     // A file running past the image's end.
     {
         const uint32_t too_big = 0x7FFFFFFF;
@@ -575,6 +617,39 @@ int main(int argc, char** argv) {
         put32(malformed, 0x104, 0xFFFFF000);
         const auto headers = Xbe::parse(malformed);
         CHECK(!headers && headers.error().contains("headers wrap"));
+    }
+
+    {
+        auto image = make_xbe();
+        put32(image, 0x104, 0xFFFFD000);
+        const auto wrapping_size = Xbe::parse(image);
+        CHECK(!wrapping_size && wrapping_size.error().contains("declared image wraps"));
+        image = make_xbe();
+        put32(image, 0x200 + 16, 0x100);
+        put32(image, 0x128, 0x11100 ^ 0xA8FC57AB);
+        const auto bss_entry = Xbe::parse(image);
+        CHECK(!bss_entry && bss_entry.error().contains("entry point"));
+        image = make_xbe();
+        put32(image, 0x200 + 56, 6);
+        put32(image, 0x128, 0x12000 ^ 0xA8FC57AB);
+        const auto noncode_entry = Xbe::parse(image);
+        CHECK(!noncode_entry && noncode_entry.error().contains("entry point"));
+        image = make_xbe();
+        put32(image, 0x158, 0x11400 ^ 0x5B6D40B6);
+        const auto gap = Xbe::parse(image);
+        CHECK(!gap && gap.error().contains("file-backed"));
+        image = make_xbe();
+        put32(image, 0x200 + 56 + 16, 4);
+        const auto missing_terminator = Xbe::parse(image);
+        CHECK(!missing_terminator && missing_terminator.error().contains("file-backed"));
+        image = make_xbe();
+        put32(image, 0x158, 0x12001 ^ 0x5B6D40B6);
+        const auto unaligned = Xbe::parse(image);
+        CHECK(!unaligned && unaligned.error().contains("misaligned"));
+        image = make_xbe();
+        put32(image, 0x1400, 0x80000000);
+        const auto ordinal_zero = Xbe::parse(image);
+        CHECK(!ordinal_zero && ordinal_zero.error().contains("ordinal zero"));
     }
 
     // ---------------------------------------------------------------- decoder
@@ -825,6 +900,20 @@ int main(int argc, char** argv) {
             for (double& v : st) v = 0;
             rt::frstor(m, 0, st, top, tag, cw, sw, 0);
             CHECK(cw == 0x027F && sw == 0x4100 && tag == 0b00011000 && top == 3 && st[3] == 4.0 && st[4] == 5.0 && st[2] == 3.0);
+            rt::st16(m, 94, 0xBEEF, 0);
+            rt::fnsave<true>(m, 0, st, top, tag, cw, sw, 0);
+            CHECK(rt::ld16(m, 94, 0) == 0xBEEF && rt::ld16(m, 2, 0) == 0x5900 && rt::ld16(m, 4, 0) == 0xFC3F);
+            for (double& v : st) v = 0;
+            rt::frstor<true>(m, 0, st, top, tag, cw, sw, 0);
+            CHECK(cw == 0x027F && sw == 0x4100 && tag == 0b00011000 && top == 3 && st[3] == 4.0 && st[4] == 5.0);
+            cw = 0x0740;
+            rt::st16(m, 14, 0xCAFE, 0);
+            rt::fnstenv<true>(m, 0, st, top, tag, cw, sw, 0);
+            CHECK(cw == 0x077F && rt::ld16(m, 0, 0) == 0x0740 && rt::ld16(m, 14, 0) == 0xCAFE);
+            rt::fninit(top, tag, cw, sw);
+            CHECK(cw == 0x037F && sw == 0 && tag == 0 && top == 0);
+            rt::fldenv<true>(m, 0, top, tag, cw, sw, 0);
+            CHECK(cw == 0x0740 && sw == 0x4100 && tag == 0b00011000 && top == 3 && st[3] == 4.0);
         }
         CHECK(rt::dbits(rt::fyl2x(0.0, 0.0)) == rt::kX87Indefinite);                          // 0 log2(0): invalid
         CHECK(rt::dbits(rt::fyl2x(1.0, -2.0)) == rt::kX87Indefinite);                         // log2 of a negative
@@ -858,6 +947,13 @@ int main(int argc, char** argv) {
         CHECK(is_snan64(dbits(f32_raw(0x7F800001u))) && !is_snan64(dbits(fld32(0x7F800001u))));
         CHECK(fst32(1.0 + 0x1p-24) == 0x3F800000u);         // tie to even
         CHECK(fst32(1.0 + 0x1p-24 + 0x1p-50) == 0x3F800001u);
+        CHECK(fst32(0x077F, 1.0 + 0x1p-23 + 0x1p-25) == 0x3F800001u);
+        CHECK(fst32(0x0B7F, 1.0 + 0x1p-25) == 0x3F800001u);
+        CHECK(fst32(0x0F7F, -0x1p-150) == 0x80000000u);
+        CHECK(fst32(0x0F7F, -1e39) == 0xFF7FFFFFu);
+        CHECK(rt::dbits(rt::fld80(0x8000000000000801ull, 15360)) == 0x0008000000000001ull);
+        CHECK(rt::dbits(rt::fld80(0x8000000000000800ull, 15360)) == 0x0008000000000000ull);
+        CHECK(rt::dbits(rt::fld80(0x8000000000000001ull, 15308)) == 1ull);
         CHECK(fst32(1e39) == 0x7F800000u);                  // overflow to infinity
         CHECK(fst32(dfrom(0xFFF8000000000000ull)) == 0xFFC00000u);
         // The lifter's shortcuts give the same bits as the general forms:
@@ -948,6 +1044,8 @@ int main(int argc, char** argv) {
         CHECK(fist32(0x037F, 2.5) == 2u && fist32(0x0F7F, 2.5) == 2u && fist32(0x077F, -2.5) == uint32_t(-3) &&
               fist32(0x0B7F, 2.1) == 3u);
         CHECK(fist32(0x037F, 3e9) == 0x80000000u);
+        CHECK(rt::fist16(0x037F, 2.5) == 2 && rt::fist16(0x077F, -2.5) == uint16_t(-3));
+        CHECK(rt::fist16(0x037F, 32768.0) == 0x8000u && rt::fist16(0x037F, -32769.0) == 0x8000u);
     }
 
     // ---------------------------------------------------------------- lifter
@@ -1001,7 +1099,7 @@ int main(int argc, char** argv) {
         if (r) {
             CHECK(r->contains("const uint32_t r = (a << n) | (b >> (32u - n));"));  // shld
             CHECK(r->contains("const uint32_t n = (ecx & 31u);") && r->contains("const uint32_t r = (a >> n) | (b << (32u - n));"));
-            CHECK(r->contains("const uint32_t c0 = cf ? 1u : 0u;"));               // rcr through carry
+            CHECK(r->contains("const uint64_t bits = (uint64_t(cf) << 32) |"));               // rcr through carry
             CHECK(r->contains("if (ecx == 0u) { goto L_000113CE; }"));              // jecxz
             CHECK(r->contains("rt::rep_scan8(m, edi, ecx, uint8_t(a), 0x113CBu)"));  // repne scasb stops on a match
             CHECK(r->contains("ST(0u) = rt::frndint(fpcw, ST(0u));") && r->contains("ST(0u) = rt::fscale(ST(0u), ST(1u));"));
@@ -1410,6 +1508,12 @@ int main(int argc, char** argv) {
     CHECK(rt::cvt_f32_i32(2.5f) == 2 && rt::cvt_f32_i32(3.5f) == 4);  // round half to even
     {
         const uint32_t one = rt::u32(1.0f), nan = 0x7FC00000u, pz = 0, nz = 0x80000000u;
+        CHECK(rt::cmpss<0>(pz, nz) == UINT32_MAX && rt::cmpss<1>(pz, one) == UINT32_MAX &&
+              rt::cmpss<2>(pz, nz) == UINT32_MAX && rt::cmpss<3>(nan, one) == UINT32_MAX);
+        CHECK(rt::cmpss<4>(one, nan) == UINT32_MAX && rt::cmpss<5>(nan, one) == UINT32_MAX &&
+              rt::cmpss<6>(one, nan) == UINT32_MAX && rt::cmpss<7>(nan, nan) == 0);
+        const rt::Xmm comparison = rt::cmpps<0>(rt::Xmm{{one, nan, pz, one}}, rt::Xmm{{one, nan, nz, pz}});
+        CHECK(rt::movmskps(comparison) == 5u);
         CHECK(rt::minss(nan, one) == one && rt::minss(one, nan) == nan);  // second operand on NaN
         CHECK(rt::minss(pz, nz) == nz && rt::maxss(nz, pz) == pz);        // second operand on ±0
     }
@@ -1446,6 +1550,17 @@ int main(int argc, char** argv) {
         uint32_t esi = 0, edi = 1, ecx = 6;
         rt::rep_movs(m, esi, edi, ecx, 1, 0);
         CHECK(mem[1] == 1 && mem[6] == 1 && mem[7] == 8 && esi == 6 && edi == 7 && ecx == 0);
+        // A dword can overlap its own source when advancing by one byte.
+        for (int k = 0; k < 9; ++k) mem[size_t(k)] = uint8_t(k + 1);
+        esi = 0, edi = 1, ecx = 2;
+        rt::rep_movs(m, esi, edi, ecx, 4, 0);
+        constexpr uint8_t forward[] = {1, 1, 2, 3, 4, 4, 6, 7, 8};
+        CHECK(std::equal(std::begin(forward), std::end(forward), mem.begin()));
+        for (int k = 0; k < 9; ++k) mem[size_t(k)] = uint8_t(k + 1);
+        esi = 5, edi = 4, ecx = 2;
+        rt::rep_movs_back(m, esi, edi, ecx, 4, 0);
+        constexpr uint8_t backward[] = {2, 3, 4, 6, 6, 7, 8, 9, 9};
+        CHECK(std::equal(std::begin(backward), std::end(backward), mem.begin()));
         // Non-overlapping dword copy.
         esi = 0, edi = 32, ecx = 2;
         rt::rep_movs(m, esi, edi, ecx, 4, 0);
@@ -1456,6 +1571,9 @@ int main(int argc, char** argv) {
         uint32_t v;
         std::memcpy(&v, &mem[24], 4);
         CHECK(v == 0x11223344u && edi == 28 && ecx == 0);
+        edi = 24, ecx = 3;
+        rt::rep_stos_back(m, edi, ecx, 0xA1B2C3D4u, 4, 0);
+        CHECK(rt::ld32(m, 16, 0) == 0xA1B2C3D4u && rt::ld32(m, 24, 0) == 0xA1B2C3D4u && edi == 12 && ecx == 0);
     }
     // Forward repne scasb and repe cmpsb in page-bounded native batches:
     // the guest's cursor, count and last operands as the byte loop leaves them.

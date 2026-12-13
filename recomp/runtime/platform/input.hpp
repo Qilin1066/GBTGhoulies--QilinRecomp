@@ -59,7 +59,7 @@ public:
     bool start();
     ~Input();
 
-    void on_event(const SDL_Event& e);  // connections, removals and the window's focus; the window forwards every event
+    void on_event(const SDL_Event& e);  // connections, removals and the window's focus; the window forwards relevant events
 
     PadState state(uint32_t port) const;  // as of the last events handled
     uint32_t connected_ports() const;     // bit n: port n has a controller (or the keyboard)

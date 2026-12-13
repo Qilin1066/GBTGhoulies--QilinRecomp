@@ -1,4 +1,5 @@
 #include "path.hpp"
+#include "../gfx/capture_archive.hpp"
 #include "fatal.hpp"
 // Direct3D 8 (the XDK's D3D8 library), replaced natively over the Vulkan
 // renderer (recomp/runtime/gfx). docs/graphics.md describes the design.
@@ -1241,39 +1242,6 @@ void trace_line(const std::string& line) {
     if (trace_wanted(line)) std::fputs(line.c_str(), stderr), g_trace_matched = true;
 }
 
-// A capture's files packed into one (a ustar archive, nothing compressed),
-// and the folder removed.
-void pack_capture(const std::filesystem::path& dir) {
-    const std::filesystem::path tar = std::filesystem::path(dir).concat(".tar");
-    std::ofstream out(tar, std::ios::binary);
-    std::error_code ec;
-    for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
-        std::ifstream in(entry.path(), std::ios::binary);
-        const std::string data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-        char h[512] = {};
-        std::snprintf(h, 100, "%s", qilin::utf8_path(entry.path().filename()).c_str());
-        std::snprintf(h + 100, 8, "%07o", 0644u);
-        std::snprintf(h + 108, 8, "%07o", 0u);
-        std::snprintf(h + 116, 8, "%07o", 0u);
-        std::snprintf(h + 124, 12, "%011llo", (unsigned long long)data.size());
-        std::snprintf(h + 136, 12, "%011o", 0u);
-        std::memset(h + 148, ' ', 8);
-        h[156] = '0';
-        std::memcpy(h + 257, "ustar", 6);
-        std::memcpy(h + 263, "00", 2);
-        unsigned sum = 0;
-        for (unsigned char ch : h) sum += ch;
-        std::snprintf(h + 148, 8, "%06o", sum);
-        out.write(h, 512).write(data.data(), std::streamsize(data.size()));
-        static const char zeros[512] = {};
-        if (data.size() % 512) out.write(zeros, std::streamsize(512 - data.size() % 512));
-    }
-    const char end[1024] = {};
-    out.write(end, sizeof end);
-    out.close();
-    std::filesystem::remove_all(dir, ec);
-}
-
 // Vulkan's attachment clears write all four channels: a partial clear is a
 // triangle drawn over each rectangle through the channels' write mask.
 void clear_color_channels(gfx::Renderer& renderer, std::span<const gfx::Rect> rects, uint8_t mask, const float rgba[4]) {
@@ -1650,29 +1618,23 @@ void capture_step(rt::Context& c, Device& d) {
         std::fclose(g_capture.log);
         g_capture.log = nullptr;
         gfx::finish_png_writes();  // its frames, still being compressed
-        pack_capture(g_capture.dir);
-        const std::string where = qilin::utf8_path(std::filesystem::path(g_capture.dir).concat(".tar"));
-        std::printf("qilin_run: captured %u frames to %s\n", kCaptureFrames, where.c_str());
+        const bool packed = gfx::capture::pack_flat_capture(g_capture.dir);
+        const auto path = packed ? gfx::capture::archive_for(g_capture.dir) : g_capture.dir;
+        const std::string message = "Captured " + std::to_string(kCaptureFrames) + " frames to " + qilin::utf8_path(path) +
+                                    (packed ? "" : " (they couldn't be packed)");
+        std::printf("qilin_run: %s\n", message.c_str());
         std::fflush(stdout);
-        if (d.menu) d.menu->banner("Captured " + std::to_string(kCaptureFrames) + " frames to " + where);
+        if (d.menu) d.menu->banner(message);
         d.frame_began = {};  // its frames aren't long frames
         g_capture_ended = true;
     } else if (g_capture.log) {
         std::fprintf(g_capture.log, "swap %u: time step %.5f s\n", d.swaps, double(std::bit_cast<float>(ld(c, 0x5096C0))));
     } else if ((d.menu && d.menu->take_capture()) || std::exchange(g_capture_wanted, false)) {
-        std::error_code ec;
-        const auto now = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
-        char stamp[32] = "capture";
-        if (const std::tm* tm = std::localtime(&now)) std::strftime(stamp, sizeof stamp, "%Y%m%d-%H%M%S", tm);
-        g_capture.dir = qilin::native_path(d.config.settings_folder) / "captures" / stamp;
-        std::filesystem::create_directories(g_capture.dir, ec);
-#ifdef _WIN32
-        g_capture.log = _wfopen((g_capture.dir / "trace.txt").c_str(), L"w");
-#else
-        g_capture.log = std::fopen((g_capture.dir / "trace.txt").c_str(), "w");
-#endif
+        const auto parent = qilin::native_path(d.config.settings_folder) / "captures";
+        g_capture.dir = gfx::capture::reserve_folder(parent);
+        if (!g_capture.dir.empty()) g_capture.log = qilin::open_file(g_capture.dir / "trace.txt", "w");
         if (!g_capture.log) {
-            std::printf("qilin_run: can't write a capture to %s\n", qilin::utf8_path(g_capture.dir).c_str());
+            std::printf("qilin_run: can't write a capture to %s\n", qilin::utf8_path(g_capture.dir.empty() ? parent : g_capture.dir).c_str());
             return;
         }
         g_capture.until = d.swaps + kCaptureFrames;

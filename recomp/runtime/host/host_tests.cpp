@@ -175,6 +175,10 @@ int main() {
         CHECK(!host::set_input_script("start", &why));
         CHECK(!host::set_input_script("5:a/0", &why));
         CHECK(!host::set_input_script("5:", &why));
+        CHECK(!host::set_input_script("5:a,", &why) && !why.empty());
+        CHECK(!host::set_input_script("5:a+/2", &why) && !why.empty());
+        CHECK(!host::set_input_script("5:unknown", nullptr));
+        CHECK(host::set_input_script("5:a+up/2", &why) && why.empty());
         // Held for the frames named, on port 1 only, over what the controller does.
         const unsigned f = unsigned(host::frames_shown());
         CHECK(host::set_input_script(strf("%u:a+up/2,%u:lu/3", f, f + 1), &why) && host::scripted_ports() == 1);
@@ -1194,8 +1198,6 @@ int main() {
         CHECK(g.call("NtReleaseMutant", {retried_mutant, previous}) == 0 && g.u32(previous) == 0);
         CHECK(g.call("NtSetEvent", {retried_event, previous}) == 0 && g.u32(previous) == 0);
         CHECK(g.call("NtWaitForSingleObject", {retried_event, 0, immediate}) == 0);
-        CHECK(g.call("NtClose", {retried_event}) == 0);
-        CHECK(g.call("NtClose", {retried_mutant}) == 0);
 
         CHECK(g.call("NtCreateSemaphore", {out, 0, 2, 1}) == 0xC000000D);
         CHECK(g.call("NtCreateSemaphore", {out, 0, 0, 1}) == 0);
@@ -1204,6 +1206,202 @@ int main() {
         CHECK(g.call("NtSetEvent", {empty, previous}) == 0xC0000024);
         CHECK(g.u32(previous) == 0x5678);
         CHECK(g.call("NtWaitForSingleObject", {empty, 0, immediate}) == 0x102);
+        {
+            constexpr uint32_t invalid = 0xC000000D, mismatch = 0xC0000024;
+            const uint32_t snapshot = g.alloc(8), aliases = g.alloc(8), semaphore = g.alloc(20);
+            CHECK(g.call("NtCreateEvent", {out, 0, 2, 0}) == invalid);
+            CHECK(g.call("NtCreateEvent", {out, event_name, 1, 0}) == 0x40000000);
+            const uint32_t re_event = g.u32(out);
+            CHECK(host::sched::handle_object(re_event) == host::sched::handle_object(retried_event));
+            CHECK(g.call("NtCreateEvent", {out, mutant_name, 0, 0}) == mismatch && g.u32(out) == re_event);
+            CHECK(g.call("NtCreateMutant", {out, event_name, 0}) == mismatch && g.u32(out) == re_event);
+            const uint32_t event_object = host::sched::handle_object(re_event);
+            CHECK(g.call("KeResetEvent", {event_object}) == 1);
+            CHECK(g.call("KeResetEvent", {event_object}) == 0);
+            CHECK(g.call("NtSetEvent", {re_event, 0}) == 0);
+            CHECK(g.call("NtQueryEvent", {re_event, snapshot}) == 0 && g.u32(snapshot) == 0 && g.u32(snapshot + 4) == 1);
+            CHECK(g.call("NtPulseEvent", {re_event, previous}) == 0 && g.u32(previous) == 1);
+            CHECK(g.call("NtWaitForSingleObject", {re_event, 0, immediate}) == 0x102);
+            CHECK(g.call("NtQueryEvent", {empty, snapshot}) == mismatch && g.u32(snapshot + 4) == 1);
+            CHECK(g.call("NtClose", {retried_event}) == 0);
+            CHECK(g.call("NtCreateEvent", {out, event_name, 0, 1}) == 0x40000000);
+            const uint32_t last_event = g.u32(out);
+            CHECK(host::sched::handle_object(last_event) == event_object);
+            CHECK(g.call("NtClose", {re_event}) == 0);
+            CHECK(g.call("NtClose", {last_event}) == 0);
+            CHECK(g.call("NtCreateEvent", {out, event_name, 1, 1}) == 0);
+            const uint32_t new_event = g.u32(out);
+            CHECK(host::sched::handle_object(new_event) != event_object);
+            CHECK(g.call("NtQueryEvent", {new_event, snapshot}) == 0 && g.u32(snapshot) == 1 && g.u32(snapshot + 4) == 1);
+            CHECK(g.call("NtClose", {new_event}) == 0);
+
+            CHECK(g.call("NtCreateMutant", {out, mutant_name, 1}) == 0x40000000);
+            const uint32_t re_mutant = g.u32(out);
+            CHECK(g.call("NtQueryMutant", {re_mutant, snapshot}) == 0 && g.u32(snapshot) == 1);
+            CHECK(g.call("NtWaitForSingleObject", {re_mutant, 0, immediate}) == 0);
+            CHECK(g.call("NtQueryMutant", {re_mutant, snapshot}) == 0 && g.u32(snapshot) == 0);
+            CHECK(g.ram[snapshot + 4] == 1 && g.ram[snapshot + 5] == 0);
+            CHECK(g.call("NtReleaseMutant", {re_mutant, 0}) == 0);
+            CHECK(g.call("NtClose", {re_mutant}) == 0);
+            CHECK(g.call("NtClose", {retried_mutant}) == 0);
+            CHECK(g.call("NtCreateMutant", {out, mutant_name, 1}) == 0);
+            const uint32_t new_mutant = g.u32(out);
+            CHECK(g.call("NtQueryMutant", {new_mutant, snapshot}) == 0 && g.u32(snapshot) == 0 && g.ram[snapshot + 4] == 1);
+            CHECK(g.call("NtReleaseMutant", {new_mutant, 0}) == 0);
+            CHECK(g.call("NtClose", {new_mutant}) == 0);
+
+            g.call("KeInitializeSemaphore", {semaphore, 1, 3});
+            CHECK(g.u32(semaphore + 4) == 1 && g.u32(semaphore + 0x10) == 3);
+            CHECK(g.call("KeWaitForSingleObject", {semaphore, 0, 0, 0, immediate}) == 0);
+            CHECK(g.call("KeWaitForSingleObject", {semaphore, 0, 0, 0, immediate}) == 0x102);
+            g.put32(aliases, empty);
+            g.put32(aliases + 4, empty);
+            CHECK(g.call("NtReleaseSemaphore", {empty, 1, 0}) == 0);
+            CHECK(g.call("NtWaitForMultipleObjectsEx", {2, aliases, 2, 0, 0, immediate}) == invalid);
+            CHECK(g.call("NtWaitForMultipleObjectsEx", {2, aliases, 0, 2, 0, immediate}) == invalid);
+            CHECK(g.call("NtWaitForMultipleObjectsEx", {2, aliases, 0, 0, 0, immediate}) == invalid);
+            CHECK(g.call("NtQuerySemaphore", {empty, snapshot}) == 0 && g.u32(snapshot) == 1 && g.u32(snapshot + 4) == 1);
+            CHECK(g.call("NtWaitForMultipleObjectsEx", {2, aliases, 1, 0, 0, immediate}) == 0);
+            CHECK(g.call("NtQuerySemaphore", {empty, snapshot}) == 0 && g.u32(snapshot) == 0);
+
+            const uint64_t reserved = host::vm().reserved_bytes();
+            CHECK(g.call("ExAllocatePoolWithTag", {UINT32_MAX, 0}) == 0);
+            CHECK(g.call("PsCreateSystemThreadEx", {out, UINT32_MAX, 0, 0, 0, 0, 0, 0, 0, 0}) == 0xC0000017);
+            CHECK(g.call("PsCreateSystemThreadEx", {out, 0, 0xFFFFF000, 0x1000, 0, 0, 0, 0, 0, 0}) == 0xC0000017);
+            CHECK(host::vm().reserved_bytes() == reserved);
+            const uint32_t large = g.call("ExAllocatePoolWithTag", {0x12300, 0});
+            CHECK(large != 0 && host::vm().reserved_bytes() == reserved + 0x13000);
+            g.call("ExFreePool", {large});
+            CHECK(host::vm().reserved_bytes() == reserved);
+
+            const uint16_t wide_text[] = {0x00E9, 0x010F, 0};
+            const uint32_t wide = g.bytes(wide_text, sizeof(wide_text));
+            const uint32_t source = g.alloc(8), destination = g.alloc(8);
+            g.call("RtlInitUnicodeString", {source, wide});
+            CHECK(g.u32(source) == 0x00060004 && g.u32(source + 4) == wide);
+            CHECK(g.call("RtlUnicodeStringToAnsiString", {destination, source, 1}) == 0);
+            const uint32_t ansi = g.u32(destination + 4);
+            CHECK(ansi && g.u32(destination) == 0x00030002 && g.ram[ansi] == 0xE9 && g.ram[ansi + 1] == '?');
+            CHECK(g.call("RtlAnsiStringToUnicodeString", {source, destination, 1}) == 0);
+            const uint32_t allocated_wide = g.u32(source + 4);
+            CHECK(allocated_wide && g.u32(source) == 0x00060004 && g.u32(allocated_wide) == 0x003F00E9);
+            g.call("RtlFreeAnsiString", {destination});
+            g.call("RtlFreeUnicodeString", {source});
+            CHECK(g.u32(source) == 0 && g.u32(source + 4) == 0 && g.call("ExQueryPoolBlockSize", {allocated_wide}) == 0);
+            CHECK(g.u32(destination) == 0 && g.u32(destination + 4) == 0 && g.call("ExQueryPoolBlockSize", {ansi}) == 0);
+
+            {
+                const uint32_t lhs = g.object_string("ab"), rhs = g.object_string("aB");
+                CHECK(g.call("RtlCompareString", {lhs, rhs, 0}) > 0);
+                CHECK(g.call("RtlCompareString", {lhs, rhs, 1}) == 0);
+                CHECK((g.call("RtlEqualString", {lhs, rhs, 1}) & 0xFF) == 1);
+
+                const uint32_t work = g.alloc(16);
+                g.put32(destination, 0x00020000);
+                g.put32(destination + 4, work);
+                g.put32(work, 0xCCCCCCCC);
+                g.call("RtlCopyString", {destination, lhs});
+                CHECK(g.u32(destination) == 0x00020002 && g.u32(work) == 0xCCCC6261);
+                CHECK(g.call("RtlAppendStringToString", {destination, rhs}) == 0xC0000023);
+                CHECK(g.u32(destination) == 0x00020002 && g.u32(work) == 0xCCCC6261);
+                g.put32(destination, 0x00040002);
+                CHECK(g.call("RtlAppendStringToString", {destination, destination}) == 0);
+                CHECK(g.u32(destination) == 0x00040004 && g.u32(work) == 0x62616261);
+                g.call("RtlCopyString", {destination, 0});
+                CHECK(g.u32(destination) == 0x00040000);
+
+                const uint16_t glyphs[] = {'a', 'B', 0};
+                const uint32_t letters = g.bytes(glyphs, sizeof(glyphs));
+                g.call("RtlInitUnicodeString", {source, letters});
+                g.put32(destination, 0x00100000);
+                g.put32(work, 0xFFFFFFFF);
+                g.put32(work + 4, 0xFFFFFFFF);
+                g.call("RtlCopyUnicodeString", {destination, source});
+                CHECK(g.u32(destination) == 0x00100004 && g.u32(work) == 0x00420061);
+                CHECK((g.u32(work + 4) & 0xFFFF) == 0);
+                CHECK(g.call("RtlAppendUnicodeStringToString", {destination, source}) == 0);
+                CHECK(g.call("RtlAppendUnicodeToString", {destination, letters}) == 0);
+                CHECK(g.u32(destination) == 0x0010000C && g.u32(work + 8) == 0x00420061);
+                CHECK(int32_t(g.call("RtlCompareUnicodeString", {source, destination, 1})) < 0);
+                CHECK((g.call("RtlEqualUnicodeString", {source, destination, 1}) & 0xFF) == 0);
+
+                CHECK((g.call("RtlCreateUnicodeString", {destination, letters}) & 0xFF) == 1);
+                const uint32_t owned = g.u32(destination + 4);
+                CHECK(owned && owned != letters && g.u32(owned) == 0x00420061);
+                g.call("RtlFreeUnicodeString", {destination});
+                g.put32(destination, 0x00100000);
+                g.put32(destination + 4, work);
+                CHECK(g.call("RtlIntegerToUnicodeString", {0x2AB, 16, destination}) == 0);
+                CHECK(g.u32(destination) == 0x00100006 && g.u32(work) == 0x00410032 && g.u32(work + 4) == 'B');
+                CHECK(g.call("RtlUnicodeStringToInteger", {destination, 16, snapshot}) == 0 && g.u32(snapshot) == 0x2AB);
+
+                const uint16_t signed_hex[] = {' ', '-', '0', 'x', '2', 'a', '?', 0};
+                g.call("RtlInitUnicodeString", {source, g.bytes(signed_hex, sizeof(signed_hex))});
+                CHECK(g.call("RtlUnicodeStringToInteger", {source, 0, snapshot}) == 0 && g.u32(snapshot) == uint32_t(-42));
+                CHECK(g.call("RtlUnicodeStringToInteger", {source, 3, snapshot}) == invalid && g.u32(snapshot) == uint32_t(-42));
+                g.put32(destination, 0x00040000);
+                g.put32(work, 0xCCCCCCCC);
+                CHECK(g.call("RtlIntegerToUnicodeString", {123, 10, destination}) == 0x80000005);
+                CHECK(g.u32(destination) == 0x00040006 && g.u32(work) == 0xCCCCCCCC);
+            }
+
+            CHECK(g.call("RtlNtStatusToDosError", {0xC0000001}) == 31);
+            CHECK(g.call("RtlNtStatusToDosError", {0xC000004B}) == 5);
+            CHECK(g.call("RtlNtStatusToDosError", {0x102}) == 1460);
+            CHECK(g.call("RtlNtStatusToDosError", {0xDEADBEEF}) == 317);
+            CHECK(g.call("RtlNtStatusToDosError", {0xD0000008}) == 6);
+            CHECK(g.call("RtlNtStatusToDosError", {0x80070005}) == 5);
+            CHECK(g.call("RtlNtStatusToDosError", {0xE0000001}) == 0xE0000001);
+
+            const uint16_t late_date[] = {30827, 12, 31, 23, 59, 59, 999, 0};
+            const uint32_t date = g.bytes(late_date, sizeof(late_date));
+            const uint32_t ticks = g.alloc(8);
+            CHECK(g.call("RtlTimeFieldsToTime", {date, ticks}) == 1);
+            CHECK(g.u32(ticks) == 0xF06C58F0 && g.u32(ticks + 4) == 0x7FFF35F4);
+            g.put32(date, 30828u | 1u << 16);
+            CHECK(g.call("RtlTimeFieldsToTime", {date, ticks}) == 0);
+            CHECK(g.u32(ticks) == 0xF06C58F0 && g.u32(ticks + 4) == 0x7FFF35F4);
+
+            host::sched::queue_apc_self(0x12345, 1, 2, 3);
+            CHECK(g.call("KeDelayExecutionThread", {1, 1, immediate}) == 0xC0);
+            CHECK(g_io_completion == std::vector<uint32_t>({0x12345, 1, 2, 3}));
+            g_io_completion.clear();
+
+            const uint32_t far_timer = g.alloc(40), near_timer = g.alloc(40);
+            g.call("KeInitializeTimerEx", {far_timer, 0});
+            g.call("KeInitializeTimerEx", {near_timer, 1});
+            CHECK(host::sched::set_timer(g.c, far_timer, INT64_MIN, 0, 0) == 0);
+            CHECK(host::sched::set_timer(g.c, near_timer, -50, 0, 0) == 0);
+            const auto start = host::clock::now();
+            CHECK(g.call("KeWaitForSingleObject", {near_timer, 0, 0, 0, 0}) == 0);
+            CHECK(host::clock::now() - start == std::chrono::microseconds(5));
+            CHECK(host::sched::cancel_timer(g.c, far_timer));
+
+            const uint32_t exec_info = g.alloc(16), due = g.alloc(8);
+            CHECK(g.call("NtCreateTimer", {out, 0, 1}) == 0);
+            const uint32_t executive = g.u32(out);
+            const uint32_t executive_object = host::sched::handle_object(executive);
+            CHECK(g.call("NtQueryTimer", {executive, exec_info}) == 0);
+            CHECK(g.u32(exec_info) == 0 && g.u32(exec_info + 4) == 0 && g.ram[exec_info + 8] == 0);
+            g.put32(due, uint32_t(-50));
+            g.put32(due + 4, UINT32_MAX);
+            g.put32(previous, 0xBABABA23);
+            CHECK(g.call("NtSetTimerEx", {executive, due, 0x13579, 1, 0x2468, 0, 0, previous}) == 0);
+            CHECK(g.u32(previous) == 0xBABABA00);
+            CHECK(g.call("NtQueryTimer", {executive, exec_info}) == 0 && g.u32(exec_info) == 50);
+            CHECK(g.call("NtWaitForSingleObject", {empty, 1, 0}) == 0xC0);
+            CHECK(g_io_completion.size() == 4 && g_io_completion.front() == 0x13579 && g_io_completion[1] == 0x2468);
+            g_io_completion.clear();
+            CHECK(g.call("NtQueryTimer", {executive, exec_info}) == 0 && g.ram[exec_info + 8] == 1);
+            CHECK(g.call("NtCancelTimer", {executive, previous}) == 0 && g.u32(previous) == 0xBABABA01);
+            CHECK(g.call("NtWaitForSingleObject", {executive, 0, immediate}) == 0);
+            CHECK(g.call("NtWaitForSingleObject", {executive, 0, immediate}) == 0x102);
+            CHECK(g.call("NtClose", {executive}) == 0);
+            CHECK(g.call("ExQueryPoolBlockSize", {executive_object}) == 0);
+        }
+
+        CHECK(g.call("NtSuspendThread", {empty, previous}) == 0xC0000024);
+        CHECK(g.call("NtResumeThread", {empty, previous}) == 0xC0000024);
         const uint64_t thread_baseline = host::vm().reserved_bytes();
         for (uint32_t routine : {return_thread, exit_thread, return_thread, exit_thread}) {
             CHECK(g.call("PsCreateSystemThreadEx", {out, 0, 0, 32, 0, routine, 0, 0, 0, 0}) == 0);
@@ -1212,6 +1410,8 @@ int main() {
             CHECK(g.call("NtWaitForSingleObject", {thread, 0, 0}) == 0);
             CHECK(host::vm().reserved_bytes() == thread_baseline);
             CHECK(g.call("NtWaitForSingleObject", {thread, 0, immediate}) == 0);
+            CHECK(g.call("NtSuspendThread", {thread, previous}) == 0xC000004B);
+            CHECK(g.call("NtQueueApcThread", {thread, 1, 2, 3, 4}) == 0xC0000001);
             CHECK(g.call("NtClose", {thread}) == 0);
         }
         const uint32_t mutant_handles = g.alloc(8);
@@ -1280,6 +1480,41 @@ int main() {
         CHECK(g.call("NtClose", {handle}) == 0);
         CHECK(g.call("NtClose", {empty}) == 0);
 
+        // Exercise the title's recompiled XInput entry points with a headless pad.
+        {
+            host::register_xinput(nullptr);
+            const uint32_t gamepad = host::xdk_symbol("g_DeviceType_Gamepad")->address;
+            const uint32_t inserted = g.alloc(4), removed = g.alloc(4), state = g.alloc(24), feedback = g.alloc(72);
+            CHECK(g.call_xdk("XGetDevices", {gamepad}) == 0);
+            const auto frame = static_cast<unsigned long long>(host::frames_shown());
+            CHECK(host::set_input_script(strf("%llu:a/2", frame), nullptr, 3));
+            CHECK(g.call_xdk("XGetDeviceChanges", {gamepad, 0, removed}) == 0);
+            CHECK(g.call_xdk("XGetDeviceChanges", {gamepad, inserted, removed}) == 1);
+            CHECK(g.u32(inserted) == 8 && g.u32(removed) == 0);
+            const uint32_t controller = g.call_xdk("XInputOpen", {gamepad, 3, 0, 0});
+            CHECK(controller);
+            CHECK(g.call_xdk("XInputGetState", {controller, state}) == 0 && g.u32(state) == 1 && g.ram[state + 6] == 255);
+            CHECK(g.call_xdk("XInputGetState", {controller, state}) == 0 && g.u32(state) == 1);
+
+            CHECK(g.call("NtCreateEvent", {out, 0, 1, 0}) == 0);
+            const uint32_t event = g.u32(out);
+            g.put32(feedback + 4, event);
+            CHECK(g.call_xdk("XInputSetState", {controller, feedback}) == 997 && g.u32(feedback) == 0);
+            CHECK(g.u32(feedback + 4) == event);
+            CHECK(g.call("NtWaitForSingleObject", {event, 0, immediate}) == 0);
+            CHECK(g.call("NtWaitForSingleObject", {event, 0, immediate}) == 0x102);
+            CHECK(g.call("NtClose", {event}) == 0);
+
+            CHECK(host::set_input_script("", nullptr, 3));
+            CHECK(host::set_input_script(strf("%llu:b/2", frame), nullptr, 3));
+            CHECK(g.call_xdk("XGetDeviceChanges", {gamepad, inserted, removed}) == 1);
+            CHECK(g.u32(inserted) == 8 && g.u32(removed) == 8);
+            CHECK(g.call_xdk("XInputGetState", {controller, state}) == 1167);
+            g.call_xdk("XInputClose", {controller});
+            CHECK(g.call_xdk("XInputGetState", {controller, state}) == 6);
+            CHECK(host::set_input_script("", nullptr, 3));
+        }
+
         // Directory and device completions signal events immediately and
         // deliver their callbacks only when the calling thread waits alertably.
         namespace fs = std::filesystem;
@@ -1347,6 +1582,7 @@ int main() {
         CHECK(host::with_script(3, {}).analog[1] == 0);  // epoch reset
         host::clock::spend(std::chrono::milliseconds(10));
         CHECK(host::with_script(3, {}).analog[1] == 255);
+        CHECK(!host::set_input_script("ms:", &why, 3) && host::with_script(3, {}).analog[1] == 255);
         CHECK(!host::set_input_script("ms:invalid", &why, 3));
         CHECK(why.find("MS:BUTTONS") != std::string::npos);
         CHECK(!host::set_input_script("ms:18446744073709551615:a/1", &why, 3));
