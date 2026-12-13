@@ -38,6 +38,10 @@
 #include "input.hpp"
 #include "window.hpp"
 
+#if defined(__ANDROID__)
+#include <SDL3/SDL_main.h>
+#endif
+
 using namespace qilin;
 
 namespace {
