@@ -10,6 +10,11 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#if defined(_WIN32)
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 
 #include "gfx.hpp"
 #include "nv2a_shaders.hpp"
@@ -377,6 +382,12 @@ void graphics_regressions(gfx::Renderer& r, const gfx::Config& cfg) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    // The direct and threaded test processes run at the same time in CTest.
+#if defined(_WIN32)
+    const std::string fixture_id = std::to_string(_getpid());
+#else
+    const std::string fixture_id = std::to_string(getpid());
+#endif
     // The PNG writer (no GPU needed): a picture with flat, smooth and noisy
     // parts compresses; noise alone is stored at little more than its size;
     // the worker thread writes the same bytes as the direct call, every file
@@ -394,7 +405,7 @@ int main(int argc, char** argv) {
             for (uint32_t x = 0; x < scene.width; ++x)
                 for (uint8_t v : {uint8_t(y < 50 ? 0 : x), uint8_t(y), uint8_t(y > 150 ? next() : x + y), uint8_t(255)}) scene.rgba.push_back(v);
         for (size_t i = 0; i < size_t(noise.width) * noise.height * 4; ++i) noise.rgba.push_back(next());
-        const std::filesystem::path dir = std::filesystem::temp_directory_path() / ("qilin_png_" + std::to_string(seed));
+        const std::filesystem::path dir = std::filesystem::temp_directory_path() / ("qilin_png_" + fixture_id);
         std::filesystem::create_directories(dir);
         CHECK(gfx::write_png((dir / "scene.png").string(), scene) && gfx::write_png((dir / "noise.png").string(), noise));
         for (int i = 0; i < 4; ++i) gfx::write_png_later((dir / ("later" + std::to_string(i) + ".png")).string(), i % 2 ? noise : scene);
