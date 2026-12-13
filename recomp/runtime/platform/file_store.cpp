@@ -25,7 +25,14 @@
 #endif
 
 namespace qilin::platform {
+namespace {
+bool valid_path(const std::filesystem::path& path) {
+    return !path.empty() &&
+           path.native().find(std::filesystem::path::value_type{}) == std::filesystem::path::string_type::npos;
+}
+}
 bool read_file(const std::filesystem::path& path, std::string& bytes) {
+    if (!valid_path(path)) return false;
     std::error_code ec;
     if (!std::filesystem::is_regular_file(path, ec) || ec) return false;
     std::ifstream input(path, std::ios::binary);
@@ -46,7 +53,25 @@ bool read_file(const std::filesystem::path& path, std::string& bytes) {
 namespace {
 enum class WriteMode { Replace, Create };
 
-#ifndef _WIN32
+#ifdef _WIN32
+bool publish_windows(const std::filesystem::path& source, const std::filesystem::path& destination,
+                     bool replace) {
+    const DWORD flags = MOVEFILE_WRITE_THROUGH | (replace ? MOVEFILE_REPLACE_EXISTING : 0);
+    // Indexers and sync clients can briefly open the destination without delete sharing.
+    for (int tries = 0;; ++tries) {
+        if (MoveFileExW(source.c_str(), destination.c_str(), flags)) return true;
+        const DWORD error = GetLastError();
+        if (!replace || tries == 50 ||
+            (error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION && error != ERROR_LOCK_VIOLATION))
+            return false;
+        const DWORD attributes = GetFileAttributesW(destination.c_str());
+        if (attributes == INVALID_FILE_ATTRIBUTES ||
+            (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY)))
+            return false;
+        Sleep(10);
+    }
+}
+#else
 bool publish_new(const std::filesystem::path& source, const std::filesystem::path& destination) {
 #if defined(__linux__) && defined(SYS_renameat2)
     constexpr unsigned rename_noreplace = 1;
@@ -64,7 +89,11 @@ bool publish_new(const std::filesystem::path& source, const std::filesystem::pat
 #endif
 
 template <typename Write>
-bool publish_file(const std::filesystem::path& destination, WriteMode mode, Write write) {
+bool publish_file(const std::filesystem::path& requested, WriteMode mode, Write write) {
+    if (!valid_path(requested)) return false;
+    std::error_code path_error;
+    const auto destination = std::filesystem::absolute(requested, path_error);
+    if (path_error) return false;
     static std::atomic<unsigned> serial{0};
 #ifdef _WIN32
     const int pid = _getpid();
@@ -74,8 +103,9 @@ bool publish_file(const std::filesystem::path& destination, WriteMode mode, Writ
     std::filesystem::path temporary;
     std::FILE* file = nullptr;
     for (int attempt = 0; attempt < 32 && !file; ++attempt) {
-        temporary = destination;
-        temporary += ".tmp." + std::to_string(pid) + "." + std::to_string(serial.fetch_add(1));
+        temporary = destination.parent_path() /
+                    (".qilin.tmp.write." + std::to_string(pid) + "." +
+                     std::to_string(serial.fetch_add(1, std::memory_order_relaxed)));
 #ifdef _WIN32
         file = _wfopen(temporary.c_str(), L"wbx");
 #else
@@ -104,9 +134,7 @@ bool publish_file(const std::filesystem::path& destination, WriteMode mode, Writ
     if (std::fclose(file) != 0) ok = false;
     if (ok) {
 #ifdef _WIN32
-        DWORD flags = MOVEFILE_WRITE_THROUGH;
-        if (mode == WriteMode::Replace) flags |= MOVEFILE_REPLACE_EXISTING;
-        ok = MoveFileExW(temporary.c_str(), destination.c_str(), flags) != 0;
+        ok = publish_windows(temporary, destination, mode == WriteMode::Replace);
 #else
         std::error_code ec;
         if (mode == WriteMode::Replace) {
@@ -144,6 +172,7 @@ bool atomic_create(const std::filesystem::path& destination, const std::function
 }
 
 bool atomic_copy(const std::filesystem::path& source, const std::filesystem::path& destination) {
+    if (!valid_path(source) || !valid_path(destination)) return false;
     std::error_code ec;
     if (!std::filesystem::is_regular_file(source, ec) || ec) return false;
     if (std::filesystem::equivalent(source, destination, ec) && !ec) return true;  // onto itself: nothing to do
