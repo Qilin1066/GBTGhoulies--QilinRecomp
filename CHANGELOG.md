@@ -11,6 +11,8 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+## [0.52.1] - 2026-12-13
+
 ### Added
 
 - **AMD FSR 3** (FidelityFX Super Resolution 3.1.6, from AMD's FidelityFX SDK v2.4.0, MIT): temporal anti-aliasing and upscaling of the 3D scene, the HUD drawn whole after it (`antialiasing = fsr3`, `fsr3_mode = native | quality | balanced | performance`, and the settings menu's Anti-aliasing list; off by default), and frame generation (`fsr3_frame_generation = on`, in a window: a frame made between each two). The scene is drawn with AMD's sub-pixel jitter, and smaller in the upscaling modes (1.5, 1.7 or 2 times). Motion vectors come from the game's own vertex constants: its 3D programs place each object by rows that hold the camera's view too, so each 3D draw whose position constants differ from last frame's at the same draw is drawn again into the motion image with its program run on both frames' (the imps' walking and the camera's turns alike), over a reprojection of the depth buffer by the shared projection, which also gives the lens (`host/scene_motion.hpp`, `nv2a::motion_vertex_program`, `gfx/fsr3/`). In the Grand Hallway at 3× (1920×1440) on a GeForce GTX 1080 Ti, under `--virtual-time` with vsync off: the GPU's time per frame is 0.95 ms without it, 3.2 ms with FSR 3 at quality and 2.9 at performance, and about 7.5 ms with frame generation; the game thread's work rises from about 5.8 to 7.8 ms a frame (keeping and comparing each draw's constants), so 2,900 frames take 18.8 s against 14.1 s headless, and in a window a frame takes 7.5 to 8.2 ms against 5.6 to 6.1. The shaders are AMD's HLSL compiled once with DXC by `tools/fsr3_sdk.py` (pinned files and SHA-256s; the `.inc` files are committed). See `docs/graphics.md`, "FSR 3".
@@ -1150,7 +1152,8 @@ Recompiler core foundations.
 ### Fixed
 - **CI:** use `macos-latest` (the `macos-14` image was retired).
 
-[Unreleased]: https://github.com/Qilin1066/GBTGhoulies-QilinRecomp/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/Qilin1066/GBTGhoulies--QilinRecomp/compare/v0.52.1...HEAD
+[0.52.1]: https://github.com/Qilin1066/GBTGhoulies--QilinRecomp/compare/v0.52.0...v0.52.1
 [0.5.0]: https://github.com/Qilin1066/GBTGhoulies-QilinRecomp/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/Qilin1066/GBTGhoulies-QilinRecomp/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/Qilin1066/GBTGhoulies-QilinRecomp/compare/v0.2.0...v0.3.0
