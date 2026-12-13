@@ -83,14 +83,87 @@ void test_input_hardening() {
     fs::resize_file(file, kMaxExecutableBytes + 1);
     CHECK(!read_xbe_file(file));
     CHECK(!Xbe::load(utf8_path(file)));
-    CHECK(identify(top).code == 2);
+    const auto oversized = identify(top);
+    CHECK(oversized.code == 2 && oversized.message.contains("executable exceeds 64 MB"));
     const auto executable = make_xbe();
     write(file, executable);
     const auto loaded = read_xbe_file(file);
     CHECK(loaded && *loaded == executable);
     CHECK(Xbe::load(utf8_path(file)).has_value());
 
+    const auto loaded_folder = load_game_executable(utf8_path(top));
+    CHECK(loaded_folder && *loaded_folder == executable);
+    CHECK(!is_disc_image(utf8_path(file)));
+    CHECK(!find_extracted_xbe(file));
+    const auto mixed_case = top / "mixed";
+    fs::create_directory(mixed_case);
+    write(mixed_case / "Default.XBE", executable);
+    const auto named = load_game_executable(utf8_path(mixed_case / "default.xbe"));
+    CHECK(named && *named == executable);
+    CHECK(Xbe::load(utf8_path(mixed_case / "default.xbe")).has_value());
+    if (!fs::exists(mixed_case / "default.xbe")) {
+        fs::create_directory(mixed_case / "default.xbe");
+        const auto selected = find_extracted_xbe(mixed_case);
+        CHECK(selected && *selected == mixed_case / "Default.XBE");
+        write(mixed_case / "DEFAULT.xbe", executable);
+        const auto ambiguous = load_game_executable(utf8_path(mixed_case));
+        CHECK(!ambiguous && ambiguous.error().contains("multiple files named default.xbe"));
+        CHECK(identify(mixed_case).message.contains("multiple files named default.xbe"));
+    }
+
+    const auto media = top / "disc.bin";
+    write(media, std::string("arbitrary content"));
+    CHECK(!is_disc_image(utf8_path(media)));
     auto image = make_disc();
+    write(media, image);
+    CHECK(is_disc_image(utf8_path(media)));
+    const auto invalid_image_path = Xiso::open(utf8_path(top));
+    CHECK(!invalid_image_path && invalid_image_path.error().contains("not a readable regular file"));
+    {
+        const auto parsed = Xiso::open(utf8_path(media));
+        CHECK(parsed.has_value());
+        if (parsed) {
+            const auto& files = parsed->files();
+            CHECK(!files.empty());
+            std::vector<std::pair<XisoFile, std::vector<uint8_t>>> expected;
+            for (const auto& entry : files) {
+                if (!entry.directory && entry.size) {
+                    auto contents = disc->read(entry);
+                    CHECK(contents.has_value());
+                    if (contents) expected.emplace_back(entry, std::move(*contents));
+                }
+            }
+            CHECK(expected.size() >= 2);
+            if (expected.empty()) return;
+            std::array<int, 8> successful{};
+            std::vector<std::jthread> threads;
+            for (size_t i = 0; i < successful.size(); ++i) {
+                threads.emplace_back([&, i, copy = *parsed] {
+                    for (size_t attempt = 0; attempt < 500; ++attempt) {
+                        const auto& [entry, contents] = expected[(attempt + i) % expected.size()];
+                        const auto result = copy.read(entry);
+                        if (!result || *result != contents) return;
+                    }
+                    successful[i] = 1;
+                });
+            }
+            threads.clear();
+            CHECK(std::ranges::all_of(successful, [](int value) { return value == 1; }));
+        }
+    }
+
+    put32(image, 33 * 2048 + 8, 0);
+    write(media, image);
+    const auto empty_exe = load_game_executable(utf8_path(media));
+    CHECK(!empty_exe && empty_exe.error().contains("empty default.xbe"));
+
+    image = make_disc();
+    put32(image, 32 * 2048 + 20, 0xFFFFFFFF);
+    write(media, image);
+    CHECK(is_disc_image(utf8_path(media)));
+    CHECK(!Xiso::open(utf8_path(media)));
+
+    image = make_disc();
     put32(image, 33 * 2048 + 8, uint32_t(kMaxExecutableBytes + 1));
     const auto iso = top / "large.iso";
     write(iso, image);

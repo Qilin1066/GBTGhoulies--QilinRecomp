@@ -80,6 +80,7 @@ uint32_t attenuation_gain(uint32_t att) {
 
 uint32_t attenuation_for(int64_t millibels) {
     if (millibels >= 0) return 0;
+    if (millibels <= -6400) return 0xFFF;
     return uint32_t(std::min<int64_t>((-millibels) * 64 / 100, 0xFFF));
 }
 
@@ -220,7 +221,6 @@ void Voice::release() {
 }
 
 float Voice::envelope_step() {
-    constexpr uint64_t kUnit = 512;  // frames per envelope time unit
     // Each stage runs its length in frames, then hands the frame on to the
     // next (a zero-length stage takes none).
     for (;;) {
@@ -229,23 +229,23 @@ float Voice::envelope_step() {
         switch (stage_) {
             case Stage::Off: return 1.0f;
             case Stage::Delay:
-                if (n >= eg_.delay * kUnit) { next(Stage::Attack); continue; }
+                if (n >= eg_.delay * kEnvelopeUnit) { next(Stage::Attack); continue; }
                 level_ = 0.0f;
                 break;
             case Stage::Attack: {
-                const uint64_t t = eg_.attack * kUnit;
+                const uint64_t t = eg_.attack * kEnvelopeUnit;
                 if (n >= t) { level_ = 1.0f, next(Stage::Hold); continue; }
                 level_ = float(n + 1) / float(t);
                 break;
             }
             case Stage::Hold:
-                if (n >= eg_.hold * kUnit) { next(Stage::Decay); continue; }
+                if (n >= eg_.hold * kEnvelopeUnit) { next(Stage::Decay); continue; }
                 level_ = 1.0f;
                 break;
             case Stage::Decay: {
                 // To about -64 dB over the decay time (the APU's curve), or the sustain level.
                 const float sustain = float(eg_.sustain & 0xFF) / 255.0f;
-                const uint64_t t = eg_.decay * kUnit;
+                const uint64_t t = eg_.decay * kEnvelopeUnit;
                 if (n >= t) { next(Stage::Sustain); continue; }
                 level_ = std::max(sustain, math::exp(-7.34f * float(n + 1) / float(t)));
                 if (level_ <= sustain) { next(Stage::Sustain); continue; }
@@ -253,7 +253,7 @@ float Voice::envelope_step() {
             }
             case Stage::Sustain: level_ = float(eg_.sustain & 0xFF) / 255.0f; return level_;
             case Stage::Release: {
-                const uint64_t t = eg_.release * kUnit;
+                const uint64_t t = eg_.release * kEnvelopeUnit;
                 if (n + 1 >= t) {
                     level_ = 0.0f;
                     stage_ = Stage::Off;
@@ -355,7 +355,12 @@ bool Voice::process(const uint8_t* mem, size_t mem_size, uint32_t frames) {
     inter_.assign(size_t(frames) * ch, 0.0f);  // (kept from block to block: no allocation for each)
     const std::vector<float>& inter = inter_;
     const float identity[2][2] = {{1, 0}, {0, 1}};
-    render(mem, mem_size, inter_.data(), ch, identity, frames);
+    uint32_t render_frames = frames;
+    if (stage_ == Stage::Release) {
+        const uint64_t end = eg_.release * kEnvelopeUnit;
+        render_frames = static_cast<uint32_t>(std::min<uint64_t>(frames, end - std::min(end, stage_frames_)));
+    }
+    if (render_frames) render(mem, mem_size, inter_.data(), ch, identity, render_frames);
     scratch_.assign(size_t(frames) * ch, 0.0f);
     // The envelope.
     for (uint32_t i = 0; i < frames; ++i) {
@@ -428,7 +433,7 @@ bool Voice::process(const uint8_t* mem, size_t mem_size, uint32_t frames) {
     // minifloats applied as written (hrtf_tap), the far ear delayed by the
     // interaural delay.
     if (three_d.active && three_d.hrtf && ch == 1) {
-        const uint32_t itd = uint32_t(std::min(std::abs(three_d.itd), 63));
+        const uint32_t itd = uint32_t(std::abs(std::clamp(three_d.itd, -63, 63)));
         const size_t hist = 30 + 63;
         if (hrtf_history_.size() != hist) hrtf_history_.assign(hist, 0.0f);
         std::vector<float>& ext = hrtf_ext_;
@@ -767,7 +772,9 @@ void Voice::render_stream(const uint8_t* mem, size_t mem_size, float* out, uint3
         resample(f0, pos_ - double(f0), frame_at, s);
         for (uint32_t c = 0; c < ch; ++c)
             for (uint32_t d = 0; d < dst; ++d) out[dst * i + d] += s[c] * to[c][d];
-        pos_ += step;
+        // The stream waits at the end of available data. A large pitch step must not consume
+        // the beginning of a packet that only arrives after this one has run out.
+        pos_ = std::min(pos_ + step, double(queued_end_));
     }
     retire_played();
 }
@@ -797,7 +804,8 @@ void Limiter::process(float* io, uint32_t frames) {
     // the window needs, snapping to unity when within 10^−5.
     constexpr double kRelease = 0.99958;  // e^(−1/(0.05 · 48000))
     for (uint32_t i = 0; i < frames; ++i) {
-        const float l = io[2 * i], r = io[2 * i + 1];
+        const float l = std::isfinite(io[2 * i]) ? io[2 * i] : 0.0f;
+        const float r = std::isfinite(io[2 * i + 1]) ? io[2 * i + 1] : 0.0f;
         const float peak = std::max(std::fabs(l), std::fabs(r));
         const float incoming = peak > 1.0f ? 1.0f / peak : 1.0f;  // goes out kLookahead frames from now
         double next = incoming < gain_ ? gain_ - (gain_ - incoming) / double(kLookahead + 1) : gain_;

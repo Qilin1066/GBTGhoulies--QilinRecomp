@@ -411,7 +411,7 @@ target_link_libraries(qilin_tsc_test PRIVATE qilin_warnings)
 add_test(NAME qilin_tsc_test COMMAND qilin_tsc_test)
 add_executable(qilin_capture_archive_test recomp/runtime/gfx/capture_archive_test.cpp)
 target_include_directories(qilin_capture_archive_test PRIVATE recomp/runtime)
-target_link_libraries(qilin_capture_archive_test PRIVATE qilin_warnings)
+target_link_libraries(qilin_capture_archive_test PRIVATE qilin_file_store qilin_warnings)
 add_test(NAME qilin_capture_archive_test COMMAND qilin_capture_archive_test)
 set_tests_properties(qilin_capture_archive_test PROPERTIES TIMEOUT 10)
 add_executable(qilin_host_tests recomp/runtime/host/host_tests.cpp

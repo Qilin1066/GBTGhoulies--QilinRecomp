@@ -217,6 +217,7 @@ private:
     float envelope_step();  // the envelope's level for one frame, advancing it
     void start_envelope();
 
+    static constexpr uint64_t kEnvelopeUnit = 512;  // frames per envelope time unit
     Envelope eg_;
     enum class Stage : uint8_t { Off, Delay, Attack, Hold, Decay, Sustain, Release } stage_ = Stage::Off;
     uint64_t stage_frames_ = 0;  // frames into the stage

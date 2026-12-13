@@ -26,6 +26,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 
 #include "vsh.hpp"
 
@@ -62,7 +63,10 @@ inline bool invert(const Mat& m, Mat* out) {
     inv[15] = m[0] * m[5] * m[10] - m[0] * m[6] * m[9] - m[4] * m[1] * m[10] + m[4] * m[2] * m[9] + m[8] * m[1] * m[6] - m[8] * m[2] * m[5];
     const double det = m[0] * inv[0] + m[1] * inv[4] + m[2] * inv[8] + m[3] * inv[12];
     if (!std::isfinite(det) || std::abs(det) < 1e-300) return false;
-    for (double& x : inv) x /= det;
+    for (double& x : inv) {
+        x /= det;
+        if (!std::isfinite(x)) return false;
+    }
     *out = inv;
     return true;
 }
@@ -85,9 +89,12 @@ inline Mat screen_matrix(const float rows[16], const float s[3], const float o[3
 // Where a reprojection takes a point of the screen, the game's pixels.
 inline bool carry(const Mat& r, double x, double y, double z, double* px, double* py) {
     const double w = r[12] * x + r[13] * y + r[14] * z + r[15];
-    if (!(w > 1e-9)) return false;
-    *px = (r[0] * x + r[1] * y + r[2] * z + r[3]) / w;
-    *py = (r[4] * x + r[5] * y + r[6] * z + r[7]) / w;
+    if (!(w > 1e-9) || !std::isfinite(w)) return false;
+    const double projected_x = (r[0] * x + r[1] * y + r[2] * z + r[3]) / w;
+    const double projected_y = (r[4] * x + r[5] * y + r[6] * z + r[7]) / w;
+    if (!std::isfinite(projected_x) || !std::isfinite(projected_y)) return false;
+    *px = projected_x;
+    *py = projected_y;
     return true;
 }
 
@@ -105,13 +112,18 @@ struct Camera {
 inline void lens(const Mat& clip, Camera* cam) {
     const double w2 = clip[12] * clip[12] + clip[13] * clip[13] + clip[14] * clip[14];
     const double y = std::sqrt(clip[4] * clip[4] + clip[5] * clip[5] + clip[6] * clip[6]);
-    if (!(w2 > 0) || !(y > 0)) return;
+    if (!(w2 > 0) || !(y > 0) || !std::isfinite(w2) || !std::isfinite(y)) return;
     const double cot = y / std::sqrt(w2);
     const double q = (clip[8] * clip[12] + clip[9] * clip[13] + clip[10] * clip[14]) / w2;
     const double near_plane = (q * clip[15] - clip[11]) / q;
     const double far_plane = q * near_plane / (q - 1);
-    cam->fov_y = float(2 * std::atan(1 / cot));
-    if (q > 1 && near_plane > 0 && far_plane > near_plane && std::isfinite(far_plane)) cam->near_plane = float(near_plane), cam->far_plane = float(far_plane);
+    const double fov_y = 2 * std::atan(1 / cot);
+    if (fov_y >= std::numeric_limits<float>::denorm_min()) cam->fov_y = float(fov_y);
+    if (q > 1 && near_plane >= std::numeric_limits<float>::denorm_min() &&
+        far_plane > near_plane && far_plane <= std::numeric_limits<float>::max()) {
+        cam->near_plane = float(near_plane);
+        cam->far_plane = float(far_plane);
+    }
 }
 
 // The camera's motion from last frame's screen matrix to this one's (clip:
@@ -119,6 +131,7 @@ inline void lens(const Mat& clip, Camera* cam) {
 // inverse, a cut where the screen's middle moved a quarter of its width.
 inline Camera find_camera(const Mat& before, const Mat& now, const Mat& clip, double width, double height) {
     Camera cam;
+    if (!(width > 0) || !(height > 0) || !std::isfinite(width) || !std::isfinite(height)) return cam;
     Mat inv;
     if (!invert(now, &inv)) return cam;
     cam.reproject = mul(before, inv);

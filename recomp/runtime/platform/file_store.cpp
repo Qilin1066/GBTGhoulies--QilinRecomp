@@ -18,6 +18,9 @@
 #include <process.h>
 #else
 #include <fcntl.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#endif
 #include <unistd.h>
 #endif
 
@@ -43,6 +46,23 @@ bool read_file(const std::filesystem::path& path, std::string& bytes) {
 namespace {
 enum class WriteMode { Replace, Create };
 
+#ifndef _WIN32
+bool publish_new(const std::filesystem::path& source, const std::filesystem::path& destination) {
+#if defined(__linux__) && defined(SYS_renameat2)
+    constexpr unsigned rename_noreplace = 1;
+    if (syscall(SYS_renameat2, AT_FDCWD, source.c_str(), AT_FDCWD, destination.c_str(), rename_noreplace) == 0) return true;
+    if (errno != ENOSYS && errno != EINVAL && errno != EOPNOTSUPP) return false;
+#elif defined(__APPLE__) && defined(RENAME_EXCL)
+    if (renamex_np(source.c_str(), destination.c_str(), RENAME_EXCL) == 0) return true;
+    if (errno != EINVAL && errno != EOPNOTSUPP && errno != ENOTSUP) return false;
+#endif
+    // A hard link makes the whole file visible and fails if it already exists.
+    if (link(source.c_str(), destination.c_str()) != 0) return false;
+    (void)unlink(source.c_str());
+    return true;
+}
+#endif
+
 template <typename Write>
 bool publish_file(const std::filesystem::path& destination, WriteMode mode, Write write) {
     static std::atomic<unsigned> serial{0};
@@ -64,7 +84,18 @@ bool publish_file(const std::filesystem::path& destination, WriteMode mode, Writ
         if (!file && errno != EEXIST) break;
     }
     if (!file) return false;
-    bool ok = write(file) && std::fflush(file) == 0;
+    const auto remove_temporary = [&] {
+        std::error_code ignored;
+        std::filesystem::remove(temporary, ignored);
+    };
+    bool ok = false;
+    try {
+        ok = write(file) && std::fflush(file) == 0 && std::ferror(file) == 0;
+    } catch (...) {
+        std::fclose(file);
+        remove_temporary();
+        throw;
+    }
 #ifdef _WIN32
     if (ok) ok = _commit(_fileno(file)) == 0;
 #else
@@ -80,15 +111,10 @@ bool publish_file(const std::filesystem::path& destination, WriteMode mode, Writ
         std::error_code ec;
         if (mode == WriteMode::Replace) {
             std::filesystem::rename(temporary, destination, ec);
+            ok = !ec;
         } else {
-            // A link publishes all bytes at once and fails if the destination exists.
-            std::filesystem::create_hard_link(temporary, destination, ec);
-            if (!ec) {
-                std::error_code ignored;
-                std::filesystem::remove(temporary, ignored);
-            }
+            ok = publish_new(temporary, destination);
         }
-        ok = !ec;
         if (ok) {
             const auto parent = destination.has_parent_path() ? destination.parent_path() : std::filesystem::path(".");
             const int directory = open(parent.c_str(), O_RDONLY | O_DIRECTORY);
@@ -96,10 +122,7 @@ bool publish_file(const std::filesystem::path& destination, WriteMode mode, Writ
         }
 #endif
     }
-    if (!ok) {
-        std::error_code ignored;
-        std::filesystem::remove(temporary, ignored);
-    }
+    if (!ok) remove_temporary();
     return ok;
 }
 } // namespace
@@ -114,6 +137,10 @@ bool atomic_create(const std::filesystem::path& destination, std::string_view te
     return publish_file(destination, WriteMode::Create, [&](std::FILE* file) {
         return std::fwrite(text.data(), 1, text.size(), file) == text.size();
     });
+}
+
+bool atomic_create(const std::filesystem::path& destination, const std::function<bool(std::FILE*)>& emit) {
+    return publish_file(destination, WriteMode::Create, [&](std::FILE* file) { return emit(file); });
 }
 
 bool atomic_copy(const std::filesystem::path& source, const std::filesystem::path& destination) {

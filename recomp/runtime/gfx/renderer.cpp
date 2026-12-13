@@ -1720,7 +1720,8 @@ bool VulkanRenderer::write_pipeline_cache() {
     size_t size = 0;
     if (vkGetPipelineCacheData(device_, pipeline_cache_, &size, nullptr) != VK_SUCCESS || !size) return false;
     std::vector<char> data(size);
-    if (vkGetPipelineCacheData(device_, pipeline_cache_, &size, data.data()) != VK_SUCCESS) return false;
+    const VkResult result = vkGetPipelineCacheData(device_, pipeline_cache_, &size, data.data());
+    if ((result != VK_SUCCESS && result != VK_INCOMPLETE) || size == 0 || size > data.size()) return false;
     const std::filesystem::path to = qilin::native_path(config_.pipeline_cache);
     std::error_code ec;
     std::filesystem::create_directories(to.parent_path(), ec);

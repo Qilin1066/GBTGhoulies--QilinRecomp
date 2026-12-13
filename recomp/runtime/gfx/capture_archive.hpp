@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "path.hpp"
+#include "platform/file_store.hpp"
 
 namespace qilin::gfx::capture {
 
@@ -43,29 +44,6 @@ inline std::filesystem::path reserve_folder(const std::filesystem::path& parent)
 }
 
 namespace detail {
-
-struct Archive {
-    std::filesystem::path path;
-    std::FILE* file;
-    ~Archive() {
-        if (file) {
-            std::fclose(file);
-            std::error_code ignored;
-            std::filesystem::remove(path, ignored);
-        }
-    }
-    bool close() {
-        static const char end[1024] = {};
-        if (std::fwrite(end, 1, sizeof end, file) != sizeof end) return false;
-        const bool ok = std::fclose(file) == 0;
-        file = nullptr;
-        if (!ok) {
-            std::error_code ignored;
-            std::filesystem::remove(path, ignored);
-        }
-        return ok;
-    }
-};
 
 inline bool add_file(std::FILE* out, const std::filesystem::path& file) {
     static constexpr uint64_t max_size = (uint64_t{1} << 33) - 1;
@@ -107,21 +85,28 @@ inline bool add_file(std::FILE* out, const std::filesystem::path& file) {
 
 }  // namespace detail
 
-// Only remove files after the archive closes successfully. A pre-existing
+// Only remove files after the archive has been synced and published. A pre-existing
 // archive, a failed read, or a short write leaves the capture folder intact.
 inline bool pack_flat_capture(const std::filesystem::path& folder) {
-    const auto path = archive_for(folder);
-    detail::Archive archive{path, qilin::open_file(path, "wbx")};
-    if (!archive.file) return false;
-    std::vector<std::filesystem::path> written;
+    std::vector<std::filesystem::path> files;
     std::error_code ec;
     for (std::filesystem::directory_iterator dir(folder, ec), end; dir != end && !ec; dir.increment(ec)) {
-        const auto file = dir->path();
-        if (!std::filesystem::is_regular_file(dir->symlink_status(ec)) || ec || !detail::add_file(archive.file, file)) return false;
-        written.push_back(file);
+        if (!std::filesystem::is_regular_file(dir->symlink_status(ec)) || ec) return false;
+        files.push_back(dir->path());
     }
-    if (ec || !archive.close()) return false;
-    for (const auto& file : written) std::filesystem::remove(file, ec);
+    if (ec) return false;
+    std::sort(files.begin(), files.end(), [](const auto& a, const auto& b) {
+        return qilin::utf8_path(a.filename()) < qilin::utf8_path(b.filename());
+    });
+    const auto path = archive_for(folder);
+    if (std::filesystem::exists(path, ec) || ec) return false;
+    if (!qilin::platform::atomic_create(path, [&](std::FILE* archive) {
+        for (const auto& file : files)
+            if (!detail::add_file(archive, file)) return false;
+        static const char end[1024] = {};
+        return std::fwrite(end, 1, sizeof end, archive) == sizeof end;
+    })) return false;
+    for (const auto& file : files) std::filesystem::remove(file, ec);
     std::filesystem::remove(folder, ec);
     return true;
 }
