@@ -6,6 +6,7 @@
 #pragma once
 
 #include "menu_shortcut.hpp"
+#include "menu_preview_input.hpp"
 
 #include "frame_times.hpp"
 #include <string>
@@ -67,6 +68,7 @@ public:
 
 private:
     qilin::MenuShortcut menu_shortcut_;
+    qilin::MenuPreviewInput preview_input_;
     void toggle();
     void close();
     void draw_menu();
