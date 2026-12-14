@@ -175,8 +175,10 @@ std::expected<fs::path, std::string> install_update(const Kit& kit, const Releas
     // Unpack.
     const UnpackingStatus unpacking{progress.unpacking};
     progress.unpacking = true;
-    if (const auto unpacked = unpack(archive, staging / "unpacked", staging / "unpack.log"); !unpacked)
+    if (const auto unpacked = unpack(archive, staging / "unpacked", staging / "unpack.log", &cancel); !unpacked) {
+        if (cancel) return give_up("The update was stopped.");
         return give_up("Unpacking the download failed (" + unpacked.error() + ").");
+    }
     if (cancel) return give_up("The update was stopped.");
 
     // A move that fails while undoing one leaves a state the player must be
