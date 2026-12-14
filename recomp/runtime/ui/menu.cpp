@@ -74,7 +74,7 @@ Menu::Menu(platform::Window& window, gfx::Renderer& renderer, platform::Settings
     info.Device = static_cast<VkDevice>(o.device);
     info.QueueFamily = o.queue_family;
     info.Queue = static_cast<VkQueue>(o.queue);
-    info.DescriptorPoolSize = IMGUI_IMPL_VULKAN_MINIMUM_SAMPLER_POOL_SIZE;
+    info.DescriptorPoolSize = IMGUI_IMPL_VULKAN_MINIMUM_SAMPLED_IMAGE_POOL_SIZE;
     info.MinImageCount = std::max<uint32_t>(2, o.min_images);
     info.ImageCount = std::max(info.MinImageCount, o.images);
     info.UseDynamicRendering = true;
