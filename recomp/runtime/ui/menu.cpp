@@ -163,6 +163,9 @@ bool Menu::handle(const SDL_Event& e) {
     }
     switch (e.type) {
         case SDL_EVENT_KEY_DOWN:
+            // Give an active editor or popup the first chance to handle Escape.
+            if (e.key.key == SDLK_ESCAPE && open_ &&
+                (ImGui::GetIO().WantTextInput || ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup))) break;
             if (!e.key.repeat && (e.key.key == SDLK_F1 || e.key.key == SDLK_ESCAPE)) {
                 toggle();
                 return true;
@@ -213,6 +216,7 @@ void Menu::toggle() {
     }
     open_ = true;
     hint_until_ = 0;
+    ImGui::GetIO().ClearEventsQueue();
     ImGui::GetIO().ClearInputKeys();
     ImGui::GetIO().ClearInputMouse();
 }
@@ -221,6 +225,7 @@ void Menu::close() {
     s_.fullscreen = window_.fullscreen();
     if (!platform::save_settings(folder_, s_))
         std::printf("qilin_run: the settings can't be saved to %s\n", qilin::utf8_path(platform::settings_file(folder_)).c_str());
+    if (open_) ImGui::SetWindowFocus(nullptr);
     open_ = peek_ = false;
     capture_ = -1;
     note_.clear();
