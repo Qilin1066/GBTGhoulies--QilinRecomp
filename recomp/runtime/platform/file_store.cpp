@@ -52,6 +52,16 @@ bool read_file(const std::filesystem::path& path, std::string& bytes) {
 
 namespace {
 
+#if !defined(_WIN32)
+bool sync_descriptor(int fd) {
+    int result;
+    do {
+        result = fsync(fd);
+    } while (result == -1 && errno == EINTR);
+    return result == 0;
+}
+#endif
+
 void remove_staging_file(const std::filesystem::path& path) {
 #if defined(_WIN32)
     for (int attempt = 0;; ++attempt) {
@@ -145,7 +155,7 @@ bool publish_file(const std::filesystem::path& requested, WriteMode mode, Write 
 #ifdef _WIN32
     if (ok) ok = _commit(_fileno(file)) == 0;
 #else
-    if (ok) ok = fsync(fileno(file)) == 0;
+    if (ok) ok = sync_descriptor(fileno(file));
 #endif
     if (std::fclose(file) != 0) ok = false;
     if (ok) {
@@ -162,7 +172,7 @@ bool publish_file(const std::filesystem::path& requested, WriteMode mode, Write 
         if (ok) {
             const auto parent = destination.has_parent_path() ? destination.parent_path() : std::filesystem::path(".");
             const int directory = open(parent.c_str(), O_RDONLY | O_DIRECTORY);
-            if (directory >= 0) { (void)fsync(directory); close(directory); }
+            if (directory >= 0) { (void)sync_descriptor(directory); close(directory); }
         }
 #endif
     }
