@@ -11,6 +11,12 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+## [0.52.2] - 2026-12-14
+
+### Fixed
+
+- Fixed Windows launchers reporting a complete player kit as incomplete when opening the icon object or another file with an extended-length path.
+
 ## [0.52.1] - 2026-12-13
 
 ### Added
@@ -1152,7 +1158,8 @@ Recompiler core foundations.
 ### Fixed
 - **CI:** use `macos-latest` (the `macos-14` image was retired).
 
-[Unreleased]: https://github.com/Qilin1066/GBTGhoulies--QilinRecomp/compare/v0.52.1...HEAD
+[Unreleased]: https://github.com/Qilin1066/GBTGhoulies--QilinRecomp/compare/v0.52.2...HEAD
+[0.52.2]: https://github.com/Qilin1066/GBTGhoulies--QilinRecomp/compare/v0.52.1...v0.52.2
 [0.52.1]: https://github.com/Qilin1066/GBTGhoulies--QilinRecomp/compare/v0.52.0...v0.52.1
 [0.5.0]: https://github.com/Qilin1066/GBTGhoulies-QilinRecomp/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/Qilin1066/GBTGhoulies-QilinRecomp/compare/v0.3.0...v0.4.0
