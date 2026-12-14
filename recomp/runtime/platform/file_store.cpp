@@ -51,23 +51,53 @@ bool read_file(const std::filesystem::path& path, std::string& bytes) {
 }
 
 namespace {
+
+#if !defined(_WIN32)
+bool sync_descriptor(int fd) {
+    int result;
+    do {
+        result = fsync(fd);
+    } while (result == -1 && errno == EINTR);
+    return result == 0;
+}
+#endif
+
+void remove_staging_file(const std::filesystem::path& path) {
+#if defined(_WIN32)
+    for (int attempt = 0;; ++attempt) {
+        if (DeleteFileW(path.c_str())) return;
+        const DWORD error = GetLastError();
+        if (attempt == 50 || (error != ERROR_SHARING_VIOLATION && error != ERROR_LOCK_VIOLATION))
+            return;
+        Sleep(10);
+    }
+#else
+    std::error_code ignored;
+    std::filesystem::remove(path, ignored);
+#endif
+}
+
 enum class WriteMode { Replace, Create };
 
 #ifdef _WIN32
 bool publish_windows(const std::filesystem::path& source, const std::filesystem::path& destination,
                      bool replace) {
     const DWORD flags = MOVEFILE_WRITE_THROUGH | (replace ? MOVEFILE_REPLACE_EXISTING : 0);
-    // Indexers and sync clients can briefly open the destination without delete sharing.
+    // Indexers and sync clients can briefly hold either file without delete sharing.
     for (int tries = 0;; ++tries) {
         if (MoveFileExW(source.c_str(), destination.c_str(), flags)) return true;
         const DWORD error = GetLastError();
-        if (!replace || tries == 50 ||
+        if (tries == 50 ||
             (error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION && error != ERROR_LOCK_VIOLATION))
             return false;
         const DWORD attributes = GetFileAttributesW(destination.c_str());
-        if (attributes == INVALID_FILE_ATTRIBUTES ||
-            (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY)))
+        const bool can_retry = attributes == INVALID_FILE_ATTRIBUTES
+            ? GetLastError() == ERROR_FILE_NOT_FOUND
+            : replace && !(attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY));
+        if (!can_retry) {
+            SetLastError(error);
             return false;
+        }
         Sleep(10);
     }
 }
@@ -114,22 +144,18 @@ bool publish_file(const std::filesystem::path& requested, WriteMode mode, Write 
         if (!file && errno != EEXIST) break;
     }
     if (!file) return false;
-    const auto remove_temporary = [&] {
-        std::error_code ignored;
-        std::filesystem::remove(temporary, ignored);
-    };
     bool ok = false;
     try {
         ok = write(file) && std::fflush(file) == 0 && std::ferror(file) == 0;
     } catch (...) {
         std::fclose(file);
-        remove_temporary();
+        remove_staging_file(temporary);
         throw;
     }
 #ifdef _WIN32
     if (ok) ok = _commit(_fileno(file)) == 0;
 #else
-    if (ok) ok = fsync(fileno(file)) == 0;
+    if (ok) ok = sync_descriptor(fileno(file));
 #endif
     if (std::fclose(file) != 0) ok = false;
     if (ok) {
@@ -146,11 +172,11 @@ bool publish_file(const std::filesystem::path& requested, WriteMode mode, Write 
         if (ok) {
             const auto parent = destination.has_parent_path() ? destination.parent_path() : std::filesystem::path(".");
             const int directory = open(parent.c_str(), O_RDONLY | O_DIRECTORY);
-            if (directory >= 0) { (void)fsync(directory); close(directory); }
+            if (directory >= 0) { (void)sync_descriptor(directory); close(directory); }
         }
 #endif
     }
-    if (!ok) remove_temporary();
+    if (!ok) remove_staging_file(temporary);
     return ok;
 }
 } // namespace
