@@ -188,13 +188,20 @@ uint64_t pack_key(uint64_t bytes_hash, uint32_t format, uint32_t size, uint64_t 
     return h ^ (h >> 29);
 }
 
-void mip_chain(std::vector<uint32_t>& px, uint32_t width, uint32_t height, uint32_t levels) {
+bool mip_chain(std::vector<uint32_t>& px, uint32_t width, uint32_t height, uint32_t levels) {
+    size_t total = size_t{width} * height;
+    for (uint32_t l = 1; l < levels; ++l)
+        total += size_t{std::max(width >> l, 1u)} * std::max(height >> l, 1u);
+    try {
+        px.resize(total);
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
     size_t from = 0;
     for (uint32_t l = 1; l < levels; ++l) {
         const uint32_t w = std::max(width >> (l - 1), 1u), h = std::max(height >> (l - 1), 1u);
         const uint32_t nw = std::max(w / 2, 1u), nh = std::max(h / 2, 1u);
-        const size_t to = px.size();
-        px.resize(to + size_t{nw} * nh);
+        const size_t to = from + size_t{w} * h;
         for (uint32_t y = 0; y < nh; ++y)
             for (uint32_t x = 0; x < nw; ++x) {
                 uint32_t sum[4] = {};
@@ -209,6 +216,7 @@ void mip_chain(std::vector<uint32_t>& px, uint32_t width, uint32_t height, uint3
             }
         from = to;
     }
+    return true;
 }
 
 TexturePacks::TexturePacks() : thread_([this] { run(); }) {}
@@ -352,7 +360,7 @@ void TexturePacks::run() {
         if (load_png(job.file, image->width, image->height, image->pixels, error)) {
             const bool halves = !(image->width & (image->width - 1)) && !(image->height & (image->height - 1));
             image->levels = job.mipmapped && halves ? static_cast<uint32_t>(std::bit_width(std::max(image->width, image->height))) : 1u;
-            mip_chain(image->pixels, image->width, image->height, image->levels);
+            if (!mip_chain(image->pixels, image->width, image->height, image->levels)) image->levels = 1;
         } else {
             // (Null: the game's own texture stays.)
             std::fprintf(stderr, "qilin: texture packs: %s can't be read: %s; the game's own texture is drawn\n", qilin::utf8_path(job.file).c_str(),
