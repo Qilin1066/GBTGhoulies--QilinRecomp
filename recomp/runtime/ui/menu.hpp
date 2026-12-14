@@ -5,6 +5,8 @@
 // A hint names the keys for the first seconds of a run.
 #pragma once
 
+#include "menu_shortcut.hpp"
+
 #include "frame_times.hpp"
 #include <string>
 #include <utility>
@@ -64,6 +66,7 @@ public:
     void skip_prompt(bool shown) { skip_prompt_ = shown; }
 
 private:
+    qilin::MenuShortcut menu_shortcut_;
     void toggle();
     void close();
     void draw_menu();
