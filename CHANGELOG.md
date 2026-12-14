@@ -11,6 +11,34 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+## [0.52.3] - 2026-12-14
+
+- Fix Windows launchers reporting a complete player kit as incomplete
+- Handle long Windows launcher input and tool paths
+- Fix Windows launcher reopening player kit files
+- Keep the active Android game intact until its replacement is ready
+- Recover Android on-device builds and serialize game imports
+- Keep settings navigation in focus and consume picture preview presses
+- Route Escape to active settings widgets and reset menu state between visits
+- Track settings shortcuts in event order and honor binding deadlines
+- Keep settings menus usable after resizing, reopening and controller changes
+- Allocate enough sampled-image descriptors for the Vulkan settings menu
+- Cancel queued texture dumps when their destination changes
+- Preserve PNGs through failed replacement and report blocked texture dumps
+- Bound texture dump memory while PNG writes are pending
+- Keep texture-pack workers running after load or mip allocation failures
+- Avoid a duplicate surface when loading RGBA textures
+- Protect existing texture dumps and validate replacement PNGs
+- Read saved disc paths consistently across launcher modes
+- Validate RecompLauncher options and route disc inputs
+- Preserve current launcher files during legacy cleanup
+- Verify object cache files and compiler inputs
+- Validate and preserve shared disc extraction caches
+- Validate installed games against the actual input bytes
+- Preserve installed games when launcher publication fails
+- Handle long save names, invalid paths and temporary Windows locks
+- Harden controller input and reduce frame timing overhead
+
 ## [0.52.2] - 2026-12-14
 
 ### Fixed
@@ -1158,7 +1186,8 @@ Recompiler core foundations.
 ### Fixed
 - **CI:** use `macos-latest` (the `macos-14` image was retired).
 
-[Unreleased]: https://github.com/Qilin1066/GBTGhoulies--QilinRecomp/compare/v0.52.2...HEAD
+[Unreleased]: https://github.com/Qilin1066/GBTGhoulies--QilinRecomp/compare/v0.52.3...HEAD
+[0.52.3]: https://github.com/Qilin1066/GBTGhoulies--QilinRecomp/compare/v0.52.1...v0.52.3
 [0.52.2]: https://github.com/Qilin1066/GBTGhoulies--QilinRecomp/compare/v0.52.1...v0.52.2
 [0.52.1]: https://github.com/Qilin1066/GBTGhoulies--QilinRecomp/compare/v0.52.0...v0.52.1
 [0.5.0]: https://github.com/Qilin1066/GBTGhoulies-QilinRecomp/compare/v0.4.0...v0.5.0
