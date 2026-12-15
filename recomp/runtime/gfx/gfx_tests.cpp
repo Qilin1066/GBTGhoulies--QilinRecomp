@@ -576,6 +576,40 @@ mad oPos.xyz, oPos.xyzz, r1.x, c-37.xyzz
         }
     }
 
+    // Palette lookup follows the swizzled index through every mip and slice.
+    {
+        gfx::TextureShape shape;
+        CHECK(gfx::texture_shape(0x0B32u | 3u << 20 | 2u << 24 | 1u << 28 | 3u << 16, 0, &shape, nullptr));
+        std::array<uint8_t, 1024> palette{};
+        for (uint32_t i = 0; i < 256; ++i) {
+            palette[i * 4] = uint8_t(i);
+            palette[i * 4 + 1] = uint8_t(i ^ 0x31u);
+            palette[i * 4 + 2] = uint8_t(i ^ 0x72u);
+            palette[i * 4 + 3] = uint8_t(255 - i);
+        }
+        std::vector<uint8_t> indices(shape.bytes);
+        for (size_t i = 0; i < indices.size(); ++i) indices[i] = uint8_t(i * 17);
+        const auto texture = gfx::decode_texture(shape, indices.data(), palette.data());
+        size_t source = 0;
+        for (uint32_t level = 0; level < texture.levels; ++level) {
+            const uint32_t w = texture.level_width(level), h = texture.level_height(level), d = texture.level_depth(level);
+            size_t output = texture.level_offset(0, level);
+            for (uint32_t z = 0; z < d; ++z)
+                for (uint32_t y = 0; y < h; ++y)
+                    for (uint32_t x = 0; x < w; ++x) {
+                        const auto index = indices[source + gfx::swizzle_offset(x, y, z, w, h, d)];
+                        const uint8_t* entry = palette.data() + size_t(index) * 4;
+                        CHECK(texture.rgba[output] == entry[2] && texture.rgba[output + 1] == entry[1] &&
+                              texture.rgba[output + 2] == entry[0] && texture.rgba[output + 3] == entry[3]);
+                        output += 4;
+                    }
+            source += size_t(w) * h * d;
+        }
+        const auto missing = gfx::decode_texture(shape, indices.data());
+        CHECK(missing.rgba.size() == texture.rgba.size());
+        CHECK(std::all_of(missing.rgba.begin(), missing.rgba.end(), [](uint8_t byte) { return byte == 0; }));
+    }
+
     gfx::Config cfg;
     cfg.width = 64;
     cfg.height = 48;
