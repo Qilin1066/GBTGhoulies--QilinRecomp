@@ -1228,8 +1228,11 @@ void FnEmitter::emit(const Insn& i, uint8_t live_out, uint8_t check_out) {
                 mark(ECX);
                 line("{");
                 line(std::format("const uint32_t a = {}; uint32_t b = 0u; bool ran = false;", acc));
-                line(std::format("while (ecx) {{ b = {}; edi {}= {}u; ecx -= 1u; ran = true; if (a {} b) break; }}", load, step, sz,
-                                 i.has_repne() ? "==" : "!="));
+                if (sz == 1 && step == '+' && i.has_repne())
+                    line(std::format("ran = ecx != 0; b = rt::rep_scan8(m, edi, ecx, uint8_t(a), 0x{:X}u);", i.addr));
+                else
+                    line(std::format("while (ecx) {{ b = {}; edi {}= {}u; ecx -= 1u; ran = true; if (a {} b) break; }}", load, step, sz,
+                                     i.has_repne() ? "==" : "!="));
                 if (live_out & ALLF) {
                     line("if (ran) {");
                     flags(live_out);
@@ -1268,8 +1271,11 @@ void FnEmitter::emit(const Insn& i, uint8_t live_out, uint8_t check_out) {
                 mark(ECX);
                 line("{");
                 line("uint32_t a = 0u, b = 0u; bool ran = false;");
-                line(std::format("while (ecx) {{ a = {}; b = {}; esi {}= {}u; edi {}= {}u; ecx -= 1u; ran = true; if (a {} b) break; }}",
-                                 load("esi"), load("edi"), step, sz, step, sz, i.has_repne() ? "==" : "!="));
+                if (sz == 1 && step == '+' && !i.has_repne())
+                    line(std::format("ran = ecx != 0; rt::rep_compare8(m, esi, edi, ecx, a, b, 0x{:X}u);", i.addr));
+                else
+                    line(std::format("while (ecx) {{ a = {}; b = {}; esi {}= {}u; edi {}= {}u; ecx -= 1u; ran = true; if (a {} b) break; }}",
+                                     load("esi"), load("edi"), step, sz, step, sz, i.has_repne() ? "==" : "!="));
                 if (live_out & ALLF) {
                     line("if (ran) {");
                     flags(live_out);
