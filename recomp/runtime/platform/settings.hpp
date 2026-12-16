@@ -6,6 +6,7 @@
 // line that can't be read is named in the log and left at its default.
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -26,6 +27,18 @@ const char* control_name(Control c);   // as the file names it: "left_stick_up"
 const char* control_label(Control c);  // as the menu shows it: "Left stick up"
 // Keys kept for the program: Escape and F1 (the menu), F3 (the frame times), F9 (a capture), F11 (full screen).
 bool key_reserved(const std::string& sdl_key_name);
+
+// A controller's own buttons, triggers and stick directions, named by the
+// control each is by default (kCtlBlack: the right shoulder button, kCtlWhite
+// the left; on any controller the face buttons by position, as the Xbox
+// pad's); kControlCount is none.
+using PadMap = std::array<Control, kControlCount>;
+constexpr PadMap default_pad_map() {
+    PadMap m{};
+    for (uint32_t c = 0; c < kControlCount; ++c) m[c] = Control(c);
+    return m;
+}
+const char* pad_input_label(Control input);  // as the menu shows it: "Right shoulder", "None"
 
 struct Settings {
     std::shared_ptr<const Settings> enhanced_display;  // set only during Original comparison
@@ -82,6 +95,8 @@ struct Settings {
     // 0-50 percent, the rest stretched over the whole range; 0: the game's own only.
     uint32_t stick_deadzone = 0;
     std::vector<std::string> keys[kControlCount];  // SDL's key names ("Space", "W")
+    // [controller]: the controller's input each control reads (by default its own).
+    PadMap pad = default_pad_map();
     // [sound]
     uint32_t volume = 100;             // 0-100
     bool mute_unfocused = false;       // silent while another window has the focus
@@ -103,6 +118,7 @@ void resolution_scale(const Settings& s, float aspect, uint32_t shown_lines, uin
 
 Settings default_settings();
 void default_keys(Settings& s);  // the keyboard's controls back to the defaults (docs/input.md)
+void default_pad(Settings& s);   // the controller's back to its own layout
 
 // ghoulies.ini in `folder`: read it, or write the defaults there if it's missing.
 Settings load_settings(const std::filesystem::path& folder);

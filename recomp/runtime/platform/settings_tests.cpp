@@ -10,6 +10,7 @@
 #include <limits>
 #include <string>
 #include <vector>
+#include <utility>
 
 #include <thread>
 
@@ -169,6 +170,27 @@ int main() {
         s.resolution = 0;  // auto: the nearest whole multiple of 480 lines to what is shown
         resolution_scale(s, 4.0f / 3.0f, 1440, &x, &y);
         CHECK(y == 3 && x >= 3);
+    }
+    // The controller's layout: the defaults are its own, a changed one reads
+    // back, a file from before [controller] keeps the defaults, and a line
+    // naming no input is named and left alone.
+    {
+        std::vector<std::string> warnings;
+        Settings s = default_settings();
+        CHECK(s.pad == default_pad_map() && s.pad[kCtlBlack] == kCtlBlack);
+        CHECK(has(settings_text(s), "[controller]") && has(settings_text(s), "black = black"));
+        std::swap(s.pad[kCtlA], s.pad[kCtlB]);
+        s.pad[kCtlStart] = kCtlRightTrigger;
+        s.pad[kCtlBack] = kControlCount;
+        Settings back = parse_settings(settings_text(s), warnings);
+        CHECK(warnings.empty() && back.pad == s.pad);
+        back = parse_settings("[controls]\na = Space\n", warnings);
+        CHECK(warnings.empty() && back.pad == default_pad_map());
+        back = parse_settings("[controller]\na = b\nb = jump\nnot_a_control = a\nx = none\n", warnings);
+        CHECK(warnings.size() == 2 && back.pad[kCtlA] == kCtlB && back.pad[kCtlB] == kCtlB && back.pad[kCtlX] == kControlCount);
+        default_pad(back);
+        CHECK(back.pad == default_pad_map());
+        CHECK(std::string(pad_input_label(kCtlBlack)) == "Right shoulder" && std::string(pad_input_label(kControlCount)) == "None");
     }
     // The keys the program keeps for itself can't be given to the game, even from the file.
     CHECK(key_reserved("Escape") && key_reserved("F1") && key_reserved("F3") && key_reserved("F9") && key_reserved("F11") && !key_reserved("Space"));

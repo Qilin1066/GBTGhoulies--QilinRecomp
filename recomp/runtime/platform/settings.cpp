@@ -156,9 +156,16 @@ bool key_reserved(const std::string& name) {
            same_key(name, "F11");
 }
 
+const char* pad_input_label(Control input) {
+    if (input == kCtlBlack) return "Right shoulder";
+    if (input == kCtlWhite) return "Left shoulder";
+    return input < kControlCount ? control_label(input) : "None";
+}
+
 void default_keys(Settings& s) {
     for (uint32_t c = 0; c < kControlCount; ++c) s.keys[c] = info(Control(c)).keys;
 }
+void default_pad(Settings& s) { s.pad = default_pad_map(); }
 
 float aspect_ratio(const Settings& s, float screen) {
     return s.aspect_w && s.aspect_h ? float(s.aspect_w) / float(s.aspect_h) : screen;
@@ -321,6 +328,12 @@ std::string settings_text(const Settings& s) {
         for (size_t k = 0; k < s.keys[c].size(); ++k) o << (k ? ", " : "") << write_string(s.keys[c][k]);
         o << "\n";
     }
+    o << "\n[controller]\n"
+         "# Which of a controller's own buttons, triggers or stick directions each\n"
+         "# control reads: named as the control it is by default (black is the right\n"
+         "# shoulder button, white the left), or none.\n";
+    for (uint32_t c = 0; c < kControlCount; ++c)
+        o << control_name(Control(c)) << " = " << (s.pad[c] < kControlCount ? control_name(s.pad[c]) : "none") << "\n";
     o << "\n[sound]\n"
          "# 0-100.\n"
          "volume = " << s.volume << "\n"
@@ -445,6 +458,12 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
                     if (ok) s.keys[c] = std::move(keys);
                 }
             }
+        } else if (section == "controller") {
+            uint32_t c = 0, from = 0;
+            while (c < kControlCount && key != control_name(Control(c))) ++c;
+            while (from < kControlCount && v != control_name(Control(from))) ++from;
+            ok = c < kControlCount && (from < kControlCount || v == "none");
+            if (ok) s.pad[c] = Control(from);
         } else if (section == "sound") {
             if (key == "volume") ok = read_uint(v, 0, 100, &s.volume);
             else if (key == "mute_unfocused") ok = read_bool(v, &s.mute_unfocused);

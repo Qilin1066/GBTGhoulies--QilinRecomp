@@ -11,6 +11,8 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+- Choose which controller button, trigger or stick direction presses each control in the settings menu's Controls page (saved in `[controller]` in `ghoulies.ini`; Back to the defaults resets keys and buttons)
+
 ## [0.52.5] - 2026-12-15
 
 - Include the runtime and player-kit fixes integrated on main since the last release candidate.

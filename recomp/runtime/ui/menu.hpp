@@ -80,6 +80,7 @@ private:
     void aspect_combo();
     void game_page();
     void changed();
+    void bind_pad(platform::Control input);
 
     platform::Window& window_;
     gfx::Renderer& renderer_;
@@ -98,6 +99,8 @@ private:
     FrameTimes frame_times_;
     std::vector<std::string> frame_details_;
     int capture_ = -1;            // the control waiting for a key, or -1
+    int capture_pad_ = -1;        // the control waiting for a controller's button, trigger or stick, or -1
+    bool pad_settling_ = false;   // a controller's input was just taken: the menu ignores controllers until it's let go
     uint64_t capture_until_ = 0;  // when waiting gives up
     std::string note_;
 };

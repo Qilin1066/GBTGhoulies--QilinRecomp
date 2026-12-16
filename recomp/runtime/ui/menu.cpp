@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cfloat>
+#include <cstdlib>
 #include <cstdio>
 #include <memory>
 #include <utility>
@@ -35,6 +36,59 @@ void check_vk(VkResult r) {
 }
 
 constexpr const char* kHint = "F1 or Esc (controller: Back + Start): settings";
+
+// A controller's input pressed while one is being set: a button, or a trigger
+// or stick direction pushed most of the way (as PadMap names them), or -1.
+int pad_input(const SDL_Event& e) {
+    using namespace platform;
+    if (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) {
+        switch (e.gbutton.button) {
+            case SDL_GAMEPAD_BUTTON_SOUTH: return kCtlA;
+            case SDL_GAMEPAD_BUTTON_EAST: return kCtlB;
+            case SDL_GAMEPAD_BUTTON_WEST: return kCtlX;
+            case SDL_GAMEPAD_BUTTON_NORTH: return kCtlY;
+            case SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER: return kCtlBlack;
+            case SDL_GAMEPAD_BUTTON_LEFT_SHOULDER: return kCtlWhite;
+            case SDL_GAMEPAD_BUTTON_START: return kCtlStart;
+            case SDL_GAMEPAD_BUTTON_BACK: return kCtlBack;
+            case SDL_GAMEPAD_BUTTON_DPAD_UP: return kCtlUp;
+            case SDL_GAMEPAD_BUTTON_DPAD_DOWN: return kCtlDown;
+            case SDL_GAMEPAD_BUTTON_DPAD_LEFT: return kCtlLeft;
+            case SDL_GAMEPAD_BUTTON_DPAD_RIGHT: return kCtlRight;
+            case SDL_GAMEPAD_BUTTON_LEFT_STICK: return kCtlLeftThumb;
+            case SDL_GAMEPAD_BUTTON_RIGHT_STICK: return kCtlRightThumb;
+            default: return -1;
+        }
+    }
+    if (e.type != SDL_EVENT_GAMEPAD_AXIS_MOTION) return -1;
+    constexpr int kFar = 24000;
+    // The input for the way it's pushed, or -1 short of most of the way.
+    const auto way = [v = int(e.gaxis.value)](int positive, int negative) { return v >= kFar ? positive : v <= -kFar ? negative : -1; };
+    switch (e.gaxis.axis) {  // SDL's stick y runs positive down
+        case SDL_GAMEPAD_AXIS_LEFTX: return way(kCtlLeftStickRight, kCtlLeftStickLeft);
+        case SDL_GAMEPAD_AXIS_LEFTY: return way(kCtlLeftStickDown, kCtlLeftStickUp);
+        case SDL_GAMEPAD_AXIS_RIGHTX: return way(kCtlRightStickRight, kCtlRightStickLeft);
+        case SDL_GAMEPAD_AXIS_RIGHTY: return way(kCtlRightStickDown, kCtlRightStickUp);
+        case SDL_GAMEPAD_AXIS_LEFT_TRIGGER: return way(kCtlLeftTrigger, -1);
+        case SDL_GAMEPAD_AXIS_RIGHT_TRIGGER: return way(kCtlRightTrigger, -1);
+        default: return -1;
+    }
+}
+
+// Any controller has a button held, or a stick or trigger pushed.
+bool pad_held() {
+    int n = 0;
+    SDL_JoystickID* ids = SDL_GetGamepads(&n);
+    bool held = false;
+    for (int i = 0; ids && i < n && !held; ++i) {
+        SDL_Gamepad* g = SDL_GetGamepadFromID(ids[i]);
+        if (!g) continue;
+        for (int b = 0; b < SDL_GAMEPAD_BUTTON_COUNT && !held; ++b) held = SDL_GetGamepadButton(g, SDL_GamepadButton(b));
+        for (int a = 0; a < SDL_GAMEPAD_AXIS_COUNT && !held; ++a) held = std::abs(int(SDL_GetGamepadAxis(g, SDL_GamepadAxis(a)))) > 8000;
+    }
+    SDL_free(ids);
+    return held;
+}
 
 struct Language {
     uint32_t value;
@@ -133,10 +187,10 @@ bool Menu::handle(const SDL_Event& e) {
         (e.gbutton.button == SDL_GAMEPAD_BUTTON_BACK || e.gbutton.button == SDL_GAMEPAD_BUTTON_START)) {
         pad_shortcut = menu_shortcut_.button(e.gbutton.which, e.gbutton.button == SDL_GAMEPAD_BUTTON_START,
                                              e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN, open_,
-                                             !peek_ && !preview_input_.waiting() && capture_ < 0);
+                                             !peek_ && !preview_input_.waiting() && capture_ < 0 && capture_pad_ < 0);
     }
-    if (capture_ >= 0 && lost_focus) {
-        capture_ = -1;
+    if ((capture_ >= 0 || capture_pad_ >= 0) && lost_focus) {
+        capture_ = capture_pad_ = -1;
         note_ = "Binding cancelled: the window lost focus.";
     }
     const auto preview_event = preview_input_.update(e, peek_);
@@ -148,6 +202,25 @@ bool Menu::handle(const SDL_Event& e) {
         io.ClearInputMouse();
     }
     if (preview_event.consume) return true;
+    // Setting a control's controller input: the next button pressed, or
+    // trigger or stick direction pushed (Escape gives up). Taken here, before
+    // the menu's own use of the controller, so it sees every press.
+    if (capture_pad_ >= 0) {
+        switch (e.type) {
+            case SDL_EVENT_KEY_DOWN:
+                if (!e.key.repeat && e.key.scancode == SDL_SCANCODE_ESCAPE) capture_pad_ = -1, note_ = "Unchanged.";
+                return true;
+            case SDL_EVENT_KEY_UP:
+            case SDL_EVENT_TEXT_INPUT:
+            case SDL_EVENT_GAMEPAD_BUTTON_UP: return true;
+            case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+            case SDL_EVENT_GAMEPAD_AXIS_MOTION:
+                if (SDL_GetTicks() >= capture_until_) capture_pad_ = -1, note_ = "Nothing was pressed: unchanged.";
+                else if (const int input = pad_input(e); input >= 0) bind_pad(platform::Control(input));
+                return true;
+            default: break;
+        }
+    }
     // Setting a control's key: the next key pressed (Escape gives up).
     if (capture_ >= 0 && e.type == SDL_EVENT_KEY_DOWN) {
         if (SDL_GetTicks() >= capture_until_) {
@@ -223,6 +296,22 @@ bool Menu::handle(const SDL_Event& e) {
     }
 }
 
+void Menu::bind_pad(platform::Control input) {
+    const int c = capture_pad_;
+    capture_pad_ = -1;
+    pad_settling_ = true;
+    note_.clear();
+    // One input to a control: the one that had it takes this control's old one.
+    for (uint32_t other = 0; other < platform::kControlCount; ++other) {
+        if (int(other) == c || s_.pad[other] != input) continue;
+        s_.pad[other] = s_.pad[c];
+        note_ = std::string(platform::pad_input_label(input)) + " moved here from " + platform::control_label(platform::Control(other)) +
+                ", which has " + platform::pad_input_label(s_.pad[other]) + " now.";
+    }
+    s_.pad[c] = input;
+    changed();
+}
+
 void Menu::toggle() {
     if (open_) {
         close();
@@ -242,7 +331,8 @@ void Menu::close() {
     if (open_) ImGui::SetWindowFocus(nullptr);
     open_ = peek_ = false;
     preview_input_.clear();
-    capture_ = -1;
+    capture_ = capture_pad_ = -1;
+    pad_settling_ = false;
     note_.clear();
 }
 
@@ -256,7 +346,9 @@ void Menu::tick() {
     }
     if (!ok_) return;
     const uint64_t now = SDL_GetTicks();
-    if (capture_ >= 0 && now >= capture_until_) capture_ = -1, note_ = "Nothing was pressed: unchanged.";
+    if ((capture_ >= 0 || capture_pad_ >= 0) && now >= capture_until_)
+        capture_ = capture_pad_ = -1, note_ = "Nothing was pressed: unchanged.";
+    if (pad_settling_ && capture_pad_ < 0 && !pad_held()) pad_settling_ = false;
     const bool hint = !open_ && (now < hint_until_ || now < banner_until_);
     const bool counter = !open_ && s_.performance_overlay;
     const bool prompt = !open_ && skip_prompt_;
@@ -271,7 +363,10 @@ void Menu::tick() {
     ImGui_ImplVulkan_NewFrame();
     apply_menu_size(window_.sdl());
     ImGui_ImplSDL3_NewFrame();
-    if (!((SDL_GetWindowFlags(window_.sdl()) & SDL_WINDOW_INPUT_FOCUS)) || peek_ || preview_input_.waiting())
+    // (While a controller's input is being set, and until it's let go, the
+    // press isn't also the menu's: A would choose again, B go back.)
+    if (!((SDL_GetWindowFlags(window_.sdl()) & SDL_WINDOW_INPUT_FOCUS)) || peek_ || preview_input_.waiting() ||
+        capture_pad_ >= 0 || pad_settling_)
         ImGui::GetIO().BackendFlags &= ~ImGuiBackendFlags_HasGamepad;
     ImGui::NewFrame();
 #if defined(QILIN_IOS)
@@ -637,13 +732,16 @@ void Menu::controls_page() {
     if (ImGui::SliderInt("Stick dead zone", &zone, 0, 50, "%d%%", ImGuiSliderFlags_AlwaysClamp)) s_.stick_deadzone = uint32_t(zone), changed();
     ImGui::SameLine();
     ImGui::TextDisabled("(0: the game's own only)");
-    ImGui::SeparatorText("Keys");
+    ImGui::SeparatorText("Keys and buttons");
     ImGui::TextWrapped("Controllers use the Xbox controller's layout (Black and White are the shoulder buttons). "
-                       "The keyboard is controller 1; click a control's keys to add one, right-click a key to remove it.");
+                       "The keyboard is controller 1; click a control's keys to add one, right-click a key to remove it. "
+                       "Click a control's controller button, then press the button, trigger or stick direction to use for it.");
     if (!note_.empty()) ImGui::TextColored(ImVec4(1, 0.85f, 0.4f, 1), "%s", note_.c_str());
-    if (ImGui::BeginTable("keys", 2, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH)) {
-        ImGui::TableSetupColumn("Control", ImGuiTableColumnFlags_WidthFixed, ImGui::GetContentRegionAvail().x * 0.3f);
+    if (ImGui::BeginTable("keys", 3, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH)) {
+        ImGui::TableSetupColumn("Control", ImGuiTableColumnFlags_WidthFixed, ImGui::GetContentRegionAvail().x * 0.25f);
         ImGui::TableSetupColumn("Keys");
+        ImGui::TableSetupColumn("Controller", ImGuiTableColumnFlags_WidthFixed, ImGui::GetContentRegionAvail().x * 0.3f);
+        ImGui::TableHeadersRow();
         for (uint32_t c = 0; c < platform::kControlCount; ++c) {
             ImGui::PushID(int(c));
             ImGui::TableNextRow();
@@ -667,6 +765,16 @@ void Menu::controls_page() {
                 ImGui::TextColored(ImVec4(1, 0.85f, 0.4f, 1), "Press a key (Esc: cancel)");
             } else if (ImGui::SmallButton("Add")) {
                 capture_ = int(c);
+                capture_pad_ = -1;
+                capture_until_ = SDL_GetTicks() + 5000;
+                note_.clear();
+            }
+            ImGui::TableSetColumnIndex(2);
+            if (capture_pad_ == int(c)) {
+                ImGui::TextColored(ImVec4(1, 0.85f, 0.4f, 1), "Press a button (Esc: cancel)");
+            } else if (ImGui::SmallButton(platform::pad_input_label(s_.pad[c]))) {
+                capture_pad_ = int(c);
+                capture_ = -1;
                 capture_until_ = SDL_GetTicks() + 5000;
                 note_.clear();
             }
@@ -676,6 +784,8 @@ void Menu::controls_page() {
     }
     if (ImGui::Button("Back to the defaults")) {
         platform::default_keys(s_);
+        platform::default_pad(s_);
+        capture_ = capture_pad_ = -1;
         note_.clear();
         changed();
     }

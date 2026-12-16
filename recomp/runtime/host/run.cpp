@@ -437,6 +437,7 @@ int main(int argc, char** argv) {
         input = std::make_unique<platform::Input>();
         input->start();
         input->set_keys(settings.keys);
+        input->set_pad(settings.pad);
         input->set_rumble(settings.rumble);
     }
     d3d.window = window.get();

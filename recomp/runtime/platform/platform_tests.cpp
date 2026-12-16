@@ -5,6 +5,7 @@
 #include "audio_out.hpp"
 #include <SDL3/SDL.h>
 #include <algorithm>
+#include <utility>
 #include <array>
 #include <cstdio>
 #include <filesystem>
@@ -126,6 +127,32 @@ int main() {
     CHECK(no_temporaries(root));
     fs::remove_all(root);
 
+    // A controller's inputs to the Xbox controller's state: the default
+    // layout reads each as itself, to the extremes; a remapped control reads
+    // its new input, a stick direction or trigger as a button from halfway.
+    {
+        PadInputs in{};
+        in[kCtlA] = 32767;
+        in[kCtlLeftTrigger] = 128;                       // SDL's trigger axis, barely pressed
+        in[kCtlLeftStickLeft] = 32768;                   // fully left
+        in[kCtlLeftStickUp] = 32768;                     // fully up (SDL's -32768)
+        in[kCtlRightStickDown] = 32767;
+        PadState pad = map_pad(in, default_pad_map());
+        CHECK(pad.analog[kPadA] == 255 && pad.analog[kPadB] == 0 && pad.analog[kPadLeftTrigger] == 0 && !pad.buttons);
+        CHECK(pad.thumbs[0] == -32768 && pad.thumbs[1] == 32767 && pad.thumbs[2] == 0 && pad.thumbs[3] == -32767);
+        in[kCtlLeftTrigger] = 32767;
+        CHECK(map_pad(in, default_pad_map()).analog[kPadLeftTrigger] == 255);
+        PadMap m = default_pad_map();
+        m[kCtlStart] = kCtlLeftTrigger;     // Start on the left trigger
+        m[kCtlB] = kCtlRightStickDown;      // B on the right stick pushed down
+        m[kCtlA] = kControlCount;           // A on nothing
+        in[kCtlLeftTrigger] = 16000;
+        pad = map_pad(in, m);
+        CHECK(!(pad.buttons & kPadStart) && pad.analog[kPadA] == 0 && pad.analog[kPadB] == 255);
+        in[kCtlLeftTrigger] = 20000;
+        CHECK(map_pad(in, m).buttons & kPadStart);
+    }
+
     CHECK(SDL_Init(SDL_INIT_GAMEPAD | SDL_INIT_EVENTS));
     Motors motors;
     SDL_VirtualJoystickDesc desc;
@@ -205,6 +232,14 @@ int main() {
             focus.type = SDL_EVENT_WINDOW_FOCUS_GAINED;
             input.on_event(focus);
             CHECK(input.state(0).analog[kPadA] == 255);
+            // The settings' controller layout: A and B swapped, the bottom
+            // face button is B; back to the defaults, A again.
+            PadMap swapped = default_pad_map();
+            std::swap(swapped[kCtlA], swapped[kCtlB]);
+            input.set_pad(swapped);
+            CHECK(input.state(0).analog[kPadA] == 0 && input.state(0).analog[kPadB] == 255);
+            input.set_pad(default_pad_map());
+            CHECK(input.state(0).analog[kPadA] == 255 && input.state(0).analog[kPadB] == 0);
             SDL_CloseJoystick(fifth);
         }
         for (auto joystick : extra) CHECK(SDL_DetachVirtualJoystick(joystick));

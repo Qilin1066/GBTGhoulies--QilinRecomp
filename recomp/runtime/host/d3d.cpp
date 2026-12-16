@@ -1381,6 +1381,7 @@ void apply_settings(Device& d, const platform::Settings& s) {
     apply_volume(d, s);
     if (platform::Input* in = d.config.input) {
         in->set_keys(s.keys);
+        in->set_pad(s.pad);
         in->set_rumble(s.rumble);
         in->set_rumble_strength(s.rumble_strength);
         in->set_stick_deadzone(s.stick_deadzone);

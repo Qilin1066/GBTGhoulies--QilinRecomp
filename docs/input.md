@@ -1,6 +1,6 @@
 # Input: controllers and the keyboard
 
-Last updated 2026-11-19 (v0.36.0: the keyboard's keys set in the settings menu and ghoulies.ini, rumble switch; v0.34.0: Windows' own XInput read directly when SDL lists no controller; v0.24.0: controllers through SDL3, the keyboard as controller 1).
+Last updated 2026-12-16 (Unreleased: each control's controller input chosen in the settings menu and ghoulies.ini; v0.36.0: the keyboard's keys set in the settings menu and ghoulies.ini, rumble switch; v0.34.0: Windows' own XInput read directly when SDL lists no controller; v0.24.0: controllers through SDL3, the keyboard as controller 1).
 
 The game reads the Xbox's four controller ports through XInput (the XDK's XPP library), which the runtime replaces natively (`recomp/runtime/host/xinput.cpp`) over SDL3's gamepad API (`recomp/runtime/platform/input.*`).
 
@@ -29,6 +29,8 @@ Any controller SDL3 knows (Xbox, PlayStation, Switch and generic pads, over USB 
 | Left and right triggers | The triggers, 0–255 |
 | Sticks, stick clicks | The sticks (y turned to positive up), stick clicks |
 | D-pad, Start, Back | D-pad, Menu (Start), View (Back) |
+
+**Choosing the buttons.** That's the default layout. In the settings menu's Controls page each control has a controller button next to its keys: click it (or choose it with A), then press the button, or push the trigger or stick direction, it should read (Escape, or five seconds with nothing, leaves it as it was). A control reads one input, so the control that had it takes the other's old one. A stick direction or trigger given to a button presses it from halfway; a button given to a stick direction or trigger pushes it fully. The choices are `[controller]` in `ghoulies.ini` (each control named as the input it is by default: `a = b` puts A on the B button; black is the right shoulder button, white the left; `none` for nothing), the same for every controller, Windows' XInput included; a file without the section has the defaults. *Back to the defaults* resets the keys and the controller's layout.
 
 The original controller's face, Black and White buttons are pressure-sensitive; SDL's buttons aren't, so a press reads fully pressed (255). Controllers take the lowest free port as they connect and keep it until they're removed; the player light, where a controller has one, shows the port. Controllers are read while the window is in the background, too. Since v0.46.0, a gamepad waiting at the four-port limit automatically takes a port when one opens; already assigned pads keep their ports.
 
@@ -63,4 +65,4 @@ F11 and Alt+Enter switch fullscreen (the window, not the game). F1 or Esc, or Ba
 
 ## Not modelled yet
 
-Memory units and other devices in a controller's slots, the voice communicator, keyboards and other device types as the game would see them (none of which the game asks about), button remapping.
+Memory units and other devices in a controller's slots, the voice communicator, keyboards and other device types as the game would see them (none of which the game asks about).

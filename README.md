@@ -29,7 +29,7 @@ In F1, tick **Original** to compare the original picture with your current displ
 
 ### Play
 
-- **Controllers** — any controller SDL3 knows (Xbox, PlayStation, Switch and others), up to four, with rumble (its strength set in the menu) and a stick dead zone of your choice; Windows' XInput is read directly when SDL sees none.
+- **Controllers** — any controller SDL3 knows (Xbox, PlayStation, Switch and others), up to four, with rumble (its strength set in the menu) and a stick dead zone of your choice, each control's button, trigger or stick direction chosen in the menu's Controls page; Windows' XInput is read directly when SDL sees none.
 - **Keyboard** — plays controller 1, with keys rebound in the menu.
 - **Sound** — 5.1 surround or stereo, on the sound device you choose; muted while another window is in front, if you like.
 - **Windows, Linux, Raspberry Pi, macOS and iPad** — downloads with a launcher that builds the game from your copy; the Mac app also builds and installs it on an iPad.

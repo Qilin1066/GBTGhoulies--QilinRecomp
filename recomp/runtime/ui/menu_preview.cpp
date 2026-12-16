@@ -54,6 +54,7 @@ void apply(gfx::Renderer& r, platform::Input& input, const platform::Settings& s
     r.set_picture(p);
     r.set_anisotropy(s.anisotropy);
     input.set_keys(s.keys);
+    input.set_pad(s.pad);
     input.set_rumble(s.rumble);
 }
 

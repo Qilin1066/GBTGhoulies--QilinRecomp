@@ -80,6 +80,8 @@ public:
     void stop_rumble();
     // The keyboard's keys for each control (SDL's key names).
     void set_keys(const std::vector<std::string> (&names)[kControlCount]);
+    // The controller's input each control reads (the settings' [controller]).
+    void set_pad(const PadMap& pad) { pad_ = pad; }
 
 private:
     struct Port {
@@ -93,10 +95,19 @@ private:
     bool focused_ = true;  // the window has the keyboard focus (true with no window)
     uint32_t rumble_strength_ = 100, stick_deadzone_ = 0;
     std::array<std::vector<int>, kControlCount> keys_;  // SDL scancodes
+    PadMap pad_ = default_pad_map();
     void attach(uint32_t id);
     void detach(uint32_t id);
     bool any_sdl_pad() const;  // a gamepad is open through SDL (Windows' XInput is read directly only when none is)
 };
+
+// A controller's own inputs, indexed as PadMap names them: how far each is
+// pressed, 0 (released) to 32768 (a button down, a trigger or a stick fully
+// that way). map_pad makes the Xbox controller's state from them, each
+// control reading the input `pad` gives it (a stick or trigger counts as a
+// button from halfway); `connected` is left false.
+using PadInputs = std::array<int32_t, kControlCount>;
+PadState map_pad(const PadInputs& in, const PadMap& pad);
 
 // A key held as if on the keyboard (a test run's script presses the game's
 // keys this way): `name` is SDL's name for it ("Return", "Space", "W",
