@@ -61,10 +61,14 @@ as the Xbox controller, or the keyboard as controller 1:
 
 F1 or Esc, or Back and Start together on a controller: the settings menu
 (the game pauses): the display (full screen, the aspect ratio, the HUD on
-wide screens, the render resolution, SMAA, AMD FSR 1, a CRT look, vsync,
-the frame rate, a frame rate counter on F3, texture filtering), the
-controls (rumble, the keyboard's keys, set by pressing them) and the game
-(volume, stereo or 5.1, the sound device, the language).
+wide screens and where its corners sit, the render resolution, SMAA, AMD
+FSR 1, AMD FSR 3 and its frame generation, a CRT look, vsync, the frame
+rate, frame times on F3, texture filtering, texture packs and saving the
+game's textures, the graphics card in use; "Original" shows the console's
+picture for comparison), the controls (rumble and its strength, the
+sticks' dead zone, the keyboard's keys, set by pressing them) and the game
+(volume, muting while another window is in front, stereo or 5.1, the sound
+device, the language).
 F11 or Alt+Enter: full screen. The window can be resized: the picture keeps
 its shape.
 

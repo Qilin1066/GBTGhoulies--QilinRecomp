@@ -417,6 +417,7 @@ set_tests_properties(qilin_capture_archive_test PROPERTIES TIMEOUT 10)
 add_executable(qilin_host_tests recomp/runtime/host/host_tests.cpp
     recomp/runtime/dispatch.cpp tools/player-kit/link_check.cpp)
 target_link_libraries(qilin_host_tests PRIVATE qilin_host qilin_warnings)
+target_compile_definitions(qilin_host_tests PRIVATE QILIN_VERSION="${PROJECT_VERSION}")  # the build's line
 add_test(NAME qilin_host_tests COMMAND qilin_host_tests)
 
 add_executable(qilin_d3d_lifetime_tests recomp/runtime/host/d3d_lifetime_tests.cpp

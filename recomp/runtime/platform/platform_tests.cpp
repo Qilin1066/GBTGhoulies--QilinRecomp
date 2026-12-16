@@ -51,7 +51,7 @@ int main() {
         CHECK(fs::is_directory(settings_file(locked)));
     }
     // Keys the program keeps (the menu, captures, full screen) can't be bound to a control.
-    CHECK(key_reserved("Escape") && key_reserved("F1") && key_reserved("F9") && key_reserved("F11") && !key_reserved("Space"));
+    CHECK(key_reserved("Escape") && key_reserved("F1") && key_reserved("F3") && key_reserved("F9") && key_reserved("F11") && !key_reserved("Space"));
     {
         // Texture packs: on and not dumping by default, both kept by the file.
         auto t = default_settings();

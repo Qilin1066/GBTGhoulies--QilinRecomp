@@ -685,7 +685,8 @@ mad oPos.xyz, oPos.xyzz, r1.x, c-37.xyzz
         CHECK(!gfx::texture_shape(0x0624 | (2u << 20) | (1u << 24), 0, &shape, nullptr));  // 4x2 cube
         CHECK(!gfx::texture_shape(0x0634 | (2u << 28), 0, &shape, nullptr));  // volume cube
         CHECK(!gfx::texture_shape(0x1224, 0, &shape, nullptr));  // linear cube
-        CHECK(!gfx::texture_shape(0x0620 | (4u << 16) | (2u << 20), 0, &shape, nullptr));  // four mips of 4x1
+        // Four mips of 4x1 are the three it has: 4x1, 2x1 and 1x1.
+        CHECK(gfx::texture_shape(0x0620 | (4u << 16) | (2u << 20), 0, &shape, nullptr) && shape.levels == 3 && shape.bytes == 28);
         CHECK(!gfx::texture_shape(0x0630 | (15u << 20) | (15u << 24) | (3u << 28), 0, &shape, nullptr));
         CHECK(gfx::texture_shape(0x0624 | (2u << 20) | (2u << 24), 0, &shape, nullptr) && shape.cube);
     }

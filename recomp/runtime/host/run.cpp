@@ -157,6 +157,7 @@ int qilin_game_main(int argc, char** argv) {
 #else
 int main(int argc, char** argv) {
 #endif
+    host::announce_build(std::string(game::kTitle).c_str());  // the log's first line (iPadOS: made already)
 #if !defined(QILIN_IOS)
     host::report_crashes();  // (the iPad has its own: platform/ios.cpp)
 #endif
@@ -304,9 +305,11 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "qilin_run: %s\n", file.error().c_str());
         return 2;
     }
-    if (sha256_hex(*file) != game::kSha256 && !any_build) {
-        std::fprintf(stderr, "qilin_run: this is not the supported build of %s (USA): its SHA-256 is %s, not %s\n",
-                     std::string(game::kTitle).c_str(), sha256_hex(*file).c_str(), game::kSha256.c_str());
+    if (const std::string hash = sha256_hex(*file); hash != game::kSha256 && !any_build) {
+        std::fprintf(stderr,
+                     "qilin_run: this is not the supported build of %s (USA, MS-083): its SHA-256 is %s, not %s.\n"
+                     "  The game was built from that release alone: give its disc folder, or --any-build to try this one all the same.\n",
+                     std::string(game::kTitle).c_str(), hash.c_str(), game::kSha256.c_str());
         return 4;
     }
     if (!d3d.dump_dir.empty()) {
@@ -340,13 +343,9 @@ int main(int argc, char** argv) {
         qilin::report_fatal(("Can't set up the guest's memory: " + ram_error).c_str());  // shown on iPadOS (fatal.hpp)
         return 2;
     }
-    struct {
-        uint8_t* p;
-        uint8_t* get() const { return p; }
-    } ram{ram_base};
-    std::memcpy(ram.get() + xbe.base, xbe.image().data(), xbe.image().size());
+    std::memcpy(ram_base + xbe.base, xbe.image().data(), xbe.image().size());
     rt::Context c{};
-    c.mem = ram.get();
+    c.mem = ram_base;
     c.mem_size = rt::kVirtualLimit;  // RAM, then the title's virtual memory
     const rt::Mem m{c.mem, c.mem_size};
     // Sections not marked preload stay unloaded until XeLoadSection, as the
@@ -361,8 +360,8 @@ int main(int argc, char** argv) {
                 // Loaded at boot: the kernel's loader counts it loaded once, and its first and last pages shared.
                 host::preload_section(c, d.header);
             } else {
-                d.bytes.assign(ram.get() + s.va, ram.get() + s.va + s.rsize);
-                std::memset(ram.get() + s.va, 0, s.vsize);
+                d.bytes.assign(ram_base + s.va, ram_base + s.va + s.rsize);
+                std::memset(ram_base + s.va, 0, s.vsize);
             }
             demand.push_back(std::move(d));
         }
@@ -444,7 +443,7 @@ int main(int argc, char** argv) {
     d3d.input = input.get();
     host::register_xinput(input.get());
     // Outside the partitions, so the game's disk never sees it.
-    d3d.pipeline_cache = qilin::utf8_path((data_dir ? qilin::native_path(data_dir) : default_data_dir()) / "vulkan_pipelines.cache");
+    d3d.pipeline_cache = qilin::utf8_path(data_folder / "vulkan_pipelines.cache");
     host::register_d3d(d3d);
     // Sound: the mixer's output to the default playback device, unless asked not to.
     std::unique_ptr<platform::AudioOut> sound;
@@ -464,7 +463,7 @@ int main(int argc, char** argv) {
     const std::filesystem::path disc = game_dir                                       ? qilin::native_path(game_dir)
                                        : std::filesystem::is_directory(game_path, dir_ec) ? game_path
                                                                                        : game_path.parent_path();
-    std::filesystem::path data = data_dir ? qilin::native_path(data_dir) : default_data_dir();
+    std::filesystem::path data = data_folder;
     // A test run (selftest.txt, which the Direct3D side plays) gets a hard
     // disk of its own, empty each time: the player's saves aren't touched,
     // and the run starts the same way every time.

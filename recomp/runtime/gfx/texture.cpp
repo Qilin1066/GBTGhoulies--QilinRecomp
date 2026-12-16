@@ -315,9 +315,10 @@ bool texture_shape(uint32_t format, uint32_t size, TextureShape* out, std::strin
         s.width = 1u << (format >> 20 & 0xF);
         s.height = 1u << (format >> 24 & 0xF);
         s.depth = dims == 3 ? 1u << (format >> 28 & 0xF) : 1;
-        s.levels = std::max(1u, format >> 16 & 0xF);
-        if (s.levels > uint32_t(std::bit_width(std::max({s.width, s.height, s.depth}))))
-            return reject("more texture mip levels than its dimensions allow");
+        // A header asking for more levels than the largest dimension halves
+        // to 1 has as many as it does, as xemu's pgraph clamps them (no level
+        // smaller than 1x1); it is drawn, not refused.
+        s.levels = std::clamp(format >> 16 & 0xF, 1u, uint32_t(std::bit_width(std::max({s.width, s.height, s.depth}))));
         if (!s.compressed && uint64_t(s.width) * s.height * s.depth > uint64_t(UINT32_MAX) + 1)
             return reject("a texture exceeding the swizzled address range");
         size_t face = 0;

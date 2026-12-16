@@ -112,9 +112,28 @@ bool publish_new(const std::filesystem::path& source, const std::filesystem::pat
     if (errno != EINVAL && errno != EOPNOTSUPP && errno != ENOTSUP) return false;
 #endif
     // A hard link makes the whole file visible and fails if it already exists.
-    if (link(source.c_str(), destination.c_str()) != 0) return false;
-    (void)unlink(source.c_str());
-    return true;
+    if (link(source.c_str(), destination.c_str()) == 0) {
+        (void)unlink(source.c_str());
+        return true;
+    }
+    bool no_links = errno == EPERM || errno == EOPNOTSUPP || errno == ENOSYS;
+#if ENOTSUP != EOPNOTSUPP
+    no_links = no_links || errno == ENOTSUP;
+#endif
+    if (!no_links) return false;
+    // A filesystem without hard links either (FAT, exFAT, some FUSE mounts):
+    // the name is reserved by creating it exclusively, which fails if any
+    // entry is there, and the whole file is then renamed over that empty
+    // placeholder. Until the rename (or after a crash between the two) the
+    // destination is empty, never partly written.
+    const int reserved = open(destination.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+    if (reserved < 0) return false;
+    (void)close(reserved);
+    if (std::rename(source.c_str(), destination.c_str()) == 0) return true;
+    const int error = errno;
+    (void)unlink(destination.c_str());  // the placeholder, so a retry can create it
+    errno = error;
+    return false;
 }
 #endif
 

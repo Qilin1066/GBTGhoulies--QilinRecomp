@@ -52,14 +52,24 @@ function Find-Built([string]$name) {
     @((Join-Path $build "Release/$name$exe"), (Join-Path $build "$name$exe")) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
 }
 
+# Start-Process reads its folder and redirect paths as wildcards, so a
+# project folder with [ or ] in its name matches nothing there: paths are
+# given escaped, and a log file must exist first for its escaped name to
+# resolve. Windows PowerShell also reads the output's path unescaped when
+# the errors are redirected too, so on Windows cmd.exe redirects both.
+function Get-LiteralPattern([string]$path) { [Management.Automation.WildcardPattern]::Escape($path) }
+
 function Start-Game([string]$game, [string]$disc) {
     $xbe = Join-Path $disc "default.xbe"
+    $arguments = @((Quote-GamePath $game), "--game-dir", (Quote-GamePath $disc), (Quote-GamePath $xbe)) -join " "
     if ($onWindows) {
-        Start-Process -FilePath $game -ArgumentList @("--game-dir", (Quote-GamePath $disc), (Quote-GamePath $xbe)) `
-            -WorkingDirectory (Split-Path -Parent $game) -WindowStyle Hidden `
-            -RedirectStandardOutput $log -RedirectStandardError (Join-Path $build "run-errors.log")
+        $errors = Join-Path $build "run-errors.log"
+        Start-Process -FilePath $env:ComSpec -ArgumentList "/d /s /c `"$arguments >`"$log`" 2>`"$errors`"`"" `
+            -WorkingDirectory (Get-LiteralPattern (Split-Path -Parent $game)) -WindowStyle Hidden
     } else {
-        Start-Process -FilePath $game -ArgumentList @("--game-dir", (Quote-GamePath $disc), (Quote-GamePath $xbe)) -RedirectStandardOutput $log
+        Set-Content -LiteralPath $log -Value $null
+        Start-Process -FilePath $game -ArgumentList @("--game-dir", (Quote-GamePath $disc), (Quote-GamePath $xbe)) `
+            -RedirectStandardOutput (Get-LiteralPattern $log)
     }
     Write-Host "The game's messages go to $log"
 }
@@ -88,7 +98,7 @@ function Invoke-Step([string]$what, [string]$program, [string[]]$arguments) {
 function Add-Tool([string]$name, [string[]]$folders) {
     if (Get-Command $name -ErrorAction SilentlyContinue) { return $true }
     foreach ($f in $folders) {
-        if ($f -and (Test-Path (Join-Path $f "$name.exe"))) {
+        if ($f -and (Test-Path -LiteralPath (Join-Path $f "$name.exe"))) {
             $env:PATH = "$f;$env:PATH"
             return $true
         }
@@ -98,7 +108,7 @@ function Add-Tool([string]$name, [string[]]$folders) {
 if ($onWindows) {
     $vs = ""
     $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
-    if (Test-Path $vswhere) { $vs = & $vswhere -latest -products * -property installationPath | Select-Object -First 1 }
+    if (Test-Path -LiteralPath $vswhere) { $vs = & $vswhere -latest -products * -property installationPath | Select-Object -First 1 }
     $ide = if ($vs) { Join-Path $vs "Common7\IDE\CommonExtensions\Microsoft" } else { "" }
     $haveCmake = Add-Tool "cmake" @($(if ($ide) { Join-Path $ide "CMake\CMake\bin" }), (Join-Path $env:ProgramFiles "CMake\bin"))
     $haveGit = Add-Tool "git" @((Join-Path $env:ProgramFiles "Git\cmd"), $(if ($ide) { Join-Path $ide "TeamFoundation\Team Explorer\Git\cmd" }))
@@ -132,7 +142,7 @@ $xbe = Join-Path $Disc "default.xbe"
 
 # The recompiler first, then the lift, then the game from the lifted code.
 $configure = @("-S", $root, "-B", $build, "-DQILIN_GEN_DIR=$gen")
-if ($onWindows -and -not (Test-Path (Join-Path $build "CMakeCache.txt"))) { $configure += @("-G", "Visual Studio 17 2022", "-A", "x64") }
+if ($onWindows -and -not (Test-Path -LiteralPath (Join-Path $build "CMakeCache.txt"))) { $configure += @("-G", "Visual Studio 17 2022", "-A", "x64") }
 if (-not $onWindows) { $configure += "-DCMAKE_BUILD_TYPE=Release" }
 New-Item -ItemType Directory -Force -Path $gen | Out-Null
 Invoke-Step "Configuring" "cmake" $configure
@@ -145,7 +155,7 @@ Invoke-Step "Building Grabbed by the Ghoulies (the first time compiles the whole
 $game = Find-Built "qilin_run"
 if (-not $game) { throw "built, but qilin_run$exe isn't where it should be" }
 
-Set-Content -Path $discFile -Value $Disc -Encoding UTF8
+Set-Content -LiteralPath $discFile -Value $Disc -Encoding UTF8
 Write-Host "Built: $game" -ForegroundColor Green
 if ($Run) {
     Write-Host "Starting Grabbed by the Ghoulies..."

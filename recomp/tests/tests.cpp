@@ -541,6 +541,47 @@ void test_xiso() {
     }
 }
 
+// load_game_executable (game_file.hpp), which qilin_run and every qilin
+// command start from: the three forms a player's copy comes in, and the
+// messages for the ways a path can be wrong.
+void test_game_file() {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / fs::path(u8"ghoulies-game-file-保存");
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir / "disc", ec);
+    fs::create_directories(dir / "empty", ec);
+    CHECK(!ec);
+    const auto put = [](const fs::path& path, std::span<const uint8_t> bytes) {
+        std::ofstream output(path, std::ios::binary);
+        output.write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size()));
+    };
+    const std::vector<uint8_t> xbe = make_xbe();
+    put(dir / "disc" / "DEFAULT.XBE", xbe);  // as some extractors name it
+    put(dir / "game.iso", make_disc());
+    put(dir / "zero.xbe", {});
+    const auto load = [](const fs::path& path) { return load_game_executable(utf8_path(path)); };
+
+    // An extracted disc's folder, default.xbe itself and a disc image.
+    auto bytes = load(dir / "disc");
+    CHECK(bytes && *bytes == xbe);
+    bytes = load(dir / "disc" / "DEFAULT.XBE");
+    CHECK(bytes && *bytes == xbe);
+    bytes = load(dir / "game.iso");
+    CHECK(bytes && bytes->size() == 5 && std::memcmp(bytes->data(), "XBEH!", 5) == 0);
+    CHECK(is_disc_image(utf8_path(dir / "game.iso")) && !is_disc_image(utf8_path(dir / "disc" / "DEFAULT.XBE")));
+
+    // What a player is told: a path that isn't there, a folder without the
+    // game, an empty file.
+    bytes = load(dir / "missing");
+    CHECK(!bytes && bytes.error().ends_with("doesn't exist"));
+    bytes = load(dir / "empty");
+    CHECK(!bytes && bytes.error().contains("holds no default.xbe") && bytes.error().contains("extracted"));
+    bytes = load(dir / "zero.xbe");
+    CHECK(!bytes && bytes.error().contains("empty executable"));
+    fs::remove_all(dir, ec);
+}
+
 }  // namespace
 
 // The runtime's fail-loudly hook: tests turn traps into exceptions.
@@ -1779,6 +1820,7 @@ int main(int argc, char** argv) {
 
     // ---------------------------------------------------------------- disc image
     test_xiso();
+    test_game_file();
     test_input_hardening();
     test_mmx();
 

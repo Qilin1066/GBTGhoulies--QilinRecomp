@@ -165,11 +165,14 @@ struct Resolved {
 
 // A file the game looks for on a read-only device (the disc) that isn't in
 // the game folder: said once, since a folder copied without it shows up
-// as the game's disc-error screen.
+// as the game's disc-error screen. The first one says what to do about it.
 void note_missing(const Resolved& r) {
     static std::set<std::string> said;
     if (r.device && !r.device->writable && said.insert(r.object).second)
-        std::printf("qilin_run: %s isn't in the game folder\n", r.object.c_str());
+        std::printf("qilin_run: %s isn't in the game folder%s\n", r.object.c_str(),
+                    said.size() == 1 ? " (if the game shows a disc error, extract the whole disc again: every file and folder, "
+                                       "not only default.xbe)"
+                                     : "");
 }
 
 // A path component the host could read as something other than one name
@@ -272,6 +275,10 @@ struct Handle {
     uint64_t disc_stream_position = 0;
     std::optional<file_io::ArchiveReadAhead> archive_read_ahead;
     bool writable = false, write_attributes = false, delete_on_close = false;
+    // delete_requested: the file is delete-pending now (FileDispositionInformation,
+    // or a FILE_DELETE_ON_CLOSE handle to it has closed). FILE_DELETE_ON_CLOSE
+    // alone does not make it pending while that handle stays open.
+    bool delete_requested = false;
     // write_failed: a write or flush failed, and every write, flush and the
     // close after it fail too; history_saved: the file's save history has
     // its copy from before this handle changed it (preserve_save).
@@ -299,7 +306,7 @@ Handle* find(uint32_t h) {
 
 bool delete_pending(const fs::path& path) {
     return std::ranges::any_of(handles(), [&](const auto& item) {
-        return item.second.delete_on_close && same_host_path(item.second.host, path);
+        return item.second.delete_requested && same_host_path(item.second.host, path);
     });
 }
 
@@ -312,7 +319,8 @@ bool delete_pending(const fs::path& path) {
 // needs the file closed waits for it (wait_closed): opening the path to
 // write or truncate, deleting it, formatting the partition. The rest
 // (reading, its size and attributes) works on a file still open here, as a
-// host file opened for sharing.
+// host file opened for sharing. A save's copy in the save history
+// (preserve_save) is published there too.
 class Closer {
 public:
     void close_later(fs::path path, std::unique_ptr<std::fstream> file) {
@@ -377,26 +385,32 @@ Closer& closer() {
     return c;
 }
 
-// Before changing a save on partition 1, publish the previous contents as
-// 1.bin and keep up to four earlier copies. A failed backup must leave the
-// live save untouched. Cache partitions (X:, Y:, Z:) do not have history.
+// The save history: before a file on partition 1 (E:, the title's saves and
+// data) is first changed through a handle (truncated, written, resized or
+// deleted), the copy there is kept in save-history/partition1/<its path>/
+// beside the partitions, outside the guest's disk: 1.bin the newest, 5.bin
+// the oldest. The cache partitions (X:, Y:, Z:) aren't kept. These are
+// copies of single files, not of a whole save at once.
+//
+// On the game thread the save's bytes are read (before the game writes over
+// them) and the history's folder made; if either fails, the change is
+// refused (STATUS_ACCESS_DENIED) and the save is left as it was. The copy
+// is then published on the closer's thread (GBTGhoulies': writing and
+// syncing it on the game thread stood it still for 100 to 200 ms at each
+// save, longer where the antivirus scans the new file): the new 1.bin is
+// written whole and synced in a staging folder first, and only then do the
+// older copies move one place down, each rename undone if a later one
+// fails, so a failure never loses or reorders the history there was. If
+// that publication fails, the save has already changed without its copy:
+// that is said on stderr, and until a copy is published again each later
+// save's copy is made on the game thread, before its change, which is
+// refused if the copy can't be made.
 constexpr int kSaveHistory = 5;
-bool preserve_save(const Device& device, const fs::path& path) {
-    if (device.partition != 1) return true;
-    struct HistoryTime {  // the history's reads and renames count as file time in the long-frame log
-        std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
-        ~HistoryTime() {
-            g_io_ns.fetch_add(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count()),
-                              std::memory_order_relaxed);
-        }
-    } measured;
+std::atomic<bool> g_history_failed{false};  // the closer's last publication failed
+
+// `bytes` as the folder's new 1.bin, the older copies one place down.
+bool publish_history(const fs::path& folder, const std::string& bytes) {
     std::error_code ec;
-    const bool exists = fs::exists(path, ec);
-    if (ec) return false;
-    if (!exists) return true;
-    const fs::path folder = device.root.parent_path() / "save-history" / "partition1" / path.lexically_relative(device.root);
-    fs::create_directories(folder, ec);
-    if (ec) return false;
     std::array<fs::path, kSaveHistory + 1> slots;
     std::array<bool, kSaveHistory + 1> present{}, moved{};
     for (int n = 1; n <= kSaveHistory; ++n) {
@@ -418,7 +432,7 @@ bool preserve_save(const Device& device, const fs::path& path) {
         fs::remove(oldest, ignored);
         fs::remove(stage, ignored);
     };
-    if (!platform::atomic_copy(path, incoming)) {
+    if (!platform::atomic_write(incoming, bytes)) {
         cleanup();
         return false;
     }
@@ -448,6 +462,46 @@ bool preserve_save(const Device& device, const fs::path& path) {
     else
         cleanup();
     return false;
+}
+
+bool preserve_save(const Device& device, const fs::path& path) {
+    if (device.partition != 1) return true;
+    struct HistoryTime {  // the history's reads count as file time in the long-frame log
+        std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+        ~HistoryTime() {
+            g_io_ns.fetch_add(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count()),
+                              std::memory_order_relaxed);
+        }
+    } measured;
+    std::error_code ec;
+    const bool exists = fs::exists(path, ec);
+    if (ec) return false;
+    if (!exists) return true;
+    const fs::path folder = device.root.parent_path() / "save-history" / "partition1" / path.lexically_relative(device.root);
+    fs::create_directories(folder, ec);
+    if (ec) return false;
+    std::string bytes;
+    if (!platform::read_file(path, bytes)) return false;
+    if (g_history_failed.load()) {
+        // After a failed publication: this copy before the change, or no change.
+        closer().wait_closed({});  // the closer's publications done (one may have failed meanwhile)
+        if (!publish_history(folder, bytes)) {
+            std::fprintf(stderr, "qilin: the save history's copy of %s couldn't be written; the change to it is refused\n",
+                         qilin::utf8_path(path).c_str());
+            return false;
+        }
+        g_history_failed.store(false);
+        return true;
+    }
+    closer().later(folder, [folder, path, bytes = std::move(bytes)] {
+        if (publish_history(folder, bytes)) return;
+        g_history_failed.store(true);
+        std::fprintf(stderr,
+                     "qilin: the save history's copy of %s couldn't be written; the save changed without it "
+                     "(later saves keep their copy first, or aren't changed)\n",
+                     qilin::utf8_path(path).c_str());
+    });
+    return true;
 }
 bool preserve_save(Handle& h) {
     if (h.history_saved) return true;
@@ -739,6 +793,7 @@ void nt_close(rt::Context& c) {
         });
         if (next != handles().end()) {
             next->second.delete_on_close = true;
+            next->second.delete_requested = true;
             next->second.history_saved = next->second.history_saved || h.history_saved;
         } else if (h.kind == Handle::Kind::File && !preserve_save(h)) {
             status = kAccessDenied;
@@ -1075,14 +1130,14 @@ void nt_set_information_file(rt::Context& c) {
         case 13:  // FileDispositionInformation: DeleteFile
             if (!h->device->writable) { status = kWriteProtected; break; }
             if (!(h->granted_access & kDelete)) { status = kAccessDenied; break; }
-            if (!rt::ld8(mem(c), in, 0)) { h->delete_on_close = false; break; }
+            if (!rt::ld8(mem(c), in, 0)) { h->delete_on_close = h->delete_requested = false; break; }
             if (h->host == h->device->root) { status = kAccessDenied; break; }
             if (h->kind == Handle::Kind::Directory) {
                 const bool empty = fs::is_empty(h->host, ec);
                 if (ec) { status = filesystem_status(ec, kNameNotFound); break; }
                 if (!empty) { status = kDirectoryNotEmpty; break; }
             }
-            h->delete_on_close = true;
+            h->delete_on_close = h->delete_requested = true;
             break;
         case 4: {  // FileBasicInformation: the timestamp callers compare when copying and caching a file
             if (!h->write_attributes) { status = kAccessDenied; break; }

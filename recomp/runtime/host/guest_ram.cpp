@@ -31,6 +31,7 @@
 
 #include "fatal.hpp"
 #include "host.hpp"
+#include "build_line.hpp"
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
@@ -274,10 +275,20 @@ void stop_at(uintptr_t host_address) {
     const size_t n = past_4g ? sizeof wrapped - 1 : read_only ? sizeof written_ro - 1 : sizeof plain - 1;
     char* digits = std::strchr(line, '0');  // the eight digits
     for (int k = 7; k >= 0; --k) digits[7 - k] = "0123456789ABCDEF"[(guest >> (4 * k)) & 0xF];
+    // The build's line first (build_line.hpp), with its end.
 #if defined(_WIN32)
     DWORD written = 0;
-    WriteFile(GetStdHandle(STD_ERROR_HANDLE), line, DWORD(n), &written, nullptr);
+    const HANDLE err = GetStdHandle(STD_ERROR_HANDLE);
+    if (qilin::g_build_line_size) {
+        WriteFile(err, qilin::g_build_line, DWORD(qilin::g_build_line_size), &written, nullptr);
+        WriteFile(err, "\n", 1, &written, nullptr);
+    }
+    WriteFile(err, line, DWORD(n), &written, nullptr);
 #else
+    if (qilin::g_build_line_size) {
+        [[maybe_unused]] const ssize_t build = write(2, qilin::g_build_line, qilin::g_build_line_size);
+        [[maybe_unused]] const ssize_t end = write(2, "\n", 1);
+    }
     [[maybe_unused]] const ssize_t written = write(2, line, n);
 #endif
     qilin::keep_stop(line + 16, n - 17);  // shown at the next start where nobody sees the log (fatal.hpp): from "guest memory", less the line's end

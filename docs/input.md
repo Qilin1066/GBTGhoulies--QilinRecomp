@@ -38,7 +38,7 @@ Rumble: the Xbox's left motor is the low-frequency one, as SDL's. SDL's rumble r
 
 ## The keyboard
 
-Since v0.36.0 the keys are settings ([controls] in `ghoulies.ini`, SDL's key names, several to a control), set in the settings menu by pressing them; Escape, F1 and F11 are kept for the program. The table is the defaults. Rumble can be switched off there too.
+Since v0.36.0 the keys are settings ([controls] in `ghoulies.ini`, SDL's key names, several to a control), set in the settings menu by pressing them; Escape, F1, F3, F9 and F11 are kept for the program. The table is the defaults. Rumble can be switched off there too.
 
 The keyboard is controller 1 (port 0): merged with the controller there, and on its own when none is connected, so the game can be played without one. Port 1 always has a device, as a console with a controller in its first port.
 

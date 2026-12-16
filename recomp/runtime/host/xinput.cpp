@@ -29,7 +29,7 @@ uint32_t g_gamepad = 0;         // XDEVICE_TYPE_GAMEPAD: the library's descripto
 uint32_t g_set_last_error = 0;  // XAPI's SetLastError, lifted (0x14B00C)
 constexpr uint32_t kHandleBase = 0x58490000;  // the first handle; the game only passes them back
 constexpr uint32_t kErrorSuccess = 0, kErrorSharingViolation = 32, kErrorIoPending = 997, kErrorDeviceNotConnected = 1167;
-constexpr uint32_t kErrorInvalidHandle = 6, kErrorNotSupported = 50, kErrorInvalidParameter = 87;
+constexpr uint32_t kErrorInvalidHandle = 6, kErrorInvalidParameter = 87;
 
 platform::Input* g_input = nullptr;
 
@@ -147,11 +147,16 @@ void x_input_open(rt::Context& c) {
         fail(kErrorSharingViolation);
         return;
     }
-    // Automatic polling uses the live host sample. Explicit polling belongs
-    // to XInputPoll, which these title builds do not expose.
+    // XINPUT_POLLING_PARAMETERS { fAutoPoll:1, fInterruptOut:1, ...,
+    // bInputInterval, bOutputInterval }: with fAutoPoll, the state read is the
+    // host's live sample whatever the intervals. Without it the title reads
+    // the controller through XInputPoll, which the runtime doesn't provide:
+    // the console accepts that open, so refusing it would leave the port
+    // silently dead; it stops the runtime, named, instead.
     if (polling && !(rt::ld8(mem(c), polling, 0) & 1u)) {
-        fail(kErrorNotSupported);
-        return;
+        static std::string why;
+        why = strf("XInputOpen: polling parameters without fAutoPoll (port %u; XInputPoll) aren't modelled yet", port);
+        rt::trap(0, why.c_str());
     }
     const uint32_t handle = g_next_handle++;
     g_open.emplace(handle, OpenController{port, connection, 0, {}});

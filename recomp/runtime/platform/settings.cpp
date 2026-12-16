@@ -150,7 +150,10 @@ bool read_aspect(const std::string& v, uint32_t* w, uint32_t* h) {
 const char* control_name(Control c) { return info(c).name; }
 const char* control_label(Control c) { return info(c).label; }
 bool key_reserved(const std::string& name) {
-    return same_key(name, "Escape") || same_key(name, "F1") || same_key(name, "F9") || same_key(name, "F11");
+    // F3 too: it switches the frame times on and off (menu.cpp) whatever
+    // else the key does, so a control on it would switch them with every press.
+    return same_key(name, "Escape") || same_key(name, "F1") || same_key(name, "F3") || same_key(name, "F9") ||
+           same_key(name, "F11");
 }
 
 void default_keys(Settings& s) {

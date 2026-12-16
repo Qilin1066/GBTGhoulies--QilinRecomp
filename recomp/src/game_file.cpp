@@ -73,10 +73,13 @@ std::expected<std::vector<uint8_t>, std::string> load_game_executable(const std:
     if (fs::is_directory(status)) {
         auto executable = find_extracted_xbe(p);
         if (!executable) return std::unexpected(std::move(executable.error()));
-        if (executable->empty()) return std::unexpected(path + " holds no default.xbe");
+        if (executable->empty())
+            return std::unexpected(path + " holds no default.xbe: give the folder the disc was extracted to, the one holding default.xbe");
         return read_xbe_file(*executable);
     }
-    if (!fs::is_regular_file(status)) return std::unexpected("cannot open " + path);
+    // Said apart, so a mistyped path isn't taken for a file that can't be read.
+    if (status.type() == fs::file_type::not_found) return std::unexpected(path + " doesn't exist");
+    if (!fs::is_regular_file(status)) return std::unexpected("cannot open " + path + (ec ? ": " + ec.message() : std::string()));
     if (!has_non_xbe_prefix(p)) return read_xbe_file(p);
     auto iso = Xiso::open(utf8_path(p));
     if (!iso) return std::unexpected(path + ": " + iso.error());

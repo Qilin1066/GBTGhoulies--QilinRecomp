@@ -254,10 +254,15 @@ bool story_skip_frame(rt::Context& c, bool a_held);
 double thread_cpu_ms();
 // The kernel replacements, registered at kernel_addr(ordinal) (kernel.cpp).
 void register_kernel();
+// The build's line (build_line.hpp: "<title> QilinRecomp <version> (<system>
+// <processor>)") made and written to stdout and stderr (the launcher's
+// run.log and run-errors.log; iPadOS: stdout only, the one log.txt): first,
+// before anything else is logged (crash.cpp). Only the first call does it.
+void announce_build(const char* title);
 // A crash in native code, or an exception nobody caught, said on stderr
 // before the program ends as it would have (crash.cpp): once, at the start,
 // before guest RAM is mapped (its fault handler passes faults outside guest
-// memory on to the one before it).
+// memory on to the one before it). The build's line comes before it.
 void report_crashes();
 // Room on the calling thread's stack for that line after a stack overflow
 // (Windows; nothing elsewhere). Every guest thread's host thread calls it.

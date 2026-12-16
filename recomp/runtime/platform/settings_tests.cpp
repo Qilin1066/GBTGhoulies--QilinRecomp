@@ -171,10 +171,10 @@ int main() {
         CHECK(y == 3 && x >= 3);
     }
     // The keys the program keeps for itself can't be given to the game, even from the file.
-    CHECK(key_reserved("Escape") && key_reserved("F1") && key_reserved("F9") && key_reserved("F11") && !key_reserved("Space"));
+    CHECK(key_reserved("Escape") && key_reserved("F1") && key_reserved("F3") && key_reserved("F9") && key_reserved("F11") && !key_reserved("Space"));
     {
         std::vector<std::string> warnings;
-        const Settings s = parse_settings("[controls]\na = F9, Z\n", warnings);
+        const Settings s = parse_settings("[controls]\na = F9, Z, F3\n", warnings);
         CHECK(warnings.empty() && s.keys[kCtlA] == std::vector<std::string>({"Z"}));
     }
 

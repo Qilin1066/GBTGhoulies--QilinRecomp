@@ -1,4 +1,5 @@
 #include "host.hpp"
+#include "build_line.hpp"
 #include "clock.hpp"
 #include "fatal.hpp"
 #include "strf.hpp"
@@ -384,6 +385,7 @@ void mmio_write32(uint32_t addr, uint32_t value, uint32_t at) {
 
 [[noreturn]] void trap(uint32_t guest_addr, const char* why) {
     std::fflush(stdout);
+    say_build_line(stderr);
     std::fprintf(stderr, "qilin: stopped at %08X: %s\n", guest_addr, why);
     if (const Context* c = host::g_current)
         std::fprintf(stderr, "  eax %08X ecx %08X edx %08X ebx %08X esp %08X ebp %08X esi %08X edi %08X\n", c->eax,

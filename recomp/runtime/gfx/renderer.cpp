@@ -42,6 +42,7 @@
 #include "gfx.hpp"
 #include "nv2a_shaders.hpp"
 #include "fatal.hpp"
+#include "build_line.hpp"
 #include "file_store.hpp"
 #include "path.hpp"
 #include "spirv.hpp"
@@ -88,6 +89,7 @@ constexpr uint64_t kAcquireWaitNs = 250'000'000;
 
 [[noreturn]] void fatal(const char* what, VkResult r) {
     std::fflush(stdout);
+    qilin::say_build_line(stderr);
     std::fprintf(stderr, "qilin: Vulkan: %s failed (VkResult %d)\n", what, int(r));
     const std::string text = std::string("Vulkan: ") + what + " failed (VkResult " + std::to_string(int(r)) + ")";
     qilin::report_fatal(text.c_str());  // shown on iPadOS (fatal.hpp)
