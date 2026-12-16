@@ -11,7 +11,17 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+## [0.52.6] - 2026-12-16
+
 - Choose which controller button, trigger or stick direction presses each control in the settings menu's Controls page (saved in `[controller]` in `ghoulies.ini`; Back to the defaults resets keys and buttons)
+- The build's version and platform are now the first line of every log and crash report
+- Take controller and keyboard input in the settings menu every time it is opened, not only the first time
+- Stop F3 from being bound to a game control, since it always toggles the frame-time overlay
+- Fix the build script not saving the chosen disc folder, and `-Run` / `-Play` not starting the game, when the project path contains [ or ]
+- Say what to do when the game path is wrong, the disc is not the supported release, or a disc file is missing
+- Start Play sooner: the launcher remembers fingerprints of the game's files instead of reading them all again on every start
+- Keep Windows builds going when an antivirus or the search indexer briefly holds a file, and start correctly from frontends that pass `\\?\` paths or extra arguments of their own
+- Clear away folders left by an interrupted update at the next start, and replace the unpacked copy of a changed disc image instead of keeping both
 
 ## [0.52.5] - 2026-12-15
 
@@ -1192,7 +1202,8 @@ Recompiler core foundations.
 ### Fixed
 - **CI:** use `macos-latest` (the `macos-14` image was retired).
 
-[Unreleased]: https://github.com/Qilin1066/GBTGhoulies--QilinRecomp/compare/v0.52.3...HEAD
+[Unreleased]: https://github.com/Qilin1066/GBTGhoulies--QilinRecomp/compare/v0.52.6...HEAD
+[0.52.6]: https://github.com/Qilin1066/GBTGhoulies--QilinRecomp/compare/v0.52.5...v0.52.6
 [0.52.3]: https://github.com/Qilin1066/GBTGhoulies--QilinRecomp/compare/v0.52.1...v0.52.3
 [0.52.2]: https://github.com/Qilin1066/GBTGhoulies--QilinRecomp/compare/v0.52.1...v0.52.2
 [0.52.1]: https://github.com/Qilin1066/GBTGhoulies--QilinRecomp/compare/v0.52.0...v0.52.1
