@@ -308,6 +308,11 @@ if(NOT TARGET SDL3::SDL3)
         # controllers come through Apple's GameController.
         set(SDL_OPENGLES OFF CACHE BOOL "" FORCE)
         set(SDL_HIDAPI OFF CACHE BOOL "" FORCE)
+    elseif(ANDROID)
+        # The game draws with Vulkan. SDL's OpenGL ES renderer would need
+        # libGLESv2 and libEGL in the link the phone makes of the game
+        # (DeviceBuild.java), which the APK's kit doesn't carry.
+        set(SDL_OPENGLES OFF CACHE BOOL "" FORCE)
     endif()
     FetchContent_Declare(SDL3
         URL https://github.com/libsdl-org/SDL/releases/download/release-3.4.20/SDL3-3.4.20.tar.gz
