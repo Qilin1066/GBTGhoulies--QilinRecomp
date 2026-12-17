@@ -89,10 +89,15 @@ Each release on the [Releases page](https://github.com/Qilin1066/GBTGhoulies--Qi
 | Linux x86-64 (glibc 2.35 or later) | `GBTGhoulies--QilinRecomp-<version>-linux-x86_64.tar.gz` | unpack it, double-click **Play Grabbed by the Ghoulies** |
 | Linux ARM64: Raspberry Pi 4 or 5 (64-bit Raspberry Pi OS) | `GBTGhoulies--QilinRecomp-<version>-linux-arm64.tar.gz` | the same |
 | macOS 14.5 or later, Apple silicon or Intel | `GBTGhoulies--QilinRecomp-<version>-macos.dmg` | drag the app onto Applications and open it; the first time, Privacy & Security's **Open Anyway** |
+| Android 13 or newer, ARM64, Vulkan 1.3 | `GBTGhoulies--QilinRecomp-<version>-android.apk` | install it, choose your disc folder, tap **Build game** (**On Android**, below) |
 
 Then choose the folder you extracted your disc into (the one holding `default.xbe`), or on Windows the disc image itself (`.iso` or `.xiso`, extracted once into the launcher's data folder), or drag either onto the window: it says straight away if it's another game or another release. The first start builds the game from it on your computer, in a few minutes (longer on a Raspberry Pi); after that, **Play** starts it. Each download's `README.txt` has the details, the controls and where saves go. Windows and Linux bring their own compiler (LLVM-MinGW, zig); a Mac uses Apple's command line tools, which the app offers to install. A graphics driver with Vulkan 1.3 is needed everywhere (on a Pi, Raspberry Pi OS Trixie or later). The game's code is built from your copy and never distributed. The launcher is the one all the QilinRecomp projects share (`tools/player-kit/launcher`, from ToyCommander--QilinRecomp); `docs/platforms.md` describes the downloads.
 
 On a Mac with Xcode, the app can also build the game for an iPad and install it there (**Play on iPad**, with your Apple ID; it copies your disc folder across), as Toy Commander--QilinRecomp's does: [docs/platforms.md](docs/platforms.md). The game needs a controller there.
+
+### On Android
+
+Each release has an Android app, `GBTGhoulies--QilinRecomp-<version>-android.apk`, that builds the game on the phone or tablet itself from your own disc: no PC is needed. It needs Android 13 or newer on ARM64 with a Vulkan 1.3 driver, and a game controller to play. Copy the APK to the device and open it to install it (Android asks you to allow installs from the app you opened it with). In the app (Grabbed by the Ghoulies), choose the folder you extracted your USA disc into (the one holding `default.xbe`); it is copied into the app and checked. Then **Build game** recompiles and compiles it there, which takes a while on a phone, and **Play** starts it. The app is signed with the project's own key, the same for every release, so each new version installs over the last and keeps your build's files. The earlier preview APK (`android-on-device-preview`) was signed differently: uninstall it before installing this one. CI builds the APK and runs its on-device toolchain in an Android emulator before each release (`.github/workflows/android-apk.yml`); like the other downloads it holds none of the game's code.
 
 ### From the source on Windows
 
