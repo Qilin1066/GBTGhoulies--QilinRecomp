@@ -5,7 +5,15 @@
 #include <format>
 #include <stdexcept>
 
+// The library's header defines a table of names (xbe_type_str) this file has no use for.
+#if defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-variable"
+#endif
 #include "libXbSymbolDatabase.h"
+#if defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
 
 namespace qilin {
 
