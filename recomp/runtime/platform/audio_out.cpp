@@ -77,7 +77,8 @@ bool AudioOut::open(bool auto_layout) {
     if (!audio_initialized_) {
         const std::lock_guard lock(audio_subsystem_mutex);
         if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
-            std::printf("qilin_run: no sound (SDL: %s)\n", SDL_GetError());
+            if (!retrying_quietly_) std::printf("qilin_run: no sound (SDL: %s); still trying every second\n", SDL_GetError());
+            retrying_quietly_ = true;
             return false;
         }
         audio_initialized_ = true;
@@ -94,11 +95,15 @@ bool AudioOut::open(bool auto_layout) {
             if (open_device(id, auto_layout)) return true;
             rejected_device_id_ = id;
         }
-        if (!try_default_first)
+        if (!try_default_first && !retrying_quietly_)
             std::printf("qilin_run: the selected sound device (%s) is unavailable; trying the system's default\n",
                         device_.c_str());
     }
     if (!try_default_first && open_device(system_default, auto_layout)) return true;
+    // With no device to play on (unplugged, or the sound service stopped),
+    // the retries every second would log the same failure each time.
+    if (!retrying_quietly_) std::printf("qilin_run: no sound device yet; still trying every second\n");
+    retrying_quietly_ = true;
     return false;
 }
 
@@ -116,19 +121,20 @@ bool AudioOut::open_device(uint32_t id, bool auto_layout) {
     spec.freq = int(rate_);
     SDL_AudioStream* stream = SDL_OpenAudioDeviceStream(id, &spec, nullptr, nullptr);
     if (!stream) {
-        std::printf("qilin_run: can't open the playback device (%s)\n", SDL_GetError());
+        if (!retrying_quietly_) std::printf("qilin_run: can't open the playback device (%s)\n", SDL_GetError());
         return false;
     }
     const std::vector<float> silence(size_t(target_frames_) * channels, 0.0f);
     if (!SDL_PutAudioStreamData(stream, silence.data(), int(silence.size() * sizeof(float))) ||
         !SDL_ResumeAudioStreamDevice(stream)) {
-        std::printf("qilin_run: can't start the playback device (%s)\n", SDL_GetError());
+        if (!retrying_quietly_) std::printf("qilin_run: can't start the playback device (%s)\n", SDL_GetError());
         SDL_DestroyAudioStream(stream);
         return false;
     }
     // Keep the existing stream until its replacement has opened and started.
     close_device();
     stream_ = stream;
+    retrying_quietly_ = false;
     channels_ = channels;
     ratio_ = 1.0f;
     full_since_ = 0;

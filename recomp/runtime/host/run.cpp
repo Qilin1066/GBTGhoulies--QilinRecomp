@@ -6,7 +6,9 @@
 // Ghoulies' XBE entry point (0x14FAE9) is XAPI start-up code. It creates the
 // main thread, whose procedure (0x14FA75) initialises XAPI, runs the
 // initializer tables (0x15172C, 0x1516D4) and then calls the game's
-// main(0, 0, 0) at 0x32390. The runtime replaces XAPI's part: it sets up
+// main(0, 0, 0) at 0x32390. (Those are the USA build's addresses; the main
+// function and XAPI's process initialisation are taken from what `qilin
+// lift` found in the build it lifted: gen::kBuildAddresses.) The runtime replaces XAPI's part: it sets up
 // memory, the stack and the thread information block. The C runtime is lifted,
 // so its initializers run as XAPI ran them, in the same order; entries that
 // belong to libraries replaced natively (XGRPH, DSOUND) are skipped, their
@@ -25,6 +27,8 @@
 #include <string_view>
 
 #include "build.hpp"
+#include "file_store.hpp"
+#include <SDL3/SDL_messagebox.h>
 #include "clock.hpp"
 #include "fatal.hpp"
 #include "game_file.hpp"
@@ -45,8 +49,6 @@
 using namespace qilin;
 
 namespace {
-
-constexpr uint32_t kGameMain = 0x32390;
 
 void push(rt::Context& c, uint32_t v) {
     c.esp -= 4;
@@ -140,7 +142,7 @@ void init_tls(rt::Context& c, uint32_t tls_data) {
 void crt_startup(rt::Context& c) {
     const rt::Mem m{c.mem, c.mem_size};
     entry_prologue(c);
-    call_guest(c, 0x151011, {});
+    call_guest(c, host::build_address("XapiInitProcess"), {});
     run_table(c, 0x32C800, 0x32C80C);                            // _mtinit, _ioinit
     if (const uint32_t fpinit = rt::ld32(m, 0x337A88, 0))        // _FPinit: float formatting, x87 set-up
         call_guest(c, fpinit, {1});                                // XAPI's `call eax` leaves a non-zero word there
@@ -305,12 +307,25 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "qilin_run: %s\n", file.error().c_str());
         return 2;
     }
-    if (const std::string hash = sha256_hex(*file); hash != game::kSha256 && !any_build) {
+    // The lift records the SHA-256 of what it lifted (gen/build.cpp): the
+    // pinned USA build, or a release lifted unchecked (build.hpp's kBuilds,
+    // named in kBuildName). A lift made with --any-build (no name) runs only
+    // with --any-build here too.
+    if (const std::string hash = sha256_hex(*file); (hash != gen::kBuildSha256 || !gen::kBuildName[0]) && !any_build) {
+        const std::string lifted =
+            gen::kBuildName[0] ? std::string(game::kTitle) + " (" + gen::kBuildName + ")" : std::string("an executable lifted with --any-build");
         std::fprintf(stderr,
-                     "qilin_run: this is not the supported build of %s (USA, MS-083): its SHA-256 is %s, not %s.\n"
-                     "  The game was built from that release alone: give its disc folder, or --any-build to try this one all the same.\n",
-                     std::string(game::kTitle).c_str(), hash.c_str(), game::kSha256.c_str());
+                     "qilin_run: this is not the build the game was made from, %s: its SHA-256 is %s, not %s.\n"
+                     "  Give that release's disc folder, build the game again from this one, or --any-build to try it all the same.\n",
+                     lifted.c_str(), hash.c_str(), gen::kBuildSha256);
         return 4;
+    }
+    // A --game-dir that isn't a folder would only show when the game first
+    // opens a file from it, as that file missing (the game's disc-error
+    // screen): said here instead, before the window and the sound device open.
+    if (std::error_code ec; game_dir && !std::filesystem::is_directory(qilin::native_path(game_dir), ec)) {
+        std::fprintf(stderr, "qilin_run: the disc folder %s isn't a folder%s%s\n", game_dir, ec ? ": " : "", ec ? ec.message().c_str() : "");
+        return 2;
     }
     if (!d3d.dump_dir.empty()) {
         std::error_code error;
@@ -328,6 +343,17 @@ int main(int argc, char** argv) {
         return 2;
     }
     const Xbe& xbe = *loaded;
+    // What the lift found in this build: its XDK symbols and the addresses
+    // the runtime hooks or calls by name (gen/build.cpp), before anything
+    // registers by them.
+    {
+        std::vector<host::XdkSymbol> symbols;
+        for (size_t k = 0; k < gen::kXdkSymbolCount; ++k)
+            symbols.push_back({gen::kXdkSymbols[k].address, gen::kXdkSymbols[k].library, gen::kXdkSymbols[k].name});
+        std::vector<host::BuildAddress> addresses;
+        for (size_t k = 0; k < gen::kBuildAddressCount; ++k) addresses.push_back({gen::kBuildAddresses[k].name, gen::kBuildAddresses[k].address});
+        host::set_build_tables(std::move(symbols), std::move(addresses));
+    }
     if (xbe.image_end() > mm.stack_bottom()) {
         std::fprintf(stderr, "qilin_run: the image ends at %08X, inside the stack\n", xbe.image_end());
         return 2;
@@ -399,9 +425,10 @@ int main(int argc, char** argv) {
         }
     }
 
-    // Code regions, for naming what the game calls.
+    // Code regions, for naming what the game calls: .text's as the lift found them.
     std::vector<host::Region> regions;
-    for (const auto& r : game::kTextRegions) regions.push_back({r.lo, r.hi, r.name});
+    for (size_t k = 0; k < gen::kBuildRegionCount; ++k)
+        regions.push_back({gen::kBuildRegions[k].lo, gen::kBuildRegions[k].hi, gen::kBuildRegions[k].name});
     for (const auto& s : xbe.sections)
         if (s.code && s.name != ".text") regions.push_back({s.va, s.va + s.vsize, s.name});
     host::set_regions(std::move(regions));
@@ -415,6 +442,20 @@ int main(int argc, char** argv) {
     // The settings (ghoulies.ini in the data folder): written with the defaults the first time.
     const std::filesystem::path data_folder = data_dir ? qilin::native_path(data_dir) : default_data_dir();
     static platform::Settings settings = platform::load_settings(data_folder);
+    // One copy of the game at a time on the data folder (a second
+    // double-click, a shortcut while the launcher's copy runs): two would
+    // write over each other's saves and settings.
+    if (std::string note; !platform::lock_folder(data_folder, "qilin_run.lock", 3000, &note)) {
+        std::error_code note_ec;
+        const std::string text = "Grabbed by the Ghoulies is already running with the data folder " +
+                                 qilin::utf8_path(std::filesystem::absolute(data_folder, note_ec)) +
+                                 ". Close it first: two copies would write over each other's saves and settings.";
+        std::fprintf(stderr, "qilin_run: %s\n", text.c_str());
+        if (!headless) SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_WARNING, "Grabbed by the Ghoulies", text.c_str(), nullptr);
+        return 5;
+    } else if (!note.empty()) {
+        std::printf("qilin_run: %s\n", note.c_str());
+    }
     fullscreen = fullscreen || settings.fullscreen;
     if (!audio_channels) audio_channels = settings.channels;
     host::set_console_language(settings.language);
@@ -429,6 +470,13 @@ int main(int argc, char** argv) {
     if (!headless) {
         std::string why;
         window = platform::Window::create("Grabbed by the Ghoulies", uint32_t(std::lround(480.0f * aspect)), 480, fullscreen, &why);
+        // Without one there's no input, menu or way to close it: the game
+        // ran on unseen, with sound, until ended in the task manager. A
+        // run that stops by itself (--frames) goes on as --headless does.
+        if (!window && !d3d.max_frames) {
+            std::fprintf(stderr, "qilin_run: can't open the game's window (%s); check the graphics driver supports Vulkan 1.3\n", why.c_str());
+            return 3;
+        }
         if (!window) std::printf("qilin_run: no window (%s); running without one\n", why.c_str());
     }
     // Controllers, read through the window's events; without a window, none.
@@ -461,10 +509,21 @@ int main(int argc, char** argv) {
     // The disc: the folder given, or the game's (its default.xbe's folder).
     const std::filesystem::path game_path = qilin::native_path(path);
     std::error_code dir_ec;
-    const std::filesystem::path disc = game_dir                                       ? qilin::native_path(game_dir)
-                                       : std::filesystem::is_directory(game_path, dir_ec) ? game_path
-                                                                                       : game_path.parent_path();
+    std::filesystem::path disc = game_dir                                       ? qilin::native_path(game_dir)
+                                 : std::filesystem::is_directory(game_path, dir_ec) ? game_path
+                                                                                 : game_path.parent_path();
+    if (disc.empty()) disc = ".";
     std::filesystem::path data = data_folder;
+    // Whole paths: a relative one (default.xbe given from the disc's own
+    // folder, or "disc" from a script's) made the drive's root a path with
+    // no parent, and the game's open of the disc's root failed as if the
+    // folder weren't there.
+    if (std::error_code ec; disc.is_relative()) {
+        if (auto whole = std::filesystem::absolute(disc, ec); !ec) disc = whole;
+    }
+    if (std::error_code ec; data.is_relative()) {
+        if (auto whole = std::filesystem::absolute(data, ec); !ec) data = whole;
+    }
     // A test run (selftest.txt, which the Direct3D side plays) gets a hard
     // disk of its own, empty each time: the player's saves aren't touched,
     // and the run starts the same way every time.
@@ -473,7 +532,7 @@ int main(int argc, char** argv) {
         std::filesystem::remove_all(data, ec);
         std::filesystem::create_directories(data, ec);
     }
-    host::register_kernel_io({disc.empty() ? std::filesystem::path(".") : disc, data, !headless});
+    host::register_kernel_io({disc, data, !headless});
     std::printf("qilin_run: disc %s, hard disk %s\n", qilin::utf8_path(disc).c_str(), qilin::utf8_path(data).c_str());
 
     // The main thread: its information block (fs:[0] = end of the exception
@@ -495,9 +554,10 @@ int main(int argc, char** argv) {
 
     std::printf("qilin_run: %u MB of guest RAM, %zu replacements registered; starting XAPI and the C runtime\n", ram_mb, host::hle_count());
     crt_startup(c);
-    std::printf("qilin_run: calling main at %08X\n", kGameMain);
-    rt::call(c, kGameMain);
-    if (c.ret_to != host::kReturnSentinel) rt::trap(kGameMain, "main returned somewhere else");
+    const uint32_t game_main = host::build_address("game main");
+    std::printf("qilin_run: calling main at %08X\n", game_main);
+    rt::call(c, game_main);
+    if (c.ret_to != host::kReturnSentinel) rt::trap(game_main, "main returned somewhere else");
     std::printf("qilin_run: main returned %u\n", c.eax);
     return 0;
 }

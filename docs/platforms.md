@@ -10,16 +10,16 @@ The game's code may never be distributed (it is made from the disc), so each dow
 
 ## What the player gives it
 
-An extracted disc: the folder holding `default.xbe` and the game's `bundles`, `demand` and `xwavebank` folders (`input=folder` in `game.txt`), made with extract-xiso or xdvdfs. The launcher runs `qilin identify <folder> --json --build "Grabbed by the Ghoulies (USA)"` (`recomp/src/identify.cpp`) when the folder is chosen and at every start:
+An extracted disc: the folder holding `default.xbe` and the game's `bundles`, `demand` and `xwavebank` folders, made with extract-xiso, xdvdfs or `qilin extract <image> --out <folder>`. The Windows download takes the Xbox disc image (`.iso` or `.xiso`) too (`input=either`, `extract_disc_images=1` in its `game.txt`, as The Simpsons: Road Rage's): the launcher has the kit's `qilin extract` unpack it once, into the data folder's `discs/`, and that folder is the input from then on. The Linux and macOS downloads take the folder (`input=folder`). The launcher runs `qilin identify <folder> --json --build "Grabbed by the Ghoulies (USA)"` (`recomp/src/identify.cpp`; on Windows with `--allow-disc-image`, which takes an image whole) when the disc is chosen and at every start:
 
 | Exit | When | The message says |
 |---|---|---|
 | 0 | the certificate's title ID is 4D530053 (MS-083) and the XBE's timestamp 1064426049 (24 September 2003): the USA release | "This is Grabbed by the Ghoulies (USA), MS-083 (built 24 September 2003): the right disc." |
-| 3 | another title ID | the game the certificate names, its region and ID, and what this download is for |
-| 3 | the same title ID, another timestamp | another release of the game: its region and build date, and the one needed |
-| 2 | no such folder; a file (such as the `.iso`) rather than a folder; no `default.xbe`; an XBE that doesn't parse; no `bundles`, `demand` or `xwavebank` folder (any case) | what's wrong and how to extract the disc |
+| 3 | another title ID | what was chosen (an extracted disc, an Xbox disc image), the game the certificate names, its region, ID and version, and what this download is for |
+| 3 | the same title ID, another timestamp | another release of the game: its region, ID, build date and version, and the one needed |
+| 2 | no such folder; the right disc's image, chosen itself or lying in the folder, without `--allow-disc-image` (told to extract it); with it, an image without one of the folders; another file; no `default.xbe` (with the folder inside that has one, if there is); an XBE that doesn't parse; no `bundles`, `demand` or `xwavebank` folder (any case) | what's wrong and how to extract the disc |
 
-`title`, `id` (the certificate's title ID, as "MS-083") and `version` (the certificate's version: 2 on the USA disc) describe what was chosen. Nothing is written; only `default.xbe` is read.
+`title`, `id` (the certificate's title ID, as "MS-083") and `version` (the certificate's version: 2 on the USA disc) describe what was chosen. Nothing is written; only `default.xbe` is read, or a disc image's file system and its `default.xbe`.
 
 ## The build on the player's computer
 

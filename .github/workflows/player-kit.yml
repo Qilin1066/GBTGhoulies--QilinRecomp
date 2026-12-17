@@ -69,7 +69,8 @@ jobs:
           top="unpacked/$PACKAGE"
           for f in "Play $TITLE.exe" README.txt kit/qilin.exe kit/lib/libghoulies_kit.a kit/lib/icon.o kit/include/guest.hpp \
                    kit/build-flags.txt kit/game.txt kit/files.txt kit/VERSION kit/toolchain/bin/x86_64-w64-mingw32-clang++.exe \
-                   LICENSES/llvm-mingw/LLVM-LICENSE.TXT LICENSES/nxdk/README.txt LICENSES/Zydis/LICENSE.txt; do
+                   LICENSES/llvm-mingw/LLVM-LICENSE.TXT LICENSES/nxdk/README.txt LICENSES/Zydis/LICENSE.txt \
+                   LICENSES/XbSymbolDatabase/LICENSE.txt LICENSES/XbSymbolDatabase/ODbL-1.0.txt LICENSES/XbSymbolDatabase/README.txt; do
             [ -f "$top/$f" ] || { echo "missing: $f" >&2; exit 1; }
           done
           (cd "$top" && find . -type f | sed 's|^\./||' | LC_ALL=C sort) > present.txt

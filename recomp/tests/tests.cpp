@@ -1,4 +1,5 @@
 #include "path.hpp"
+#include <format>
 #include <fstream>
 // Self-contained tests: build a tiny synthetic XBE in memory and run the
 // loader, decoder, CFG and lifter over it, and exercise the runtime helpers.
@@ -34,7 +35,9 @@
 #include "game_file.hpp"
 #include "lifter.hpp"
 #include "sha256.hpp"
+#include "shape.hpp"
 #include "xbe.hpp"
+#include "xdk_scan.hpp"
 #include "xiso.hpp"
 
 using namespace qilin;
@@ -403,6 +406,23 @@ Xiso::ReadFn reader(const std::vector<uint8_t>& img, uint64_t partition = 0) {
     };
 }
 
+// The image with `xbe` as its default.xbe (from sector 40) and `folders`
+// (directories) beside it, a chain to the right in the root's tree.
+std::vector<uint8_t> make_disc_with(const std::vector<uint8_t>& xbe, const std::vector<std::string>& folders) {
+    auto img = make_disc();
+    img.resize(40 * 2048 + (xbe.size() + 2047) / 2048 * 2048, 0);
+    std::vector<std::pair<uint32_t, DiscEntry>> root;
+    for (size_t k = 0; k <= folders.size(); ++k) {
+        const uint32_t off = uint32_t(k) * 32;
+        const uint16_t next = k == folders.size() ? 0 : uint16_t((off + 32) / 4);
+        if (k == 0) root.push_back({off, {"default.xbe", 0, next, 40, uint32_t(xbe.size()), 0x20}});
+        else root.push_back({off, {folders[k - 1], 0, next, 34, 2048, 0x10}});
+    }
+    put_dir(img, 0, 33, root);
+    std::memcpy(&img[40 * 2048], xbe.data(), xbe.size());
+    return img;
+}
+
 #include "input_cases.inc"
 
 // The MMX lane helpers the lifter emits (rt::mmx), against values worked by hand.
@@ -627,6 +647,46 @@ int main(int argc, char** argv) {
     CHECK(x.code_section_at(0x113FF) == &x.sections[0]);
     CHECK(x.code_section_at(0x11400) == nullptr);
     CHECK(x.code_section_at(0x12000) == nullptr);  // .rdata is not code
+
+    // ------------------------------------------------- other builds (shape.hpp)
+    {
+        // The build description: by hash, then by certificate.
+        const auto& usa = game::kBuilds[0];
+        CHECK(usa.pinned() && usa.sha256 == game::kSha256);
+        auto pick = game::select_build(usa.sha256, 0, 0, 0);
+        CHECK(pick.build == &usa && pick.match == game::BuildMatch::Pinned);
+        pick = game::select_build("0", usa.title_id, 1, usa.timestamp);  // the USA's certificate, another hash
+        CHECK(pick.build == &usa && pick.match == game::BuildMatch::Unchecked);
+        pick = game::select_build("0", usa.title_id, 4, 12345);  // a European certificate
+        CHECK(pick.build && pick.build->name == "Europe" && pick.match == game::BuildMatch::Unchecked);
+        pick = game::select_build("0", usa.title_id, 1, 12345);  // a USA certificate of another build
+        CHECK(pick.match == game::BuildMatch::None);
+        CHECK(game::select_build("0", 0x12345678u, 7, 0).match == game::BuildMatch::None);
+
+        // Patterns: parsed, found only where they match, "??" any byte.
+        CHECK(!BytePattern::parse("8B4").has_value() && !BytePattern::parse("8BZZ").has_value());
+        const auto p = BytePattern::parse("??????");
+        CHECK(p && p->bytes.size() == 3 && !p->fixed[0]);
+        const auto led = BytePattern::parse("90|C3");  // the address after the bytes leading up to it
+        CHECK(led && led->offset == 1 && led->bytes.size() == 2 && !BytePattern::parse("9|0C3").has_value());
+        const std::vector<uint32_t> found = find_pattern(x, *BytePattern::parse(std::format("{:02X}", x.u8(0x11000))), 1);
+        CHECK(found.size() == 1 && found[0] >= 0x11000 && found[0] < 0x11400);
+        const std::vector<uint32_t> none = find_pattern(x, *BytePattern::parse("0102030405060708090A0B0C0D0E0F"));
+        CHECK(none.empty());
+
+        // Every address game.hpp records as code has its anchor, once.
+        std::vector<uint32_t> anchored;
+        for (const Anchor& a : game::kAnchors) {
+            CHECK(a.symbol.empty() != a.pattern.empty());
+            if (!a.pattern.empty()) CHECK(BytePattern::parse(a.pattern).has_value());
+            anchored.push_back(a.pinned);
+        }
+        std::ranges::sort(anchored);
+        CHECK(anchored == game::anchored_addresses());
+
+        // The scan runs on any XBE (the synthetic one has no XDK libraries).
+        CHECK(scan_xdk_symbols(make_xbe()).empty());
+    }
 
     {
         auto bad = make_xbe();
@@ -1656,22 +1716,62 @@ int main(int argc, char** argv) {
             return d;
         };
         const auto right = with(kGhoulies.title_id, kGhoulies.timestamp, 1);
-        Identity i = identify_xbe(right, "");
+        // The releases as build.hpp describes them, with this test's
+        // executable as the pinned USA build.
+        const std::string right_sha = sha256_hex(right);
+        const game::BuildDescription releases[] = {
+            {"USA", "Grabbed by the Ghoulies (USA)", kGhoulies.title_id, 1, kGhoulies.timestamp, right_sha},
+            {"Europe", "Grabbed by the Ghoulies (Europe)", kGhoulies.title_id, 4, 0, {}},
+            {"Japan", "Grabbed by the Ghoulies (Japan)", kGhoulies.title_id, 2, 0, {}},
+        };
+        auto id_xbe = [&](std::span<const uint8_t> x, std::string_view missing) { return identify_xbe(x, missing, kGhoulies, {}, releases); };
+        auto id = [&](const fs::path& input, std::string_view want = {}, bool image = false) {
+            return identify(input, want, kGhoulies, image, releases);
+        };
+        Identity i = id_xbe(right, "");
         CHECK(i.code == 0 && i.ok && i.title == "Grabbed by the Ghoulies (USA)" && i.id == "MS-083" && i.version == "0");
+        CHECK(i.build == "USA" && i.checked);
         CHECK(i.message == "This is Grabbed by the Ghoulies (USA), MS-083 (built 24 September 2003): the right disc.");
 
-        i = identify_xbe(with(0x4D530004u, kGhoulies.timestamp, 1), "");
+        i = id_xbe(with(0x4D530004u, kGhoulies.timestamp, 1), "");
         CHECK(i.code == 3 && !i.ok && i.id == "MS-004" && i.title == "T\xF0\x9F\x98\x80 (USA)");
-        CHECK(i.message.contains("(USA, MS-004), not Grabbed by the Ghoulies.") &&
+        CHECK(i.message.contains("(USA, MS-004, version 0), not Grabbed by the Ghoulies.") &&
               i.message.ends_with("This download is for Grabbed by the Ghoulies (USA), MS-083 (built 24 September 2003)."));
 
-        i = identify_xbe(with(kGhoulies.title_id, kGhoulies.timestamp + 20 * 86400, 4), "");
-        CHECK(i.code == 3 && !i.ok && i.id == "MS-083" && i.title == "T\xF0\x9F\x98\x80 (Europe)");
-        CHECK(i.message.starts_with("This is Grabbed by the Ghoulies (Europe), but another release of it: its default.xbe was built 14 October 2003"));
+        // Another release, by its certificate: unchecked, named with its
+        // hash, timestamp, title ID and regions, and not built yet (the
+        // runtime still holds USA-only addresses: game.hpp's kRuntimePinned).
+        {
+            const auto europe = with(kGhoulies.title_id, kGhoulies.timestamp + 20 * 86400, 4);
+            i = id_xbe(europe, "");
+            CHECK(!game::kRuntimePinned.empty());
+            CHECK(i.code == 3 && !i.ok && i.id == "MS-083" && i.title == "Grabbed by the Ghoulies (Europe)" && i.build == "Europe" && !i.checked);
+            CHECK(i.message.starts_with("This is Grabbed by the Ghoulies (Europe), MS-083 version 0: a release this port knows by its certificate (SHA-256 " +
+                                        sha256_hex(europe) + ", timestamp 1066154049 (built 14 October 2003), title ID 4D530053, regions 4 (Europe)), "
+                                        "but has only been checked against the USA release. It can't be built yet"));
+            CHECK(i.message.ends_with("This download is for Grabbed by the Ghoulies (USA), MS-083 (built 24 September 2003)."));
+            i = id_xbe(with(kGhoulies.title_id, 1083196800u, 2), "");
+            CHECK(i.code == 3 && i.build == "Japan" && i.title == "Grabbed by the Ghoulies (Japan)" && i.message.contains("regions 2 (Japan)"));
+            // The USA certificate on other bytes: changed or damaged, refused.
+            auto changed = right;
+            changed.push_back(0x90);
+            i = id_xbe(changed, "");
+            CHECK(i.code == 3 && !i.ok && i.build == "USA" && !i.checked);
+            CHECK(i.message == "This is Grabbed by the Ghoulies (USA) by its certificate, but its default.xbe isn't the one this port was checked "
+                               "against: its SHA-256 is " + sha256_hex(changed) + ", not " + right_sha +
+                               ". It has been changed (patched) or damaged: extract it from your disc again. This download is for Grabbed by "
+                               "the Ghoulies (USA), MS-083 (built 24 September 2003).");
+            // The USA region with another timestamp: no release described.
+            i = id_xbe(with(kGhoulies.title_id, kGhoulies.timestamp + 86400, 1), "");
+            CHECK(i.code == 3 && i.build.empty() && i.message.starts_with("This is Grabbed by the Ghoulies (USA, MS-083), but a release this port "
+                                                                          "doesn't know: its default.xbe was built 25 September 2003"));
+            // The real build.hpp: this test's executable isn't the pinned one.
+            CHECK(identify_xbe(right, "").message.contains("changed (patched) or damaged"));
+        }
 
-        i = identify_xbe(right, "bundles");
+        i = id_xbe(right, "bundles");
         CHECK(i.code == 2 && !i.ok && i.title == "Grabbed by the Ghoulies (USA)" && i.message.contains("no bundles folder"));
-        CHECK(identify_xbe(std::vector<uint8_t>{9, 0}, "").code == 2);
+        CHECK(id_xbe(std::vector<uint8_t>{9, 0}, "").code == 2);
         CHECK(xbe_date(0) == "1 January 1970" && xbe_date(951782400) == "29 February 2000" && xbe_date(kGhoulies.timestamp) == "24 September 2003");
 
         // On a folder, as the launcher runs it (a Unicode name, any case).
@@ -1685,15 +1785,15 @@ int main(int argc, char** argv) {
             output.write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size()));
         };
         put(dir / "default.xbe", right);
-        i = identify(dir);
+        i = id(dir);
         CHECK(i.code == 2 && i.message.contains("no demand folder"));
         fs::create_directories(dir / "DEMAND");
-        CHECK(identify(dir).code == 0);
-        CHECK(identify(dir, "Grabbed by the Ghoulies (USA)").code == 0);
-        CHECK(identify(dir / "default.xbe").code == 0);
-        CHECK(identify(dir, "Grabbed by the Ghoulies (Europe)").code == 2);
-        CHECK(identify(dir / "missing").code == 2);
-        i = identify(dir / "Bundles");
+        CHECK(id(dir).code == 0);
+        CHECK(id(dir, "Grabbed by the Ghoulies (USA)").code == 0);
+        CHECK(id(dir / "default.xbe").code == 0);
+        CHECK(id(dir, "Grabbed by the Ghoulies (Europe)").code == 2);
+        CHECK(id(dir / "missing").code == 2);
+        i = id(dir / "Bundles");
         CHECK(i.code == 2 && i.message.starts_with("There's no default.xbe in this folder."));
         // default.xbe by another case, as some extractors write it (told
         // apart on Linux and macOS's case-sensitive volumes).
@@ -1703,16 +1803,52 @@ int main(int argc, char** argv) {
             fs::create_directories(other / "demand");
             fs::create_directories(other / "xwavebank");
             put(other / "Default.XBE", right);
-            CHECK(identify(other).code == 0);
+            CHECK(id(other).code == 0);
             CHECK(Xbe::load(utf8_path(other / "default.xbe")).has_value());
             CHECK(!Xbe::load(utf8_path(other / "missing.xbe")).has_value());
         }
         const uint8_t two[] = {9, 0};
         put(dir / "game.iso", two);
-        i = identify(dir / "game.iso");
+        i = id(dir / "game.iso");
         CHECK(i.code == 2 && i.message.starts_with("This is a file, not a folder."));
+        // A disc image of another game, chosen itself or in the folder
+        // chosen: named from its default.xbe, as an image. The right one:
+        // told to be extracted, or with --allow-disc-image taken (its
+        // folders there).
+        {
+            const auto other_game = with(0x4D530004u, kGhoulies.timestamp, 1);
+            const fs::path others = dir / "others";
+            fs::create_directories(others);
+            put(others / "Other.iso", make_disc_with(other_game, {"bundles", "demand", "xwavebank"}));
+            i = id(others / "Other.iso");
+            CHECK(i.code == 3 && !i.ok && i.id == "MS-004" &&
+                  i.message.starts_with("This Xbox disc image is T\xF0\x9F\x98\x80 (USA, MS-004, version 0), not Grabbed by the Ghoulies."));
+            CHECK(id(others / "Other.iso", {}, true).code == 3);
+            i = id(others);
+            CHECK(i.code == 3 && i.message.starts_with("This folder holds the disc image Other.iso, not the extracted disc. This Xbox disc image is T"));
+            const fs::path mine = dir / "mine";
+            fs::create_directories(mine);
+            put(mine / "Ghoulies.iso", make_disc_with(right, {"Bundles", "Demand", "XWaveBank"}));
+            i = id(mine / "Ghoulies.iso");
+            CHECK(i.code == 2 && i.id == "MS-083" && i.message.starts_with("This is the disc image of Grabbed by the Ghoulies (USA), the right disc"));
+            i = id(mine);
+            CHECK(i.code == 2 && i.message.contains("It is Grabbed by the Ghoulies (USA), the right disc.") && i.message.contains("extract-xiso"));
+            i = id(mine / "Ghoulies.iso", "Grabbed by the Ghoulies (USA)", true);
+            CHECK(i.code == 0 && i.ok && i.message.ends_with(": the right disc."));
+            put(mine / "Part.iso", make_disc_with(right, {"bundles", "xwavebank"}));
+            i = id(mine / "Part.iso", {}, true);
+            CHECK(i.code == 2 && i.message.contains("no demand folder"));
+            // Another game extracted: said to be the extracted disc.
+            const fs::path other_dir = dir / "other-dir";
+            fs::create_directories(other_dir / "bundles");
+            fs::create_directories(other_dir / "demand");
+            fs::create_directories(other_dir / "xwavebank");
+            put(other_dir / "default.xbe", other_game);
+            i = id(other_dir);
+            CHECK(i.code == 3 && i.message.starts_with("This extracted disc is T\xF0\x9F\x98\x80 (USA, MS-004, version 0), not "));
+        }
         put(dir / "default.xbe", two);
-        CHECK(identify(dir).code == 2);
+        CHECK(id(dir).code == 2);
         fs::remove_all(dir, ec);
 
 #ifdef QILIN_EXE
@@ -1742,9 +1878,12 @@ int main(int argc, char** argv) {
                 return std::pair{code, std::string(std::istreambuf_iterator<char>(in), {})};
             };
             auto [code, text] = run_identify(unicode);
-            CHECK(code == 0 && text.starts_with("{\"ok\": true, \"title\": \"Grabbed by the Ghoulies (USA)\""));
+            // (This test's default.xbe has the USA certificate but not its
+            // bytes: refused as changed, which shows it was read.)
+            CHECK(code == 3 && text.starts_with("{\"ok\": false, \"title\": \"T") && text.contains("\"build\": \"USA\", \"checked\": false") &&
+                  text.contains("changed (patched) or damaged"));
             std::tie(code, text) = run_identify(unicode / "default.xbe");
-            CHECK(code == 0 && text.starts_with("{\"ok\": true"));
+            CHECK(code == 3 && text.contains("changed (patched) or damaged"));
             // A name it can't find comes back in the message as it was given.
             const std::u8string missing = u8"é保存-missing";
             std::tie(code, text) = run_identify(unicode / fs::path(missing));
@@ -1755,7 +1894,8 @@ int main(int argc, char** argv) {
 
         Identity quoted;
         quoted.message = "a \"b\"\n";
-        CHECK(to_json(quoted) == "{\"ok\": false, \"title\": \"\", \"id\": \"\", \"version\": \"\", \"message\": \"a \\\"b\\\"\\n\"}\n");
+        CHECK(to_json(quoted) ==
+              "{\"ok\": false, \"title\": \"\", \"id\": \"\", \"version\": \"\", \"build\": \"\", \"checked\": false, \"message\": \"a \\\"b\\\"\\n\"}\n");
     }
 
     // ---------------------------------------------------------------- fprem

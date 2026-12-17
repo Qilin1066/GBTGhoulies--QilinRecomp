@@ -11,6 +11,36 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+- `qilin identify` names the release with `build.hpp`'s `select_build`: the USA build by its `default.xbe`'s SHA-256 (it went by the title ID and timestamp, leaving a changed `default.xbe` to `qilin_run`); a Europe and Japan disc as an unchecked release, with its SHA-256, timestamp, title ID and regions, and that it can't be built yet (exit 3); the USA certificate on another SHA-256 as changed or damaged. Its JSON adds `"build"` and `"checked"`. `qilin_run` runs the `default.xbe` the game was lifted from (the lift records its SHA-256 in `gen/build.cpp`, `kBuildSha256`), not only the USA one.
+- Licences: XbSymbolDatabase is compiled into the download's `qilin` now. Its library is MIT, but its signature database files are marked ODbL-1.0, whose text upstream doesn't ship: `third_party/xbsymboldatabase/ODbL-1.0.txt` is added, and every download carries `LICENSES/XbSymbolDatabase` with `LICENSE.txt`, `ODbL-1.0.txt` and a README saying what is included (it said "None of its code is included"). The Windows, Linux and macOS checks and the Android packager look for them.
+- README, "Your disc": the releases (USA supported, Europe and Japan unchecked), what identify says about each, what to report, and the shared save folder (same title ID; whether another release takes USA saves depends on its signature key, untested).
+- Groundwork for the European and Japanese releases: `build.hpp` describes each release (the USA build pinned by its SHA-256, Europe and Japan unchecked, known by their certificate), picked by hash, then title ID, region and timestamp. `qilin lift` runs XbSymbolDatabase's scan itself (now vendored in `third_party/xbsymboldatabase`) instead of reading the committed `xdk_symbols.inc`, finds every code address `game.hpp` records by its XDK symbol or a byte pattern (`recomp/src/anchors.inc`, made by the new `qilin anchors`), derives `.text`'s regions and the libraries' ranges from them, and writes what it found into `gen/build.cpp`, from which the runtime takes its XDK symbols, D3D's globals (the device pointer, render-state, texture-stage and stream tables) and the addresses it hooks. On the USA build every finding is checked against the recorded value (the lift output is byte-identical); an unchecked build stops with what wasn't found and what the runtime still knows only by the USA addresses. `qilin xdk-symbols <game>` prints the scan.
+- The window opens at three quarters of the screen's usable area each way (it opened at 90%: about 2985x1289 on a 3440x1440 screen, nearly all of it).
+- The Windows download takes the Xbox disc image (.iso or .xiso) as well as the extracted folder: the launcher has the download's `qilin extract` unpack it once, into its data folder (`qilin identify --allow-disc-image`, as The Simpsons: Road Rage's)
+- `qilin identify` names what a wrong choice is: an Xbox disc image, chosen or lying in the folder chosen, is read for its default.xbe (another game or release named, the right one told to be extracted), and another game's message says whether it is an extracted disc or an image, with its version; another release's gives its ID. The README's new "Your disc" section says which disc works, what to choose and what the check says; the players' READMEs give the memory needed (2 GB)
+- A settings file that can't be written (a full disk, the file held by a sync client or a virus scanner) is said on screen when the menu closes, not only on a console the launcher doesn't show, so the player knows the changes last only until the game closes
+- Settings menu: "Quit the game" asks first ("Keep playing" is focused; Esc or the controller's cancel button keeps playing). It sits beside Close, where a controller press or a slip of the mouse lands, and used to quit at once, losing what the game hadn't saved
+- A texture drawn from a picture the game rendered earlier (a render or depth target) can no longer be drawn from freed GPU memory: the renderer kept its texture bindings for a target after the target was given back and destroyed, and a new one that happened to get the same handle used them (wrong textures, or a crash with VK_ERROR_DEVICE_LOST)
+- The settings menu and the frame-time overlay are no longer rewritten while the GPU still draws them: their buffers were a ring as long as the window's images (two with vsync on), not the three frames the renderer keeps in flight, which with vsync turned off and the GPU behind could garble the menu or crash
+- A Vulkan failure that stops the game names the error (`VK_ERROR_DEVICE_LOST`, `VK_ERROR_OUT_OF_DEVICE_MEMORY`, ...) and says what to try (update the driver, lower the render resolution), not only a bare number such as -4
+- With FSR 3 upscaling (Quality, Balanced, Performance), depth-offset decals such as projected shadows sit on their surfaces as at native resolution: the offset no longer grows by the upscale factor (up to twice in Performance mode)
+- The log lists every Vulkan device (its index for `--gpu`, kind and Vulkan version) and which one draws; when none can, a driver older than Vulkan 1.3 is named with a hint to update it, and a wrong `--gpu` number lists the ones there are
+- Read `ghoulies.ini` whatever the case of its sections, names and words (`VSync = On`, `[Display]`), as a hand edit may write them; they were ignored with a warning before
+- `run-errors.log` no longer fills with disc reads that ran at an ordinary disk's speed: a read is logged as slow only past 3 ms plus its bytes' time at 50 MB/s
+- `--game-dir` naming something that isn't a folder is refused at start with a clear message, rather than the game showing its disc-error screen
+- Alt+Enter switches full screen without also pressing Start (Return's default control)
+- Closing the window while the settings menu is open keeps that visit's changes
+- Starting once with `--fullscreen` no longer makes full screen the saved setting for every later start
+- Choosing a controller input on the Controls page waits until the controller is let go, so a stick still pushed isn't taken as the choice
+- With no sound device the log says so once instead of every second
+- If the game's window can't be opened (no Vulkan 1.3 driver, a broken display) it says so and stops, instead of running on unseen with no way to close it
+- A disc or data folder given as a relative path (or default.xbe started from its own folder) works: the game's open of the disc's root no longer fails
+- A second copy of the game on the same data folder says the game is already running and stops, instead of the two writing over each other's saves and settings
+- Binding a key on the Controls page takes it off a control it was written on by hand in another case ("space" and "Space")
+- Controller rumble through SDL (every pad on Linux and macOS, non-XInput pads on Windows) lasts as long as the game asks, instead of stopping after 250 ms
+- The launcher: a build that fails because the drive filled up says so, naming the drive and its free space (it said only "failed (exit code 1)", with "No space left on device" in build.log), and its text wraps only between words (a file type such as `.wbfs` was split as "(." and "wbfs").
+- Windows: the data folder's `.lock` file is no longer left behind after the game closes. It is deleted when it is let go, by the game or by Windows however the game ends, as in Billy Hatcher; a player took the one left there for a sign the game hadn't closed properly.
+
 ## [0.52.6] - 2026-12-16
 
 - Choose which controller button, trigger or stick direction presses each control in the settings menu's Controls page (saved in `[controller]` in `ghoulies.ini`; Back to the defaults resets keys and buttons)
@@ -357,7 +387,6 @@ The first seven from a review of the graphics code against the NV2A and the game
 ### Fixed
 - **The scheduler's first clock read** initialises its state before sampling `now`. The subtraction's operands could previously be evaluated in the other order, making the first sample earlier than the clock's start and wrapping the unsigned elapsed time. The new timer integration regression caught it on Clang/Linux ARM64/macOS; the exact bounds check is retained.
 - **MSVC warnings-as-errors**: MMX scalar lane masks use a right shift from `UINT64_MAX`, which works for 64-bit lanes without a syntactically out-of-range left shift in a conditional's unused branch. MSVC rejected that branch while instantiating the existing MMX regression checks. Lane-mask values are unchanged.
-
 
 ## [0.45.0] - 2026-11-22
 
@@ -833,7 +862,6 @@ D3D state stays at API level (decided): the setters are rewritten natively. The 
 - **The 30 `D3DDevice_SetRenderState_X` functions:** each value into its slot of D3D's render-state table, with the dirty bits the original sets, from a table read off the originals.
 - **`D3DDevice_GetProjectionViewportMatrix`** stops the runtime, named, until the derived matrix is reproduced (it was lifted, and would have read a matrix nothing computes).
 
-
 ## [0.18.0] - 2026-11-18
 D3DX is lifted, and the first state setters are in. The game sets its transforms and stops at its first viewport.
 
@@ -841,7 +869,6 @@ D3DX is lifted, and the first state setters are in. The game sets its transforms
 - **D3DX lifted** (the `D3DX` section, 24 functions of matrix and vector maths): 2,376 difftest trials, 0 mismatches.
 - **`D3DDevice_SetTransform`** (the matrix into the device and its dirty bits, as the original) and **`D3DDevice_SetRenderState_Simple`** (the GPU method and value kept; the D3D value is already in `D3D__RenderState`). **`D3DDevice_GetTransform`** lifted.
 - **`graphics.md`: the open design question** for D3D state: native setters at API level, or lifting D3D's setters and reading the GPU commands they write.
-
 
 ## [0.17.0] - 2026-11-18
 Vertex programs are decoded, and the game creates all its shaders. It stops at its first transform.
@@ -853,7 +880,6 @@ Vertex programs are decoded, and the game creates all its shaders. It stops at i
 
 ### Fixed
 - **`qilin_gfx_tests`** reports failures of its GPU-free checks even where there's no Vulkan device to run the rest.
-
 
 ## [0.16.0] - 2026-11-18
 Guest RAM is mapped at the Xbox kernel's windows, D3D's resource code is lifted, and the game creates its textures. It stops at its first vertex shader.
@@ -867,7 +893,6 @@ Guest RAM is mapped at the Xbox kernel's windows, D3D's resource code is lifted,
 ### Fixed
 - **Multisampling:** `0x11` is `D3DMULTISAMPLE_NONE` on the Xbox; the game asks for none, and the runtime no longer says it's unmodelled. Other types now stop the runtime.
 - **Frame buffers have guest memory** behind them, as the original's do, so a CPU lock (the disc-error screen) writes RAM and not address 0.
-
 
 ## [0.15.0] - 2026-11-18
 Audio starts. XACT, the audio engine, is lifted; DirectSound beneath it is replaced over a software mixer. XGraphics is lifted too. The game gets through its audio start-up and first asset loads, and stops at its first texture.
@@ -886,7 +911,6 @@ Audio starts. XACT, the audio engine, is lifted; DirectSound beneath it is repla
 - **Preloaded XBE sections** start with a reference count of 1, as the kernel's loader counts them; a title's `XeLoadSection` on one stopped the runtime.
 - **Difftest:** the guest context gained the MMX registers.
 
-
 ## [0.14.0] - 2026-11-18
 The renderer, on Vulkan 1.3, and the first Direct3D replacements over it. The game creates its graphics device on Vulkan and runs as far as its audio engine.
 
@@ -904,7 +928,6 @@ The renderer, on Vulkan 1.3, and the first Direct3D replacements over it. The ga
 ### Changed
 - **Contiguous memory stays below 256 MB** whatever the RAM size, as the Xbox's 28-bit physical addresses do: D3D masks resource addresses to them.
 
-
 ## [0.13.0] - 2026-11-18
 The file system. XAPI's and the C runtime's start-up now complete, and the game's `main` runs until its first Direct3D call.
 
@@ -919,7 +942,6 @@ The file system. XAPI's and the C runtime's start-up now complete, and the game'
 
 ### Fixed
 - **The main thread's TLS block** is at the top of its stack, as the kernel places it, with its pointer word and template copied as XAPI's thread start routine does. Before, the stack started over it and `SetLastError` wrote through a stray pointer, so the first failed call returned to the wrong place.
-
 
 ## [0.12.0] - 2026-11-18
 XAPI is lifted too, and the runtime implements the Xbox kernel beneath it. Start-up runs XAPI's own process initialisation and gets as far as its first file.

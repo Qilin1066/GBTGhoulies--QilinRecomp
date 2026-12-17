@@ -17,14 +17,20 @@
 //                                             lift to C++ (generated code: never commit it)
 //   qilin image    <game> <out.bin>           flat guest image (for the differential tests)
 //   qilin coverage <game> [--list]            byte accounting: code / tables / padding / unknown
-//   qilin identify <disc folder> --json [--build <title>]
-//                                             what the player's extracted disc is, as one JSON
+//   qilin xdk-symbols <game>                  the XDK symbols XbSymbolDatabase finds (any build)
+//   qilin anchors  <game>                     anchors.inc for the pinned build: how each recorded
+//                                             address is found in another (game.hpp, shape.hpp)
+//   qilin identify <disc folder> --json [--build <title>] [--allow-disc-image]
+//                                             what the player's extracted disc (or with
+//                                             --allow-disc-image a disc image) is, as one JSON
 //                                             object (identify.hpp): exit 0 the supported build,
 //                                             3 another game or release, 2 unreadable
 //
 // Every command that reads the executable refuses a build other than the
 // supported one (build.hpp's SHA-256) unless given --any-build, which reads
-// it with none of game.hpp's facts.
+// it with none of game.hpp's facts. `lift` of another release build.hpp
+// describes (unchecked: known by its certificate) finds what it can of it by
+// shape and stops naming what it couldn't (build_facts.hpp).
 // Exit status is non-zero on any error; nothing fails silently.
 #include <array>
 #include <algorithm>
@@ -45,6 +51,7 @@
 #include <string_view>
 #include <vector>
 
+#include "build_facts.hpp"
 #include "cfg.hpp"
 #include "decoder.hpp"
 #include "game.hpp"
@@ -54,6 +61,7 @@
 #include "lifter.hpp"
 #include "sha256.hpp"
 #include "xbe.hpp"
+#include "xdk_scan.hpp"
 #include "xiso.hpp"
 
 #ifndef QILIN_VERSION
@@ -118,7 +126,9 @@ int usage() {
                "  qilin lift     <game> --out <dir> [--range lo-hi] [--only addr] [--inline n]\n"
                "  qilin image    <game> <out.bin>\n"
                "  qilin coverage <game> [--list]   (exit 3 while any lifted byte is unaccounted for)\n"
-               "  qilin identify <disc folder> --json [--build <title>]\n"
+               "  qilin xdk-symbols <game>\n"
+               "  qilin anchors  <game>\n"
+               "  qilin identify <disc folder> --json [--build <title>] [--allow-disc-image]\n"
                "  qilin --version\n"
                "  --any-build: read an executable that is not the supported build\n");
     return 2;
@@ -147,7 +157,7 @@ std::optional<uint32_t> parse_dec(std::string_view s) {
 }
 
 std::optional<std::string> validate_command(std::string_view command, std::span<const std::string_view> args) {
-    constexpr std::array commands = {"info", "imports", "disc", "extract", "cfg", "align", "suspects", "insns", "lift", "image", "coverage"};
+    constexpr std::array commands = {"info", "imports", "disc", "extract", "cfg", "align", "suspects", "insns", "lift", "image", "coverage", "xdk-symbols", "anchors"};
     if (!std::ranges::contains(commands, command)) return "unknown command: " + std::string(command);
     std::set<std::string_view> seen;
     size_t positional = 0;
@@ -373,9 +383,24 @@ std::string dispatch_table(std::span<const uint32_t> fns) {
     return out;
 }
 
-int cmd_lift(const Xbe& xbe, Decoder& dec, std::span<const std::string_view> args) {
+int cmd_lift(const Xbe& xbe, std::span<const uint8_t> file, const game::SelectedBuild& selected, Decoder& dec, std::span<const std::string_view> args) {
     auto outdir = opt(args, "--out");
     if (!outdir) return usage();
+    // What the build has where (build_facts.hpp): for the pinned build, the
+    // anchors and what is derived from them checked against game.hpp; for
+    // another (--any-build), its XDK symbols only. The runtime takes them
+    // from gen/build.cpp.
+    FoundBuild found;
+    if (g_supported) {
+        auto facts = find_build_facts(xbe, file, selected);
+        if (!facts) {
+            std::println(stderr, "qilin: error: {}", facts.error());
+            return 3;
+        }
+        found = std::move(*facts);
+    } else {
+        found.symbols = scan_xdk_symbols(file);
+    }
     // What is lifted whole: the regions the analysis has drawn, or for another build, all of .text.
     std::vector<Range> ranges = lifted_regions();
     if (ranges.empty())
@@ -591,6 +616,7 @@ int cmd_lift(const Xbe& xbe, Decoder& dec, std::span<const std::string_view> arg
     table += dispatch_table(done);
     table += "}  // namespace qilin::gen\n";
     write_file(dir / "table.cpp", table);
+    write_file(dir / "build.cpp", build_tables_source(found, g_supported ? selected.build->name : std::string_view{}, sha256_hex(file)));
     write_file(dir / "failures.txt", failures);
     write_file(dir / "secondary.txt", secondary);
     std::string tail_only;
@@ -686,23 +712,24 @@ int cmd_extract(const std::string& path, std::span<const std::string_view> args)
 // exit codes 0, 3 and 2.
 int cmd_identify(int argc, char** argv) {
     std::optional<std::string> path, build;
-    bool json = false;
+    bool json = false, allow_disc_image = false;
     std::string problem;
     for (int i = 2; i < argc; ++i) {
         const std::string_view a = argv[i];
         if (a == "--json") json = true;
+        else if (a == "--allow-disc-image") allow_disc_image = true;
         else if (a == "--build" && i + 1 < argc) build = argv[++i];
         else if (!a.starts_with("-") && !path) path = std::string(a);
         else problem = std::format("identify: unexpected argument {}", a);
     }
-    if (!path) problem = "identify takes one folder";
+    if (!path) problem = allow_disc_image ? "identify takes one disc image or folder" : "identify takes one folder";
     if (!json) problem = "identify needs --json";
     Identity id;
     if (!problem.empty()) {
         id.message = problem;
     } else {
         try {
-            id = identify(qilin::native_path(*path), build.value_or(""));
+            id = identify(qilin::native_path(*path), build.value_or(""), kGhoulies, allow_disc_image);
         } catch (const std::exception& e) {
             id = Identity{};
             id.message = std::format("The recompiler failed: {}.", e.what());
@@ -726,15 +753,46 @@ int run(std::string_view cmd, const std::string& path, std::span<const std::stri
     }
     const Xbe& xbe = *loaded;
     const std::string hash = sha256_hex(file);
-    const bool recorded = !game::kSha256.empty(), supported = recorded && hash == game::kSha256;
+    // The build description (build.hpp): by hash, then by certificate.
+    const game::SelectedBuild selected = game::select_build(hash, xbe.cert.title_id, xbe.cert.region, xbe.timestamp);
+    const bool recorded = !game::kSha256.empty(), supported = selected.match == game::BuildMatch::Pinned;
     g_supported = supported;
-    if (recorded && !supported && !flag(args, "--any-build")) {
+    if (cmd == "xdk-symbols") {
+        std::print("{}", xdk_symbol_lines(scan_xdk_symbols(file)));
+        return 0;
+    }
+    const bool any_build = flag(args, "--any-build");
+    if (cmd == "lift" && selected.match == game::BuildMatch::Unchecked && !any_build) {
+        // Found by shape as far as it goes, then stopped, naming the rest.
+        auto facts = find_build_facts(xbe, file, selected);
+        std::println(stderr, "qilin: error: {}", facts ? std::string("an unchecked build lifted") : facts.error());
+        std::println(stderr, "  To pin it (build.hpp's kBuilds): SHA-256 {}, timestamp {}, title ID {:08X}, regions {}.", hash, xbe.timestamp,
+                     xbe.cert.title_id, xbe.cert.region);
+        return 3;
+    }
+    if (recorded && !supported && !any_build) {
         std::println(stderr,
                      "qilin: error: this is not the supported build of {} (USA).\n"
                      "  its SHA-256:  {}\n  supported:    {}\n"
                      "  (--any-build reads it all the same; nothing the project records is valid for it)",
                      game::kTitle, hash, game::kSha256);
+        if (selected.match == game::BuildMatch::Unchecked)
+            std::println(stderr, "  By its certificate it is {}, which this port doesn't pin yet: `qilin lift` reports what it finds of it.",
+                         selected.build->title);
         return 4;
+    }
+    if (cmd == "anchors") {
+        if (!supported) {
+            std::println(stderr, "qilin: error: anchors are made from the pinned build only");
+            return 4;
+        }
+        auto text = make_anchors(xbe, file);
+        if (!text) {
+            std::println(stderr, "qilin: error: {}", text.error());
+            return 3;
+        }
+        std::print("{}", *text);
+        return 0;
     }
     if (cmd == "info") {
         const std::string js = xbe.to_json();
@@ -743,6 +801,8 @@ int run(std::string_view cmd, const std::string& path, std::span<const std::stri
         std::println("file size: {} bytes", file.size());
         std::println("sha256: {}", hash);
         std::println("build: {}", supported ? "the supported build" : recorded ? "NOT the supported build" : "no supported build is recorded yet (build.hpp)");
+        if (selected.build)
+            std::println("build description: {} ({})", selected.build->title, supported ? "pinned" : "unchecked: known by its certificate");
         return 0;
     }
     if (cmd == "imports") {
@@ -855,7 +915,7 @@ int run(std::string_view cmd, const std::string& path, std::span<const std::stri
         std::println("unknown bytes in lifted regions: {}", lifted_unknown);
         return lifted_unknown ? 3 : 0;
     }
-    if (cmd == "lift") return cmd_lift(xbe, dec, args);
+    if (cmd == "lift") return cmd_lift(xbe, file, selected, dec, args);
     return usage();
 }
 

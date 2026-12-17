@@ -46,6 +46,22 @@ int main() {
         numeric += "trailing\n";
         warnings.clear();
         CHECK(parse_settings(numeric, warnings).volume == default_settings().volume && warnings.size() == 1);
+        warnings.clear();
+        // Sections, names and words in any case, as a hand edit may write
+        // them; the sound device's name and the keys keep theirs.
+        {
+            const Settings c = parse_settings("[Display]\nVSync = Off\nFrame_Rate = Unlimited\nAntialiasing = FSR3\nFSR3_Mode = Quality\n"
+                                              "Aspect = Auto\nResolution = AUTO\n[SOUND]\nMute_Unfocused = TRUE\nDevice = USB Headset\n"
+                                              "[Controls]\nRumble = No\nA = Space, K\n[Controller]\nB = A\nX = None\n",
+                                              warnings);
+            CHECK(warnings.empty());
+            CHECK(!c.vsync && c.frame_rate == Settings::FrameRate::Unlimited && c.fsr3 == Settings::Fsr3::Quality);
+            CHECK(!c.aspect_w && !c.aspect_h && c.resolution == 0 && c.mute_unfocused && !c.rumble);
+            CHECK(c.sound_device == "USB Headset" && c.keys[kCtlA] == std::vector<std::string>({"Space", "K"}));
+            CHECK(c.pad[kCtlB] == kCtlA && c.pad[kCtlX] == kControlCount);
+            CHECK(parse_settings("[display]\nvsync = maybe\n", warnings).vsync == default_settings().vsync && warnings.size() == 1);
+            warnings.clear();
+        }
 
         s.sound_device = "  USB #2 \"studio\" \\ path\nmodel\t";
         s.keys[kCtlA] = {",", "#", "Right Shift"};

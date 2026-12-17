@@ -5,9 +5,9 @@
 program translated into C++ and compiled for your PC, drawn with Vulkan.
 
 No game data is included. You need your own copy of the game: @RELEASE@,
-its disc image extracted to a folder (for example with extract-xiso or
-xdvdfs). That gives a folder holding default.xbe and the folders bundles,
-demand, xwavebank and the rest.
+as an Xbox disc image (.iso or .xiso), or extracted to a folder (for
+example with extract-xiso or xdvdfs) holding default.xbe and the folders
+bundles, demand, xwavebank and the rest.
 
 Changes: CHANGELOG.md on the project's page.
 
@@ -16,16 +16,17 @@ Playing
 -------
 1. Unzip the download anywhere. Building the game needs about 2 GB free.
 2. Open the folder and double-click "Play @TITLE@.exe".
-3. Click "Choose your disc folder" and pick the folder you extracted the
-   disc into (the one holding default.xbe), or drag the folder onto the
-   window. It tells you straight away if it's the wrong game or another
-   release.
+3. Click "Choose your disc" and pick your Xbox disc image (.iso or .xiso)
+   or the folder you extracted the disc into (the one holding default.xbe),
+   or drag either onto the window. It tells you straight away if it's the
+   wrong game or another release. A disc image is extracted once, on your
+   PC, into the data folder's discs folder (it needs that much free space).
 4. Wait for the first build: a few minutes (up to 15 on a slower PC). Your
    game files never leave your PC.
 5. Click Play. The window hides while the game runs. "Add a desktop
    shortcut" puts Play @TITLE@ on your desktop.
 
-After that, Play @TITLE@.exe remembers your disc folder (even in a new
+After that, Play @TITLE@.exe remembers your disc (even in a new
 download folder), and Play starts the game straight away. After an update
 it builds the game again first, recompiling only what changed.
 
@@ -40,8 +41,9 @@ If Windows says "Windows protected your PC": More info, then Run anyway.
 (The download isn't signed.) Or before unpacking, right-click the zip,
 Properties, tick Unblock, OK.
 
-Needs: Windows 10 (version 1803 or later) or 11, 64-bit, and a graphics
-driver with Vulkan 1.3 (any recent NVIDIA, AMD or Intel driver).
+Needs: Windows 10 (version 1803 or later) or 11, 64-bit, 2 GB of memory or
+more, and a graphics driver with Vulkan 1.3 (any recent NVIDIA, AMD or
+Intel driver).
 
 
 Controls
@@ -66,9 +68,9 @@ FSR 1, AMD FSR 3 and its frame generation, a CRT look, vsync, the frame
 rate, frame times on F3, texture filtering, texture packs and saving the
 game's textures, the graphics card in use; "Original" shows the console's
 picture for comparison), the controls (rumble and its strength, the
-sticks' dead zone, the keyboard's keys, set by pressing them) and the game
-(volume, muting while another window is in front, stereo or 5.1, the sound
-device, the language).
+sticks' dead zone, the keyboard's keys and the controller's buttons, each
+set by pressing it) and the game (volume, muting while another window is
+in front, stereo or 5.1, the sound device, the language).
 F11 or Alt+Enter: full screen. The window can be resized: the picture keeps
 its shape.
 
@@ -79,7 +81,7 @@ chose and the build's cache of compiled files (build-cache).
 
 What's in here
 --------------
-Play @TITLE@.exe  chooses your disc folder, builds the game (once)
+Play @TITLE@.exe  chooses your disc, builds the game (once)
                              and starts it
 kit\qilin.exe       the recompiler: turns the disc's @BOOT@ into C++
 kit\lib, include    the prebuilt rest of the game: its runtime, the Xbox's

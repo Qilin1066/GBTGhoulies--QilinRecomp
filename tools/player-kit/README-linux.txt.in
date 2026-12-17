@@ -48,9 +48,9 @@ game drew in them are saved to a file in the data folder's captures folder
 
 Needs: a 64-bit Linux on x86-64 (the linux-x86_64 download) or ARM64 (the
 linux-arm64 download) with glibc 2.35 or later (Ubuntu 22.04, Debian 12,
-Fedora 36, Raspberry Pi OS Bookworm or later), and a graphics driver with
-Vulkan 1.3: Mesa's Vulkan drivers (on Debian and Ubuntu, the
-mesa-vulkan-drivers package) or NVIDIA's. Before building, Play
+Fedora 36, Raspberry Pi OS Bookworm or later), 2 GB of memory or more, and
+a graphics driver with Vulkan 1.3: Mesa's Vulkan drivers (on Debian and
+Ubuntu, the mesa-vulkan-drivers package) or NVIDIA's. Before building, Play
 @TITLE@ checks that there is one and says what to install if not.
 Updates use curl (or wget) and tar, which nearly every Linux has.
 

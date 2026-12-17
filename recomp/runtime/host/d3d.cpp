@@ -5,7 +5,7 @@
 // renderer (recomp/runtime/gfx). docs/graphics.md describes the design.
 //
 // What stays in guest memory, in the original layout:
-// - D3D's state tables and dirty flags (D3D__RenderState at 0x181B70 and the
+// - D3D's state tables and dirty flags (D3D__RenderState, found by name, and the
 //   tables around it): the game's inline SetRenderState / SetTextureStageState
 //   write them directly, so the renderer reads them from there when it draws.
 // - Resources (surfaces, textures, buffers): the game passes their headers
@@ -66,8 +66,17 @@ namespace qilin::host {
 namespace {
 
 // ---------------------------------------------------------------- guest layout
-constexpr uint32_t kGlobalDevice = 0x181E08;  // D3D__pDevice
-constexpr uint32_t kDeviceStorage = 0x181E10;  // the static device object it points to
+// D3D's globals, found in this build's XDK symbols by register_d3d
+// (find_d3d_globals). Those the symbol database doesn't name are where XDK
+// 5659's D3D8 lays its data out beside the ones it does: the dirty flags
+// just before the texture-stage table, the static device object just after
+// the device pointer (checked: the pinned build has them so).
+uint32_t g_device_pointer = 0;  // D3D_g_pDevice (D3D__pDevice)
+uint32_t g_device_storage = 0;  // the static device object it points to: D3D_g_pDevice + 8
+uint32_t g_dirty_flags = 0;     // D3D__DirtyFlags: D3D_g_DeferredTextureState - 8
+uint32_t g_render_state = 0;    // D3D_g_RenderState (D3D__RenderState: the pixel shader's registers first)
+uint32_t g_texture_state = 0;   // D3D_g_DeferredTextureState (D3D__TextureState): 32 dwords per stage
+uint32_t g_stream_table = 0;    // D3D_g_Stream: {stride, offset, vertex buffer} per stream
 constexpr uint32_t kPushBufferSize = 0x1845B0, kKickOffSize = 0x1845AC;  // Direct3D_SetPushBufferSize's globals
 
 // D3DResource.Common
@@ -80,8 +89,6 @@ constexpr uint32_t kIntRef1 = 0x80000, kIntRefMask = 0x780000, kD3DCreated = 0x0
 constexpr uint32_t kMultisampleNone = 0x11;  // D3DMULTISAMPLE_NONE on the Xbox (1x1 samples)
 // Device fields the lifted resource code reads (offsets in the original device object).
 constexpr uint32_t kDevMultisample = 0x195C, kDevRenderTarget = 0x19F4, kDevDepth = 0x19F8, kDevFrameBuffers = 0x1A04;
-constexpr uint32_t kDirtyFlags = 0x181968;      // D3D__DirtyFlags
-constexpr uint32_t kRenderStateTable = 0x181B70;  // D3D__RenderState (the pixel shader's registers first)
 constexpr uint32_t kDevFence = 0x2C;  // the device's current fence
 constexpr uint32_t kDevViewport = 0xED0;
 constexpr uint32_t kDevRefs = 0x934;  // the device object's reference count
@@ -496,15 +503,15 @@ uint32_t make_surface(rt::Context& c, Device& d, uint32_t format, uint32_t width
 // depth buffer and the multisample type.
 void mirror_device(rt::Context& c, const Device& d) {
     const uint32_t n = uint32_t(d.frame_buffers.size()), back = d.renderer->back_index();
-    st(c, kDeviceStorage + kDevFrameBuffers, d.frame_buffers[back]);
-    st(c, kDeviceStorage + kDevFrameBuffers + 4, d.frame_buffers[d.renderer->front_index()]);
-    st(c, kDeviceStorage + kDevFrameBuffers + 8, n > 2 ? d.frame_buffers[(back + 1) % n] : 0);
-    st(c, kDeviceStorage + kDevMultisample, kMultisampleNone);
+    st(c, g_device_storage + kDevFrameBuffers, d.frame_buffers[back]);
+    st(c, g_device_storage + kDevFrameBuffers + 4, d.frame_buffers[d.renderer->front_index()]);
+    st(c, g_device_storage + kDevFrameBuffers + 8, n > 2 ? d.frame_buffers[(back + 1) % n] : 0);
+    st(c, g_device_storage + kDevMultisample, kMultisampleNone);
     // The multisample type's horizontal and vertical sample factors as
     // floats (+0x968, +0x96C), as the original's frame-buffer set-up keeps
     // them: D3D_CommonSetMultiSampleModeAndScale derives the scale from them.
-    st(c, kDeviceStorage + 0x968, std::bit_cast<uint32_t>(float(kMultisampleNone >> 4 & 0xF)));
-    st(c, kDeviceStorage + 0x96C, std::bit_cast<uint32_t>(float(kMultisampleNone & 0xF)));
+    st(c, g_device_storage + 0x968, std::bit_cast<uint32_t>(float(kMultisampleNone >> 4 & 0xF)));
+    st(c, g_device_storage + 0x96C, std::bit_cast<uint32_t>(float(kMultisampleNone & 0xF)));
 }
 
 uint32_t add_ref(rt::Context& c, uint32_t r) {  // D3DResource_AddRef, as the original
@@ -768,7 +775,7 @@ void absent_colour_registers(rt::Context& c, uint32_t vs);
 // transforms, the render and texture-stage state defaults, no textures).
 // The render target the original sets here is mirror_device's.
 void init_device_state(rt::Context& c) {
-    st(c, kDeviceStorage + 0x790, 0x184478);
+    st(c, g_device_storage + 0x790, 0x184478);
     host::call_guest(c, 0x1739F0, {4});  // D3DFVF_XYZRHW
     host::call_guest(c, 0x1739F0, {2});  // D3DFVF_XYZ
     absent_colour_registers(c, kFixedFunctionShader);  // what that call pushed of them
@@ -776,9 +783,9 @@ void init_device_state(rt::Context& c) {
     st(c, 0x184364, 0x10);
     // SetRenderTarget(back buffer, depth buffer), which also sets the
     // multisample scale and the viewport the vertex programs depend on.
-    st(c, kDeviceStorage + kDevRenderTarget, 0);
-    st(c, kDeviceStorage + kDevDepth, 0);
-    host::call_guest(c, 0x174170, {ld(c, kDeviceStorage + kDevFrameBuffers), g_device->depth});
+    st(c, g_device_storage + kDevRenderTarget, 0);
+    st(c, g_device_storage + kDevDepth, 0);
+    host::call_guest(c, 0x174170, {ld(c, g_device_storage + kDevFrameBuffers), g_device->depth});
     host::call_guest(c, 0x179FE0, {});
 }
 
@@ -868,15 +875,15 @@ void create_device(rt::Context& c) {
                 multisample, d->renderer->device_name().c_str());
     if (multisample != kMultisampleNone && multisample != 0)
         unmodelled("Direct3D_CreateDevice", strf("multisample type %#x", multisample));
-    st(c, kDeviceStorage + kDevRefs, 1);  // the device's reference count, which Release reads
+    st(c, g_device_storage + kDevRefs, 1);  // the device's reference count, which Release reads
     g_device = d.release();
     g_device->track.page_gen.assign(size_t(c.mem_size >> kTrackPageBits), 0);
     g_device->track.draw_thread = c.fs_base;
-    st(c, kGlobalDevice, kDeviceStorage);
+    st(c, g_device_pointer, g_device_storage);
     mirror_device(c, *g_device);
     init_push_sink(c, *g_device);
     init_device_state(c);
-    if (out) st(c, out, kDeviceStorage);
+    if (out) st(c, out, g_device_storage);
     ret(c, 0, 24);  // D3D_OK
 }
 
@@ -1154,9 +1161,9 @@ void resource_register(rt::Context& c) {
 // shuts down, and stops the runtime here.
 void device_release(rt::Context& c) {
     device("D3DDevice_Release");
-    const uint32_t refs = ld(c, kDeviceStorage + kDevRefs);
+    const uint32_t refs = ld(c, g_device_storage + kDevRefs);
     if (refs <= 1) unmodelled("D3DDevice_Release", "releasing the device's last reference (tearing it down)");
-    st(c, kDeviceStorage + kDevRefs, refs - 1);
+    st(c, g_device_storage + kDevRefs, refs - 1);
     ret(c, refs - 1, 0);
 }
 
@@ -1296,13 +1303,13 @@ void clear(rt::Context& c) {
     if (flags & ~(kClearTarget | kClearZBuffer | kClearStencil)) unmodelled("D3DDevice_Clear", strf("flags %#x", flags));
     // No depth surface set: nothing for the depth and stencil flags to clear
     // (the renderer's device depth stays as a later SetRenderTarget finds it).
-    if (!ld(c, kDeviceStorage + kDevDepth)) flags &= ~(kClearZBuffer | kClearStencil);
+    if (!ld(c, g_device_storage + kDevDepth)) flags &= ~(kClearZBuffer | kClearStencil);
     if (!flags) {
         ret(c, 0, 24);
         return;
     }
-    const int32_t vx1 = int32_t(ld(c, kDeviceStorage + kDevViewport)), vy1 = int32_t(ld(c, kDeviceStorage + kDevViewport + 4));
-    const int32_t vx2 = vx1 + int32_t(ld(c, kDeviceStorage + kDevViewport + 8)), vy2 = vy1 + int32_t(ld(c, kDeviceStorage + kDevViewport + 12));
+    const int32_t vx1 = int32_t(ld(c, g_device_storage + kDevViewport)), vy1 = int32_t(ld(c, g_device_storage + kDevViewport + 4));
+    const int32_t vx2 = vx1 + int32_t(ld(c, g_device_storage + kDevViewport + 8)), vy2 = vy1 + int32_t(ld(c, g_device_storage + kDevViewport + 12));
     std::vector<gfx::Rect> list;
     const uint32_t n = rects && count ? count : 1;
     for (uint32_t i = 0; i < n; ++i) {
@@ -1328,12 +1335,12 @@ void clear(rt::Context& c) {
     apply_target(c, d, "D3DDevice_Clear");
     if (trace_draws(d))
         trace_line(strf("clear %u rt=%08X flags=%x color=%08X z=%g s=%u rects=%zu first=%d,%d %ux%u\n", d.swaps,
-                     ld(c, ld(c, kDeviceStorage + kDevRenderTarget) + 4), flags, color, double(z), stencil & 0xFF, list.size(), list[0].x, list[0].y,
+                     ld(c, ld(c, g_device_storage + kDevRenderTarget) + 4), flags, color, double(z), stencil & 0xFF, list.size(), list[0].x, list[0].y,
                      list[0].w, list[0].h));
     if (f) d.renderer->clear(list.data(), uint32_t(list.size()), f, rgba, z, stencil & 0xFF);
     if (mask && mask != 0xF) clear_color_channels(*d.renderer, list, mask, rgba);
     if ((flags & kClearTarget) && !d.targets.empty()) {
-        const uint32_t data = ld(c, ld(c, kDeviceStorage + kDevRenderTarget) + 4);
+        const uint32_t data = ld(c, ld(c, g_device_storage + kDevRenderTarget) + 4);
         if (auto target = d.targets.find(data); target != d.targets.end()) target->second.guest_current = false;
     }
     ret(c, 0, 24);
@@ -1439,6 +1446,9 @@ void pump_window(Device& d) {
     g_pumping = false;
 #endif
     if (g_stop_asked || w->quit_requested() || (d.menu && d.menu->quit_requested())) {
+        // The window closed with the menu open: its changes are saved as
+        // its own close saves them (they were lost).
+        if (d.menu && d.menu->open()) d.menu->close_and_save();
         std::fflush(stderr);
         if (!g_stop_asked) std::printf("qilin_run: the window was closed after %u frames\n", d.swaps);
         std::fflush(stdout);
@@ -1744,12 +1754,12 @@ void swap(rt::Context& c) {
         std::erase_if(d.run_candidates, [&](const auto& kv) { return d.swaps - kv.second > 16; });
     // A render target that was the back buffer becomes the new one (the
     // device's internal reference moves with it).
-    if (ld(c, kDeviceStorage + kDevRenderTarget) == old_back) {
+    if (ld(c, g_device_storage + kDevRenderTarget) == old_back) {
         const uint32_t now = d.frame_buffers[d.renderer->back_index()];
         host::call_guest(c, 0x175970, {now});
-        st(c, old_back + 8, ld(c, kDeviceStorage + kDevFence));
+        st(c, old_back + 8, ld(c, g_device_storage + kDevFence));
         host::call_guest(c, 0x175B90, {old_back});
-        st(c, kDeviceStorage + kDevRenderTarget, now);
+        st(c, g_device_storage + kDevRenderTarget, now);
     }
     frame_pacing(c, d);
     long_frames(d, present_from);
@@ -1962,20 +1972,20 @@ constexpr uint32_t kPushSinkBytes = 0x100000, kPushSinkLimit = 0x40000;
 void init_push_sink(rt::Context& c, Device& d) {
     d.push_sink = contiguous(kPushSinkBytes, 0, kPhysicalLimit - 1, 0x1000, 4);
     if (!d.push_sink) rt::trap(0, "D3D: out of guest memory for the push-buffer sink");
-    st(c, kDeviceStorage, d.push_sink);
-    st(c, kDeviceStorage + 4, d.push_sink + kPushSinkLimit);
+    st(c, g_device_storage, d.push_sink);
+    st(c, g_device_storage + 4, d.push_sink + kPushSinkLimit);
 }
 void make_space(rt::Context& c) {
     const Device& d = device("D3DDevice_MakeSpace");
-    st(c, kDeviceStorage, d.push_sink);
+    st(c, g_device_storage, d.push_sink);
     ret(c, d.push_sink, 0);
 }
 void begin_state_big(rt::Context& c) {
     const Device& d = device("D3DDevice_BeginStateBig");
     const uint32_t dwords = arg(c, 0);
     if (4 * dwords > kPushSinkBytes - kPushSinkLimit - 0x200) unmodelled("D3DDevice_BeginStateBig", strf("%u dwords", dwords));
-    uint32_t at = ld(c, kDeviceStorage);
-    if (at + 4 * dwords >= ld(c, kDeviceStorage + 4) + 0x200) st(c, kDeviceStorage, at = d.push_sink);
+    uint32_t at = ld(c, g_device_storage);
+    if (at + 4 * dwords >= ld(c, g_device_storage + 4) + 0x200) st(c, g_device_storage, at = d.push_sink);
     ret(c, at, 4);
 }
 
@@ -1991,7 +2001,7 @@ void begin_state_big(rt::Context& c) {
 // all with D3D's own helpers. The renderer draws to whatever +0x19F4 and
 // +0x19F8 name when it draws.
 void set_render_target(rt::Context& c) {
-    const uint32_t dev = kDeviceStorage;
+    const uint32_t dev = g_device_storage;
     uint32_t target = arg(c, 0);
     const uint32_t depth = arg(c, 1);
     if (!target) target = ld(c, dev + kDevRenderTarget);
@@ -2019,7 +2029,7 @@ void set_render_target(rt::Context& c) {
     c.ecx = dev;
     c.edx = 0x17FCF8;  // D3D's "whole target" viewport
     host::call_guest(c, 0x171F40, {});
-    host::call_guest(c, 0x1715E0, {ld(c, 0x181DEC)});  // D3DRS_DXT1NOISEENABLE
+    host::call_guest(c, 0x1715E0, {ld(c, g_render_state + 4 * 159)});  // D3DRS_DXT1NOISEENABLE
     ret(c, c.eax, 8);
 }
 
@@ -2031,14 +2041,14 @@ void set_render_target(rt::Context& c) {
 // recorded, so every fence the game can name has passed: blocking on one
 // returns at once.
 void insert_fence(rt::Context& c) {
-    const uint32_t fence = ld(c, kDeviceStorage + kDevFence);
-    st(c, kDeviceStorage + 0x3C, 0);
-    st(c, kDeviceStorage + kDevFence, fence + 2);
+    const uint32_t fence = ld(c, g_device_storage + kDevFence);
+    st(c, g_device_storage + 0x3C, 0);
+    st(c, g_device_storage + kDevFence, fence + 2);
     ret(c, fence, 0);
 }
 void block_on_fence(rt::Context& c) {
     const uint32_t fence = arg(c, 0);
-    if (fence > ld(c, kDeviceStorage + kDevFence))
+    if (fence > ld(c, g_device_storage + kDevFence))
         unmodelled("D3DDevice_BlockOnFence", strf("fence %u not yet inserted", fence));
     ret(c, c.eax, 4);
 }
@@ -2051,7 +2061,7 @@ void block_on_fence(rt::Context& c) {
 // reads, so the game may reuse its buffers as soon as the call returns.
 // The vertex arrays come from the shader object's attribute slots ({stream,
 // offset, format} at +0x14 + 16 * slot; format 2 is disabled) and D3D's
-// stream table at 0x1842A0 ({stride, offset, vertex buffer} each).
+// stream table (D3D_g_Stream: {stride, offset, vertex buffer} each).
 uint32_t attribute_bytes(uint32_t format) {
     const uint32_t type = format & 0xF, size = (format >> 4) & 0xF;
     switch (type) {
@@ -2064,10 +2074,10 @@ uint32_t attribute_bytes(uint32_t format) {
 }
 
 void consume_dirty_state(rt::Context& c, uint32_t base_vertex) {
-    const uint32_t dirty = ld(c, kDirtyFlags);
-    st(c, kDirtyFlags, dirty & 0xC0000020u);
-    if (!(dirty & 0x40000000u) && ((dirty & 0x40u) || ld(c, kDeviceStorage + 0x20) != base_vertex))
-        st(c, kDeviceStorage + 0x20, base_vertex);
+    const uint32_t dirty = ld(c, g_dirty_flags);
+    st(c, g_dirty_flags, dirty & 0xC0000020u);
+    if (!(dirty & 0x40000000u) && ((dirty & 0x40u) || ld(c, g_device_storage + 0x20) != base_vertex))
+        st(c, g_device_storage + 0x20, base_vertex);
 }
 
 void notice_once(Device& d, const std::string& what) {
@@ -2260,7 +2270,7 @@ struct Slot {
     uint32_t stream, offset, format, bytes;
 };
 std::array<Slot, 16> slots(rt::Context& c, const char* fn) {
-    const uint32_t vs = ld(c, kDeviceStorage + kDevVertexShader);
+    const uint32_t vs = ld(c, g_device_storage + kDevVertexShader);
     std::array<Slot, 16> out{};
     for (uint32_t n = 0; n < 16; ++n) {
         const uint32_t a = vs + 0x14 + 16 * n;
@@ -2471,7 +2481,7 @@ bool stream_from_arena(rt::Context& c, Device& d, const std::array<Slot, 16>& sl
 }
 
 Vertices vertex_arrays(rt::Context& c, const char* fn, uint32_t base, uint32_t first, uint32_t count) {
-    if (ld(c, kDirtyFlags) & 0x40000000u) unmodelled(fn, "a draw from SetVertexShaderInput streams");
+    if (ld(c, g_dirty_flags) & 0x40000000u) unmodelled(fn, "a draw from SetVertexShaderInput streams");
     Device& d = device(fn);
     if (c.fs_base != d.track.draw_thread && d.track.exact) {  // the tracking's premise: one thread draws
         d.track.exact = false;
@@ -2483,7 +2493,7 @@ Vertices vertex_arrays(rt::Context& c, const char* fn, uint32_t base, uint32_t f
     uint32_t streams_done = 0;  // streams taken from the vertex arena
     for (uint32_t n = 0; n < 16; ++n) {
         if (!sl[n].bytes) continue;
-        const uint32_t entry = 0x1842A0 + 12 * sl[n].stream;
+        const uint32_t entry = g_stream_table + 12 * sl[n].stream;
         const uint32_t stride = ld(c, entry), vb = ld(c, entry + 8);
         if (!vb) unmodelled(fn, strf("vertex attribute %u reads stream %u, which has no buffer", n, sl[n].stream));
         const uint32_t stream_at = ld(c, vb + 4) + ld(c, entry + 4) + stride * (base + first);
@@ -2658,10 +2668,6 @@ gfx::StencilOp stencil_op(const char* fn, uint32_t v) {
 }
 
 constexpr float kOverlayBias = 8.0f;  // see D3DRS_ZBIAS below
-// D3DRS_ZBIAS's slot, which SetRenderState_ZBias keeps.
-constexpr uint32_t kRsZBiasSlot = 0x181DC4;
-// D3DRS_LINEWIDTH's slot (a float), which SetRenderState_LineWidth keeps.
-constexpr uint32_t kRsLineWidthSlot = 0x181DE4;
 // D3D's render states this needs (XDK 5659 numbering).
 enum Rs : uint32_t {
     kRsPsConstant0 = 10, kRsPsConstant1 = 18, kRsPsAlphaOutputs = 26, kRsPsRgbInputs = 34, kRsPsCompareMode = 42,
@@ -2669,7 +2675,8 @@ enum Rs : uint32_t {
     kRsZFunc = 57, kRsAlphaFunc = 58, kRsAlphaBlendEnable = 59, kRsAlphaTestEnable = 60, kRsAlphaRef = 61, kRsSrcBlend = 62,
     kRsDestBlend = 63, kRsZWriteEnable = 64, kRsColorWriteEnable = 67, kRsStencilZFail = 68, kRsStencilPass = 69, kRsStencilFunc = 70,
     kRsStencilRef = 71, kRsStencilMask = 72, kRsStencilWriteMask = 73, kRsBlendOp = 74, kRsBlendColor = 75,
-    kRsPsTextureModes = 136, kRsFogColor = 138, kRsZEnable = 143, kRsStencilEnable = 144, kRsStencilFail = 145, kRsCullMode = 147,
+    kRsPsTextureModes = 136, kRsFogColor = 138, kRsFillMode = 139, kRsBackFillMode = 140, kRsTwoSidedLighting = 141, kRsZEnable = 143, kRsStencilEnable = 144, kRsStencilFail = 145, kRsCullMode = 147,
+    kRsZBias = 149, kRsLogicOp = 150, kRsMultiSampleAntiAlias = 152, kRsLineWidth = 157,
 };
 
 // A texture stage's texture, decoded and uploaded once (and again when its
@@ -2722,7 +2729,7 @@ const Device::CachedTexture* stage_texture(rt::Context& c, Device& d, const char
     const uint8_t* palette = nullptr;  // for a palettized texture, the only kind that reads one
     uint64_t palette_hash = 0;
     if (shape.palettized) {
-        const uint32_t pal = ld(c, kDeviceStorage + 0xF88 + 4 * stage);
+        const uint32_t pal = ld(c, g_device_storage + 0xF88 + 4 * stage);
         if (!pal) unmodelled(fn, strf("a palettized texture on stage %u with no palette", stage));
         const uint32_t entries = 256u >> ((ld(c, pal) >> 30) & 3), pdata = ld(c, pal + 4);
         const size_t bytes = size_t(entries) * 4;
@@ -2815,7 +2822,7 @@ const Device::CachedTexture* stage_texture(rt::Context& c, Device& d, const char
 }
 
 gfx::SamplerDesc stage_sampler(rt::Context& c, const char* fn, uint32_t stage, const Device::CachedTexture& t, uint32_t levels) {
-    auto ts = [&](uint32_t i) { return ld(c, 0x181970 + 4 * (32 * stage + i)); };
+    auto ts = [&](uint32_t i) { return ld(c, g_texture_state + 4 * (32 * stage + i)); };
     auto address = [&](uint32_t v) {
         switch (v) {
             case 1: return gfx::Address::Wrap;
@@ -2844,13 +2851,13 @@ gfx::SamplerDesc stage_sampler(rt::Context& c, const char* fn, uint32_t stage, c
 // program reads as c-38 and c-37), from the viewport, the multisample
 // scale, the screen-space offset and the depth scale.
 void viewport_constants(rt::Context& c, float scale[4], float offset[4]) {
-    const uint32_t dev = kDeviceStorage;
+    const uint32_t dev = g_device_storage;
     auto f = [&](uint32_t a) { return std::bit_cast<float>(ld(c, a)); };
     auto i2f = [&](uint32_t a) { return float(ld(c, a)); };  // fild of an unsigned field
     const float sx = f(dev + 0x958), sy = f(dev + 0x95C), zscale = f(dev + 0x944);
     float ox = i2f(dev + 0xED0) * sx + f(dev + 0xEE8);
     float oy = i2f(dev + 0xED4) * sy + f(dev + 0xEEC);
-    if ((ld(c, dev + 8) & 0x8000) && ld(c, 0x181DD0)) ox -= 0.5f, oy -= 0.5f;
+    if ((ld(c, dev + 8) & 0x8000) && ld(c, g_render_state + 4 * kRsMultiSampleAntiAlias)) ox -= 0.5f, oy -= 0.5f;
     const float hw = i2f(dev + 0xED8) * sx * 0.5f, hh = i2f(dev + 0xEDC) * sy * -0.5f;
     const float minz = f(dev + 0xEE0), maxz = f(dev + 0xEE4);
     scale[0] = hw, scale[1] = hh, scale[2] = (maxz - minz) * zscale, scale[3] = 0;
@@ -3067,7 +3074,7 @@ uint32_t resolve_depth(rt::Context& c, Device& d, const char* fn, uint32_t depth
 
 std::pair<uint32_t, uint32_t> apply_target(rt::Context& c, Device& d, const char* fn) {
     if (!d.cpu_frames.empty()) flush_cpu_frames(c, d);
-    const uint32_t target = ld(c, kDeviceStorage + kDevRenderTarget), depth = ld(c, kDeviceStorage + kDevDepth);
+    const uint32_t target = ld(c, g_device_storage + kDevRenderTarget), depth = ld(c, g_device_storage + kDevDepth);
     if (target == d.frame_buffers[d.renderer->back_index()]) {
         d.renderer->set_render_target(0, resolve_depth(c, d, fn, depth, d.width, d.height));
         return {d.width, d.height};
@@ -3183,10 +3190,9 @@ const Device::CachedTexture* target_texture(rt::Context& c, Device& d, uint32_t 
 // they're modelled. Pre-transformed (XYZRHW) vertices take the original's
 // own passthrough program instead (passthrough_constants).
 constexpr uint32_t kDevTransforms = 0xC50;          // the device's matrices, 64 bytes each
-constexpr uint32_t kTextureStateTable = 0x181970;  // D3D__TextureState: 32 dwords per stage
 constexpr uint32_t kRsFogEnable = 92, kRsFogTableMode = 93, kRsFogStart = 94, kRsFogEnd = 95, kRsFogDensity = 96, kRsRangeFogEnable = 97,
                    kRsLighting = 102, kRsVertexBlend = 137;
-// The point states (D3DRS_POINTSIZE on, from 0x181D40): size, minimum,
+// The point states (D3DRS_POINTSIZE on, from state 116): size, minimum,
 // sprites, scaling, the attenuation's A, B and C, maximum.
 constexpr uint32_t kRsPointSize = 116, kRsPointSizeMin = 117, kRsPointSpriteEnable = 118, kRsPointScaleEnable = 119,
                    kRsPointScaleA = 120, kRsPointScaleB = 121, kRsPointScaleC = 122, kRsPointSizeMax = 123;
@@ -3208,9 +3214,9 @@ struct FixedFunction {
 // thread in SimpsonsRoadRage--QilinRecomp's race, which this is from).
 FixedFunction fixed_function_program(rt::Context& c, const Device& dv, const char* fn, bool points, uint64_t mask_bits) {
     using namespace gfx::vsh;
-    const uint32_t fvf = ld(c, kDeviceStorage + kDevVertexShader + 4);
-    auto rs = [&](uint32_t i) { return ld(c, kRenderStateTable + 4 * i); };
-    auto ts = [&](uint32_t stage, uint32_t i) { return ld(c, kTextureStateTable + 4 * (32 * stage + i)); };
+    const uint32_t fvf = ld(c, g_device_storage + kDevVertexShader + 4);
+    auto rs = [&](uint32_t i) { return ld(c, g_render_state + 4 * i); };
+    auto ts = [&](uint32_t stage, uint32_t i) { return ld(c, g_texture_state + 4 * (32 * stage + i)); };
     const uint32_t position = fvf & 0xE, texcount = (fvf >> 8) & 0xF;
     if (fvf & 1u) unmodelled(fn, strf("FVF %#x: a vertex shader handle where an FVF was expected", fvf));
     if (position != 0x2) unmodelled(fn, strf("the fixed-function pipeline with FVF %#x (positions other than D3DFVF_XYZ)", fvf));
@@ -3372,10 +3378,10 @@ FixedFunction fixed_function_program(rt::Context& c, const Device& dv, const cha
 // offset, less half a pixel where the device's flag 0x8000 and render state
 // 152 ask for it.
 void passthrough_constants(rt::Context& c, Device& d) {
-    const uint32_t dev = kDeviceStorage;
+    const uint32_t dev = g_device_storage;
     auto f = [&](uint32_t a) { return std::bit_cast<float>(ld(c, a)); };
-    const float wscale = ld(c, kRenderStateTable + 4 * kRsZEnable) == 2 ? f(dev + 0x944) * f(dev + 0x940) : 1.0f;
-    const float half = (ld(c, dev + 8) & 0x8000) && ld(c, kRenderStateTable + 4 * 152) ? 0.5f : 0.0f;
+    const float wscale = ld(c, g_render_state + 4 * kRsZEnable) == 2 ? f(dev + 0x944) * f(dev + 0x940) : 1.0f;
+    const float half = (ld(c, dev + 8) & 0x8000) && ld(c, g_render_state + 4 * 152) ? 0.5f : 0.0f;
     const float c96[4] = {f(dev + 0x958), f(dev + 0x95C), f(dev + 0x944), wscale};
     const float c95[4] = {f(dev + 0xEE8) - half, f(dev + 0xEEC) - half, 0.0f, 0.0f};
     for (int k = 0; k < 4; ++k) {
@@ -3389,7 +3395,7 @@ void passthrough_constants(rt::Context& c, Device& d) {
 // World × View × Projection (D3D's row vectors: clip = v · W · V · P).
 void composite_constants(const rt::Context& c, float* out) {
     auto matrix = [&](uint32_t state, float m[4][4]) {
-        for (int k = 0; k < 16; ++k) m[k / 4][k % 4] = std::bit_cast<float>(ld(c, kDeviceStorage + kDevTransforms + 64 * state + 4 * k));
+        for (int k = 0; k < 16; ++k) m[k / 4][k % 4] = std::bit_cast<float>(ld(c, g_device_storage + kDevTransforms + 64 * state + 4 * k));
     };
     float w[4][4], v[4][4], p[4][4], wv[4][4] = {}, wvp[4][4] = {};
     matrix(kTsWorld, w), matrix(kTsView, v), matrix(kTsProjection, p);
@@ -3413,7 +3419,7 @@ struct FogUnit {
     float p0 = 0, p1 = 0;
 };
 FogUnit fog_unit(const rt::Context& c) {
-    auto rs = [&](uint32_t i) { return ld(c, kRenderStateTable + 4 * i); };
+    auto rs = [&](uint32_t i) { return ld(c, g_render_state + 4 * i); };
     auto rf = [&](uint32_t i) { return std::bit_cast<float>(rs(i)); };
     auto img = [&](uint32_t a) { return std::bit_cast<float>(ld(c, a)); };
     if (!rs(kRsFogEnable)) return {};
@@ -3447,20 +3453,20 @@ constexpr uint32_t kOne = 0x20;  // the zero register, inverted: 1
 // (V1R0_SUM) in place of r0 with D3DRS_SPECULARENABLE; alpha r0's, the sum
 // clamped.
 void default_final_combiner(const rt::Context& c, gfx::nv2a::CombinerSetup& cs) {
-    auto rs = [&](uint32_t i) { return ld(c, kRenderStateTable + 4 * i); };
+    auto rs = [&](uint32_t i) { return ld(c, g_render_state + 4 * i); };
     const bool specular = rs(kRsSpecularEnable) != 0;
     cs.final_abcd = rs(kRsFogEnable) ? 0x130C0300u | (specular ? 0x20000u : 0u) : (specular ? 0x0Eu : 0x0Cu);
     cs.final_efgh = 0x1C80u;
 }
 
 void fixed_function_combiners(rt::Context& c, const char* fn, gfx::nv2a::CombinerSetup& cs, std::vector<float>& fsu) {
-    auto rs = [&](uint32_t i) { return ld(c, kRenderStateTable + 4 * i); };
-    auto ts = [&](uint32_t stage, uint32_t i) { return ld(c, kTextureStateTable + 4 * (32 * stage + i)); };
+    auto rs = [&](uint32_t i) { return ld(c, g_render_state + 4 * i); };
+    auto ts = [&](uint32_t stage, uint32_t i) { return ld(c, g_texture_state + 4 * (32 * stage + i)); };
     cs = {};
     uint32_t stages = 0, modes = 0;
     for (uint32_t stage = 0; stage < 4; ++stage) {
         if (ts(stage, kTsColorOp) == 1) break;  // D3DTOP_DISABLE: this stage and all after it
-        const uint32_t tex = ld(c, kDeviceStorage + 0xF78 + 4 * stage);
+        const uint32_t tex = ld(c, g_device_storage + 0xF78 + 4 * stage);
         bool missing = false;  // an argument is the stage's texture, and it has none
         // An argument as a combiner input: the register, alpha replicated
         // (D3DTA_ALPHAREPLICATE, or the alpha portion), complemented.
@@ -3609,7 +3615,7 @@ StageBinding bind_stage_textures(rt::Context& c, Device& d, const char* fn, uint
     constexpr uint32_t kSamples = 1u << 1 | 1u << 2 | 1u << 3 | 1u << 6 | 1u << 7 | 1u << 9 | 1u << 11 | 1u << 12 | 1u << 13 | 1u << 14 | 1u << 15 | 1u << 16;
     for (uint32_t stage = 0; stage < 4; ++stage) {
         const uint32_t mode = modes >> (5 * stage) & 0x1F;
-        const uint32_t tex = ld(c, kDeviceStorage + 0xF78 + 4 * stage);
+        const uint32_t tex = ld(c, g_device_storage + 0xF78 + 4 * stage);
         if (!tex || !(kSamples >> mode & 1)) continue;
         const Device::CachedTexture* t = stage_texture(c, d, fn, tex, stage);
         const uint32_t levels = std::max(1u, ld(c, tex + 12) >> 16 & 0xF);
@@ -3628,8 +3634,8 @@ StageBinding bind_stage_textures(rt::Context& c, Device& d, const char* fn, uint
 }
 
 void translate_state(rt::Context& c, Device& d, const char* fn, uint32_t prim, const Vertices& v, Translated& o) {
-    const uint32_t dev = kDeviceStorage;
-    auto rs = [&](uint32_t i) { return ld(c, kRenderStateTable + 4 * i); };
+    const uint32_t dev = g_device_storage;
+    auto rs = [&](uint32_t i) { return ld(c, g_render_state + 4 * i); };
     gfx::DrawCmd& cmd = o.cmd;
     cmd = gfx::DrawCmd{};
     // The vertex program at the selected slot of the GPU's program memory,
@@ -3721,11 +3727,11 @@ void translate_state(rt::Context& c, Device& d, const char* fn, uint32_t prim, c
     }
     const FogUnit fog = fog_unit(c);
     cs.fog_mode = fog.mode;
-    cs.two_sided = ld(c, 0x181DA4) != 0;
+    cs.two_sided = ld(c, g_render_state + 4 * kRsTwoSidedLighting) != 0;
     cs.point_sprite = prim == 1 && rs(kRsPointSpriteEnable);
     // D3DTSS_ALPHAKILL (0xB; the game sets D3DTALPHAKILL_ENABLE, 4, on stage 0 at 0x61F2C).
     for (uint32_t stage = 0; stage < 4; ++stage)
-        if (ld(c, kTextureStateTable + 4 * (32 * stage + 0xB))) cs.alpha_kill |= 1u << stage;
+        if (ld(c, g_texture_state + 4 * (32 * stage + 0xB))) cs.alpha_kill |= 1u << stage;
     fsu[gfx::nv2a::kFsFogParams * 4 + 0] = fog.p0;
     fsu[gfx::nv2a::kFsFogParams * 4 + 1] = fog.p1;
     for (uint32_t stage = 0; stage < 4; ++stage) {
@@ -3735,7 +3741,7 @@ void translate_state(rt::Context& c, Device& d, const char* fn, uint32_t prim, c
         // pixel shader, else the one before (SetTextureState_BumpEnv, 0x1719D0).
         if (stage && (mode == 6 || mode == 7)) {
             const uint32_t from = fixed_pixels ? stage - 1 : stage;
-            auto tsf = [&](uint32_t i) { return std::bit_cast<float>(ld(c, kTextureStateTable + 4 * (32 * from + i))); };
+            auto tsf = [&](uint32_t i) { return std::bit_cast<float>(ld(c, g_texture_state + 4 * (32 * from + i))); };
             // The XDK numbers them MAT00, MAT01, MAT11, MAT10 (22-25: the game's own
             // setter, 0x15AE49, stores its matrix's M10 to 25 and M11 to 24); the
             // shader takes M00, M01, M10, M11.
@@ -3790,13 +3796,13 @@ void translate_state(rt::Context& c, Device& d, const char* fn, uint32_t prim, c
     const uint32_t zenable = rs(kRsZEnable);
     if (zenable == 2) notice_once(d, "w-buffering (D3DZB_USEW, drawn as z)");
     // States still unmodelled are reported when a draw uses them.
-    for (const uint32_t fill : {ld(c, 0x181D9C), ld(c, 0x181DA0)})
+    for (const uint32_t fill : {ld(c, g_render_state + 4 * kRsFillMode), ld(c, g_render_state + 4 * kRsBackFillMode)})
         if (fill && fill != 0x1B02u) notice_once(d, "point or wireframe fill (D3DRS_FILLMODE, D3DRS_BACKFILLMODE: drawn solid)");
-    if (ld(c, 0x181DC8)) notice_once(d, "a logic op (D3DRS_LOGICOP: blended as without)");
+    if (ld(c, g_render_state + 4 * kRsLogicOp)) notice_once(d, "a logic op (D3DRS_LOGICOP: blended as without)");
     for (uint32_t stage = 0; stage < 4; ++stage) {
         if (!(cs.texture_modes >> (5 * stage) & 0x1F)) continue;
-        if (ld(c, kTextureStateTable + 4 * (32 * stage + 0x9))) notice_once(d, "colour keys (D3DTSS_COLORKEYOP: texels kept)");
-        if (ld(c, kTextureStateTable + 4 * (32 * stage + 0xA))) notice_once(d, "signed texture channels (D3DTSS_COLORSIGN: read unsigned)");
+        if (ld(c, g_texture_state + 4 * (32 * stage + 0x9))) notice_once(d, "colour keys (D3DTSS_COLORKEYOP: texels kept)");
+        if (ld(c, g_texture_state + 4 * (32 * stage + 0xA))) notice_once(d, "signed texture channels (D3DTSS_COLORSIGN: read unsigned)");
     }
     cmd.depth_test = zenable != 0;
     cmd.depth_write = zenable != 0 && rs(kRsZWriteEnable);
@@ -3819,7 +3825,7 @@ void translate_state(rt::Context& c, Device& d, const char* fn, uint32_t prim, c
     // D3DRS_ZBIAS, as SetRenderState_ZBias (0x171660) gives the GPU: a
     // polygon offset of factor -ZBias/4 and units -ZBias (toward the eye
     // for a positive bias), for points, lines and fills alike.
-    if (const int32_t zbias = int32_t(ld(c, kRsZBiasSlot))) {
+    if (const int32_t zbias = int32_t(ld(c, g_render_state + 4 * kRsZBias))) {
         cmd.depth_bias = -float(zbias);
         cmd.depth_slope = -float(zbias) * 0.25f;
         // A biased draw that doesn't write depth lays something on a surface
@@ -3845,7 +3851,7 @@ void translate_state(rt::Context& c, Device& d, const char* fn, uint32_t prim, c
     // up to 63.875. The renderer draws at the guest's resolution, so the
     // width as set.
     if (prim >= 2 && prim <= 4) {
-        cmd.line_width = std::clamp(std::bit_cast<float>(ld(c, kRsLineWidthSlot)), 0.0f, 63.875f);
+        cmd.line_width = std::clamp(std::bit_cast<float>(ld(c, g_render_state + 4 * kRsLineWidth)), 0.0f, 63.875f);
         if (cmd.line_width > 1 && !d.renderer->wide_lines()) notice_once(d, "lines wider than a pixel (this GPU draws only thin lines)");
     }
     cmd.cull = cull == 0x900 ? gfx::Cull::Clockwise : cull == 0x901 ? gfx::Cull::CounterClockwise : gfx::Cull::None;
@@ -3871,20 +3877,22 @@ void translate_state(rt::Context& c, Device& d, const char* fn, uint32_t prim, c
 // texture: those are bound at every draw), the primitive, the vertex
 // inputs, and the loads into program memory. The draw before's
 // translation is this draw's when they're the same.
-constexpr uint32_t kStateTablesEnd = kDeviceStorage;  // the tables run up to the device object
+// The tables run up to the device object: from the dirty flags, 0x4A8 bytes
+// of D3D's data in XDK 5659 (register_d3d checks this build has it so).
+constexpr uint32_t kStateTablesBytes = 0x4A8;
 // (The tables are compared where they are, and copied only when they differ.)
 struct StateWords {
     uint32_t flags, shader[8], viewport[8], vs_flags, textures[4][3];
     uint32_t prim, mask, program_writes;
 };
 struct StateInputs {
-    uint8_t tables[kStateTablesEnd - kDirtyFlags];
+    uint8_t tables[kStateTablesBytes];
     StateWords words;
 };
 static_assert(std::is_trivially_copyable_v<StateWords> && sizeof(StateWords) % 4 == 0);
 void state_words(rt::Context& c, const Device& d, uint32_t prim, uint32_t mask, StateWords& in) {
     std::memset(&in, 0, sizeof in);
-    const uint32_t dev = kDeviceStorage;
+    const uint32_t dev = g_device_storage;
     in.flags = ld(c, dev + 8);  // the device's flags word
     std::memcpy(in.shader, c.mem + dev + 0x780, sizeof in.shader);  // the pixel shader, its final-combiner flag, the vertex shader, its handle and start
     std::memcpy(in.viewport, c.mem + dev + kDevViewport, sizeof in.viewport);
@@ -3983,7 +3991,7 @@ void next_fsr3_frame(Device& d) {
 
 void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertices&& v, std::vector<uint32_t> seq, bool indexed,
                 const RawIndices& raw = {}) {
-    st(c, kDeviceStorage + 8, ld(c, kDeviceStorage + 8) | 0x800u);
+    st(c, g_device_storage + 8, ld(c, g_device_storage + 8) | 0x800u);
     if (!v.count) {
         t_spare_vertices = std::move(v), t_spare_sequence = std::move(seq);
         return;
@@ -4002,8 +4010,8 @@ void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertic
         v.attr[n].assign(d.attribute_values[n], d.attribute_values[n] + 4);  // one value, for every vertex
         v.constant |= 1u << n;
     }
-    const uint32_t dev = kDeviceStorage;
-    auto rs = [&](uint32_t i) { return ld(c, kRenderStateTable + 4 * i); };
+    const uint32_t dev = g_device_storage;
+    auto rs = [&](uint32_t i) { return ld(c, g_render_state + 4 * i); };
 
     // The back buffer, or a texture the game renders into.
     const auto [target_w, target_h] = apply_target(c, d, fn);
@@ -4017,8 +4025,8 @@ void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertic
     StateCache& sc = state_cache(d);
     StateWords words;
     state_words(c, d, prim, v.mask, words);
-    rt::check(mem(c), kDirtyFlags, sizeof sc.in.tables, 0);
-    const uint8_t* tables = c.mem + kDirtyFlags;
+    rt::check(mem(c), g_dirty_flags, sizeof sc.in.tables, 0);
+    const uint8_t* tables = c.mem + g_dirty_flags;
     bool hit = sc.valid && std::memcmp(&sc.in.words, &words, sizeof words) == 0 && std::memcmp(sc.in.tables, tables, sizeof sc.in.tables) == 0;
     if (hit) {
         const StageBinding b = bind_stage_textures(c, d, fn, sc.tr.cs.texture_modes, &sc.tr.binding);
@@ -4073,7 +4081,7 @@ void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertic
     d.vs_dirty_lo = 192, d.vs_dirty_hi = 0;
     std::fill_n(&vsu[gfx::nv2a::kVsConstants * 4], 8, 0.0f);
     viewport_constants(c, &vsu[58 * 4], &vsu[59 * 4]);  // c-38, c-37
-    if (fixed_function && (ld(c, kDirtyFlags) & 0x80000000u)) {
+    if (fixed_function && (ld(c, g_dirty_flags) & 0x80000000u)) {
         // The title's composite (SetModelView), already to the screen: the
         // program's screen-space step only divides by w.
         for (int col = 0; col < 4; ++col)
@@ -4209,7 +4217,7 @@ void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertic
                  d.swaps, fn, ld(c, target + 4), depth ? ld(c, depth + 4) : 0u, target_w, target_h, cmd.scissor.x, cmd.scissor.y,
                  cmd.scissor.w, cmd.scissor.h, prim, v.count, passthrough ? "xyzrhw" : fixed_function ? "ff" : "prog", t.c_str(),
                  rs(kRsAlphaBlendEnable), rs(kRsSrcBlend), rs(kRsDestBlend), rs(kRsBlendOp), zenable, rs(kRsZWriteEnable), rs(kRsZFunc),
-                 rs(kRsStencilEnable), ld(c, kRsZBiasSlot), cw, rs(kRsAlphaTestEnable), rs(kRsAlphaRef), cull, cs.texture_modes,
+                 rs(kRsStencilEnable), ld(c, g_render_state + 4 * kRsZBias), cw, rs(kRsAlphaTestEnable), rs(kRsAlphaRef), cull, cs.texture_modes,
                  rs(kRsPsRgbInputs), rs(kRsPsRgbOutputs), ld(c, dev + kDevVertexShader),
                  flat ? strf(" flat=%.0f..%.0f", double(flat_x0), double(flat_x1)).c_str() : "");
         // A capture has every draw of its first frame, and of the others
@@ -4218,7 +4226,7 @@ void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertic
         // a whole frame's details are 4 MB.
         bool noteworthy = true;
         if (g_capture.log) {
-            noteworthy = ld(c, kRsZBiasSlot) != 0 || std::ranges::find(d.frame_buffers, target) == d.frame_buffers.end();
+            noteworthy = ld(c, g_render_state + 4 * kRsZBias) != 0 || std::ranges::find(d.frame_buffers, target) == d.frame_buffers.end();
             for (uint32_t stage = 0; stage < 4 && !noteworthy; ++stage)
                 for (const auto& [addr, tt] : d.targets)
                     if (cmd.textures[stage] && tt.texture.id == cmd.textures[stage]) noteworthy = true;
@@ -4401,10 +4409,10 @@ void draw_vertices_up(rt::Context& c) {
     const char* fn = "D3DDevice_DrawVerticesUP";
     Device& d = device(fn);
     const uint32_t primitive = arg(c, 0), count = arg(c, 1), data = arg(c, 2), stride = arg(c, 3);
-    uint32_t dirty = ld(c, kDirtyFlags);
+    uint32_t dirty = ld(c, g_dirty_flags);
     if (dirty & 0x3FFFFF8Fu) dirty &= 0xC0000070u;
     if (dirty & 0x20u) dirty = (dirty & ~0x20u) | 0x50u;
-    st(c, kDirtyFlags, dirty);
+    st(c, g_dirty_flags, dirty);
     Vertices v = take_vertices();
     v.count = count;
     const auto sl = slots(c, fn);
@@ -4420,8 +4428,8 @@ void draw_vertices_up(rt::Context& c) {
         }
     }
     issue_draw(c, d, fn, primitive, std::move(v), identity_sequence(count), false);
-    const uint32_t flags = ld(c, kDeviceStorage + 8);
-    st(c, kDeviceStorage + 8, flags & ~0x1800u);
+    const uint32_t flags = ld(c, g_device_storage + 8);
+    st(c, g_device_storage + 8, flags & ~0x1800u);
     if (flags & 0x1000u) unmodelled(fn, "the device's flag 0x1000 (a kick-off the original makes after the draw)");
     ret(c, c.eax, 16);
 }
@@ -4470,7 +4478,7 @@ void draw_indexed_vertices(rt::Context& c) {
     const char* fn = "D3DDevice_DrawIndexedVertices";
     Device& d = device(fn);
     const uint32_t primitive = arg(c, 0), count = arg(c, 1), index_data = arg(c, 2);
-    const uint32_t base = ld(c, kDeviceStorage + 0x1C);
+    const uint32_t base = ld(c, g_device_storage + 0x1C);
     consume_dirty_state(c, base);
     // The whole list checked once, then read in place for its bounds (a
     // plain loop the compiler vectorises).
@@ -4629,8 +4637,8 @@ void begin(rt::Context& c) {
     const uint32_t prim = arg(c, 0);
     if (d.immediate) unmodelled(fn, "a Begin inside another");
     if (prim < 1 || prim > 10) unmodelled(fn, strf("primitive type %u", prim));
-    st(c, kDirtyFlags, ld(c, kDirtyFlags) & 0xC0000070u);
-    st(c, kDeviceStorage + kDevStateFlags, ld(c, kDeviceStorage + kDevStateFlags) | 0x800u);
+    st(c, g_dirty_flags, ld(c, g_dirty_flags) & 0xC0000070u);
+    st(c, g_device_storage + kDevStateFlags, ld(c, g_device_storage + kDevStateFlags) | 0x800u);
     d.immediate = prim;
     d.immediate_vertices.clear();
     ret(c, c.eax, 4);
@@ -4656,8 +4664,8 @@ void end(rt::Context& c) {
         const uint32_t n = v.count;
         issue_draw(c, d, fn, prim, std::move(v), identity_sequence(n), false);
     }
-    const uint32_t flags = ld(c, kDeviceStorage + kDevStateFlags);
-    st(c, kDeviceStorage + kDevStateFlags, flags & ~0x1800u);
+    const uint32_t flags = ld(c, g_device_storage + kDevStateFlags);
+    st(c, g_device_storage + kDevStateFlags, flags & ~0x1800u);
     if (flags & 0x1000u) unmodelled(fn, "the device's flag 0x1000 (a kick-off the original makes after End)");
     ret(c, c.eax, 0);
 }
@@ -4761,7 +4769,7 @@ constexpr uint32_t kTransformDirty = 0x17FD90;  // the dirty bits each transform
 // wrong guest camera from stale viewport/render-target state in a capture.
 void trace_view(rt::Context& c, const char* source, uint32_t matrix = 0) {
     if (!g_capture.log) return;
-    const uint32_t dev = kDeviceStorage;
+    const uint32_t dev = g_device_storage;
     std::string line = strf("view %s frame=%u film=%u wide=%u aspect=%.9g dt=%.9g rt=%08X zs=%08X vp=%u,%u %ux%u matrix=%08X\n",
         source, g_device->swaps, ld(c, 0x5077F8), uint32_t(rt::ld8({c.mem, c.mem_size}, 0x509703, 0)),
         double(g_device->aspect), double(std::bit_cast<float>(ld(c, 0x5096C0))),
@@ -4783,8 +4791,8 @@ void trace_view(rt::Context& c, const char* source, uint32_t matrix = 0) {
 void set_transform(rt::Context& c) {
     const uint32_t state = arg(c, 0), m = arg(c, 1);
     if (state > 21) unmodelled("D3DDevice_SetTransform", strf("transform state %u", state));
-    for (uint32_t k = 0; k < 16; ++k) st(c, kDeviceStorage + kDevTransforms + 64 * state + 4 * k, ld(c, m + 4 * k));
-    st(c, kDirtyFlags, ld(c, kDirtyFlags) | ld(c, kTransformDirty + 4 * state));
+    for (uint32_t k = 0; k < 16; ++k) st(c, g_device_storage + kDevTransforms + 64 * state + 4 * k, ld(c, m + 4 * k));
+    st(c, g_dirty_flags, ld(c, g_dirty_flags) | ld(c, kTransformDirty + 4 * state));
     if (state == 1) trace_view(c, "projection", m);
     ret(c, c.eax, 8);
 }
@@ -4806,18 +4814,18 @@ void set_viewport(rt::Context& c) {
     const uint32_t vp = arg(c, 0);
     if (!vp) unmodelled("D3DDevice_SetViewport", "a null viewport");
     // The original measures the front buffer when the target is the back buffer (they're the same size).
-    uint32_t target = ld(c, kDeviceStorage + kDevRenderTarget);
-    if (target == ld(c, kDeviceStorage + kDevFrameBuffers)) target = ld(c, kDeviceStorage + kDevFrameBuffers + 4);
+    uint32_t target = ld(c, g_device_storage + kDevRenderTarget);
+    if (target == ld(c, g_device_storage + kDevFrameBuffers)) target = ld(c, g_device_storage + kDevFrameBuffers + 4);
     const auto [tw, th] = surface_size(c, target);
     const uint32_t x = std::min(ld(c, vp), tw), y = std::min(ld(c, vp + 4), th);
     const uint32_t width = std::min(ld(c, vp + 8), tw - x), height = std::min(ld(c, vp + 12), th - y);
-    st(c, kDeviceStorage + kDevViewport, x);
-    st(c, kDeviceStorage + kDevViewport + 4, y);
-    st(c, kDeviceStorage + kDevViewport + 8, width);
-    st(c, kDeviceStorage + kDevViewport + 12, height);
-    st(c, kDeviceStorage + kDevViewport + 16, ld(c, vp + 16));  // MinZ
-    st(c, kDeviceStorage + kDevViewport + 20, ld(c, vp + 20));  // MaxZ
-    st(c, kDirtyFlags, ld(c, kDirtyFlags) | 0x100u);
+    st(c, g_device_storage + kDevViewport, x);
+    st(c, g_device_storage + kDevViewport + 4, y);
+    st(c, g_device_storage + kDevViewport + 8, width);
+    st(c, g_device_storage + kDevViewport + 12, height);
+    st(c, g_device_storage + kDevViewport + 16, ld(c, vp + 16));  // MinZ
+    st(c, g_device_storage + kDevViewport + 20, ld(c, vp + 20));  // MaxZ
+    st(c, g_dirty_flags, ld(c, g_dirty_flags) | 0x100u);
     (void)d;
     trace_view(c, "viewport");
     ret(c, c.eax, 4);
@@ -4827,7 +4835,7 @@ void set_viewport(rt::Context& c) {
 // vectors. Its translation uses the scaled half extents. The viewport
 // origin and screen-space offsets are applied separately when drawing.
 void get_projection_viewport_matrix(rt::Context& c) {
-    const uint32_t dev = kDeviceStorage;
+    const uint32_t dev = g_device_storage;
     const uint32_t out = arg(c, 0);
     auto f = [&](uint32_t offset) { return std::bit_cast<float>(ld(c, dev + offset)); };
     std::array<float, 16> projection;
@@ -4843,7 +4851,7 @@ void get_projection_viewport_matrix(rt::Context& c) {
     const float depth_offset = float(double(min_z) * depth_max);
 
     float w_scale = 1.0f;
-    if (ld(c, kRenderStateTable + 4 * kRsZEnable) == 2) {
+    if (ld(c, g_render_state + 4 * kRsZEnable) == 2) {
         const double z = projection[10], w = projection[11];
         const float far_w = z != 0.0 && z != w
             ? float(projection[15] + (double(projection[15]) - projection[14]) / (z - w) * w)
@@ -4886,7 +4894,7 @@ void set_render_state_simple(rt::Context& c) {
 // Lock takes the current fence, and one with no references left is
 // destroyed (D3D_DestroyResource, lifted).
 void drop_internal_ref(rt::Context& c, uint32_t r, const char*) {
-    st(c, r + 8, ld(c, kDeviceStorage + kDevFence));
+    st(c, r + 8, ld(c, g_device_storage + kDevFence));
     const uint32_t common = ld(c, r) - kIntRef1;
     st(c, r, common);
     if ((common & (kIntRefMask | kRefMask)) == 0) host::call_guest(c, 0x175890, {r});  // D3D_DestroyResource, lifted
@@ -4903,13 +4911,13 @@ constexpr uint32_t kDevTextures = 0xF78, kDevTextureKeys = 0x0C;
 void set_texture(rt::Context& c) {
     const uint32_t stage = arg(c, 0), tex = arg(c, 1);
     if (stage > 3) unmodelled("D3DDevice_SetTexture", strf("texture stage %u", stage));
-    const uint32_t slot = kDeviceStorage + kDevTextures + 4 * stage, key_slot = kDeviceStorage + kDevTextureKeys + 4 * stage;
+    const uint32_t slot = g_device_storage + kDevTextures + 4 * stage, key_slot = g_device_storage + kDevTextureKeys + 4 * stage;
     const uint32_t old = ld(c, slot);
     if (old) drop_internal_ref(c, old, "D3DDevice_SetTexture");
     st(c, slot, tex);
     if (!tex) {
         st(c, key_slot, 0x80000000u);
-        st(c, kDirtyFlags, ld(c, kDirtyFlags) | 0x4800u);
+        st(c, g_dirty_flags, ld(c, g_dirty_flags) | 0x4800u);
         ret(c, c.eax, 8);
         return;
     }
@@ -4923,18 +4931,18 @@ void set_texture(rt::Context& c) {
             if (code >= 0x2A00u && code <= 0x3100u) key |= 0x40000000u;
         }
         st(c, key_slot, key);
-        uint32_t dirty = ld(c, kDirtyFlags) | 0x4000u;
+        uint32_t dirty = ld(c, g_dirty_flags) | 0x4000u;
         if (!old) dirty |= 0x800u;
-        st(c, kDirtyFlags, dirty);
+        st(c, g_dirty_flags, dirty);
     }
     ret(c, c.eax, 8);
 }
 
 // ------------------------------------------------- texture-stage state
-// D3D__TextureState (0x181970): 32 dwords per stage. As the original, each
+// D3D__TextureState (g_texture_state): 32 dwords per stage. As the original, each
 // setter stores the value there and marks the dirty bits the original does;
 // the GPU methods it would push are left to the renderer.
-uint32_t texture_state_slot(uint32_t stage, uint32_t state) { return kTextureStateTable + 4 * (32 * stage + state); }
+uint32_t texture_state_slot(uint32_t stage, uint32_t state) { return g_texture_state + 4 * (32 * stage + state); }
 
 void texture_stage_check(const char* fn, uint32_t stage) {
     if (stage > 3) unmodelled(fn, strf("texture stage %u", stage));
@@ -4951,11 +4959,11 @@ void tex_coord_index_impl(rt::Context& c, uint32_t stage, uint32_t value) {
     const uint32_t mode = value & 0xFFFF0000u;
     const uint32_t needs_normals = mode == 0x10000u || mode == 0x30000u ? 1 : 0;  // CAMERASPACENORMAL, CAMERASPACEREFLECTIONVECTOR
     rt::st8(mem(c), 0x32CF41 + stage, uint8_t((mode ? stage : value) + 9), 0);
-    const uint32_t mask = ld(c, kDeviceStorage + 0x94C);
-    uint32_t dirty = ld(c, kDirtyFlags);
+    const uint32_t mask = ld(c, g_device_storage + 0x94C);
+    uint32_t dirty = ld(c, g_dirty_flags);
     if (!mask && needs_normals) dirty |= 0x200u;
-    st(c, kDeviceStorage + 0x94C, (mask & ~(1u << stage)) | (needs_normals << stage));
-    st(c, kDirtyFlags, dirty | 0x47Fu);
+    st(c, g_device_storage + 0x94C, (mask & ~(1u << stage)) | (needs_normals << stage));
+    st(c, g_dirty_flags, dirty | 0x47Fu);
 }
 void set_tex_coord_index(rt::Context& c) {
     tex_coord_index_impl(c, arg(c, 0), arg(c, 1));
@@ -4998,7 +5006,7 @@ void set_texture_stage_state_not_inline(rt::Context& c) {
         if (state < 0xC) bits = 1u << stage;
         else if (state == 0xC) bits = value < 0x19 ? 0x800u : 0x480Fu;
         else bits = ld(c, 0x20A260 + 4 * state);
-        st(c, kDirtyFlags, ld(c, kDirtyFlags) | bits);
+        st(c, g_dirty_flags, ld(c, g_dirty_flags) | bits);
         st(c, texture_state_slot(stage, state), value);
     }
     ret(c, c.eax, 12);
@@ -5013,7 +5021,7 @@ void set_screen_space_offset(rt::Context& c) {
     const float bias = std::bit_cast<float>(ld(c, 0x17FD10));
     for (uint32_t k = 0; k < 2; ++k) {
         const float v = std::bit_cast<float>(arg(c, k));
-        st(c, kDeviceStorage + 0xEE8 + 4 * k, std::bit_cast<uint32_t>(float(double(v) + double(bias))));
+        st(c, g_device_storage + 0xEE8 + 4 * k, std::bit_cast<uint32_t>(float(double(v) + double(bias))));
     }
     ret(c, c.eax, 8);
 }
@@ -5049,7 +5057,7 @@ void set_vs_constant4(rt::Context& c) {
 }
 // ... and the number of dwords (4 a register) on the stack.
 void set_vs_constant_not_inline(rt::Context& c) {
-    const bool recording = rt::ld8(mem(c), kDeviceStorage + 8, 0) & 0x10;
+    const bool recording = rt::ld8(mem(c), g_device_storage + 8, 0) & 0x10;
     load_vs_constants(c, "D3DDevice_SetVertexShaderConstantNotInline", c.ecx, c.edx, arg(c, 0), !recording);
     ret(c, c.eax, 4);
 }
@@ -5069,8 +5077,8 @@ void set_render_state_not_inline(rt::Context& c) {
     if (state >= 0x88) {
         host::call_guest(c, ld(c, 0x17F798 + 4 * state), {value});
     } else {
-        if (state >= 0x5C) st(c, kDirtyFlags, ld(c, kDirtyFlags) | ld(c, 0x20A148 + 4 * state));
-        st(c, kRenderStateTable + 4 * state, value);
+        if (state >= 0x5C) st(c, g_dirty_flags, ld(c, g_dirty_flags) | ld(c, 0x20A148 + 4 * state));
+        st(c, g_render_state + 4 * state, value);
     }
     ret(c, c.eax, 8);
 }
@@ -5084,13 +5092,13 @@ void set_render_state_not_inline(rt::Context& c) {
 // game can read back. The push-buffer writes are left to the renderer.
 // Handle 0 also re-issues the texture factor, which only reaches the GPU.
 void set_pixel_shader(rt::Context& c) {
-    const uint32_t handle = arg(c, 0), dev = kDeviceStorage;
+    const uint32_t handle = arg(c, 0), dev = g_device_storage;
     st(c, dev + 0x780, handle);
-    uint32_t dirty = ld(c, kDirtyFlags);
+    uint32_t dirty = ld(c, g_dirty_flags);
     if (!handle) {
         dirty |= 0x4800u;
         if (ld(c, dev + 0x784)) dirty |= 0x2000u;
-        st(c, kDirtyFlags, dirty);
+        st(c, g_dirty_flags, dirty);
         ret(c, c.eax, 4);
         return;
     }
@@ -5100,10 +5108,10 @@ void set_pixel_shader(rt::Context& c) {
     st(c, dev + 0x784, final_combiner);
     st(c, dev + 0x788, ld(c, def + 0xEC) & 0x100u);
     st(c, dev + 0x78C, ld(c, def + 0xD8));
-    st(c, kDirtyFlags, dirty | 0x4000u);
+    st(c, g_dirty_flags, dirty | 0x4000u);
     if (!(rt::ld8(mem(c), dev + 8, 0) & 0x10)) {
-        for (uint32_t k = 0; k < 0x39; ++k) st(c, kRenderStateTable + 4 * k, ld(c, def + 4 * k));
-        st(c, kRenderStateTable + 4 * 0x88, ld(c, def + 0xD8));  // D3DRS_PSTEXTUREMODES (0x181D90)
+        for (uint32_t k = 0; k < 0x39; ++k) st(c, g_render_state + 4 * k, ld(c, def + 4 * k));
+        st(c, g_render_state + 4 * 0x88, ld(c, def + 0xD8));  // D3DRS_PSTEXTUREMODES
     }
     ret(c, c.eax, 4);
 }
@@ -5121,7 +5129,7 @@ void set_pixel_shader_constant(rt::Context& c) {
     const char* fn = "D3DDevice_SetPixelShaderConstant";
     Device& d = device(fn);
     const uint32_t first = arg(c, 0), data = arg(c, 1), count = arg(c, 2);
-    const uint32_t shader = ld(c, kDeviceStorage + 0x780);
+    const uint32_t shader = ld(c, g_device_storage + 0x780);
     if (count && !shader) unmodelled(fn, "constants with no pixel shader set");
     if (first + count > 16) unmodelled(fn, strf("registers %u..%u", first, first + count));
     const uint32_t def = count ? ld(c, shader + 8) : 0;
@@ -5138,15 +5146,15 @@ void set_pixel_shader_constant(rt::Context& c) {
             v = v * scale;
             packed |= (uint32_t(int32_t(std::nearbyint(v))) & 0xFFu) << kShift[i];
         }
-        st(c, kDeviceStorage + 0x8E0 + 4 * reg, packed);
+        st(c, g_device_storage + 0x8E0 + 4 * reg, packed);
         const uint32_t pattern = ld(c, 0x32CF80 + 4 * reg);
         const uint32_t c0 = pattern ^ ld(c, def + 0xE4), c1 = pattern ^ ld(c, def + 0xE8), fc = pattern ^ ld(c, def + 0xEC);
         for (uint32_t i = 0; i < 8; ++i) {
-            if (!((c0 >> (4 * i)) & 0xF)) st(c, kRenderStateTable + 0x28 + 4 * i, packed);  // D3DRS_PSCONSTANT0_i (0x181B98)
-            if (!((c1 >> (4 * i)) & 0xF)) st(c, kRenderStateTable + 0x48 + 4 * i, packed);  // D3DRS_PSCONSTANT1_i (0x181BB8)
+            if (!((c0 >> (4 * i)) & 0xF)) st(c, g_render_state + 0x28 + 4 * i, packed);  // D3DRS_PSCONSTANT0_i
+            if (!((c1 >> (4 * i)) & 0xF)) st(c, g_render_state + 0x48 + 4 * i, packed);  // D3DRS_PSCONSTANT1_i
         }
-        if (!(fc & 0xF)) st(c, 0x181C1C, packed);          // D3DRS_PSFINALCOMBINERCONSTANT0
-        if (!((fc >> 4) & 0xF)) st(c, 0x181C20, packed);   // D3DRS_PSFINALCOMBINERCONSTANT1
+        if (!(fc & 0xF)) st(c, g_render_state + 4 * kRsPsFinalC0, packed);
+        if (!((fc >> 4) & 0xF)) st(c, g_render_state + 4 * kRsPsFinalC1, packed);
         if (k == 0 && first == 0)
             for (int i = 0; i < 3; ++i) d.ps_constant0[i] = ld(c, src + 4 * i);
     }
@@ -5162,7 +5170,7 @@ void set_pixel_shader_constant(rt::Context& c) {
 void load_vertex_shader_impl(rt::Context& c, const char* fn, uint32_t handle, uint32_t address) {
     Device& d = device(fn);
     const uint32_t obj = handle - 1;
-    if (!(rt::ld8(mem(c), kDeviceStorage + 8, 0) & 0x10)) host::call_guest(c, 0x172EE0, {obj, address});
+    if (!(rt::ld8(mem(c), g_device_storage + 8, 0) & 0x10)) host::call_guest(c, 0x172EE0, {obj, address});
     const uint32_t dwords = ld(c, obj + 0xC);
     uint32_t program_slot = address, constant = 0;
     for (uint32_t at = obj + 0x114, end = at + 4 * dwords; at < end;) {
@@ -5204,14 +5212,14 @@ void load_vertex_shader_impl(rt::Context& c, const char* fn, uint32_t handle, ui
 // and 0x1000 when the flags that matter (0x13) change; then the program
 // start (+0x798) in either case.
 void select_vertex_shader_impl(rt::Context& c, uint32_t handle, uint32_t address) {
-    const uint32_t dev = kDeviceStorage;
+    const uint32_t dev = g_device_storage;
     if (handle) {
         const uint32_t old_flags = ld(c, ld(c, dev + kDevVertexShader) + 4), obj = handle - 1;
         st(c, dev + kDevVertexShader, obj);
         st(c, dev + kDevVertexShader + 4, handle);
-        uint32_t dirty = ld(c, kDirtyFlags) | 0x70u;
+        uint32_t dirty = ld(c, g_dirty_flags) | 0x70u;
         if ((ld(c, obj + 4) ^ old_flags) & 0x13u) dirty |= 0x1000u;
-        st(c, kDirtyFlags, dirty);
+        st(c, g_dirty_flags, dirty);
     }
     st(c, dev + kDevVertexShader + 8, address);
 }
@@ -5245,17 +5253,17 @@ void set_model_view(rt::Context& c) {
     const char* fn = "D3DDevice_SetModelView";
     Device& d = device(fn);
     const uint32_t mv = arg(c, 0), inv = arg(c, 1), comp = arg(c, 2);
-    const uint32_t dirty = ld(c, kDirtyFlags);
+    const uint32_t dirty = ld(c, g_dirty_flags);
     trace_view(c, "model-view", mv);
     if (comp) trace_view(c, "composite", comp);
     if (!comp) {
-        st(c, kDirtyFlags, (dirty & 0x7FFFFDFFu) | 0x200u);
+        st(c, g_dirty_flags, (dirty & 0x7FFFFDFFu) | 0x200u);
         ret(c, c.eax, 12);
         return;
     }
-    st(c, kDirtyFlags, (dirty & ~0x200u) | 0x80000000u);
-    if (!(ld(c, kDeviceStorage + 8) & 0x10))
-        for (uint32_t k = 0; k < 16; ++k) st(c, kDeviceStorage + 0x9B0 + 4 * k, ld(c, comp + 4 * k));
+    st(c, g_dirty_flags, (dirty & ~0x200u) | 0x80000000u);
+    if (!(ld(c, g_device_storage + 8) & 0x10))
+        for (uint32_t k = 0; k < 16; ++k) st(c, g_device_storage + 0x9B0 + 4 * k, ld(c, comp + 4 * k));
     auto f = [&](uint32_t a) { return std::bit_cast<float>(ld(c, a)); };
     for (uint32_t k = 0; k < 16; ++k) d.model_view[k] = f(mv + 4 * k), d.composite[k] = f(comp + 4 * k);
     if (inv)
@@ -5282,7 +5290,7 @@ void absent_colour_registers(rt::Context& c, uint32_t vs) {
 
 void set_vertex_shader(rt::Context& c) {
     const char* fn = "D3DDevice_SetVertexShader";
-    const uint32_t handle = arg(c, 0), dev = kDeviceStorage;
+    const uint32_t handle = arg(c, 0), dev = g_device_storage;
     const uint32_t old = ld(c, dev + kDevVertexShader);
     if (!old) unmodelled(fn, "no current vertex shader (the device's init sets the fixed-function one)");
     const uint32_t old_flags = ld(c, old + 4), old_layout = ld(c, old + 0x10);
@@ -5299,10 +5307,10 @@ void set_vertex_shader(rt::Context& c) {
         vs = kFixedFunctionShader;
         host::call_guest(c, 0x172DA0, {vs, handle});
     }
-    uint32_t dirty = ld(c, kDirtyFlags) | 0x70u;
+    uint32_t dirty = ld(c, g_dirty_flags) | 0x70u;
     if (old_layout != ld(c, vs + 0x10)) dirty |= 0x400u;
     if (old_flags != ld(c, vs + 4)) dirty |= 0x1600u;
-    st(c, kDirtyFlags, dirty);
+    st(c, g_dirty_flags, dirty);
     st(c, dev + kDevVertexShader, vs);
     st(c, dev + kDevVertexShader + 4, handle);
     st(c, dev + kDevVertexShader + 8, 0);
@@ -5325,19 +5333,19 @@ void set_vertex_shader_input(rt::Context& c) {
         const uint32_t vb = ld(c, inputs + 12 * k);
         st(c, vb, ld(c, vb) + kIntRef1);
     }
-    const uint32_t held = ld(c, kDeviceStorage + kDevInputCount);
-    for (uint32_t k = 0; k < held; ++k) drop_internal_ref(c, ld(c, kDeviceStorage + kDevInputs + 12 * k), fn);
-    const uint32_t dirty = ld(c, kDirtyFlags);
+    const uint32_t held = ld(c, g_device_storage + kDevInputCount);
+    for (uint32_t k = 0; k < held; ++k) drop_internal_ref(c, ld(c, g_device_storage + kDevInputs + 12 * k), fn);
+    const uint32_t dirty = ld(c, g_dirty_flags);
     if (!handle) {
-        st(c, kDirtyFlags, (dirty & ~0x40000000u) | 0x70u);
-        st(c, kDeviceStorage + kDevInputCount, 0);
+        st(c, g_dirty_flags, (dirty & ~0x40000000u) | 0x70u);
+        st(c, g_device_storage + kDevInputCount, 0);
         ret(c, c.eax, 12);
         return;
     }
-    st(c, kDirtyFlags, (dirty & ~0x70u) | 0x40000000u);
-    st(c, kDeviceStorage + kDevInputHandle, handle);
-    st(c, kDeviceStorage + kDevInputCount, count);
-    for (uint32_t k = 0; k < 3 * count; ++k) st(c, kDeviceStorage + kDevInputs + 4 * k, ld(c, inputs + 4 * k));
+    st(c, g_dirty_flags, (dirty & ~0x70u) | 0x40000000u);
+    st(c, g_device_storage + kDevInputHandle, handle);
+    st(c, g_device_storage + kDevInputCount, count);
+    for (uint32_t k = 0; k < 3 * count; ++k) st(c, g_device_storage + kDevInputs + 4 * k, ld(c, inputs + 4 * k));
     ret(c, c.eax, 12);
 }
 
@@ -5348,46 +5356,46 @@ void set_vertex_shader_input(rt::Context& c) {
 // enabled). The GPU state they derive is the renderer's to compute.
 struct ComplexRenderState {
     const char* name;
-    uint32_t slot;   // its D3D__RenderState address
+    uint32_t state;  // its D3D render state (XDK 5659 numbering): the slot is D3D__RenderState + 4 * state
     uint32_t dirty;  // dirty bits set
 };
 constexpr ComplexRenderState kComplexRenderStates[] = {
-    {"D3DDevice_SetRenderState_PSTextureModes", 0x181D90, 0x0},
-    {"D3DDevice_SetRenderState_EdgeAntiAlias", 0x181DCC, 0x0},
-    {"D3DDevice_SetRenderState_ShadowFunc", 0x181DE0, 0x0},
-    {"D3DDevice_SetRenderState_FogColor", 0x181D98, 0x0},
-    {"D3DDevice_SetRenderState_CullMode", 0x181DBC, 0x0},
-    {"D3DDevice_SetRenderState_FrontFace", 0x181DB8, 0x0},
-    {"D3DDevice_SetRenderState_NormalizeNormals", 0x181DA8, 0x0},
-    {"D3DDevice_SetRenderState_TextureFactor", 0x181DC0, 0x0},
-    {"D3DDevice_SetRenderState_LineWidth", 0x181DE4, 0x0},
-    {"D3DDevice_SetRenderState_Dxt1NoiseEnable", 0x181DEC, 0x0},
-    {"D3DDevice_SetRenderState_ZBias", 0x181DC4, 0x0},
-    {"D3DDevice_SetRenderState_LogicOp", 0x181DC8, 0x0},
-    {"D3DDevice_SetRenderState_FillMode", 0x181D9C, 0x0},
-    {"D3DDevice_SetRenderState_BackFillMode", 0x181DA0, 0x0},
-    {"D3DDevice_SetRenderState_TwoSidedLighting", 0x181DA4, 0x9000},
-    {"D3DDevice_SetRenderState_VertexBlend", 0x181D94, 0x200},
-    {"D3DDevice_SetRenderState_ZEnable", 0x181DAC, 0x0},
-    {"D3DDevice_SetRenderState_StencilEnable", 0x181DB0, 0x0},
-    {"D3DDevice_SetRenderState_StencilFail", 0x181DB4, 0x0},
-    {"D3DDevice_SetRenderState_YuvEnable", 0x181DF0, 0x0},
-    {"D3DDevice_SetRenderState_OcclusionCullEnable", 0x181DF4, 0x0},
-    {"D3DDevice_SetRenderState_StencilCullEnable", 0x181DF8, 0x0},
-    {"D3DDevice_SetRenderState_RopZCmpAlwaysRead", 0x181DFC, 0x0},
-    {"D3DDevice_SetRenderState_RopZRead", 0x181E00, 0x0},
-    {"D3DDevice_SetRenderState_DoNotCullUncompressed", 0x181E04, 0x0},
-    {"D3DDevice_SetRenderState_MultiSampleMode", 0x181DD8, 0x0},
-    {"D3DDevice_SetRenderState_MultiSampleRenderTargetMode", 0x181DDC, 0x0},
-    {"D3DDevice_SetRenderState_MultiSampleAntiAlias", 0x181DD0, 0x0},
-    {"D3DDevice_SetRenderState_MultiSampleMask", 0x181DD4, 0x0},
-    {"D3DDevice_SetRenderState_SampleAlpha", 0x181DE8, 0x0},
+    {"D3DDevice_SetRenderState_PSTextureModes", 136, 0x0},
+    {"D3DDevice_SetRenderState_EdgeAntiAlias", 151, 0x0},
+    {"D3DDevice_SetRenderState_ShadowFunc", 156, 0x0},
+    {"D3DDevice_SetRenderState_FogColor", 138, 0x0},
+    {"D3DDevice_SetRenderState_CullMode", 147, 0x0},
+    {"D3DDevice_SetRenderState_FrontFace", 146, 0x0},
+    {"D3DDevice_SetRenderState_NormalizeNormals", 142, 0x0},
+    {"D3DDevice_SetRenderState_TextureFactor", 148, 0x0},
+    {"D3DDevice_SetRenderState_LineWidth", 157, 0x0},
+    {"D3DDevice_SetRenderState_Dxt1NoiseEnable", 159, 0x0},
+    {"D3DDevice_SetRenderState_ZBias", 149, 0x0},
+    {"D3DDevice_SetRenderState_LogicOp", 150, 0x0},
+    {"D3DDevice_SetRenderState_FillMode", 139, 0x0},
+    {"D3DDevice_SetRenderState_BackFillMode", 140, 0x0},
+    {"D3DDevice_SetRenderState_TwoSidedLighting", 141, 0x9000},
+    {"D3DDevice_SetRenderState_VertexBlend", 137, 0x200},
+    {"D3DDevice_SetRenderState_ZEnable", 143, 0x0},
+    {"D3DDevice_SetRenderState_StencilEnable", 144, 0x0},
+    {"D3DDevice_SetRenderState_StencilFail", 145, 0x0},
+    {"D3DDevice_SetRenderState_YuvEnable", 160, 0x0},
+    {"D3DDevice_SetRenderState_OcclusionCullEnable", 161, 0x0},
+    {"D3DDevice_SetRenderState_StencilCullEnable", 162, 0x0},
+    {"D3DDevice_SetRenderState_RopZCmpAlwaysRead", 163, 0x0},
+    {"D3DDevice_SetRenderState_RopZRead", 164, 0x0},
+    {"D3DDevice_SetRenderState_DoNotCullUncompressed", 165, 0x0},
+    {"D3DDevice_SetRenderState_MultiSampleMode", 154, 0x0},
+    {"D3DDevice_SetRenderState_MultiSampleRenderTargetMode", 155, 0x0},
+    {"D3DDevice_SetRenderState_MultiSampleAntiAlias", 152, 0x0},
+    {"D3DDevice_SetRenderState_MultiSampleMask", 153, 0x0},
+    {"D3DDevice_SetRenderState_SampleAlpha", 158, 0x0},
 };
 void set_complex_render_state(rt::Context& c, const ComplexRenderState& r) {
     const uint32_t v = arg(c, 0);
-    st(c, r.slot, v);
+    st(c, g_render_state + 4 * r.state, v);
     const bool sets_dirty = r.dirty && (std::string_view(r.name) != "D3DDevice_SetRenderState_TwoSidedLighting" || v != 0);
-    if (sets_dirty) st(c, kDirtyFlags, ld(c, kDirtyFlags) | r.dirty);
+    if (sets_dirty) st(c, g_dirty_flags, ld(c, g_dirty_flags) | r.dirty);
     ret(c, c.eax, 4);
 }
 template <size_t N> void complex_render_state(rt::Context& c) { set_complex_render_state(c, kComplexRenderStates[N]); }
@@ -5494,8 +5502,44 @@ void shutdown_player() {
     finish_file_work();  // the files the game wrote, closed (kernel_io.cpp's Closer)
 }
 
+namespace {
+
+// D3D's globals in this build (the guest layout at the top), by name, with
+// a stop naming one that is missing or laid out otherwise than XDK 5659's
+// D3D8 has it.
+void find_d3d_globals() {
+    const auto fail = [](const std::string& why) {
+        std::fprintf(stderr, "qilin: %s\n", why.c_str());
+        std::abort();
+    };
+    const auto symbol = [&](const char* name) {
+        const XdkSymbol* s = xdk_symbol(name);
+        if (!s) fail(strf("D3D's %s isn't among this build's XDK symbols", name));
+        return s ? s->address : 0u;
+    };
+    const auto check = [&](const std::string& what, uint32_t found, uint32_t expected) {
+        if (found != expected) fail(strf("D3D's %s is at %08X, not at %08X where XDK 5659's layout puts it", what.c_str(), found, expected));
+    };
+    g_device_pointer = symbol("D3D_g_pDevice");
+    g_device_storage = g_device_pointer + 8;
+    g_render_state = symbol("D3D_g_RenderState");
+    g_texture_state = symbol("D3D_g_DeferredTextureState");
+    g_dirty_flags = g_texture_state - 8;
+    g_stream_table = symbol("D3D_g_Stream");
+    check("D3D_g_ComplexRenderState", symbol("D3D_g_ComplexRenderState"), g_render_state + 4 * kRsPsTextureModes);
+    check("device object", g_device_storage, g_dirty_flags + kStateTablesBytes);
+    // Each complex render state's slot, where the database names it too.
+    for (const ComplexRenderState& r : kComplexRenderStates) {
+        const std::string name = "D3DRS_" + std::string(std::string_view(r.name).substr(std::string_view("D3DDevice_SetRenderState_").size()));
+        if (const XdkSymbol* s = xdk_symbol(name, false)) check(name, s->address, g_render_state + 4 * r.state);
+    }
+}
+
+}  // namespace
+
 void register_d3d(const D3dConfig& config) {
     config_storage() = config;
+    find_d3d_globals();
     add_idle_hook([](rt::Context& c) {
         if (!g_device) return;
         Device& d = *g_device;
@@ -5507,7 +5551,7 @@ void register_d3d(const D3dConfig& config) {
             flush_cpu_frames(c, d);
         }
     });
-    register_hle(0x0FC030, "the game's frame clock", frame_clock);
+    register_hle(build_address("frame clock"), "the game's frame clock", frame_clock);
     // By name, at this build's addresses. One whose arguments differ from
     // what the replacement pops (xdk_ret_bytes, read from this build's code)
     // would unbalance the stack, so that stops here, as a missing one does.

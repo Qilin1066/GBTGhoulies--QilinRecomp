@@ -988,9 +988,12 @@ void transfer(rt::Context& c, bool write, const char* fn) {
             g_game_reads.fetch_sub(1, std::memory_order_relaxed);
             const uint64_t ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(io1 - io0).count());
             g_io_ns += ns;
-            // Reads over 3 ms are logged (the first 300): a stutter while a scene loads is often the disk.
+            // Slow reads are logged (the first 300): a stutter while a scene
+            // loads is often the disk. Slow is over 3 ms plus the time the
+            // bytes take at 50 MB/s, so a large read at an ordinary disk's
+            // speed (256 KB in 4 ms) doesn't fill the error log.
             static uint32_t slow = 0;
-            if (ns > 3'000'000 && slow < 300)
+            if (ns > 3'000'000 + uint64_t(len) * 20 && slow < 300)
                 ++slow, std::fprintf(stderr, "qilin: reading %u bytes at %llu of %s took %.1f ms\n", len, static_cast<unsigned long long>(off),
                                      utf8_path(h->host.filename()).c_str(), double(ns) / 1e6);
         }

@@ -63,6 +63,12 @@ def main():
     root = Path(__file__).resolve().parents[2]
     if args.output.exists():
         parser.error("choose a new path for the Android project")
+    # The APK's libqilin_lift.so is qilin, which includes XbSymbolDatabase
+    # (its library MIT, its signature database ODbL-1.0): its licences must
+    # be among the ones given (games.sh's common_licenses makes them).
+    for name in ("XbSymbolDatabase/LICENSE.txt", "XbSymbolDatabase/ODbL-1.0.txt", "XbSymbolDatabase/README.txt"):
+        if not (args.licenses / name).is_file():
+            parser.error(f"--licenses has no {name}: give a download's LICENSES folder (games.sh's common_licenses)")
     args.output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=args.output.parent) as temporary:
         kit = Path(temporary) / "project"

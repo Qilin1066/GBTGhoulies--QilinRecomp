@@ -89,8 +89,8 @@ void screen_update_b(rt::Context& c) {
 }  // namespace
 
 void register_game_fixes() {
-    register_hle(0x12BC80, "a screen transition's update (first type)", screen_update_a);
-    register_hle(0x12BDD0, "a screen transition's update (third and fourth types)", screen_update_b);
+    register_hle(build_address("screen update a"), "a screen transition's update (first type)", screen_update_a);
+    register_hle(build_address("screen update b"), "a screen transition's update (third and fourth types)", screen_update_b);
 }
 
 }  // namespace qilin::host

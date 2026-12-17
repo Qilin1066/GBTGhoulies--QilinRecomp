@@ -6,7 +6,11 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <chrono>
 #include <fstream>
+#include <mutex>
+#include <string>
+#include <thread>
 #include <system_error>
 #include <vector>
 #ifdef _WIN32
@@ -21,6 +25,7 @@
 #if defined(__linux__)
 #include <sys/syscall.h>
 #endif
+#include <sys/file.h>
 #include <unistd.h>
 #endif
 
@@ -236,4 +241,73 @@ bool atomic_copy(const std::filesystem::path& source, const std::filesystem::pat
         return !input.fail();
     });
 }
+
+namespace {
+// The lock files this process holds (one, in a game): kept so unlock_folder can let them go.
+std::mutex g_held_mutex;
+#ifdef _WIN32
+std::vector<HANDLE> g_held;
+#else
+std::vector<int> g_held;
+#endif
+}  // namespace
+
+bool lock_folder(const std::filesystem::path& folder, const char* name, unsigned wait_ms, std::string* error) {
+    if (!valid_path(folder)) return true;
+    const std::filesystem::path path = folder / name;
+    const std::u8string u8 = path.u8string();
+    const std::string shown(u8.begin(), u8.end());
+    const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(wait_ms);
+    for (;;) {
+#ifdef _WIN32
+        // No sharing: a second open fails while this handle lives (to unlock_folder or the process's end).
+        // Deleted when the handle closes (on unlock, or by Windows when the process ends, however it ends), so
+        // no .lock is left in the folder after the game for a player to take as a sign it didn't close properly.
+        const HANDLE h = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE | DELETE, 0, nullptr, OPEN_ALWAYS,
+                                     FILE_ATTRIBUTE_NORMAL | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+        if (h != INVALID_HANDLE_VALUE) {
+            const std::lock_guard lock(g_held_mutex);
+            g_held.push_back(h);
+            if (error) error->clear();
+            return true;
+        }
+        const DWORD code = GetLastError();
+        if (code != ERROR_SHARING_VIOLATION && code != ERROR_LOCK_VIOLATION) {
+            if (error) *error = shown + " can't be opened (error " + std::to_string(code) + "): another copy of the game won't be noticed";
+            return true;
+        }
+#else
+        const int fd = open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+        if (fd < 0) {
+            if (error) *error = shown + " can't be opened (" + std::strerror(errno) + "): another copy of the game won't be noticed";
+            return true;
+        }
+        if (flock(fd, LOCK_EX | LOCK_NB) == 0) {   // (the descriptor stays open, and locked, to unlock_folder or the process's end)
+            const std::lock_guard lock(g_held_mutex);
+            g_held.push_back(fd);
+            if (error) error->clear();
+            return true;
+        }
+        const int code = errno;
+        close(fd);
+        if (code != EWOULDBLOCK) {
+            if (error) *error = shown + " can't be locked (" + std::strerror(code) + "): another copy of the game won't be noticed";
+            return true;
+        }
+#endif
+        if (std::chrono::steady_clock::now() >= until) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+}
+
+void unlock_folder() {
+    const std::lock_guard lock(g_held_mutex);
+#ifdef _WIN32
+    for (const HANDLE h : g_held) CloseHandle(h);   // (each lock file goes with its handle: delete on close)
+#else
+    for (const int fd : g_held) close(fd);
+#endif
+    g_held.clear();
+}
+
 } // namespace qilin::platform

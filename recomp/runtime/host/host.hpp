@@ -333,7 +333,24 @@ struct XdkSymbol {
     const char* name;
 };
 const XdkSymbol* xdk_symbol(uint32_t guest_addr);
-const XdkSymbol* xdk_symbol(std::string_view name);  // the first symbol of that name
+// The first symbol of that name. (With the tests' tables, a name not there
+// is given a made-up address unless `made_up` is false.)
+const XdkSymbol* xdk_symbol(std::string_view name, bool made_up = true);
+// The build's tables, from what `qilin lift` found in it (gen::kXdkSymbols
+// and gen::kBuildAddresses, set by the start-up before anything registers):
+// the XDK symbols, and the addresses the runtime hooks or calls by name.
+struct BuildAddress {
+    std::string name;
+    uint32_t address;
+};
+void set_build_tables(std::vector<XdkSymbol> symbols, std::vector<BuildAddress> addresses);
+// That address in this build; a name the lift didn't find stops the runtime, named.
+uint32_t build_address(std::string_view name);
+// The tests' tables, without a lifted build: every XDK name the replacements
+// look up, at made-up function addresses from 0x00F00000 (D3D's variables at
+// the pinned build's addresses, which the tests' memory has room for), and
+// the build addresses at the pinned build's.
+void use_test_build_tables();
 // The argument bytes a named library function pops when it returns in this
 // build (xdk_ret_bytes.inc, read from its code by tools/gen/xdk_ret_bytes.py),
 // or -1 where that isn't known: what a replacement registered by name must

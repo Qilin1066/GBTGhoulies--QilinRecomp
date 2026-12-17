@@ -1546,4 +1546,30 @@ QILIN_HOT void dispatch(qilin::rt::Context& c, uint32_t target, DispatchCache& c
     if (e && e->addr == target) [[likely]] e->fn(c);
     else dispatch_miss(c, target, cache);
 }
+
+// What `qilin lift` found in the build it lifted (build.cpp): the XDK
+// library symbols XbSymbolDatabase names there, the addresses the runtime
+// hooks or calls by name (found by symbol or byte pattern, checked against
+// the pinned build's), and .text's regions, for naming code in reports.
+struct XdkSymbolEntry {
+    uint32_t address;
+    const char* library;
+    const char* name;
+};
+extern const XdkSymbolEntry kXdkSymbols[];
+extern const size_t kXdkSymbolCount;
+struct BuildAddress {
+    const char* name;
+    uint32_t address;
+};
+extern const BuildAddress kBuildAddresses[];
+extern const size_t kBuildAddressCount;
+struct BuildRegion {
+    const char* name;
+    uint32_t lo, hi;
+};
+extern const BuildRegion kBuildRegions[];
+extern const size_t kBuildRegionCount;
+extern const char kBuildName[];  // the build description's name ("USA"), empty for --any-build
+extern const char kBuildSha256[];  // the SHA-256 of the default.xbe lifted (lower-case hex): qilin_run runs that one
 }  // namespace qilin::gen

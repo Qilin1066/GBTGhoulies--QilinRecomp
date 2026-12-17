@@ -4,7 +4,33 @@
 
 A static recompilation of **Grabbed by the Ghoulies** (Rare / Microsoft Game Studios, original Xbox, 2003) into portable C++23 with a Vulkan 1.3 renderer, for 64-bit Windows, Linux and macOS on x86-64 or ARM64. Any GPU with a Vulkan 1.3 driver is in scope, down to the Raspberry Pi 4 (Mesa 24.3+). Macs run it through MoltenVK (macOS 10.15 or later).
 
-> **No game data is included, and none ever will be.** You need your own copy of the game: the USA release (MS-083), extracted to a folder holding `default.xbe` and the disc files. You point the game at it the first time you play.
+> **No game data is included, and none ever will be.** You need your own copy of the game: the USA release (MS-083), as an Xbox disc image (the Windows download) or extracted to a folder holding `default.xbe` and the disc files. You point the game at it the first time you play.
+
+## Your disc
+
+**Releases** (`recomp/src/build.hpp`, `kBuilds`):
+
+| Release | Title ID | Certificate regions | `default.xbe` | This port |
+|---|---|---|---|---|
+| **USA**, `MS-083` | `4D530053` | 1 (North America) | built 24 September 2003, SHA-256 `a2a5bbe51ecc11392612bad30ee4238b796d4d0ed7262e7d23dc4120388294b1` | ✅ supported (pinned by its SHA-256) |
+| Europe (21 November 2003) | `4D530053` (assumed: no disc read) | 4 (the rest of the world) | not read yet | ⚠️ unchecked: recognised, can't be built yet |
+| Japan (29 April 2004, グーリーズ) | `4D530053` (assumed: no disc read) | 2 (Japan) | not read yet | ⚠️ unchecked: recognised, can't be built yet |
+
+An unchecked release is recognised by its certificate (title ID and game regions), but it can't be built yet: this port has only been checked against the USA release, and the game still needs some addresses the runtime knows only in the USA build (`recomp/src/game.hpp`, `kRuntimePinned`). `qilin identify` names it as such, with its `default.xbe`'s SHA-256, timestamp, title ID and regions (exit 3, `"build"` and `"checked": false` in its JSON); `qilin lift` goes as far as it can and lists what it found and what is missing. A `default.xbe` with the USA certificate whose SHA-256 isn't the USA one is refused as changed or damaged: extract it from your disc again. `qilin_run` runs only the `default.xbe` the game was built from (the SHA-256 the lift records in `gen/build.cpp`).
+
+**Please report another release:** open an issue with what the launcher or `qilin identify <folder> --json` says (its SHA-256, timestamp, title ID and regions), and if you build from source, the end of what `qilin lift <folder>/default.xbe --out gen` prints. That is what's needed to describe and pin it.
+
+**Saves:** the game's saves are kept by the certificate's title ID (`hdd/partition1/UDATA/4d530053/` in the data folder), so a release with the same title ID uses the same save folder as the USA one. Whether it accepts the USA release's saves depends on its certificate's signature key, which the game signs its saves with: untested, as no other release's disc has been read. A release with another key would take the USA saves for damaged ones, so back the folder up before trying one.
+
+**What to choose:**
+- the Windows download: your Xbox disc image (`.iso` or `.xiso`), which the launcher extracts once on your computer with the download's own `qilin extract`, or the extracted disc folder;
+- Linux, macOS and the source: the extracted disc folder only, holding `default.xbe` and the `bundles`, `demand` and `xwavebank` folders (extract the image with extract-xiso, xdvdfs or `qilin extract <image> --out <folder>`). A disc image chosen there is named and told to be extracted.
+
+Nothing is uploaded.
+
+**Make one from your own console:** dump your own disc (this repository has no dumping guide); [`docs/platforms.md`](docs/platforms.md#what-the-player-gives-it) says what the downloads take.
+
+**Check your dump:** `default.xbe`'s SHA-256 (the USA release's, in the table), else its certificate's title ID and regions (`recomp/src/identify.hpp`), and the `bundles`, `demand` and `xwavebank` folders. `qilin identify <folder> --json` checks it (the launcher runs it when you choose the disc) and prints `This is Grabbed by the Ghoulies (USA), MS-083 (built 24 September 2003): the right disc.` Another game is named from its own `default.xbe` ("This extracted disc is <game> (<region>, <ID>, version <n>), not Grabbed by the Ghoulies. This download is for …"); another release as "This extracted disc is Grabbed by the Ghoulies (Europe), MS-083 version <n>: a release this port knows by its certificate (SHA-256 …, timestamp …, title ID 4D530053, regions 4 (Europe)), but has only been checked against the USA release. It can't be built yet: … Please report it with its SHA-256."; a changed one as "… isn't the one this port was checked against: its SHA-256 is …, not …. It has been changed (patched) or damaged: extract it from your disc again.".
 
 ## Features
 
@@ -64,7 +90,7 @@ Each release on the [Releases page](https://github.com/Qilin1066/GBTGhoulies--Qi
 | Linux ARM64: Raspberry Pi 4 or 5 (64-bit Raspberry Pi OS) | `GBTGhoulies--QilinRecomp-<version>-linux-arm64.tar.gz` | the same |
 | macOS 14.5 or later, Apple silicon or Intel | `GBTGhoulies--QilinRecomp-<version>-macos.dmg` | drag the app onto Applications and open it; the first time, Privacy & Security's **Open Anyway** |
 
-Then choose the folder you extracted your disc into (the one holding `default.xbe`), or drag it onto the window: it says straight away if it's another game or another release. The first start builds the game from it on your computer, in a few minutes (longer on a Raspberry Pi); after that, **Play** starts it. Each download's `README.txt` has the details, the controls and where saves go. Windows and Linux bring their own compiler (LLVM-MinGW, zig); a Mac uses Apple's command line tools, which the app offers to install. A graphics driver with Vulkan 1.3 is needed everywhere (on a Pi, Raspberry Pi OS Trixie or later). The game's code is built from your copy and never distributed. The launcher is the one all the QilinRecomp projects share (`tools/player-kit/launcher`, from ToyCommander--QilinRecomp); `docs/platforms.md` describes the downloads.
+Then choose the folder you extracted your disc into (the one holding `default.xbe`), or on Windows the disc image itself (`.iso` or `.xiso`, extracted once into the launcher's data folder), or drag either onto the window: it says straight away if it's another game or another release. The first start builds the game from it on your computer, in a few minutes (longer on a Raspberry Pi); after that, **Play** starts it. Each download's `README.txt` has the details, the controls and where saves go. Windows and Linux bring their own compiler (LLVM-MinGW, zig); a Mac uses Apple's command line tools, which the app offers to install. A graphics driver with Vulkan 1.3 is needed everywhere (on a Pi, Raspberry Pi OS Trixie or later). The game's code is built from your copy and never distributed. The launcher is the one all the QilinRecomp projects share (`tools/player-kit/launcher`, from ToyCommander--QilinRecomp); `docs/platforms.md` describes the downloads.
 
 On a Mac with Xcode, the app can also build the game for an iPad and install it there (**Play on iPad**, with your Apple ID; it copies your disc folder across), as Toy Commander--QilinRecomp's does: [docs/platforms.md](docs/platforms.md). The game needs a controller there.
 
@@ -200,7 +226,7 @@ Releases are tagged `vX.Y.Z` on GitHub, and every release is recorded in [`CHANG
 
 ## Licence
 
-All rights reserved. No license is granted for this project's own code or documentation. Previously released versions remain subject to the licenses under which they were distributed. Versions before 2026-11-21 were released under MIT, and those copies stay under MIT. The vendored code in `third_party/` keeps its own licences, listed in `third_party/README.md`: Zydis and Zycore, Dear ImGui, FSR 1, the FidelityFX SDK's FSR 3, SMAA, volk and XbSymbolDatabase (MIT), the Vulkan headers (Apache-2.0 or MIT) and nxdk's kernel export list (CC0-1.0). SDL3, fetched by CMake at build time, keeps its zlib licence.
+All rights reserved. No license is granted for this project's own code or documentation. Previously released versions remain subject to the licenses under which they were distributed. Versions before 2026-11-21 were released under MIT, and those copies stay under MIT. The vendored code in `third_party/` keeps its own licences, listed in `third_party/README.md`: Zydis and Zycore, Dear ImGui, FSR 1, the FidelityFX SDK's FSR 3, SMAA and volk (MIT), XbSymbolDatabase (its library MIT, its signature database ODbL-1.0; compiled into `qilin`), the Vulkan headers (Apache-2.0 or MIT) and nxdk's kernel export list (CC0-1.0). SDL3, fetched by CMake at build time, keeps its zlib licence.
 
 The game itself is Microsoft's and Rare's and is not covered by anything here: you need your own copy, and nothing built from it may be shared.
 

@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cstdint>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -19,6 +20,56 @@ inline constexpr std::string_view kTitle = "Grabbed by the Ghoulies";
 // (Not constexpr: code that asks whether it is recorded must not be a
 // constant condition to the compiler.)
 inline const std::string kSha256 = "a2a5bbe51ecc11392612bad30ee4238b796d4d0ed7262e7d23dc4120388294b1";
+
+// The releases of the game, each a build description. A pinned one has its
+// SHA-256 recorded and every fact game.hpp holds is its own, checked when it
+// is lifted. An unchecked one is known by its certificate (title ID and
+// game region) and, once recorded, its timestamp: `qilin lift` finds what it
+// can of it by shape (shape.hpp, anchors.inc: XDK symbols and byte patterns)
+// and stops naming what it couldn't find, and what the runtime still holds
+// only the pinned build's address for (game.hpp, kRuntimePinned).
+// Europe (21 November 2003) and Japan (29 April 2004, グーリーズ) were
+// released; their discs haven't been read yet, so their title IDs are
+// assumed to be the USA's (Microsoft's titles keep one ID in every region)
+// and their timestamps are unknown (docs/xbe-analysis.md, "Other releases").
+struct BuildDescription {
+    std::string_view name;    // "USA"
+    std::string_view title;   // "Grabbed by the Ghoulies (USA)"
+    uint32_t title_id = 0;    // the certificate's
+    uint32_t regions = 0;     // the certificate's game regions: 1 North America, 2 Japan, 4 the rest of the world
+    uint32_t timestamp = 0;   // the XBE header's; 0: not recorded
+    std::string_view sha256;  // empty: not pinned
+    bool pinned() const { return !sha256.empty(); }
+};
+inline constexpr BuildDescription kBuilds[] = {
+    {"USA", "Grabbed by the Ghoulies (USA)", 0x4D530053u, 1, 1064426049u, "a2a5bbe51ecc11392612bad30ee4238b796d4d0ed7262e7d23dc4120388294b1"},
+    {"Europe", "Grabbed by the Ghoulies (Europe)", 0x4D530053u, 4, 0, {}},
+    {"Japan", "Grabbed by the Ghoulies (Japan)", 0x4D530053u, 2, 0, {}},
+};
+
+enum class BuildMatch { Pinned, Unchecked, None };
+struct SelectedBuild {
+    const BuildDescription* build = nullptr;
+    BuildMatch match = BuildMatch::None;
+};
+
+// Which description an executable is: by SHA-256 first (a pinned build),
+// then by title ID, region and timestamp (the timestamp only where one is
+// recorded). The pinned build's certificate with another hash (a modified
+// executable) is that build unchecked. `builds` is kBuilds but in the tests
+// (identify's, which describe their own executables).
+inline SelectedBuild select_build(std::span<const BuildDescription> builds, std::string_view sha256, uint32_t title_id, uint32_t regions,
+                                  uint32_t timestamp) {
+    for (const BuildDescription& b : builds)
+        if (b.pinned() && sha256 == b.sha256) return {&b, BuildMatch::Pinned};
+    for (const BuildDescription& b : builds)
+        if (title_id == b.title_id && (regions & b.regions) && (!b.timestamp || timestamp == b.timestamp))
+            return {&b, BuildMatch::Unchecked};
+    return {};
+}
+inline SelectedBuild select_build(std::string_view sha256, uint32_t title_id, uint32_t regions, uint32_t timestamp) {
+    return select_build(kBuilds, sha256, title_id, regions, timestamp);
+}
 
 // .text by region (docs/code-analysis.md): which are lifted, and the names
 // reports use. Shared by the CFG (coverage) and the runtime (reports).

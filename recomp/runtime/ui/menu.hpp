@@ -43,6 +43,8 @@ public:
 
     bool ok() const { return ok_; }  // the menu can draw (a window that takes a UI)
     bool open() const { return open_; }
+    // Closes the menu, saving its settings, as leaving it does (for the window closing while it's open).
+    void close_and_save() { close(); }
     bool quit_requested() const { return quit_; }
 
     // An event from the window, first: true if the menu takes it (the game
@@ -62,6 +64,7 @@ public:
     bool take_reload_textures() { return std::exchange(reload_textures_, false); }
     // A line shown bottom left for a few seconds (where the hint goes).
     void banner(std::string text);
+    void settings_not_saved();  // said in the log and on screen
     // The storybook's skip prompt (the game's A button and its bat, bottom
     // right) is drawn over the frames while this is true.
     void skip_prompt(bool shown) { skip_prompt_ = shown; }
@@ -89,6 +92,9 @@ private:
     std::function<void(const platform::Settings&)> apply_;
     bool ok_ = false, sdl_backend_ = false, vulkan_backend_ = false;
     bool open_ = false, quit_ = false, close_asked_ = false, peek_ = false, drawing_ = false;
+    // The window's full screen as last seen: what the player changes (F11,
+    // Alt+Enter, the menu) is kept, a --fullscreen start alone isn't.
+    bool window_full_ = false;
     bool focus_next_ = false;  // focus the settings window at the next draw (each visit's first)
     bool textures_waiting_ = false;  // the last frame's overlay uploads ImGui's textures: the next waits for it
     uint64_t hint_until_ = 0;
@@ -102,6 +108,7 @@ private:
     int capture_ = -1;            // the control waiting for a key, or -1
     int capture_pad_ = -1;        // the control waiting for a controller's button, trigger or stick, or -1
     bool pad_settling_ = false;   // a controller's input was just taken: the menu ignores controllers until it's let go
+    bool pad_armed_ = false;      // capture_pad_ waits: what was held when it began (a stick still pushed) has been let go
     uint64_t capture_until_ = 0;  // when waiting gives up
     std::string note_;
 };

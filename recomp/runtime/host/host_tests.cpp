@@ -124,6 +124,8 @@ void fake_create_file(rt::Context& c) {  // stdcall, two arguments: returns thei
 }  // namespace
 
 int main() {
+    // No lifted build here: the replacements find made-up addresses for what they look up.
+    host::use_test_build_tables();
     // The build's line (build_line.hpp), the log's first: the game, the
     // project's version, the system and processor; made by the first call.
     {

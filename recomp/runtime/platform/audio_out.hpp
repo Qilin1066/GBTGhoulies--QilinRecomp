@@ -64,6 +64,7 @@ private:
     uint32_t rejected_device_id_ = 0;
     bool audio_initialized_ = false;
     bool fallback_on_retry_ = false;
+    bool retrying_quietly_ = false;  // a retry has failed: the next ones aren't logged until one succeeds
     std::string device_;
     ::SDL_AudioStream* stream_ = nullptr;
     uint32_t rate_ = 0, channels_ = 0;

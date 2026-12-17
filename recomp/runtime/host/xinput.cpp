@@ -238,19 +238,19 @@ bool a_held_anywhere() {
 
 void register_xinput(platform::Input* input) {
     g_input = input;
-    // By name (xdk_symbols.inc), with a clear stop for one that isn't there.
+    // By name (the build's XDK symbols, as the lift found them), with a clear stop for one that isn't there.
     auto symbol = [](const char* name) {
         const XdkSymbol* s = xdk_symbol(name);
         if (!s) {
             static std::string why;
-            why = strf("the controller library's %s isn't in xdk_symbols.inc", name);
+            why = strf("the controller library's %s isn't among this build's XDK symbols", name);
             rt::trap(0, why.c_str());
         }
         return s->address;
     };
     g_gamepad = symbol("g_DeviceType_Gamepad");
     g_set_last_error = symbol("SetLastError");
-    register_hle(0x1FDD30, "XInitDevices", x_init_devices);  // a jump to the function itself
+    register_hle(build_address("XInitDevices jump"), "XInitDevices", x_init_devices);  // a jump to the function itself
     register_hle(symbol("XInitDevices"), "XInitDevices", x_init_devices);
     register_hle(symbol("XGetDevices"), "XGetDevices", x_get_devices);
     register_hle(symbol("XGetDeviceChanges"), "XGetDeviceChanges", x_get_device_changes);

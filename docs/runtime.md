@@ -60,7 +60,7 @@ With `-DQILIN_CHECKED_MEMORY=ON` (off by default, and in the downloads), `qilin_
 
 **Device registers.** The one register lifted code touches is the APU's sample counter, which XACT reads; `rt::mmio_read32` answers it from the mixer's clock (`audio.md`). Any other register stops the runtime, named.
 
-**Replacements** (`recomp/runtime/host/host.hpp`). Every call from lifted code to code that isn't lifted reaches `rt::call_unlifted`: a direct call to a stub, an indirect call the function table doesn't know, or a kernel import. It runs the replacement registered for that guest address. There's no fallback: anything unregistered stops the game and names the target and its caller (XDK library functions by name, from `xdk_symbols.inc`), for example:
+**Replacements** (`recomp/runtime/host/host.hpp`). Every call from lifted code to code that isn't lifted reaches `rt::call_unlifted`: a direct call to a stub, an indirect call the function table doesn't know, or a kernel import. It runs the replacement registered for that guest address. There's no fallback: anything unregistered stops the game and names the target and its caller (XDK library functions by name, from the symbols the lift found: `gen/build.cpp`), for example:
 
 ```
 qilin: stopped at 80000123: no replacement for kernel RtlInitializeCriticalSection (ordinal 291), called from 0016D9F2

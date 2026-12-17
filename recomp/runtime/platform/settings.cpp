@@ -113,6 +113,12 @@ std::string write_string(const std::string& text) {
     return encoded;
 }
 
+std::string lower(std::string s) {
+    for (char& ch : s)
+        if (ch >= 'A' && ch <= 'Z') ch = char(ch + ('a' - 'A'));
+    return s;
+}
+
 bool same_key(std::string_view a, std::string_view b) {
     const auto lower = [](char ch) { return ch >= 'A' && ch <= 'Z' ? char(ch + ('a' - 'A')) : ch; };
     return std::ranges::equal(a, b, [&](char x, char y) { return lower(x) == lower(y); });
@@ -362,7 +368,7 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
         line = trim(line.substr(0, separator(line, '#')));
         if (line.empty()) continue;
         if (line.front() == '[' && line.back() == ']') {
-            section = trim(line.substr(1, line.size() - 2));
+            section = lower(trim(line.substr(1, line.size() - 2)));
             continue;
         }
         const size_t eq = line.find('=');
@@ -371,66 +377,68 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
             warn("not a setting");
             continue;
         }
-        const std::string key = trim(line.substr(0, eq)), v = trim(line.substr(eq + 1));
+        // Names and words are read whatever their case ("VSync = On", as a
+        // hand edit may have it); the keyboard keys and the sound device keep theirs.
+        const std::string key = lower(trim(line.substr(0, eq))), v = trim(line.substr(eq + 1)), lv = lower(v);
         bool ok = true;
         if (section == "display") {
-            if (key == "fullscreen") ok = read_bool(v, &s.fullscreen);
+            if (key == "fullscreen") ok = read_bool(lv, &s.fullscreen);
             else if (key == "scaling") {
-                if (v == "integer") s.scaling = Settings::Scaling::Integer;
-                else if (v == "fit") s.scaling = Settings::Scaling::Fit;
-                else if (v == "stretch") s.scaling = Settings::Scaling::Stretch;
+                if (lv == "integer") s.scaling = Settings::Scaling::Integer;
+                else if (lv == "fit") s.scaling = Settings::Scaling::Fit;
+                else if (lv == "stretch") s.scaling = Settings::Scaling::Stretch;
                 else ok = false;
-            } else if (key == "smooth") ok = read_bool(v, &s.smooth);
-            else if (key == "fsr") ok = read_bool(v, &s.fsr);
+            } else if (key == "smooth") ok = read_bool(lv, &s.smooth);
+            else if (key == "fsr") ok = read_bool(lv, &s.fsr);
             else if (key == "sharpness") ok = read_uint(v, 0, 100, &s.sharpness);
             else if (key == "antialiasing") {
-                ok = v == "smaa" || v == "off" || v == "fsr3";
-                if (ok) s.smaa = v == "smaa", fsr3_on = v == "fsr3";
+                ok = lv == "smaa" || lv == "off" || lv == "fsr3";
+                if (ok) s.smaa = lv == "smaa", fsr3_on = lv == "fsr3";
             } else if (key == "fsr3_frame_generation") {
-                ok = read_bool(v, &s.fsr3_fg);
+                ok = read_bool(lv, &s.fsr3_fg);
             } else if (key == "fsr3_mode") {
                 ok = true;
-                if (v == "native") fsr3_mode = Settings::Fsr3::Native;
-                else if (v == "quality") fsr3_mode = Settings::Fsr3::Quality;
-                else if (v == "balanced") fsr3_mode = Settings::Fsr3::Balanced;
-                else if (v == "performance") fsr3_mode = Settings::Fsr3::Performance;
+                if (lv == "native") fsr3_mode = Settings::Fsr3::Native;
+                else if (lv == "quality") fsr3_mode = Settings::Fsr3::Quality;
+                else if (lv == "balanced") fsr3_mode = Settings::Fsr3::Balanced;
+                else if (lv == "performance") fsr3_mode = Settings::Fsr3::Performance;
                 else ok = false;
             }
             else if (key == "look") {
-                if (v == "plain") s.look = Settings::Look::Plain;
-                else if (v == "crt") s.look = Settings::Look::Crt;
+                if (lv == "plain") s.look = Settings::Look::Plain;
+                else if (lv == "crt") s.look = Settings::Look::Crt;
                 else ok = false;
             } else if (key == "scanlines") ok = read_uint(v, 0, 100, &s.scanlines);
             else if (key == "mask") ok = read_uint(v, 0, 100, &s.mask);
-            else if (key == "vsync") ok = read_bool(v, &s.vsync);
+            else if (key == "vsync") ok = read_bool(lv, &s.vsync);
             else if (key == "frame_rate") {
-                if (v == "original" || v == "30") s.frame_rate = Settings::FrameRate::Original;
-                else if (v == "60") s.frame_rate = Settings::FrameRate::Sixty;
-                else if (v == "display") s.frame_rate = Settings::FrameRate::Display;
-                else if (v == "unlimited") s.frame_rate = Settings::FrameRate::Unlimited;
+                if (lv == "original" || lv == "30") s.frame_rate = Settings::FrameRate::Original;
+                else if (lv == "60") s.frame_rate = Settings::FrameRate::Sixty;
+                else if (lv == "display") s.frame_rate = Settings::FrameRate::Display;
+                else if (lv == "unlimited") s.frame_rate = Settings::FrameRate::Unlimited;
                 else ok = false;
-            } else if (key == "low_latency") ok = read_bool(v, &s.low_latency);
-            else if (key == "performance_overlay") ok = read_bool(v, &s.performance_overlay);
+            } else if (key == "low_latency") ok = read_bool(lv, &s.low_latency);
+            else if (key == "performance_overlay") ok = read_bool(lv, &s.performance_overlay);
             else if (key == "anisotropy") ok = read_uint(v, 1, 16, &s.anisotropy);
-            else if (key == "texture_packs") ok = read_bool(v, &s.texture_packs);
-            else if (key == "dump_textures") ok = read_bool(v, &s.dump_textures);
-            else if (key == "aspect") ok = aspect_given = read_aspect(v, &s.aspect_w, &s.aspect_h);
+            else if (key == "texture_packs") ok = read_bool(lv, &s.texture_packs);
+            else if (key == "dump_textures") ok = read_bool(lv, &s.dump_textures);
+            else if (key == "aspect") ok = aspect_given = read_aspect(lv, &s.aspect_w, &s.aspect_h);
             else if (key == "hud") {
-                if (v == "edges") s.hud = Settings::Hud::Edges;
-                else if (v == "middle") s.hud = Settings::Hud::Middle;
-                else if (v == "stretched") s.hud = Settings::Hud::Stretched;
+                if (lv == "edges") s.hud = Settings::Hud::Edges;
+                else if (lv == "middle") s.hud = Settings::Hud::Middle;
+                else if (lv == "stretched") s.hud = Settings::Hud::Stretched;
                 else ok = false;
             } else if (key == "hud_placement") {
-                if (v == "original") s.hud_placement = Settings::HudPlacement::Original;
-                else if (v == "custom") s.hud_placement = Settings::HudPlacement::Custom;
+                if (lv == "original") s.hud_placement = Settings::HudPlacement::Original;
+                else if (lv == "custom") s.hud_placement = Settings::HudPlacement::Custom;
                 else ok = false;
             } else if (key == "hud_inset_x") ok = read_uint(v, 0, 25, &s.hud_inset_x);
             else if (key == "hud_inset_y") ok = read_uint(v, 0, 25, &s.hud_inset_y);
-            else if (key == "resolution") ok = v == "auto" ? (s.resolution = 0, true) : read_uint(v, 1, 4, &s.resolution);
+            else if (key == "resolution") ok = lv == "auto" ? (s.resolution = 0, true) : read_uint(v, 1, 4, &s.resolution);
             else ok = false;
         } else if (section == "controls") {
             if (key == "rumble") {
-                ok = read_bool(v, &s.rumble);
+                ok = read_bool(lv, &s.rumble);
             } else if (key == "rumble_strength") {
                 ok = read_uint(v, 0, 100, &s.rumble_strength);
             } else if (key == "stick_deadzone") {
@@ -461,12 +469,12 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
         } else if (section == "controller") {
             uint32_t c = 0, from = 0;
             while (c < kControlCount && key != control_name(Control(c))) ++c;
-            while (from < kControlCount && v != control_name(Control(from))) ++from;
-            ok = c < kControlCount && (from < kControlCount || v == "none");
+            while (from < kControlCount && lv != control_name(Control(from))) ++from;
+            ok = c < kControlCount && (from < kControlCount || lv == "none");
             if (ok) s.pad[c] = Control(from);
         } else if (section == "sound") {
             if (key == "volume") ok = read_uint(v, 0, 100, &s.volume);
-            else if (key == "mute_unfocused") ok = read_bool(v, &s.mute_unfocused);
+            else if (key == "mute_unfocused") ok = read_bool(lv, &s.mute_unfocused);
             else if (key == "channels") {
                 // Read aside: a value refused (4, say) leaves the setting as it was, as the warning says.
                 uint32_t ch = 0;
@@ -482,7 +490,7 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
                 ok = read_uint(v, 1, 6, &lang) && lang != 2;  // 2 Japanese: not on this disc
                 if (ok) s.language = lang;
             }
-            else if (key == "widescreen") ok = read_bool(v, &widescreen);
+            else if (key == "widescreen") ok = read_bool(lv, &widescreen);
             else ok = false;
         } else {
             ok = false;

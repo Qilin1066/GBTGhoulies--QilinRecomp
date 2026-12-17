@@ -18,6 +18,7 @@ void defaults(qilin::rt::Context& c) { qilin::host::ret(c, 0, 0); }
 }
 int main() {
     using namespace qilin;
+    host::use_test_build_tables();  // no lifted build: made-up addresses for what the replacements look up
     gfx::Config probe;
     probe.width = 64; probe.height = 48; probe.validation = true;
     std::string error;

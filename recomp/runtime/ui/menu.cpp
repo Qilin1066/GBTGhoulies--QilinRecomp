@@ -6,6 +6,7 @@
 #include <SDL3/SDL.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cfloat>
 #include <cstdlib>
 #include <cstdio>
@@ -114,6 +115,7 @@ void apply_menu_size(SDL_Window* window) {
 Menu::Menu(platform::Window& window, gfx::Renderer& renderer, platform::Settings& settings, std::filesystem::path folder,
            std::function<void(const platform::Settings&)> apply)
     : window_(window), renderer_(renderer), s_(settings), folder_(std::move(folder)), apply_(std::move(apply)) {
+    window_full_ = window_.fullscreen();
     gfx::Overlay o;
     if (!renderer_.overlay(o)) return;
     IMGUI_CHECKVERSION();
@@ -216,7 +218,7 @@ bool Menu::handle(const SDL_Event& e) {
             case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
             case SDL_EVENT_GAMEPAD_AXIS_MOTION:
                 if (SDL_GetTicks() >= capture_until_) capture_pad_ = -1, note_ = "Nothing was pressed: unchanged.";
-                else if (const int input = pad_input(e); input >= 0) bind_pad(platform::Control(input));
+                else if (const int input = pad_input(e); input >= 0 && pad_armed_) bind_pad(platform::Control(input));
                 return true;
             default: break;
         }
@@ -235,9 +237,14 @@ bool Menu::handle(const SDL_Event& e) {
             } else if (name && *name && !platform::key_reserved(name)) {
                 const std::string key = name;
                 note_.clear();
+                // In any case, as the keys are read ("a = space" written by
+                // hand was left on A, and Space then pressed both).
+                const auto same = [&](const std::string& k) {
+                    return std::ranges::equal(k, key, [](char x, char y) { return std::tolower(uint8_t(x)) == std::tolower(uint8_t(y)); });
+                };
                 for (uint32_t c = 0; c < platform::kControlCount; ++c) {  // a key presses one control
                     auto& list = s_.keys[c];
-                    if (std::erase(list, key) && int(c) != capture_)
+                    if (std::erase_if(list, same) && int(c) != capture_)
                         note_ = key + " moved here from " + platform::control_label(platform::Control(c)) + ".";
                 }
                 s_.keys[capture_].push_back(key);
@@ -263,7 +270,7 @@ bool Menu::handle(const SDL_Event& e) {
             if (!e.key.repeat && e.key.key == SDLK_F3) {  // the frame rate counter, kept in the settings
                 s_.performance_overlay = !s_.performance_overlay;
                 if (!platform::save_settings(folder_, s_))
-                    std::printf("qilin_run: the settings can't be saved to %s\n", qilin::utf8_path(platform::settings_file(folder_)).c_str());
+                    settings_not_saved();
                 return true;
             }
             break;
@@ -326,9 +333,11 @@ void Menu::toggle() {
 }
 
 void Menu::close() {
-    s_.fullscreen = window_.fullscreen();
+    // (Saved from the window as it was, a one-off --fullscreen became
+    // fullscreen = on for every start after.)
+    if (const bool full = window_.fullscreen(); full != window_full_) window_full_ = full, s_.fullscreen = full;
     if (!platform::save_settings(folder_, s_))
-        std::printf("qilin_run: the settings can't be saved to %s\n", qilin::utf8_path(platform::settings_file(folder_)).c_str());
+        settings_not_saved();
     if (open_) ImGui::SetWindowFocus(nullptr);
     open_ = peek_ = false;
     preview_input_.clear();
@@ -343,13 +352,17 @@ void Menu::tick() {
     if (bool full = false; window_.take_fullscreen_switch(&full) && full != s_.fullscreen) {
         s_.fullscreen = full;
         if (!open_ && !platform::save_settings(folder_, s_))
-            std::printf("qilin_run: the settings can't be saved to %s\n", qilin::utf8_path(platform::settings_file(folder_)).c_str());
+            settings_not_saved();
     }
     if (!ok_) return;
     const uint64_t now = SDL_GetTicks();
     if ((capture_ >= 0 || capture_pad_ >= 0) && now >= capture_until_)
         capture_ = capture_pad_ = -1, note_ = "Nothing was pressed: unchanged.";
     if (pad_settling_ && capture_pad_ < 0 && !pad_held()) pad_settling_ = false;
+    // A capture takes what's pressed after everything held as it began is
+    // let go (as Barbie's): a stick still pushed from moving to the button
+    // was taken at once, as that stick's direction.
+    if (capture_pad_ >= 0 && !pad_armed_ && !pad_held()) pad_armed_ = true, capture_until_ = now + 5000;
     const bool hint = !open_ && (now < hint_until_ || now < banner_until_);
     const bool counter = !open_ && s_.performance_overlay;
     const bool prompt = !open_ && skip_prompt_;
@@ -411,6 +424,15 @@ void Menu::tick() {
         renderer_.set_overlay([snap](void* cmd) { ImGui_ImplVulkan_RenderDrawData(&snap->data, static_cast<VkCommandBuffer>(cmd)); });
     }
     if (close_asked_) close_asked_ = false, close();
+}
+
+// A settings file that can't be written (a full disk, the file held by a
+// sync client or a virus scanner): said on screen too, not only on the
+// console a player starting from the launcher never sees.
+void Menu::settings_not_saved() {
+    const std::string where = qilin::utf8_path(platform::settings_file(folder_));
+    std::printf("qilin_run: the settings can't be saved to %s\n", where.c_str());
+    banner("The settings couldn't be saved to " + where + ": they last until the game closes");
 }
 
 void Menu::banner(std::string text) {
@@ -528,9 +550,23 @@ void Menu::draw_menu() {
         ImGui::SameLine(ImGui::GetCursorPosX() + offset);
     if (ImGui::Button("Close (Esc)")) close_asked_ = true;
     if (available >= buttons) ImGui::SameLine();
-    if (ImGui::Button("Quit the game")) {
-        close();
-        quit_ = true;
+    // Asked first: the button sits beside Close, where a controller's press or a slip of the mouse lands, and
+    // quitting at once lost what the game hadn't saved (as Captain Toad's).
+    if (ImGui::Button("Quit the game")) ImGui::OpenPopup("Quit the game?");
+    if (ImGui::BeginPopupModal("Quit the game?", nullptr,
+                               ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoMove)) {
+        ImGui::TextUnformatted("Quit Grabbed by the Ghoulies? Progress since the game last saved is lost.");
+        if (ImGui::Button("Keep playing") || ImGui::IsKeyPressed(ImGuiKey_Escape, false) ||
+            ImGui::IsKeyPressed(ImGuiKey_GamepadFaceRight, false))
+            ImGui::CloseCurrentPopup();
+        ImGui::SetItemDefaultFocus();  // (the controller's first press keeps playing)
+        ImGui::SameLine();
+        if (ImGui::Button("Quit")) {
+            ImGui::CloseCurrentPopup();
+            close();
+            quit_ = true;
+        }
+        ImGui::EndPopup();
     }
     ImGui::Separator();
     ImGui::PushItemWidth(ImGui::GetContentRegionAvail().x * 0.45f);
@@ -776,9 +812,10 @@ void Menu::controls_page() {
             }
             ImGui::TableSetColumnIndex(2);
             if (capture_pad_ == int(c)) {
-                ImGui::TextColored(ImVec4(1, 0.85f, 0.4f, 1), "Press a button (Esc: cancel)");
+                ImGui::TextColored(ImVec4(1, 0.85f, 0.4f, 1), pad_armed_ ? "Press a button (Esc: cancel)" : "Let go of the controller");
             } else if (ImGui::SmallButton(platform::pad_input_label(s_.pad[c]))) {
                 capture_pad_ = int(c);
+                pad_armed_ = false;
                 capture_ = -1;
                 capture_until_ = SDL_GetTicks() + 5000;
                 note_.clear();

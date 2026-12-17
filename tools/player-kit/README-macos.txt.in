@@ -53,7 +53,8 @@ open it. Nothing in it changes that check or works around it.
 Needs: macOS 14.5 (Sonoma) or newer, on an Apple silicon or Intel Mac, and
 Apple's command line tools from Xcode 16 or newer, which need that macOS
 (the app checks; older tools are updated with System Settings, General,
-Software Update). Graphics go through MoltenVK, Vulkan over Apple's Metal.
+Software Update), and 2 GB of memory or more. Graphics go through
+MoltenVK, Vulkan over Apple's Metal.
 
 
 Controls

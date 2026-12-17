@@ -41,7 +41,7 @@ done
 for f in "Play $title" kit/qilin kit/toolchain/zig/zig; do [ -x "$top/$f" ] || fail "$f isn't executable"; done
 for f in GBTGhoulies--QilinRecomp/LICENSE.txt zig/LICENSE zig/lib/libcxx/LICENSE.TXT SDL3/LICENSE.txt "Dear ImGui/LICENSE.txt" \
          volk/LICENSE.md Vulkan-Headers/LICENSE.md Zydis/LICENSE.txt Zydis/Zycore-LICENSE.txt "FidelityFX FSR/LICENSE.txt" "FidelityFX FSR 3/LICENSE.txt" \
-         SMAA/LICENSE.txt nxdk/README.txt XbSymbolDatabase/LICENSE.txt; do
+         SMAA/LICENSE.txt nxdk/README.txt XbSymbolDatabase/LICENSE.txt XbSymbolDatabase/ODbL-1.0.txt XbSymbolDatabase/README.txt; do
     [ -s "$top/LICENSES/$f" ] || fail "no LICENSES/$f"
 done
 head -c 8 "$kit/icon.png" | od -An -tx1 | tr -d ' \n' | grep -q '^89504e470d0a1a0a$' || fail "kit/icon.png isn't a PNG"

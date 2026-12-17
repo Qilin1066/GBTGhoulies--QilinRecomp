@@ -31,10 +31,12 @@ bool valid_window_size(uint32_t width, uint32_t height) {
     return width > 0 && width <= limit && height > 0 && height <= limit;
 }
 
-// Scale to the usable area while keeping the game's aspect ratio.
+// Scale to three quarters of the usable area each way, keeping the game's
+// aspect ratio: a window, not nearly the whole screen (at 90% a 21:9 picture
+// on a 3440x1440 screen opened at 2985x1289). F11 or the settings give full screen.
 void fit_window_size(int& width, int& height, const SDL_Rect& usable) {
     if (usable.w <= 0 || usable.h <= 0) return;
-    const double fit = std::min(double(usable.w) * 0.9 / width, double(usable.h) * 0.9 / height);
+    const double fit = std::min(double(usable.w) * 0.75 / width, double(usable.h) * 0.75 / height);
     width = std::max(1, int(width * fit));
     height = std::max(1, int(height * fit));
 }

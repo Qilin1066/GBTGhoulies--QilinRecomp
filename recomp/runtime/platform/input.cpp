@@ -125,9 +125,14 @@ PadState keyboard(const std::array<std::vector<int>, kControlCount>& keys, bool 
     PadState k;
     int key_count = 0;
     const bool* key = focused ? SDL_GetKeyboardState(&key_count) : nullptr;
+    // Alt+Enter switches full screen (window.cpp): its Enter isn't also the
+    // game's Start (Return is Start's key by default), which paused the game
+    // or chose a menu entry as the window changed.
+    const bool alt = key && key_count > SDL_SCANCODE_RALT && (key[SDL_SCANCODE_LALT] || key[SDL_SCANCODE_RALT]);
     auto down = [&](Control c) {
         return std::ranges::any_of(keys[c], [&](int s) {
             if (s <= SDL_SCANCODE_UNKNOWN || s >= SDL_SCANCODE_COUNT) return false;
+            if (alt && s == SDL_SCANCODE_RETURN && !g_held[static_cast<size_t>(s)]) return false;
             return (key && s < key_count && key[s]) || g_held[static_cast<size_t>(s)];
         });
     };
@@ -425,7 +430,13 @@ void Input::rumble(uint32_t port, uint16_t left, uint16_t right) {
     }
 #endif
     if (!slot.pad) return;
-    if (SDL_RumbleGamepad(slot.pad, scale(left), scale(right), 250)) {
+    // XInputSetState's motors run until the game sets them again (as the
+    // XInput path above has them), so the rumble is held as long as SDL
+    // allows (its longest, about 65 s) rather than ending after 250 ms: a
+    // game that starts the motors and stops them later felt only a tap.
+    // (Focus lost, the menu and the end stop it: stop_rumble.)
+    constexpr uint32_t kUntilChanged = 0xFFFF;
+    if (SDL_RumbleGamepad(slot.pad, scale(left), scale(right), kUntilChanged)) {
         slot.left = left;
         slot.right = right;
     } else {
