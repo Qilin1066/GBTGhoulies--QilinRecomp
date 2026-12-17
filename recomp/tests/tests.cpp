@@ -1724,7 +1724,7 @@ int main(int argc, char** argv) {
             {"Europe", "Grabbed by the Ghoulies (Europe)", kGhoulies.title_id, 4, 0, {}},
             {"Japan", "Grabbed by the Ghoulies (Japan)", kGhoulies.title_id, 2, 0, {}},
         };
-        auto id_xbe = [&](std::span<const uint8_t> x, std::string_view missing) { return identify_xbe(x, missing, kGhoulies, {}, releases); };
+        auto id_xbe = [&](std::span<const uint8_t> xbe, std::string_view missing) { return identify_xbe(xbe, missing, kGhoulies, {}, releases); };
         auto id = [&](const fs::path& input, std::string_view want = {}, bool image = false) {
             return identify(input, want, kGhoulies, image, releases);
         };
