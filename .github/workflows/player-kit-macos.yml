@@ -210,7 +210,7 @@ jobs:
               esac
             else
               gh release create "$GITHUB_REF_NAME" "$dmg" "$zip" --title "$TITLE QilinRecomp $VERSION" \
-                --notes "$mac You need your own disc, the USA release (MS-083), extracted to a folder (with extract-xiso or xdvdfs) holding default.xbe and the bundles, demand and xwavebank folders: choose it in the app (or drag it onto the window), and the first start builds the game from it in a few minutes. Changes: CHANGELOG.md."
+                --notes "You need your own disc: the USA release (MS-083); the Europe and Japan releases are recognised but can't be built yet. On Windows, choose your Xbox disc image (.iso or .xiso) or the folder you extracted it into; elsewhere, the extracted folder (with extract-xiso or xdvdfs) holding default.xbe and the bundles, demand and xwavebank folders. The first start builds the game from it."$'\n\n'"- Windows 10 or 11, 64-bit: $PACKAGE-$VERSION-windows-x64.zip: unzip it, open the folder and double-click Play $TITLE.exe."$'\n'"- Linux x86-64 (glibc 2.35 or later): $PACKAGE-$VERSION-linux-x86_64.tar.gz: unpack it and double-click Play $TITLE."$'\n'"- Linux ARM64, a Raspberry Pi 4 or 5 (64-bit Raspberry Pi OS): $PACKAGE-$VERSION-linux-arm64.tar.gz: the same."$'\n'"- Android 13 or newer, ARM64, with Vulkan 1.3: $PACKAGE-$VERSION-android.apk: an app that builds the game on the phone or tablet itself from your own disc, with no PC needed; a game controller is needed to play. Install it, choose your extracted disc folder, tap Build game, then Play. If you have the earlier preview APK, uninstall it first."$'\n\n'"$mac"$'\n\n'"Changes: CHANGELOG.md."
             fi
           }
           # One retry: another workflow may have created the release meanwhile.
