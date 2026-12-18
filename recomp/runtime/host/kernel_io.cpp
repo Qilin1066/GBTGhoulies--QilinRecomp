@@ -417,8 +417,35 @@ Closer& closer() {
 constexpr int kSaveHistory = 5;
 std::atomic<bool> g_history_failed{false};  // the closer's last publication failed
 
+bool publish_history(const fs::path& folder, const std::string& bytes);
+
+// A staging folder an earlier run left (stopped while publishing, or kept
+// after a failed restore): its oldest.bin back as 5.bin if that is missing
+// (else it had dropped off the end), its finished incoming.bin published as
+// the newest copy, then the folder gone. Publications run one at a time, so
+// any staging folder seen here is an old one.
+void recover_history_stages(const fs::path& folder) {
+    std::error_code ec;
+    std::vector<fs::path> stages;
+    for (auto it = fs::directory_iterator(folder, ec); !ec && it != fs::directory_iterator(); it.increment(ec))
+        if (it->path().filename().string().starts_with(".history-") && it->is_directory(ec)) stages.push_back(it->path());
+    std::ranges::sort(stages);  // oldest first: the names hold the clock's ticks
+    for (const fs::path& stage : stages) {
+        std::error_code step;
+        const fs::path last = folder / (std::to_string(kSaveHistory) + ".bin");
+        if (fs::is_regular_file(stage / "oldest.bin", step) && !fs::exists(last, step) && !step) fs::rename(stage / "oldest.bin", last, step);
+        std::string incoming;
+        const bool have_incoming = fs::is_regular_file(stage / "incoming.bin", step) && platform::read_file(stage / "incoming.bin", incoming);
+        fs::remove_all(stage, step);
+        if (step) continue;  // still there: left for the player, tried again next time
+        if (have_incoming && publish_history(folder, incoming))
+            std::fprintf(stderr, "qilin: the save history's copy left unfinished in %s was published\n", qilin::utf8_path(folder).c_str());
+    }
+}
+
 // `bytes` as the folder's new 1.bin, the older copies one place down.
 bool publish_history(const fs::path& folder, const std::string& bytes) {
+    recover_history_stages(folder);
     std::error_code ec;
     std::array<fs::path, kSaveHistory + 1> slots;
     std::array<bool, kSaveHistory + 1> present{}, moved{};
@@ -906,8 +933,8 @@ void raw_transfer(rt::Context& c, Handle& h, bool write, const char* fn) {
 // for one that isn't an event (a semaphore's count was set to 1 by the
 // completion, a timer marked signalled).
 uint32_t completion_event(uint32_t handle, uint32_t* status) {
-    const uint32_t event = sched::event_object(handle);
-    if (!event) *status = sched::handle_object(handle) ? kObjectTypeMismatch : kInvalidHandle;
+    const uint32_t event = sched::event_object(handle, false);  // set within the call
+    if (!event) *status = sched::handle_object(handle, false) ? kObjectTypeMismatch : kInvalidHandle;
     return event;
 }
 
@@ -1579,6 +1606,20 @@ constexpr IoFn kIo[] = {
 
 }  // namespace
 
+// Whether the warm-up reads a file of the disc folder (`relative` to it):
+// only the game's own folders. The disc's bonus launcher (cdx.xbe, cdxmedia,
+// Videos, Other PNGs: 390 MB the game never opens) and whatever else the
+// player keeps in the folder are left alone.
+bool warm_disc_wanted(const fs::path& relative) {
+    if (relative.empty() || ++relative.begin() == relative.end()) return false;  // a file at the top
+    std::string top = relative.begin()->string();
+    for (char& ch : top)
+        if (ch >= 'A' && ch <= 'Z') ch = char(ch - 'A' + 'a');
+    for (const char* folder : {"bundles", "demand", "xwavebank", "movie", "font", "loctext"})
+        if (top == folder) return true;
+    return false;
+}
+
 // The disc's files read through once, in the background, as the game
 // starts: the system then has them in memory, and the game's own reads
 // (which it makes on the thread that draws) don't wait for the disk. On a
@@ -1603,8 +1644,13 @@ void warm_disc(fs::path disc) {
         std::error_code ec;
         std::vector<fs::path> files;
         for (auto it = fs::recursive_directory_iterator(disc, fs::directory_options::skip_permission_denied, ec); !ec && it != fs::recursive_directory_iterator();
-             it.increment(ec))
-            if (it->is_regular_file(ec)) files.push_back(it->path());
+             it.increment(ec)) {
+            if (it.depth() == 0 && it->is_directory(ec) && !warm_disc_wanted(it->path().filename() / "x")) {
+                it.disable_recursion_pending();  // not the game's: not even listed
+                continue;
+            }
+            if (it->is_regular_file(ec) && warm_disc_wanted(it->path().lexically_relative(disc))) files.push_back(it->path());
+        }
         std::ranges::sort(files);
         for (const fs::path& f : files) {
             std::ifstream in(f, std::ios::binary);

@@ -39,6 +39,10 @@
 
 using namespace qilin;
 
+namespace qilin::host {
+bool warm_disc_wanted(const std::filesystem::path& relative);  // kernel_io.cpp
+}
+
 namespace {
 int failures = 0;
 #define CHECK(cond)                                                                      \
@@ -605,6 +609,29 @@ int main() {
         std::getline(std::ifstream(history / "5.bin", std::ios::binary), kept);
         CHECK(kept == "11");  // "abcabcabc", before 1, dropped off the end
         CHECK(!fs::exists(history / "6.bin"));
+        // A run stopped while publishing (5.bin staged out, the new copy
+        // written): the next publication puts the oldest back and the
+        // unfinished copy in as the newest, and leaves no staging folder.
+        {
+            const fs::path stage = history / ".history-1-0";
+            fs::create_directories(stage);
+            fs::rename(history / "5.bin", stage / "oldest.bin");
+            std::ofstream(stage / "incoming.bin", std::ios::binary) << "6x";
+            CHECK(g.call("NtCreateFile", {handle, 0xC0100000, save_name, iosb, 0, 0x80, 0, 5, 0x60}) == 0);
+            const uint32_t out = g.u32(handle);
+            g.ram[text] = uint8_t('7');
+            CHECK(g.call("NtWriteFile", {out, 0, 0, 0, iosb, text, 1, 0}) == 0);
+            CHECK(g.call("NtWriteFile", {out, 0, 0, 0, iosb, text, 1, 0}) == 0);
+            CHECK(g.call("NtClose", {out}) == 0);
+            host::finish_file_work();
+            const auto slot = [&](int n) {
+                std::string bytes;
+                std::getline(std::ifstream(history / (std::to_string(n) + ".bin"), std::ios::binary), bytes);
+                return bytes;
+            };
+            CHECK(slot(1) == "66" && slot(2) == "6x" && slot(3) == "55" && slot(4) == "44" && slot(5) == "33");
+            CHECK(!fs::exists(stage));
+        }
         // A cache partition keeps no history.
         CHECK(g.call("NtCreateFile", {handle, 0xC0100000, g.attributes("\\Device\\Harddisk0\\Partition3\\c.bin"), iosb, 0, 0x80, 0, 5, 0x60}) == 0);
         CHECK(g.call("NtClose", {g.u32(handle)}) == 0);
@@ -772,6 +799,18 @@ int main() {
         CHECK(g.call("NtClose", {cfg}) == 0);
         host::finish_file_work();  // nothing still open on the closer's thread
         fs::remove_all(root, ec);
+
+        // The disc warm-up reads the game's folders, not the bonus launcher's
+        // or what the player keeps beside them.
+        CHECK(host::warm_disc_wanted(fs::path("bundles") / "Common.dat"));
+        CHECK(host::warm_disc_wanted(fs::path("XWaveBank") / "a" / "b.xwb"));
+        CHECK(host::warm_disc_wanted(fs::path("movie") / "005a6df1"));
+        CHECK(!host::warm_disc_wanted(fs::path("Videos") / "NBA.xmv"));
+        CHECK(!host::warm_disc_wanted(fs::path("Other PNGs") / "TopSpin.png"));
+        CHECK(!host::warm_disc_wanted(fs::path("cdxmedia") / "cdx.xwb"));
+        CHECK(!host::warm_disc_wanted(fs::path("cdx.xbe")));
+        CHECK(!host::warm_disc_wanted(fs::path("bundles")));
+        CHECK(!host::warm_disc_wanted(fs::path()));
     }
 
     // SHA-1 and HMAC-SHA1 (the kernel's XcSHA*, XcHMAC): FIPS 180 and RFC 2202 vectors.
@@ -1551,7 +1590,7 @@ int main() {
             const uint32_t exec_info = g.alloc(16), due = g.alloc(8);
             CHECK(g.call("NtCreateTimer", {out, 0, 1}) == 0);
             const uint32_t executive = g.u32(out);
-            const uint32_t executive_object = host::sched::handle_object(executive);
+            const uint32_t executive_object = host::sched::handle_object(executive, false);
             CHECK(g.call("NtQueryTimer", {executive, exec_info}) == 0);
             CHECK(g.u32(exec_info) == 0 && g.u32(exec_info + 4) == 0 && g.ram[exec_info + 8] == 0);
             g.put32(due, uint32_t(-50));
@@ -1594,21 +1633,33 @@ int main() {
         const uint32_t abandoned_wait = g.alloc(8);
         g.put32(abandoned_wait, empty);
         for (uint32_t slot : {mutant_handles, mutant_handles + 4}) {
-            const uint32_t mutant = g.u32(slot);
+            const uint32_t mutant = g.u32(slot), mutant_object = host::sched::handle_object(mutant, false);
             g.put32(abandoned_wait + 4, mutant);
             CHECK(g.call("NtWaitForMultipleObjectsEx", {2, abandoned_wait, 1, 0, 0, immediate}) == 0x81);
             CHECK(g.call("NtReleaseMutant", {mutant, previous}) == 0 && g.u32(previous) == 0);
             CHECK(g.call("NtWaitForSingleObject", {mutant, 0, immediate}) == 0);
             CHECK(g.call("NtReleaseMutant", {mutant, 0}) == 0);
+            CHECK(g.call("ExQueryPoolBlockSize", {mutant_object}) == 0x20);
             CHECK(g.call("NtClose", {mutant}) == 0);
+            CHECK(g.call("ExQueryPoolBlockSize", {mutant_object}) == 0);  // freed with its last handle
+        }
+        {  // an owned mutant stays until its owner releases or abandons it; a kept object stays
+            CHECK(g.call("NtCreateMutant", {out, 0, 1}) == 0);
+            const uint32_t owned = g.u32(out), owned_object = host::sched::handle_object(owned, false);
+            CHECK(g.call("NtCreateEvent", {out, 0, 0, 0}) == 0);
+            const uint32_t kept = g.u32(out), kept_object = host::sched::handle_object(kept);
+            CHECK(g.call("NtClose", {owned}) == 0 && g.call("NtClose", {kept}) == 0);
+            CHECK(g.call("ExQueryPoolBlockSize", {owned_object}) == 0x20);
+            CHECK(g.call("ExQueryPoolBlockSize", {kept_object}) == 0x10);
         }
         CHECK(g.call("NtCreateEvent", {out, 0, 0, 1}) == 0);
-        const uint32_t event = g.u32(out);
+        const uint32_t event = g.u32(out), event_pool = host::sched::handle_object(event, false);
         CHECK(g.call("NtWaitForSingleObject", {event, 0, immediate}) == 0);
         CHECK(g.call("NtClearEvent", {event}) == 0);
         CHECK(g.call("NtWaitForSingleObject", {event, 0, immediate}) == 0x102);
         CHECK(g.call("NtClearEvent", {empty}) == 0xC0000024);
         CHECK(g.call("NtClose", {event}) == 0);
+        CHECK(g.call("ExQueryPoolBlockSize", {event_pool}) == 0);  // freed with its last handle
         CHECK(g.call("NtClearEvent", {event}) == 0xC0000008);
         CHECK(g.call("NtCreateSemaphore", {out, g.attributes("SemaphoreTest"), 1, 2}) == 0);
         const uint32_t handle = g.u32(out);
@@ -1635,8 +1686,8 @@ int main() {
         CHECK(g.call("NtWaitForSingleObject", {reopened, 0, immediate}) == 0);
         CHECK(g.call("NtWaitForSingleObject", {handle, 0, immediate}) == 0x102);
         const uint32_t objects = g.alloc(8);
-        g.put32(objects, host::sched::handle_object(empty));
-        g.put32(objects + 4, host::sched::handle_object(handle));
+        g.put32(objects, host::sched::handle_object(empty, false));
+        g.put32(objects + 4, host::sched::handle_object(handle, false));
         CHECK(g.call("KeWaitForMultipleObjects", {2, objects, 1, 6, 1, 0, immediate, 0}) == 0x102);
         CHECK(g.call("NtReleaseSemaphore", {handle, 1, 0}) == 0);
         CHECK(g.call("KeWaitForMultipleObjects", {2, objects, 0, 6, 1, 0, immediate, 0}) == 0x102);
@@ -1649,6 +1700,7 @@ int main() {
         CHECK(g.call("NtReleaseSemaphore", {reopened, 1, 0}) == 0xC0000008);
         CHECK(g.call("NtReleaseSemaphore", {handle, 1, 0}) == 0);
         CHECK(g.call("NtClose", {handle}) == 0);
+        CHECK(g.call("ExQueryPoolBlockSize", {g.u32(objects + 4)}) == 0);  // the last handle closed
         CHECK(g.call("NtClose", {empty}) == 0);
 
         // Exercise the title's recompiled XInput entry points with a headless pad.

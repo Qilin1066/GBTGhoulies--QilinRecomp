@@ -105,7 +105,11 @@ uint8_t* map(uint32_t ram, std::string* error) {
     for (const View& v : views(ram)) {
         if (!VirtualFree(base + v.at, v.size, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) ||
             !map3(section, GetCurrentProcess(), base + v.at, 0, v.size, MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, nullptr, 0)) {
-            *error = "can't map guest RAM at " + std::to_string(v.at) + " (" + std::to_string(GetLastError()) + ")";
+            const DWORD why = GetLastError();
+            char at[24];
+            std::snprintf(at, sizeof at, "%llX", static_cast<unsigned long long>(v.at));  // as the guest's addresses are named
+            *error = std::string("can't map guest RAM at ") + at + " (" + std::to_string(why) + ")";
+            CloseHandle(section);
             return nullptr;
         }
     }

@@ -33,6 +33,7 @@
 #include <span>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 #if defined(QILIN_IOS)
 #include <cstdlib>
@@ -162,10 +163,16 @@ struct State {
         uint32_t apc_routine = 0, apc_context = 0;
     };
     std::map<uint32_t, Timer> timers;
-    struct TimerReferences {
+    // The events, mutants, semaphores and timers NtCreate* made in the pool:
+    // freed when the last handle and pointer reference is gone and nothing
+    // waits on them, as the kernel deletes an unreferenced object. `kept`:
+    // runtime code holds the object's address (dsound's notifications), so
+    // it stays.
+    struct ObjectReferences {
         uint32_t handles = 0, pointers = 0;
+        bool kept = false;
     };
-    std::map<uint32_t, TimerReferences> timer_references;
+    std::map<uint32_t, ObjectReferences> object_references;
     Clock::time_point quantum_end;
     rt::Context* main = nullptr;
     GuestCall call = nullptr;
@@ -382,7 +389,7 @@ void signalled_changed(int increment = 0) {
     }
 }
 
-void delete_timer_if_unused(uint32_t timer);
+void delete_object_if_unused(uint32_t object);
 
 // The calling guest thread waits (KeWaitForMultipleObjects's semantics).
 // An alertable user-mode wait ends with STATUS_USER_APC when an APC is
@@ -405,8 +412,8 @@ uint32_t wait_locked(std::unique_lock<std::mutex>& lk, std::span<const uint32_t>
     note_due(me->deadline);
     switch_out(me, lk);
     me->alertable = false;
-    if (!s().timer_references.empty()) {
-        for (uint32_t object : objects) delete_timer_if_unused(object);
+    if (!s().object_references.empty()) {
+        for (uint32_t object : objects) delete_object_if_unused(object);
     }
     return me->result;
 }
@@ -634,7 +641,7 @@ void terminate(Thread* me, std::unique_lock<std::mutex>& lk) {
         st(mc(), mutant + kMutantOwner, 0);
         rt::st8(mem(mc()), mutant + kMutantAbandoned, 1, 0);
     }
-    me->owned_mutants.clear();
+    for (uint32_t mutant : std::exchange(me->owned_mutants, {})) delete_object_if_unused(mutant);
     set_state(me->kthread, 1);  // a thread object is signalled when it ends
     signalled_changed();
     me->running = false;
@@ -653,16 +660,19 @@ uint32_t object_of(uint32_t h) {
     auto it = s().handles.find(h);
     return it == s().handles.end() ? 0 : it->second;
 }
-uint32_t new_handle(uint32_t object) {
-    std::lock_guard lk(s().mu);
+uint32_t new_handle_locked(uint32_t object) {
     const uint32_t h = s().next_handle;
     s().next_handle += 4;
     s().handles[h] = object;
-    if (const auto timer = s().timer_references.find(object); timer != s().timer_references.end())
+    if (const auto timer = s().object_references.find(object); timer != s().object_references.end())
         ++timer->second.handles;
     if (const auto named = s().object_names.find(object); named != s().object_names.end())
         ++named->second.handles;
     return h;
+}
+uint32_t new_handle(uint32_t object) {
+    std::lock_guard lk(s().mu);
+    return new_handle_locked(object);
 }
 
 // ------------------------------------------------------------ the pool
@@ -851,28 +861,28 @@ void nt_create_event(rt::Context& c) {
     const uint8_t kind = uint8_t(type ? kSynchronizationEvent : kNotificationEvent);
     const bool named = oa && ld(c, oa + 4);
     const std::string key = named ? object_key(c, oa) : std::string();
-    uint32_t o, existing = 0;
+    // The handle made under the lock that found or made the object: another
+    // thread's close of the name's last handle would free it in between.
+    uint32_t handle, status = kStatusSuccess;
     {
         std::lock_guard lk(s().mu);
+        uint32_t o = 0;
         if (named)
-            if (const auto it = s().named_objects.find(key); it != s().named_objects.end()) existing = it->second;
-        o = existing;
-        if (!o) {
+            if (const auto it = s().named_objects.find(key); it != s().named_objects.end()) o = it->second;
+        if (o) {
+            if (!is_event_type(type_of(o))) return ret(c, kStatusTypeMismatch, 16);
+            status = kStatusObjectNameExists;
+        } else {
             o = pool_alloc(16);
             if (!o) return ret(c, kStatusNoMemory, 16);
             init_header(o, kind, 4, initial ? 1 : 0);
+            s().object_references.try_emplace(o);
             if (named) name_object(key, o, ld(c, oa + 8));
         }
+        handle = new_handle_locked(o);
     }
-    if (existing) {
-        const uint8_t existing_type = type_of(existing);
-        if (!is_event_type(existing_type)) return ret(c, kStatusTypeMismatch, 16);
-        st(c, ph, new_handle(existing));
-        ret(c, kStatusObjectNameExists, 16);
-        return;
-    }
-    st(c, ph, new_handle(o));
-    ret(c, kStatusSuccess, 16);
+    st(c, ph, handle);
+    ret(c, status, 16);
 }
 
 // NTSTATUS NtCreateMutant(PHANDLE, POBJECT_ATTRIBUTES, BOOLEAN InitialOwner) (192)
@@ -880,28 +890,27 @@ void nt_create_mutant(rt::Context& c) {
     const uint32_t ph = arg(c, 0), oa = arg(c, 1), owner = arg(c, 2) & 0xFF;
     const bool named = oa && ld(c, oa + 4);
     const std::string key = named ? object_key(c, oa) : std::string();
-    uint32_t o, existing = 0;
+    uint32_t handle, status = kStatusSuccess;
     {
         std::lock_guard lk(s().mu);
+        uint32_t o = 0;
         if (named)
-            if (const auto it = s().named_objects.find(key); it != s().named_objects.end()) existing = it->second;
-        o = existing;
-        if (!o) {
+            if (const auto it = s().named_objects.find(key); it != s().named_objects.end()) o = it->second;
+        if (o) {  // opened, not created: the caller doesn't own it, whatever it asked
+            if (type_of(o) != kMutant) return ret(c, kStatusTypeMismatch, 12);
+            status = kStatusObjectNameExists;
+        } else {
             o = pool_alloc(0x20);
             if (!o) return ret(c, kStatusNoMemory, 12);
             init_header(o, kMutant, 8, 1);
             if (owner && t_self) acquire(o, t_self);
+            s().object_references.try_emplace(o);
             if (named) name_object(key, o, ld(c, oa + 8));
         }
+        handle = new_handle_locked(o);
     }
-    if (existing) {  // opened, not created: the caller doesn't own it, whatever it asked
-        if (type_of(existing) != kMutant) return ret(c, kStatusTypeMismatch, 12);
-        st(c, ph, new_handle(existing));
-        ret(c, kStatusObjectNameExists, 12);
-        return;
-    }
-    st(c, ph, new_handle(o));
-    ret(c, kStatusSuccess, 12);
+    st(c, ph, handle);
+    ret(c, status, 12);
 }
 
 uint32_t release_mutant_locked(uint32_t o, int32_t& previous) {
@@ -912,6 +921,7 @@ uint32_t release_mutant_locked(uint32_t o, int32_t& previous) {
         st(mc(), o + kMutantOwner, 0);
         std::erase(t_self->owned_mutants, o);
         signalled_changed(1);
+        delete_object_if_unused(o);  // released through a pointer after its last handle closed
     }
     return kStatusSuccess;
 }
@@ -946,28 +956,32 @@ void remove_timer_apcs(uint32_t timer) {
 
 bool disarm_timer(rt::Context& c, uint32_t timer) {
     const bool was_armed = s().timers.erase(timer) != 0;
-    if (s().timer_references.contains(timer)) remove_timer_apcs(timer);
+    if (s().object_references.contains(timer)) remove_timer_apcs(timer);
     rt::st8(mem(c), timer + 3, 0, 0);
     return was_armed;
 }
 
-void delete_timer_if_unused(uint32_t timer) {
-    const auto references = s().timer_references.find(timer);
-    if (references == s().timer_references.end() || references->second.handles || references->second.pointers) return;
-    if (const auto named = s().object_names.find(timer); named != s().object_names.end() && named->second.permanent) return;
+void delete_object_if_unused(uint32_t object) {
+    const auto references = s().object_references.find(object);
+    if (references == s().object_references.end() || references->second.handles || references->second.pointers ||
+        references->second.kept)
+        return;
+    if (const auto named = s().object_names.find(object); named != s().object_names.end() && named->second.permanent) return;
+    // An owned mutant is in its owner's list until released or abandoned.
+    if (type_of(object) == kMutant && ld(mc(), object + kMutantOwner)) return;
     for (const Thread* waiter : s().waiting) {
         const auto objects = std::span(waiter->objects).first(waiter->object_count);
-        if (std::ranges::find(objects, timer) != objects.end()) return;
+        if (std::ranges::find(objects, object) != objects.end()) return;
     }
-    disarm_timer(mc(), timer);
-    s().timer_references.erase(references);
-    pool_free(timer);
+    if (is_timer_type(type_of(object))) disarm_timer(mc(), object);
+    s().object_references.erase(references);
+    pool_free(object);
 }
 
 bool arm_timer(rt::Context& c, uint32_t timer, int64_t due, State::Timer state) {
     state.due = time::add(interrupt_time(), time::interval_ticks(due, uint64_t(clock::system_time())));
     const bool already_armed = s().timers.contains(timer);
-    if (s().timer_references.contains(timer)) remove_timer_apcs(timer);
+    if (s().object_references.contains(timer)) remove_timer_apcs(timer);
     s().timers.insert_or_assign(timer, state);
     note_due(time::deadline(s().start, state.due));
     rt::st8(mem(c), timer + 3, 1, 0);
@@ -984,7 +998,7 @@ void nt_create_timer(rt::Context& c) {
     if (!out || type > 1) return ret(c, kStatusInvalidParameter, 12);
     const bool named = oa && ld(c, oa + 4);
     const std::string key = named ? object_key(c, oa) : std::string();
-    uint32_t object = 0, status = kStatusSuccess;
+    uint32_t object = 0, status = kStatusSuccess, handle;
     {
         std::lock_guard lk(s().mu);
         if (named) {
@@ -998,11 +1012,12 @@ void nt_create_timer(rt::Context& c) {
             object = pool_alloc(0x28);
             if (!object) return ret(c, kStatusNoMemory, 12);
             init_header(object, uint8_t(kNotificationTimer + type), 0x28 / 4, 0);
-            s().timer_references.try_emplace(object);
+            s().object_references.try_emplace(object);
             if (named) name_object(key, object, ld(c, oa + 8));
         }
+        handle = new_handle_locked(object);
     }
-    st(c, out, new_handle(object));
+    st(c, out, handle);
     ret(c, status, 12);
 }
 
@@ -1054,7 +1069,7 @@ void nt_create_semaphore(rt::Context& c) {
     if (maximum <= 0 || initial < 0 || initial > maximum) return ret(c, kStatusInvalidParameter, 16);
     const bool named = oa && ld(c, oa + 4);
     const std::string key = named ? object_key(c, oa) : std::string();
-    uint32_t o = 0;
+    uint32_t o = 0, handle;
     uint32_t status = kStatusSuccess;
     {
         std::lock_guard lk(s().mu);
@@ -1070,10 +1085,12 @@ void nt_create_semaphore(rt::Context& c) {
             if (!o) return ret(c, kStatusNoMemory, 16);
             init_header(o, kSemaphore, (kSemaphoreLimit + 4) / 4, initial);
             st(c, o + kSemaphoreLimit, uint32_t(maximum));
+            s().object_references.try_emplace(o);
             if (named) name_object(key, o, ld(c, oa + 8));
         }
+        handle = new_handle_locked(o);
     }
-    st(c, ph, new_handle(o));
+    st(c, ph, handle);
     ret(c, status, 16);
 }
 
@@ -1424,7 +1441,7 @@ void ob_reference_object_by_handle(rt::Context& c) {
                                                 : s().timer_type;
         if (type != want) return ret(c, kStatusTypeMismatch, 12);
     }
-    if (const auto timer = s().timer_references.find(o); timer != s().timer_references.end())
+    if (const auto timer = s().object_references.find(o); timer != s().object_references.end())
         ++timer->second.pointers;
     st(c, out, o);
     ret(c, kStatusSuccess, 12);
@@ -1432,10 +1449,10 @@ void ob_reference_object_by_handle(rt::Context& c) {
 // VOID FASTCALL ObfDereferenceObject(PVOID) (250)
 void obf_dereference_object(rt::Context& c) {
     std::lock_guard lk(s().mu);
-    const auto timer = s().timer_references.find(c.ecx);
-    if (timer != s().timer_references.end() && timer->second.pointers) {
+    const auto timer = s().object_references.find(c.ecx);
+    if (timer != s().object_references.end() && timer->second.pointers) {
         --timer->second.pointers;
-        delete_timer_if_unused(c.ecx);
+        delete_object_if_unused(c.ecx);
     }
     ret(c, c.eax, 0);
 }
@@ -1695,16 +1712,25 @@ bool cancel_timer(rt::Context& c, uint32_t t) {
     return disarm_timer(c, t);
 }
 
-uint32_t event_object(uint32_t handle) {
+// The object kept: the caller may use it after the handle closes.
+void keep_object(uint32_t object) {
+    if (const auto references = s().object_references.find(object); references != s().object_references.end())
+        references->second.kept = true;
+}
+uint32_t event_object(uint32_t handle, bool keep) {
     std::lock_guard lk(s().mu);
     const uint32_t event = object_of(handle);
-    return event && is_event_type(type_of(event)) ? event : 0;
+    if (!event || !is_event_type(type_of(event))) return 0;
+    if (keep) keep_object(event);
+    return event;
 }
 
-uint32_t handle_object(uint32_t h) {
+uint32_t handle_object(uint32_t h, bool keep) {
     std::lock_guard lk(s().mu);
     auto it = s().handles.find(h);
-    return it == s().handles.end() ? 0 : it->second;
+    if (it == s().handles.end()) return 0;
+    if (keep) keep_object(it->second);
+    return it->second;
 }
 bool close_handle(uint32_t h) {
     std::lock_guard lk(s().mu);
@@ -1717,9 +1743,9 @@ bool close_handle(uint32_t h) {
     }
     const uint32_t object = handle->second;
     s().handles.erase(handle);
-    if (const auto timer = s().timer_references.find(object); timer != s().timer_references.end()) {
+    if (const auto timer = s().object_references.find(object); timer != s().object_references.end()) {
         --timer->second.handles;
-        delete_timer_if_unused(object);
+        delete_object_if_unused(object);
     }
     return true;
 }

@@ -11,6 +11,9 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+- The disc warm-up at start reads only the game's own folders, not the bonus trailers' (`Videos`, `cdxmedia`, `Other PNGs`: about 390 MB on the USA disc) or other files kept in the disc folder
+- A save-history copy left half-finished by a stop is completed the next time that save changes, instead of staying in a hidden staging folder
+- Kernel events, mutants and semaphores the game creates are freed when their last handle closes, as timers already were, and their handle is made under the same lock that made them (a close on another thread could free it first)
 - A window larger than the display allows (or on some HiDPI and Wayland setups) no longer rebuilds the swapchain every frame, which cost a GPU wait each frame
 - A texture-pack image larger than the GPU allows is drawn shrunk to fit instead of ending the game, and a render scale too large for the GPU (8x on many phones) is lowered to the largest that fits
 - Screenshots of a window in an RGBA-order format no longer swap red and blue; a PNG whose write fails leaves no truncated file (nor spoils one already there); frame-capture archives keep their date when extracted (they showed 1970)

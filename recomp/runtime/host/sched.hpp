@@ -84,8 +84,10 @@ void wait_object(uint32_t object);
 
 // The kernel object a handle names (an event's KEVENT), or 0: what
 // ObReferenceObjectByHandle would give a library that keeps the object.
-uint32_t handle_object(uint32_t handle);
-uint32_t event_object(uint32_t handle);
+// `keep`: the caller holds on to it, so it is never freed (created objects
+// are freed when their last handle closes); false for a use within the call.
+uint32_t handle_object(uint32_t handle, bool keep = true);
+uint32_t event_object(uint32_t handle, bool keep = true);
 
 // NtClose on a kernel object's handle: true if it was one.
 bool close_handle(uint32_t handle);
