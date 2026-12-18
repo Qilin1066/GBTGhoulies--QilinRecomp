@@ -5,6 +5,7 @@
 # spirv-val (the Vulkan SDK, or a distribution's glslang-tools and
 # spirv-tools). Run it (from any folder) after changing either.
 set -eu
+unset CDPATH  # (set, a relative cd can go to a folder of that name elsewhere and prints it: $(cd ... && pwd) would hold it twice)
 cd "$(dirname "$0")/../.."   # the paths below are the repository's
 src=recomp/runtime/gfx/fsr/fsr.comp
 out=recomp/runtime/gfx/fsr/fsr_spirv.inc

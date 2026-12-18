@@ -422,8 +422,10 @@ if(NOT QILIN_IOS)
     add_executable(qilin_menu_preview recomp/runtime/ui/menu_preview.cpp)
     target_include_directories(qilin_menu_preview PRIVATE recomp/runtime)
     target_link_libraries(qilin_menu_preview PRIVATE qilin_ui qilin_warnings)
-    # Run for a few frames with the menu open, where there is a display and Vulkan (else skipped).
-    add_test(NAME qilin_menu_preview COMMAND qilin_menu_preview --data-dir ${CMAKE_BINARY_DIR}/preview-data --frames 30 --open-menu)
+    # Run for a few frames with the menu open, where there is a display and Vulkan (else skipped):
+    # in a hidden window, drawn and presented as a shown one, so a test run never
+    # puts a window on the desktop or takes the focus.
+    add_test(NAME qilin_menu_preview COMMAND qilin_menu_preview --data-dir ${CMAKE_BINARY_DIR}/preview-data --frames 30 --open-menu --hidden)
     set_tests_properties(qilin_menu_preview PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
 endif()
 
@@ -523,6 +525,13 @@ find_program(QILIN_POWERSHELL NAMES pwsh powershell)
 if(QILIN_POWERSHELL)
     add_test(NAME qilin_powershell_syntax_test COMMAND ${QILIN_POWERSHELL} -NoProfile -ExecutionPolicy Bypass
              -File ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/powershell_syntax_test.ps1)
+endif()
+find_package(Python3 COMPONENTS Interpreter QUIET)
+# The shell scripts (the build script, the packaging and checks) parsed by sh and bash: bash once
+# failed to parse a quote inside ${...} that sh took (Simpsons Road Rage's build script).
+if(Python3_Interpreter_FOUND)
+    add_test(NAME qilin_shell_syntax_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/shell_syntax_test.py)
+    set_tests_properties(qilin_shell_syntax_test PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
 # qilin_run: the game, from `qilin lift` output (needs your own default.xbe):

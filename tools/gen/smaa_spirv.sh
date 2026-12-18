@@ -4,6 +4,7 @@
 # which is committed: the runtime builds no shaders. Needs glslangValidator
 # and spirv-val. Run it (from any folder) after changing either.
 set -eu
+unset CDPATH  # (set, a relative cd can go to a folder of that name elsewhere and prints it: $(cd ... && pwd) would hold it twice)
 cd "$(dirname "$0")/../.."   # the paths below are the repository's
 src=recomp/runtime/gfx/smaa/smaa.glsl
 out=recomp/runtime/gfx/smaa/smaa_spirv.inc

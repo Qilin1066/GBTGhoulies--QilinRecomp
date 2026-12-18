@@ -5,6 +5,7 @@
 # runtime builds no shaders. Needs glslangValidator and spirv-val. Run it
 # (from any folder) after changing the shader.
 set -eu
+unset CDPATH  # (set, a relative cd can go to a folder of that name elsewhere and prints it: $(cd ... && pwd) would hold it twice)
 cd "$(dirname "$0")/../.."   # the paths below are the repository's
 src=recomp/runtime/gfx/depth/depth_pack.glsl
 out=recomp/runtime/gfx/depth/depth_pack_spirv.inc

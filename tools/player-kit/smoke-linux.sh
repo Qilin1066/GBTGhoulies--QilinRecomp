@@ -14,6 +14,7 @@
 # and the launcher, the recompiler and that program need nothing newer
 # than the given glibc, and no C++ or SDL library from the system.
 set -eu
+unset CDPATH  # (set, a relative cd can go to a folder of that name elsewhere and prints it: $(cd ... && pwd) would hold it twice)
 [ $# -eq 1 ] || [ $# -eq 2 ] || { echo "usage: $0 <download.tar.gz> [oldest glibc]" >&2; exit 2; }
 tarball=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 floor=${2:-2.35}

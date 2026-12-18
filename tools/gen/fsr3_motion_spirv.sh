@@ -6,6 +6,7 @@
 # that move on their own. Needs glslangValidator and spirv-val. Run it (from any folder)
 # after changing a shader.
 set -eu
+unset CDPATH  # (set, a relative cd can go to a folder of that name elsewhere and prints it: $(cd ... && pwd) would hold it twice)
 cd "$(dirname "$0")/../.."   # the paths below are the repository's
 dir=recomp/runtime/gfx/fsr3
 out=$dir/fsr3_motion_spirv.inc

@@ -10,6 +10,7 @@
 # in its self test (QILIN_IOS_SELFTEST=1): with no game data it must reach
 # the "no game data" message, then map guest RAM, open its window and draw with MoltenVK.
 set -eu
+unset CDPATH  # (set, a relative cd can go to a folder of that name elsewhere and prints it: $(cd ... && pwd) would hold it twice)
 [ $# -eq 1 ] || [ $# -eq 2 ] || { echo "usage: $0 <ios-kit> [<simulator ios-kit>]" >&2; exit 2; }
 kit=$(cd "$1" && pwd)
 sim=

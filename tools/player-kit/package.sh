@@ -19,6 +19,7 @@
 #   BUILD_DIR           where to build (default build-player-kit)
 #   CMAKE_EXTRA         more cmake arguments (e.g. -DFETCHCONTENT_SOURCE_DIR_SDL3=...)
 set -eu
+unset CDPATH  # (set, a relative cd can go to a folder of that name elsewhere and prints it: $(cd ... && pwd) would hold it twice)
 [ $# -eq 2 ] || { echo "usage: $0 <version> <out.zip>" >&2; exit 2; }
 version=$1
 out=$(cd "$(dirname "$2")" && pwd)/$(basename "$2")
