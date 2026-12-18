@@ -62,19 +62,19 @@
       "label": "Fullscreen",
       "in": "main",
       "defaults": {
-        "display/fullscreen": "false"
+        "display/fullscreen": "off"
       },
       "choices": [
         {
           "label": "Windowed",
           "set": {
-            "display/fullscreen": "false"
+            "display/fullscreen": "off"
           }
         },
         {
           "label": "Fullscreen",
           "set": {
-            "display/fullscreen": "true"
+            "display/fullscreen": "on"
           }
         }
       ]

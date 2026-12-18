@@ -11,6 +11,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+- Launcher settings: the full-screen choice says `on`/`off`, as the game writes `fullscreen` in ghoulies.ini (it said `true`/`false`, so once the game had saved its settings neither of the launcher's choices showed as the one set)
 - Settings: lines from a newer version, or sections this version doesn't know, are kept when the settings are saved; a key given to two controls by hand is named in the log and on the Controls page; a settings file that exists but can't be read (a cloud copy not downloaded, no permission) is no longer replaced with the defaults when the menu closes or F3/F11 is pressed
 - Rumble: a long rumble no longer stops after about 65 seconds, and the game's rumble resumes after the window gets the focus back or the settings menu closes
 - Settings menu: a controller Windows reads through XInput, which SDL doesn't list, opens the menu with Back and Start, works it, is listed on the Controls page and can have its buttons set; the button that closes the menu (Start, A on Close, Enter) no longer also pauses the game or picks an item in its menus; a key with no name says so while binding
