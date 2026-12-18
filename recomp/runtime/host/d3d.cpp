@@ -1480,7 +1480,7 @@ void park_in_background(Device& d) {
     if (parked || !w || !d.renderer) return;
     parked = true;
     const bool under_menu = d.menu && d.menu->open();
-    if (d.config.input) d.config.input->stop_rumble();
+    if (d.config.input) d.config.input->pause_rumble(true);  // (taken up again on return, as after the menu)
     const auto from = host::clock::now();
     park_drawing(d, true);
     if (!under_menu) pause_audio(true), host::game_clock_pause(true);
@@ -1491,6 +1491,7 @@ void park_in_background(Device& d) {
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
     park_drawing(d, false);
+    if (d.config.input) d.config.input->pause_rumble(false);
     if (!under_menu) {
         host::game_clock_pause(false);
         pause_audio(false);
@@ -1719,20 +1720,24 @@ void swap(rt::Context& c) {
     if (d.menu && d.menu->take_reload_textures()) d.packs.reload();
     d.packs.update();  // (texture packs: the settings' changes, and the replacements read since)
     mute_follows_focus(d);
+    if (d.config.input) d.config.input->keep_rumbling();  // (SDL ends a rumble after 65 s; the game's lasts until changed)
     // The settings menu, once the window has shown a frame (it draws with the window's images).
     if (!d.menu && d.config.window && d.config.settings) {
         auto m = std::make_unique<ui::Menu>(*d.config.window, *d.renderer, *d.config.settings, d.config.settings_folder,
                                             [&d](const platform::Settings& s) {
                                                 apply_settings(d, s);
                                                 d.settings_changed = true;
-                                            });
+                                            },
+                                            d.config.input);
         if (m->ok()) d.menu = std::move(m);
     }
     // The menu open: the game stands still under it. Its frame is shown again
     // with the menu over it until it closes; the time it was open is taken off
     // the game's clock (its vblanks) and the sound's, so nothing jumps.
     if (d.menu && d.menu->open()) {
-        if (d.config.input) d.config.input->stop_rumble();
+        // The motors rest under the menu and take up the game's rumble after
+        // (stopped, it stayed off until the game set it again).
+        if (d.config.input) d.config.input->pause_rumble(true);
         const auto paused = host::clock::now();
         pause_audio(true);
         host::game_clock_pause(true);  // the time-stamp counter and KeTickCount: the game's timers stand still too
@@ -1744,6 +1749,10 @@ void swap(rt::Context& c) {
         }
         host::game_clock_pause(false);
         pause_audio(false);
+        if (d.config.input) {
+            d.config.input->pause_rumble(false);
+            d.config.input->hold_until_released();  // the press that closed the menu isn't also the game's
+        }
         const auto away = host::clock::now() - paused;
         d.epoch += away;
         d.clock_last += away;  // the unlocked clock too

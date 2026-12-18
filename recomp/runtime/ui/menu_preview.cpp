@@ -175,7 +175,7 @@ int main(int argc, char** argv) {
         // The menu, once the window has shown a frame (it draws with the window's images).
         if (!menu) {
             auto m = std::make_unique<ui::Menu>(*window, *renderer, settings, folder,
-                                                [&](const platform::Settings& s) { apply(*renderer, input, s, shape()); });
+                                                [&](const platform::Settings& s) { apply(*renderer, input, s, shape()); }, &input);
             if (!m->ok()) {
                 std::fprintf(stderr, "qilin_menu_preview: the menu can't draw on this window\n");
                 return 4;

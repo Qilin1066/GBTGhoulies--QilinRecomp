@@ -9,6 +9,7 @@
 #include "menu_preview_input.hpp"
 
 #include "frame_times.hpp"
+#include <array>
 #include <string>
 #include <utility>
 #include <vector>
@@ -17,6 +18,7 @@
 #include <functional>
 #include <string>
 
+#include "input.hpp"
 #include "settings.hpp"
 
 union SDL_Event;
@@ -34,9 +36,11 @@ namespace qilin::ui {
 class Menu {
 public:
     // `apply` puts settings into effect (the renderer's picture, the sound's
-    // volume, the controls); it's called whenever one changes.
+    // volume, the controls); it's called whenever one changes. `input`, if
+    // given, is where a controller SDL doesn't list (Windows' XInput, read
+    // directly) is seen, so it opens and works the menu too.
     Menu(platform::Window& window, gfx::Renderer& renderer, platform::Settings& settings, std::filesystem::path folder,
-         std::function<void(const platform::Settings&)> apply);
+         std::function<void(const platform::Settings&)> apply, platform::Input* input = nullptr);
     ~Menu();
     Menu(const Menu&) = delete;
     Menu& operator=(const Menu&) = delete;
@@ -84,6 +88,18 @@ private:
     void game_page();
     void changed();
     void bind_pad(platform::Control input);
+    // Controllers read through Windows' XInput directly (Input::direct_pad):
+    // Back and Start, a press while the picture is looked at, or the input
+    // being set, from what changed since the last call; direct_nav gives
+    // ImGui their buttons and sticks, as SDL's backend does SDL's.
+    void direct_pads();
+    void direct_nav();
+    bool pad_held() const;  // any controller (SDL's or a direct one) has an input held
+    uint32_t direct_count() const;
+
+    platform::Input* input_ = nullptr;
+    std::array<platform::PadInputs, 4> direct_{};  // each port's direct controller as last seen (all released: none)
+    std::array<bool, 4> direct_there_{};
 
     platform::Window& window_;
     gfx::Renderer& renderer_;

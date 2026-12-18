@@ -425,6 +425,26 @@ int main() {
         CHECK(!stream.playing() && stream.take_completed().empty());
         const auto remainder = stream.flush();
         CHECK(remainder.size() == 1 && remainder[0].id == 1 && remainder[0].bytes == (600 + 512) * 2);
+
+        // A paused stream's envelope waits with it (Pause(2) until
+        // SynchPlayback): the attack starts when it's resumed (it ran on in
+        // silence, and the stream came in at full level). A release still
+        // runs out while paused, so a stop with the envelope ends.
+        audio::Voice held;
+        held.set_envelope(env);
+        held.make_stream();
+        held.queue_packet(0x1000, 4096 * 2, 1);
+        held.pause(true);
+        stereo(held, 1000);
+        CHECK(held.playing() && held.position_bytes() == 0);
+        held.pause(false);
+        o = stereo(held, 4);
+        CHECK(near(o[0], 0.5f / 512.0f, 1e-4f));
+        stereo(held, 600);
+        held.release();
+        held.pause(true);
+        stereo(held, 1000);
+        CHECK(!held.playing());
     }
 
     // Only the delay's bounded magnitude goes into the HRTF history index.

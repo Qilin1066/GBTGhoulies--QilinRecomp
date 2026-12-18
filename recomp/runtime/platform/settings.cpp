@@ -187,6 +187,9 @@ bool read_uint(std::string_view v, uint32_t lo, uint32_t hi, uint32_t* out) {
     return true;
 }
 const char* on(bool b) { return b ? "on" : "off"; }
+bool known_section(std::string_view s) {
+    return s == "display" || s == "controls" || s == "controller" || s == "sound" || s == "console";
+}
 // "auto" (0:0), or W:H with both 1-10000.
 bool read_aspect(const std::string& v, uint32_t* w, uint32_t* h) {
     if (v == "auto") return *w = 0, *h = 0, true;
@@ -293,6 +296,11 @@ std::string settings_text(const Settings& s) {
         return settings_text(saved);
     }
     std::ostringstream o;
+    // The lines kept from the file read (Settings::unknown) at their section's end.
+    const auto kept = [&](std::string_view section) {
+        for (const auto& [where, line] : s.unknown)
+            if (where == section) o << line << "\n";
+    };
     o << "# Grabbed by the Ghoulies QilinRecomp: settings. The settings menu (F1 or Esc in the\n"
          "# game, or Back and Start together on a controller) changes them and writes\n"
          "# them here; this file can be edited by hand too.\n\n";
@@ -366,27 +374,32 @@ std::string settings_text(const Settings& s) {
          "# its edges, 0 against them).\n"
          "hud_placement = " << (s.hud_placement == Settings::HudPlacement::Custom ? "custom" : "original") << "\n"
          "hud_inset_x = " << s.hud_inset_x << "\n"
-         "hud_inset_y = " << s.hud_inset_y << "\n\n";
-    o << "[controls]\n"
-         "# Controllers use the Xbox controller's layout. These are the keyboard's\n"
-         "# keys (SDL's names, several separated by commas; empty for none).\n"
+         "hud_inset_y = " << s.hud_inset_y << "\n";
+    kept("display");
+    o << "\n[controls]\n"
+         "# The controllers' rumble: on or off.\n"
          "rumble = " << on(s.rumble) << "\n"
          "# The rumble's strength: 0-100 percent of what the game asks for.\n"
          "rumble_strength = " << s.rumble_strength << "\n"
          "# How much of each stick's travel from the centre reads as the centre,\n"
          "# 0-50 percent (the rest stretched over the whole range); 0: the game's own only.\n"
-         "stick_deadzone = " << s.stick_deadzone << "\n";
+         "stick_deadzone = " << s.stick_deadzone << "\n"
+         "# The keyboard's keys for each of the Xbox controller's controls (SDL's\n"
+         "# names, several separated by commas; empty for none). A key on two\n"
+         "# controls presses both.\n";
     for (uint32_t c = 0; c < kControlCount; ++c) {
         o << control_name(Control(c)) << " = ";
         for (size_t k = 0; k < s.keys[c].size(); ++k) o << (k ? ", " : "") << write_string(s.keys[c][k]);
         o << "\n";
     }
+    kept("controls");
     o << "\n[controller]\n"
          "# Which of a controller's own buttons, triggers or stick directions each\n"
          "# control reads: named as the control it is by default (black is the right\n"
          "# shoulder button, white the left), or none.\n";
     for (uint32_t c = 0; c < kControlCount; ++c)
         o << control_name(Control(c)) << " = " << (s.pad[c] < kControlCount ? control_name(s.pad[c]) : "none") << "\n";
+    kept("controller");
     o << "\n[sound]\n"
          "# 0-100.\n"
          "volume = " << s.volume << "\n"
@@ -396,12 +409,44 @@ std::string settings_text(const Settings& s) {
          "channels = " << s.channels << "\n"
          "# The playback device, by its name as the settings menu lists it; empty: the\n"
          "# system's default, followed when that changes. From the next start.\n"
-         "device = " << write_string(s.sound_device) << "\n\n";
-    o << "[console]\n"
+         "device = " << write_string(s.sound_device) << "\n";
+    kept("sound");
+    o << "\n[console]\n"
          "# The Xbox's language, which the game uses: 1 English, 3 German, 4 French,\n"
          "# 5 Spanish, 6 Italian. From the next start.\n"
          "language = " << s.language << "\n";
+    kept("console");
+    // Sections this version doesn't have, in the order the file had them.
+    std::vector<std::string_view> others;
+    for (const auto& [where, line] : s.unknown)
+        if (!known_section(where) && std::ranges::find(others, std::string_view(where)) == others.end()) others.push_back(where);
+    for (const std::string_view section : others) {
+        o << "\n[" << section << "]\n";
+        kept(section);
+    }
     return o.str();
+}
+
+std::vector<std::string> shared_keys(const Settings& s) {
+    std::vector<std::string> notes;
+    for (uint32_t c = 0; c < kControlCount; ++c) {
+        for (const std::string& key : s.keys[c]) {
+            // Said once, at the key's first control: the others it's also on.
+            bool earlier = false;
+            for (uint32_t e = 0; e < c && !earlier; ++e)
+                earlier = std::ranges::any_of(s.keys[e], [&](const std::string& k) { return same_key(k, key); });
+            if (earlier) continue;
+            std::vector<const char*> controls = {control_label(Control(c))};
+            for (uint32_t other = c + 1; other < kControlCount; ++other)
+                if (std::ranges::any_of(s.keys[other], [&](const std::string& k) { return same_key(k, key); }))
+                    controls.push_back(control_label(Control(other)));
+            if (controls.size() < 2) continue;
+            std::string note = key + " presses " + (controls.size() == 2 ? "both " : "all of ") + controls[0];
+            for (size_t k = 1; k < controls.size(); ++k) note += std::string(k + 1 == controls.size() ? " and " : ", ") + controls[k];
+            notes.push_back(std::move(note));
+        }
+    }
+    return notes;
 }
 
 Settings parse_settings(const std::string& text, std::vector<std::string>& warnings) {
@@ -572,11 +617,15 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
             ok = known = false;
         }
         if (ok) continue;
+        // A name this version doesn't know, in a section: kept to be written
+        // back as it is (a newer version's setting lost nothing by a save
+        // here). A value that can't be read is a known setting's: written
+        // back with the setting's value in effect.
+        if (!known && !section.empty()) s.unknown.emplace_back(section, line);
         // Said so a hand edit can be put right: a name no section has, or a
         // section no file has, or the values the setting takes.
         if (!known && section.empty()) warn("\"" + line + "\" is before any [section]");
-        else if (!known && section != "display" && section != "controls" && section != "controller" && section != "sound" &&
-                 section != "console")
+        else if (!known && !known_section(section))
             warn("[" + section + "] isn't a section of this file, so \"" + line + "\" isn't read");
         else if (!known) warn("\"" + key + "\" isn't a setting in [" + section + "]");
         else warn("can't read \"" + line + "\"" + (expect.empty() ? std::string() : ": " + expect + " expected"));
@@ -602,18 +651,25 @@ Settings load_settings(const std::filesystem::path& folder) {
         }
         // Another process may have published its settings while this one started.
         if (!read_file(path, text)) {
-            std::printf("qilin_run: can't read or initialize the settings at %s; using defaults\n",
-                        qilin::utf8_path(path).c_str());
-            return defaults;
+            Settings unread = defaults;
+            unread.unread = std::filesystem::symlink_status(path, ec).type() != std::filesystem::file_type::not_found;
+            std::printf("qilin_run: can't read or initialize the settings at %s; using defaults%s\n", qilin::utf8_path(path).c_str(),
+                        unread.unread ? " (the file is left as it is: changes made in this run aren't saved to it)" : "");
+            return unread;
         }
     }
     std::vector<std::string> warnings;
     Settings s = parse_settings(text, warnings);
     for (const std::string& w : warnings) std::printf("qilin_run: %s, %s\n", qilin::utf8_path(path).c_str(), w.c_str());
+    for (const std::string& k : shared_keys(s)) std::printf("qilin_run: %s: the keyboard's %s\n", qilin::utf8_path(path).c_str(), k.c_str());
     return s;
 }
 
 bool save_settings(const std::filesystem::path& folder, const Settings& s) {
+    // The defaults in place of a file that couldn't be read: written, they
+    // replaced the player's settings (the menu saves as it closes, F3 and
+    // F11 at once).
+    if (s.unread) return false;
     std::error_code ec;
     std::filesystem::create_directories(folder, ec);
     if (ec) return false;

@@ -263,6 +263,42 @@ int main() {
         }
         for (const std::string& w : warnings) CHECK(w.ends_with("(ignored)"));
     }
+    // Lines this version doesn't know (a newer version's setting, a section of
+    // its own) are written back as they were, each in its section, so a save
+    // here doesn't drop them; a known setting's value that can't be read
+    // isn't (the setting's value in effect is written in its place).
+    {
+        std::vector<std::string> warnings;
+        const Settings s = parse_settings("[display]\nvsync = off\nfuture_mode = Bright # a comment\n[controls]\nturbo = on\n"
+                                          "[controller]\nturbo = a\n[Network]\nPort = 1234\n[sound]\nvolume = loud\n",
+                                          warnings);
+        CHECK(warnings.size() == 5 && !s.vsync);
+        const std::string text = settings_text(s);
+        CHECK(has(text, "\nfuture_mode = Bright\n") && has(text, "\nturbo = on\n") && has(text, "\nturbo = a\n"));
+        CHECK(has(text, "\n[network]\nPort = 1234\n") && !has(text, "loud"));
+        CHECK(text.find("future_mode") < text.find("[controls]") && text.find("turbo = on") < text.find("[controller]"));
+        CHECK(text.find("turbo = a") > text.find("[controller]") && text.find("turbo = a") < text.find("[sound]"));
+        // Read again and written again: the same text, nothing doubled.
+        warnings.clear();
+        const Settings again = parse_settings(text, warnings);
+        CHECK(warnings.size() == 4 && settings_text(again) == text);
+        // The defaults keep nothing extra.
+        CHECK(default_settings().unknown.empty());
+    }
+    // A key on more than one control (a hand edit) is named, once, with the
+    // controls it presses; the defaults have none.
+    {
+        Settings s = default_settings();
+        CHECK(shared_keys(s).empty());
+        s.keys[kCtlA] = {"Return", "Space"};
+        s.keys[kCtlX] = {"return"};
+        const std::vector<std::string> notes = shared_keys(s);
+        CHECK(notes.size() == 1);
+        if (notes.size() == 1) CHECK(notes[0] == "Return presses all of A, X and Start");
+        s.keys[kCtlX] = {"J"};
+        const std::vector<std::string> two = shared_keys(s);
+        CHECK(two.size() == 1 && two[0] == "Return presses both A and Start");
+    }
     // A settings file that is a link to a copy elsewhere (a synced folder):
     // saved through the link, which stays a link. (Where links can't be made
     // without rights, as on Windows outside developer mode, not checked.)
@@ -347,6 +383,20 @@ int main() {
         // A missing settings file is written with the defaults at the first start.
         const fs::path fresh = base / "fresh";
         CHECK(load_settings(fresh).volume == default_settings().volume && fs::is_regular_file(settings_file(fresh), ec));
+        CHECK(!load_settings(fresh).unread);
+        // A settings file that's there but can't be read (here a folder in
+        // its place; for a player, a cloud copy not downloaded): the defaults,
+        // which are never saved over it, by the menu or anything else.
+        const fs::path blocked = base / "blocked";
+        fs::create_directories(settings_file(blocked), ec);
+        Settings unread = load_settings(blocked);
+        CHECK(unread.unread && unread.volume == default_settings().volume);
+        unread.volume = 9;
+        CHECK(!save_settings(blocked, unread) && fs::is_directory(settings_file(blocked)));
+        Settings kept = load_settings(fresh);
+        kept.unread = true;  // (as if this one, readable now, hadn't been at the start)
+        kept.volume = 9;
+        CHECK(!save_settings(fresh, kept) && load_settings(fresh).volume == default_settings().volume);
         CHECK(fs::exists(base, ec));
         fs::remove_all(base, ec);
     }

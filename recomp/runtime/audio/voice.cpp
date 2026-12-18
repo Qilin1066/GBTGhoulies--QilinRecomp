@@ -340,6 +340,12 @@ bool right_side(uint32_t bin) { return bin == kFrontRight || bin == kBackRight |
 
 bool Voice::process(const uint8_t* mem, size_t mem_size, uint32_t frames) {
     if (!playing_ || (bytes_ == 0 && !submix_ && !stream_)) return false;
+    // A paused stream stands still, its envelope too: only its data stood
+    // still, and the envelope ran on in silence, so a stream paused to start
+    // in step with others (Pause(2), until SynchPlayback) came in at full
+    // level, its delay and attack gone. A release still runs out while
+    // paused, as it did: a stop (FlushEx with the envelope) waits for it.
+    if (stream_ && paused_ && stage_ != Stage::Release) return false;
     if (!format_.block_bytes()) {
         playing_ = false;
         return false;

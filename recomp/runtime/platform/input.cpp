@@ -149,6 +149,30 @@ PadState keyboard(const std::array<std::vector<int>, kControlCount>& keys, bool 
     return k;
 }
 
+#ifdef _WIN32
+// Windows' XInput slot `port`'s inputs, or false with nothing there. Its
+// buttons' low byte and its sticks are the Xbox controller's own layout
+// (y positive up); the shoulders are White and Black, as SDL's are read.
+bool xinput_inputs(uint32_t port, PadInputs& in) {
+    XiState xi{};
+    if (!xinput().read(port, &xi)) return false;
+    static constexpr std::pair<Control, uint32_t> kXiButtons[] = {
+        {kCtlUp, 0x1}, {kCtlDown, 0x2}, {kCtlLeft, 0x4}, {kCtlRight, 0x8}, {kCtlStart, 0x10}, {kCtlBack, 0x20},
+        {kCtlLeftThumb, 0x40}, {kCtlRightThumb, 0x80}, {kCtlWhite, 0x0100}, {kCtlBlack, 0x0200},
+        {kCtlA, 0x1000}, {kCtlB, 0x2000}, {kCtlX, 0x4000}, {kCtlY, 0x8000}};
+    in = PadInputs{};
+    for (const auto& [c, bit] : kXiButtons) in[c] = (xi.pad.buttons & bit) ? 32767 : 0;
+    // 0-255 up to SDL's range, rounded up so map_pad gives the same back.
+    in[kCtlLeftTrigger] = (int(xi.pad.left_trigger) * 32767 + 254) / 255;
+    in[kCtlRightTrigger] = (int(xi.pad.right_trigger) * 32767 + 254) / 255;
+    halves(in, kCtlLeftStickLeft, kCtlLeftStickRight, xi.pad.lx);
+    halves(in, kCtlLeftStickDown, kCtlLeftStickUp, xi.pad.ly);
+    halves(in, kCtlRightStickLeft, kCtlRightStickRight, xi.pad.rx);
+    halves(in, kCtlRightStickDown, kCtlRightStickUp, xi.pad.ry);
+    return true;
+}
+#endif
+
 }  // namespace
 
 PadState map_pad(const PadInputs& in, const PadMap& pad) {
@@ -267,10 +291,12 @@ void Input::detach(uint32_t id) {
 
 void Input::on_event(const SDL_Event& e) {
     // The keyboard still follows focus if gamepad initialization failed.
-    if (e.type == SDL_EVENT_WINDOW_FOCUS_GAINED) focused_ = true;
-    else if (e.type == SDL_EVENT_WINDOW_FOCUS_LOST) {
-        stop_rumble();
-        focused_ = false;
+    // The motors rest without the focus, and take up the game's rumble again
+    // with it (it was dropped: a rumble the game had set stayed off until it
+    // set one again).
+    if (e.type == SDL_EVENT_WINDOW_FOCUS_GAINED || e.type == SDL_EVENT_WINDOW_FOCUS_LOST) {
+        focused_ = e.type == SDL_EVENT_WINDOW_FOCUS_GAINED;
+        for (uint32_t n = 0; n < kPorts; ++n) apply_rumble(n);
     }
     if (!started_) return;
     if (e.type == SDL_EVENT_GAMEPAD_ADDED) attach(uint32_t(e.gdevice.which));
@@ -336,22 +362,7 @@ PadState Input::state(uint32_t port) const {
     }
 #ifdef _WIN32
     // No controller through SDL: Windows' XInput slot of the same number.
-    // Its buttons' low byte and its sticks are the Xbox controller's own
-    // layout (y positive up); the shoulders are White and Black, as above.
-    if (XiState xi{}; !any_sdl_pad() && xinput().read(port, &xi)) {
-        static constexpr std::pair<Control, uint32_t> kXiButtons[] = {
-            {kCtlUp, 0x1}, {kCtlDown, 0x2}, {kCtlLeft, 0x4}, {kCtlRight, 0x8}, {kCtlStart, 0x10}, {kCtlBack, 0x20},
-            {kCtlLeftThumb, 0x40}, {kCtlRightThumb, 0x80}, {kCtlWhite, 0x0100}, {kCtlBlack, 0x0200},
-            {kCtlA, 0x1000}, {kCtlB, 0x2000}, {kCtlX, 0x4000}, {kCtlY, 0x8000}};
-        PadInputs in{};
-        for (const auto& [c, bit] : kXiButtons) in[c] = (xi.pad.buttons & bit) ? 32767 : 0;
-        // 0-255 up to SDL's range, rounded up so map_pad gives the same back.
-        in[kCtlLeftTrigger] = (int(xi.pad.left_trigger) * 32767 + 254) / 255;
-        in[kCtlRightTrigger] = (int(xi.pad.right_trigger) * 32767 + 254) / 255;
-        halves(in, kCtlLeftStickLeft, kCtlLeftStickRight, xi.pad.lx);
-        halves(in, kCtlLeftStickDown, kCtlLeftStickUp, xi.pad.ly);
-        halves(in, kCtlRightStickLeft, kCtlRightStickRight, xi.pad.rx);
-        halves(in, kCtlRightStickDown, kCtlRightStickUp, xi.pad.ry);
+    if (PadInputs in{}; !any_sdl_pad() && xinput_inputs(port, in)) {
         s = map_pad(in, pad_);
         s.connected = true;
     }
@@ -372,7 +383,18 @@ PadState Input::state(uint32_t port) const {
         for (int i = 0; i < 8; ++i) s.analog[i] = std::max(s.analog[i], k.analog[i]);
         for (int i = 0; i < 4; ++i) s.thumbs[i] = stronger(s.thumbs[i], k.thumbs[i]);
     }
+    if (wait_release_[port].load(std::memory_order_relaxed)) {
+        // (Above 30 of 255: XInput's own trigger threshold, so a trigger
+        // resting a little pressed doesn't hold everything back.)
+        const bool held = s.buttons || std::ranges::any_of(s.analog, [](uint8_t v) { return v > 30; });
+        if (held) s.buttons = 0, std::ranges::fill(s.analog, uint8_t(0));
+        else wait_release_[port].store(false, std::memory_order_relaxed);
+    }
     return s;
+}
+
+void Input::hold_until_released() {
+    for (auto& wait : wait_release_) wait.store(true, std::memory_order_relaxed);
 }
 
 void Input::set_keys(const std::vector<std::string> (&names)[kControlCount]) {
@@ -395,23 +417,45 @@ void Input::set_keys(const std::vector<std::string> (&names)[kControlCount]) {
 }
 
 void Input::stop_rumble() {
+    for (uint32_t n = 0; n < kPorts; ++n) {
+        ports_[n].left = ports_[n].right = 0;
+        apply_rumble(n, true);
+    }
 #ifdef _WIN32
     xinput().stop_rumble();
 #endif
-    for (Port& port : ports_) {
-        port.left = port.right = 0;
-        if (port.pad) SDL_RumbleGamepad(port.pad, 0, 0, 0);
-    }
+}
+
+void Input::pause_rumble(bool paused) {
+    const bool was = rumble_paused_ != 0;
+    if (paused) ++rumble_paused_;
+    else if (rumble_paused_) --rumble_paused_;
+    if (was != (rumble_paused_ != 0))
+        for (uint32_t n = 0; n < kPorts; ++n) apply_rumble(n);
+}
+
+void Input::keep_rumbling() {
+    // Asked again well inside SDL's longest (0xFFFF ms): the same speeds
+    // only move the end on, without a new command to the controller.
+    const uint64_t now = SDL_GetTicks();
+    for (uint32_t n = 0; n < kPorts; ++n)
+        if (const Port& p = ports_[n]; p.pad && p.sent_at && now - p.sent_at >= 30000) apply_rumble(n, true);
+}
+
+bool Input::direct_pad(uint32_t port, PadInputs* out) const {
+#ifdef _WIN32
+    return port < kPorts && !any_sdl_pad() && xinput_inputs(port, *out);
+#else
+    (void)port, (void)out;
+    return false;
+#endif
 }
 
 void Input::set_rumble_strength(uint32_t percent) {
     const uint32_t strength = std::min(percent, 100u);
     if (rumble_strength_ == strength) return;
     rumble_strength_ = strength;
-    for (uint32_t index = 0; index < kPorts; ++index) {
-        const Port& port = ports_[index];
-        if (port.left || port.right) rumble(index, port.left, port.right);
-    }
+    for (uint32_t n = 0; n < kPorts; ++n) apply_rumble(n);
 }
 void Input::set_stick_deadzone(uint32_t percent) { stick_deadzone_ = std::min(percent, 50u); }
 
@@ -428,35 +472,44 @@ void stick_dead_zone(int16_t* x, int16_t* y, uint32_t percent) {
 }
 
 void Input::set_rumble(bool on) {
+    if (rumble_on_ == on) return;
     rumble_on_ = on;
-    if (!on) stop_rumble();
+    for (uint32_t n = 0; n < kPorts; ++n) apply_rumble(n);
 }
 
 void Input::rumble(uint32_t port, uint16_t left, uint16_t right) {
     if (port >= kPorts) return;
+    ports_[port].left = left;
+    ports_[port].right = right;
+    apply_rumble(port);
+}
+
+void Input::apply_rumble(uint32_t port, bool again) {
     Port& slot = ports_[port];
-    if (!rumble_on_ || !focused_) left = right = 0;
-    const auto scale = [&](uint16_t speed) { return uint16_t(uint32_t(speed) * rumble_strength_ / 100); };
+    const bool rest = !rumble_on_ || !focused_ || rumble_paused_ != 0;
+    const auto scale = [&](uint16_t speed) { return rest ? uint16_t(0) : uint16_t(uint32_t(speed) * rumble_strength_ / 100); };
+    const uint16_t left = scale(slot.left), right = scale(slot.right);
 #ifdef _WIN32
     if (!any_sdl_pad()) {
-        if (!xinput().vibrate(port, scale(left), scale(right))) left = right = 0;
-        slot.left = left;
-        slot.right = right;
+        (void)again;  // (XInput's motors run until changed: nothing to ask again)
+        (void)xinput().vibrate(port, left, right);  // (an empty slot is looked at once a second)
         return;
     }
 #endif
-    if (!slot.pad) return;
+    if (!slot.pad || (!again && left == slot.sent_left && right == slot.sent_right)) return;
     // XInputSetState's motors run until the game sets them again (as the
     // XInput path above has them), so the rumble is held as long as SDL
-    // allows (its longest, about 65 s) rather than ending after 250 ms: a
-    // game that starts the motors and stops them later felt only a tap.
-    // (Focus lost, the menu and the end stop it: stop_rumble.)
+    // allows (its longest, about 65 s), and asked for again before that
+    // ends (keep_rumbling), rather than ending after 250 ms: a game that
+    // starts the motors and stops them later felt only a tap.
     constexpr uint32_t kUntilChanged = 0xFFFF;
-    if (SDL_RumbleGamepad(slot.pad, scale(left), scale(right), kUntilChanged)) {
-        slot.left = left;
-        slot.right = right;
-    } else {
-        slot.left = slot.right = 0;
+    if (SDL_RumbleGamepad(slot.pad, left, right, kUntilChanged)) {
+        slot.sent_left = left;
+        slot.sent_right = right;
+        slot.sent_at = left || right ? std::max<uint64_t>(SDL_GetTicks(), 1) : 0;
+    } else {  // a controller without motors: tried again when the game asks again
+        slot.sent_left = slot.sent_right = 0;
+        slot.sent_at = 0;
     }
 }
 
