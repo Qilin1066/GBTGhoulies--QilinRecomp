@@ -1248,6 +1248,46 @@ int main() {
         }
     }
 
+    // The save signatures' hashes (XcSHAInit/Update/Final, XcHMAC), read in
+    // place from guest memory: FIPS 180's "abc" and a two-block message fed
+    // in uneven pieces, RFC 2202's HMAC-SHA1 case 2 with its data split in
+    // XcHMAC's two parts. And RtlCompareMemoryUlong's whole-ULONG count.
+    {
+        host::register_kernel();
+        Guest g;
+        auto hex = [&](uint32_t at, uint32_t n) {
+            std::string out;
+            for (uint32_t k = 0; k < n; ++k) out += strf("%02x", unsigned(g.ram[at + k]));
+            return out;
+        };
+        const uint32_t ctx = g.alloc(116), digest = g.alloc(20);
+        const std::string abc = "abc";
+        const uint32_t abc_at = g.bytes(abc.data(), uint32_t(abc.size()));
+        g.call("XcSHAInit", {ctx});
+        g.call("XcSHAUpdate", {ctx, abc_at, 3});
+        g.call("XcSHAUpdate", {ctx, 0, 0});  // nothing, at no address: no change
+        g.call("XcSHAFinal", {ctx, digest});
+        CHECK(hex(digest, 20) == "a9993e364706816aba3e25717850c26c9cd0d89d");
+        const std::string two = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+        const uint32_t two_at = g.bytes(two.data(), uint32_t(two.size()));
+        g.call("XcSHAInit", {ctx});
+        g.call("XcSHAUpdate", {ctx, two_at, 5});
+        g.call("XcSHAUpdate", {ctx, two_at + 5, 50});
+        g.call("XcSHAUpdate", {ctx, two_at + 55, uint32_t(two.size()) - 55});
+        g.call("XcSHAFinal", {ctx, digest});
+        CHECK(hex(digest, 20) == "84983e441c3bd26ebaae4aa1f95129e5e54670f1");
+        const std::string key = "Jefe", data = "what do ya want for nothing?";
+        const uint32_t key_at = g.bytes(key.data(), 4), data_at = g.bytes(data.data(), uint32_t(data.size()));
+        g.call("XcHMAC", {key_at, 4, data_at, 10, data_at + 10, uint32_t(data.size()) - 10, digest});
+        CHECK(hex(digest, 20) == "effcdf6ae5eb2fa2d27416d5f184df9c259a7c79");
+        const uint32_t words = g.alloc(16);
+        for (uint32_t k = 0; k < 3; ++k) g.put32(words + 4 * k, 0xA5A5A5A5u);
+        g.put32(words + 12, 0);
+        CHECK(g.call("RtlCompareMemoryUlong", {words, 16, 0xA5A5A5A5u}) == 12);
+        CHECK(g.call("RtlCompareMemoryUlong", {words, 11, 0xA5A5A5A5u}) == 8);  // whole ULONGs only
+        CHECK(g.call("RtlCompareMemoryUlong", {words, 16, 0}) == 0);
+    }
+
     // Times and their fields (RtlTimeToTimeFields, RtlTimeFieldsToTime).
     {
         host::register_kernel();

@@ -11,6 +11,11 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+- FSR 3: a start of its upscaler that failed for lack of memory is taken up again next time without writing through an unmapped buffer (a crash) or leaking a sampler each try
+- `qilin identify --allow-disc-image` on a folder holding the right disc image says to choose that image (the Windows launcher takes it), instead of sending the player off to extract it with another tool
+- `qilin_run --mute` and `--headless` say "no sound device (muted)" at the start, not "to stereo", and name `--dump-audio`'s file as stereo (it is, whatever the speakers)
+- Linux and macOS player READMEs name F3's frame times, as the Windows one does
+- Host tests: XcSHAInit/Update/Final and XcHMAC against FIPS 180 and RFC 2202 vectors, fed in pieces from guest memory; RtlCompareMemoryUlong counts whole ULONGs
 - Controllers: a stick direction or trigger given to a button (the D-pad on the stick, Start on a trigger) presses it from halfway and lets go a little below, instead of at one line, so one resting near halfway no longer presses it over and over
 - Settings menu: keys on the Controls page are shown as your keyboard's layout names them (AZERTY's Z for the key saved by its US place, W); a full-screen switch the system refuses isn't saved as full screen for the next start; two sound devices with the same name are listed apart ("Name", "Name (2)") and either can be chosen
 - A settings file with a line that can't be read (a hand edit such as `vsync = of`) is kept as `ghoulies.ini.bak` before the menu writes it again

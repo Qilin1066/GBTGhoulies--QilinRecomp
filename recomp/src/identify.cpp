@@ -104,7 +104,8 @@ std::optional<Identity> identify_image(const fs::path& image, const SupportedBui
 // images (or folders), the one that is this game is told of, whichever
 // order the folder lists them in: the right disc first, then another
 // release of it, then any readable one, else the first by name.
-Identity no_xbe(const fs::path& folder, const SupportedBuild& build, std::span<const game::BuildDescription> releases) {
+Identity no_xbe(const fs::path& folder, const SupportedBuild& build, std::span<const game::BuildDescription> releases,
+               bool allow_disc_image) {
     std::error_code ec;
     std::vector<std::pair<std::string, fs::path>> images;
     std::vector<std::string> inner;
@@ -155,7 +156,11 @@ Identity no_xbe(const fs::path& folder, const SupportedBuild& build, std::span<c
             }
             best_found->code = 2;
             best_found->ok = false;
-            best_found->message = std::format("{} It is {}, the right disc. {}", holds, build.title, kExtract);
+            // Where the image itself can be chosen (the Windows launcher
+            // extracts it), that's what to do: no other tool needed.
+            best_found->message = allow_disc_image
+                                      ? std::format("{} It is {}, the right disc: choose the disc image {} itself.", holds, build.title, images[best].first)
+                                      : std::format("{} It is {}, the right disc. {}", holds, build.title, kExtract);
             return *best_found;
         }
         return answer(2, std::format("{} {}", holds, kExtract));
@@ -295,7 +300,7 @@ Identity identify(const fs::path& input, std::string_view want, const SupportedB
         folder = input;
         const auto executable = find_extracted_xbe(folder);
         if (!executable) return answer(2, executable.error());
-        if (executable->empty()) return no_xbe(folder, build, releases);
+        if (executable->empty()) return no_xbe(folder, build, releases, allow_disc_image);
         xbe_path = *executable;
     } else {
         // A file: default.xbe itself (its folder is the disc's), else the

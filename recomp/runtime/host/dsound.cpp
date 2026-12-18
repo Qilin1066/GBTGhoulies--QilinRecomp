@@ -513,7 +513,10 @@ void direct_sound_create(rt::Context& c) {
             }
         }
         std::printf("qilin_run: DirectSound: %u Hz software mix %s, to %s%s%s\n", audio::kOutputRate,
-                    host::clock::is_virtual() ? "on guest threads" : "on its own thread", d.out && d.out->channels() == 6 ? "5.1" : "stereo", d.wav ? ", written to " : "", d.wav ? d.dump_path.c_str() : "");
+                    host::clock::is_virtual() ? "on guest threads" : "on its own thread",
+                    // (No device, muted or headless: "to stereo" read as if it played.)
+                    !d.out ? "no sound device (muted)" : d.out->channels() == 6 ? "5.1" : "stereo",
+                    d.wav ? ", written to " : "", d.wav ? (d.dump_path + " (stereo)").c_str() : "");
     }
     ++d.refs;
     st(c, arg(c, 1), d.object);

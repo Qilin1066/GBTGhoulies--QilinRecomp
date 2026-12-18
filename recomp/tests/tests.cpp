@@ -1957,6 +1957,11 @@ int main(int argc, char** argv) {
             CHECK(i.code == 2 && i.id == "MS-083" && i.message.starts_with("This is the disc image of Grabbed by the Ghoulies (USA), the right disc"));
             i = id(mine);
             CHECK(i.code == 2 && i.message.contains("It is Grabbed by the Ghoulies (USA), the right disc.") && i.message.contains("extract-xiso"));
+            // Where the image itself may be chosen (the Windows launcher),
+            // the folder holding it says to choose it, not to extract it.
+            i = id(mine, {}, true);
+            CHECK(i.code == 2 && i.message.ends_with("the right disc: choose the disc image Ghoulies.iso itself.") &&
+                  !i.message.contains("extract-xiso"));
             // Several images: the right one is told of, whichever the
             // folder lists first (another game's, an unreadable one).
             {
