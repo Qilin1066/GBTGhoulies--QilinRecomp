@@ -24,8 +24,12 @@ std::string Xbe::to_json() const {
     if (debug_path.empty()) j.null(); else j.value(debug_path);
     j.key("certificate").begin_object();
     j.key("title_id").hex32(cert.title_id);
-    j.kv("title_id_str", strf("%c%c-%03u", char(cert.title_id >> 24), char((cert.title_id >> 16) & 0xFF),
-                                     cert.title_id & 0xFFFF));
+    // "MS-083" when its top bytes are a publisher's two capitals, as the box
+    // shows it; else the number (a NUL or any other byte there isn't text).
+    const char publisher[2] = {char(cert.title_id >> 24), char((cert.title_id >> 16) & 0xFF)};
+    const bool lettered = publisher[0] >= 'A' && publisher[0] <= 'Z' && publisher[1] >= 'A' && publisher[1] <= 'Z';
+    j.kv("title_id_str", lettered ? strf("%c%c-%03u", publisher[0], publisher[1], unsigned(cert.title_id & 0xFFFF))
+                                  : strf("%08X", unsigned(cert.title_id)));
     j.kv("title_name", cert.title_name);
     j.key("allowed_media").hex32(cert.allowed_media);
     j.key("region").hex32(cert.region);

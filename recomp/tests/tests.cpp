@@ -611,9 +611,11 @@ void trap(uint32_t, const char* why) { throw std::runtime_error(why); }
 
 int main(int argc, char** argv) {
     // `qilin_tests --write-xbe <file>`: the synthetic XBE as a file, for the
-    // tests that run the qilin tool itself (CMakeLists.txt).
-    if (argc == 3 && std::string_view(argv[1]) == "--write-xbe") {
-        const std::vector<uint8_t> d = make_xbe();
+    // tests that run the qilin tool itself (CMakeLists.txt); `--write-disc
+    // <file>`, a disc image holding it and the game's three folders.
+    if (argc == 3 && (std::string_view(argv[1]) == "--write-xbe" || std::string_view(argv[1]) == "--write-disc")) {
+        const std::vector<uint8_t> d =
+            std::string_view(argv[1]) == "--write-xbe" ? make_xbe() : make_disc_with(make_xbe(), {"bundles", "demand", "xwavebank"});
         std::FILE* f = std::fopen(argv[2], "wb");
         if (!f || std::fwrite(d.data(), 1, d.size(), f) != d.size() || std::fclose(f) != 0) {
             std::println(stderr, "cannot write {}", argv[2]);
@@ -1835,6 +1837,12 @@ int main(int argc, char** argv) {
             CHECK(i.code == 2 && i.message.contains("It is Grabbed by the Ghoulies (USA), the right disc.") && i.message.contains("extract-xiso"));
             i = id(mine / "Ghoulies.iso", "Grabbed by the Ghoulies (USA)", true);
             CHECK(i.code == 0 && i.ok && i.message.ends_with(": the right disc."));
+            // An image whose default.xbe is damaged: said of the image (it
+            // wasn't extracted, so being told to extract it again misleads).
+            put(mine / "Broken.iso", make_disc_with(std::vector<uint8_t>{9, 0}, {"bundles", "demand", "xwavebank"}));
+            i = id(mine / "Broken.iso", {}, true);
+            CHECK(i.code == 2 && !i.ok && i.message.starts_with("This Xbox disc image's default.xbe isn't a readable Xbox program"));
+            fs::remove(mine / "Broken.iso", ec);
             put(mine / "Part.iso", make_disc_with(right, {"bundles", "xwavebank"}));
             i = id(mine / "Part.iso", {}, true);
             CHECK(i.code == 2 && i.message.contains("no demand folder"));
@@ -1927,6 +1935,31 @@ int main(int argc, char** argv) {
         // (kept out of CHECK: MSVC's preprocessor mangles raw strings when stringizing)
         const std::string expected = R"({"a":7,"b":true,"s":"x\"y","n":null})";
         CHECK(j.str() == expected);
+    }
+    {
+        // Bytes that aren't UTF-8 (a debug path, a section's name, a file
+        // name on Linux) come out as U+FFFD, each: the JSON still parses.
+        JsonWriter j;
+        j.value(std::string_view("a\xFF" "b\xC3\xA9" "\xC0\xAF" "\xF0\x9F\x98\x80" "\xED\xA0\x80" "\xE2\x82"));
+        const std::string r = "\xEF\xBF\xBD";
+        CHECK(j.str() == "\"a" + r + "b\xC3\xA9" + r + r + "\xF0\x9F\x98\x80" + r + r + r + r + r + "\"");
+        Identity named;
+        named.message = "Can't find /tmp/\xFF.";
+        CHECK(to_json(named).contains("\"message\": \"Can't find /tmp/" + r + ".\"}"));
+        // qilin info's JSON: a debug path in another code page, and a title
+        // ID whose top bytes aren't letters (a NUL there once cut the string).
+        auto bytes = make_xbe();
+        put32(bytes, 0x408, 0x00000001);
+        put32(bytes, 0x14C, kBase + 0x310);
+        std::memcpy(&bytes[0x310], "D:\\\xFF.exe", 8);
+        const auto other = Xbe::parse(bytes);
+        CHECK(other.has_value());
+        if (other) {
+            const std::string json = other->to_json();
+            CHECK(json.contains("\"title_id_str\": \"00000001\""));
+            CHECK(json.contains("\"debug_path\": \"D:\\\\" + r + ".exe\""));
+        }
+        CHECK(x.to_json().contains("\"title_id_str\": \"MS-083\""));
     }
 
     // ---------------------------------------------------------------- game.hpp

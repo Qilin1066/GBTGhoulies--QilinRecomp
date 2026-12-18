@@ -240,6 +240,33 @@ qilin_tool_test(coverage "unknown bytes in lifted regions: [1-9]" coverage ${QIL
 qilin_tool_test(other_build "this is not the supported build" info ${QILIN_TEST_XBE})
 # Not an XBE and not a disc image: refused, with the reason.
 qilin_tool_test(not_a_game "not an Xbox disc image" info ${CMAKE_CURRENT_SOURCE_DIR}/LICENSE)
+# Command lines that are wrong say how: no game, the game after an option,
+# an --out that is a file, an --only where no function starts, identify's
+# --build without its title.
+qilin_tool_test(no_game "info needs the game" info)
+qilin_tool_test(unknown_command "unknown command: infoo" infoo)
+qilin_tool_test(game_first "the game comes right after the command" info --any-build ${QILIN_TEST_XBE})
+qilin_tool_test(lift_out_file "is a file, not a folder" lift ${QILIN_TEST_XBE} --out ${QILIN_TEST_XBE} --any-build)
+qilin_tool_test(lift_only_nowhere "no function starts there" lift ${QILIN_TEST_XBE} --out ${CMAKE_BINARY_DIR}/synthetic-only --only 11001 --any-build)
+qilin_tool_test(identify_build_value "--build needs a build's title" identify ${QILIN_TEST_XBE} --json --build)
+# An output path naming the game's own file is refused, not written over
+# (a copy of its own, so a failure can't spoil the other tests' file).
+set(QILIN_TEST_VICTIM ${CMAKE_BINARY_DIR}/synthetic-own.xbe)
+add_test(NAME qilin_tool_write_own_xbe COMMAND qilin_tests --write-xbe ${QILIN_TEST_VICTIM})
+set_tests_properties(qilin_tool_write_own_xbe PROPERTIES FIXTURES_SETUP qilin_own_xbe_file)
+qilin_tool_test(no_overwrite "refusing to write over the game's own file" info ${QILIN_TEST_VICTIM} --any-build --json ${QILIN_TEST_VICTIM})
+set_property(TEST qilin_tool_no_overwrite APPEND PROPERTY FIXTURES_REQUIRED qilin_own_xbe_file)
+# A disc image of it: listed, extracted (--only from the root, as listed),
+# and read as the game by any command.
+set(QILIN_TEST_DISC ${CMAKE_BINARY_DIR}/synthetic.iso)
+add_test(NAME qilin_tool_write_disc COMMAND qilin_tests --write-disc ${QILIN_TEST_DISC})
+set_tests_properties(qilin_tool_write_disc PROPERTIES FIXTURES_SETUP qilin_disc_file)
+qilin_tool_test(disc "4 files, [0-9]+ bytes; the game partition starts at 0x0" disc ${QILIN_TEST_DISC})
+qilin_tool_test(extract "extracted 1 files" extract ${QILIN_TEST_DISC} --out ${CMAKE_BINARY_DIR}/synthetic-extract --only /default.xbe)
+qilin_tool_test(info_disc "sha256: [0-9a-f]+" info ${QILIN_TEST_DISC} --any-build)
+foreach(name disc extract info_disc)
+    set_property(TEST qilin_tool_${name} APPEND PROPERTY FIXTURES_REQUIRED qilin_disc_file)
+endforeach()
 
 
 # x87 transcendentals: fast paths against slow paths on each CI platform's compiler and CPU.

@@ -180,4 +180,14 @@ void test_input_hardening() {
         const auto extracted = extract_xiso(*empty, iso, top / "out", "audio");
         CHECK(extracted && extracted->files == 0 && fs::is_directory(top / "out" / "audio"));
     }
+    // --only from the disc's root, as `qilin disc` lists it ("/audio/").
+    {
+        const auto full = make_disc();
+        const auto whole = Xiso::open(reader(full), full.size());
+        CHECK(whole.has_value());
+        if (whole) {
+            const auto slashed = extract_xiso(*whole, iso, top / "slashed", "/audio/");
+            CHECK(slashed && slashed->files == 1 && fs::is_regular_file(top / "slashed" / "audio" / "Track01.wma"));
+        }
+    }
 }

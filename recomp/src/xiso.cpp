@@ -351,6 +351,8 @@ std::expected<XisoExtraction, std::string> extract_xiso(const Xiso& disc, const 
     std::string want(only);
     std::ranges::replace(want, '\\', '/');
     while (want.ends_with('/')) want.pop_back();
+    // From the disc's root, as `qilin disc` lists it: "/bundles" is "bundles".
+    while (want.starts_with('/')) want.erase(0, 1);
     const bool all = want.empty();
 
     struct Entry {

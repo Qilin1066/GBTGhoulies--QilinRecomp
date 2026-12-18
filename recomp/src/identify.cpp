@@ -11,6 +11,7 @@
 
 #include "game.hpp"
 #include "game_file.hpp"
+#include "json.hpp"
 #include "path.hpp"
 #include "sha256.hpp"
 #include "xbe.hpp"
@@ -58,26 +59,11 @@ std::string region_text(uint32_t region) {
     return out;
 }
 
+// (Valid JSON whatever the bytes: a file name on Linux needn't be UTF-8.)
 std::string json_string(std::string_view s) {
-    std::string out = "\"";
-    for (const char c : s) {
-        const auto u = static_cast<unsigned char>(c);
-        if (c == '"' || c == '\\') {
-            out += '\\';
-            out += c;
-        } else if (c == '\n') {
-            out += "\\n";
-        } else if (c == '\r') {
-            out += "\\r";
-        } else if (c == '\t') {
-            out += "\\t";
-        } else if (u < 0x20) {
-            out += std::format("\\u{:04x}", unsigned(u));
-        } else {
-            out += c;  // UTF-8 as it is
-        }
-    }
-    return out + "\"";
+    std::string out;
+    append_json_string(out, s);
+    return out;
 }
 
 std::string lower(std::string s) {
@@ -180,8 +166,13 @@ Identity identify_xbe(std::span<const uint8_t> bytes, std::string_view missing_f
                       std::span<const game::BuildDescription> releases) {
     const std::string wanted = " This download is for " + describe(build) + ".";
     auto xbe = Xbe::parse(bytes);
-    if (!xbe)
+    if (!xbe) {
+        // (An image read whole: the disc wasn't extracted, so saying so would mislead.)
+        if (kind == "Xbox disc image")
+            return answer(2, "This Xbox disc image's default.xbe isn't a readable Xbox program: the image is damaged or incomplete. Make a "
+                             "new copy of your disc.");
         return answer(2, "Its default.xbe isn't a readable Xbox program: the disc may not have been extracted completely. " + std::string(kExtract));
+    }
     const XbeCertificate& cert = xbe->cert;
     Identity i = answer(0, "");
     i.id = product_id(cert.title_id);

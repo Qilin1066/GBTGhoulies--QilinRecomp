@@ -11,6 +11,11 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+- `qilin identify`'s answer, and `qilin info`/`cfg --json`, are always valid JSON, even for a file or folder name (Linux) or an XBE's section, library or debug path that isn't UTF-8; `info`'s `title_id_str` gives the number when the title ID's top bytes aren't letters (it printed a NUL)
+- A disc image whose `default.xbe` is damaged is said to be damaged, with a new copy of the disc to make, instead of being told to extract the disc again
+- `qilin` refuses to write an output (`--json`, `image`, `insns -o`) over the game's own `default.xbe` or disc image
+- Clearer `qilin` command-line errors: a missing game, an unknown command, an option before the game, `lift --out` naming a file (said before the analysis, not as an internal error after it), `lift --only` where no function starts (it lifted nothing and succeeded), `identify --build` without a title, and an output pipe closed early
+- `qilin extract --only` takes a path starting with `/`, as `qilin disc` lists it
 - Settings file: one saved as UTF-16 (Notepad's "Unicode") or with old Mac line endings now reads correctly (every setting fell back to its default, with a warning a line); `;` comment lines are allowed; each warning says what the setting takes (`0-100 expected`, `"vsink" isn't a setting in [display]`)
 - A `ghoulies.ini` that is a link to a copy elsewhere (a synced folder) is saved through the link instead of being replaced by a file
 - Settings menu: F11 and Alt+Enter switch full screen while the menu is open; a key can be removed with the keyboard or a controller (choose it), not only by right-clicking; pressing a reserved key while binding says why nothing happened; binding a controller button with no controller connected says so instead of waiting; an unplugged sound device is marked "not connected"; an anisotropy level above the GPU's maximum is labelled
