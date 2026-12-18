@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <climits>
 #include <format>
 #include <optional>
@@ -2930,6 +2931,18 @@ std::string FnEmitter::run() {
 }  // namespace
 
 std::string Lifter::name(uint32_t addr) { return std::format("fn_{:08X}", addr); }
+
+std::string Lifter::chunk_name(int k) { return std::format("lifted_{:03}.cpp", k); }
+
+std::optional<int> Lifter::chunk_index(std::string_view file_name) {
+    if (file_name.size() < 11 || !file_name.starts_with("lifted_") || !file_name.ends_with(".cpp")) return std::nullopt;
+    const std::string_view digits = file_name.substr(7, file_name.size() - 11);
+    if (digits.size() < 3 || !std::ranges::all_of(digits, [](char ch) { return ch >= '0' && ch <= '9'; })) return std::nullopt;
+    int k = 0;
+    const auto [p, ec] = std::from_chars(digits.data(), digits.data() + digits.size(), k);
+    if (ec != std::errc{} || p != digits.data() + digits.size()) return std::nullopt;
+    return k;
+}
 
 std::unordered_map<uint32_t, uint32_t> Lifter::close(const std::unordered_map<uint32_t, Refs>& refs) {
     std::unordered_map<uint32_t, uint32_t> t;

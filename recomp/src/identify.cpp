@@ -95,39 +95,63 @@ std::optional<Identity> identify_image(const fs::path& image, const SupportedBui
 
 // Why a folder with no default.xbe can't be used, as helpfully as it can
 // say: a disc image in it (not yet extracted; another game's or release's
-// named), or the extracted disc one folder further down.
+// named), or the extracted disc one folder further down. With several
+// images (or folders), the one that is this game is told of, whichever
+// order the folder lists them in: the right disc first, then another
+// release of it, then any readable one, else the first by name.
 Identity no_xbe(const fs::path& folder, const SupportedBuild& build, std::span<const game::BuildDescription> releases) {
     std::error_code ec;
-    std::optional<std::string> image, inner;
-    fs::path image_path;
+    std::vector<std::pair<std::string, fs::path>> images;
+    std::vector<std::string> inner;
     for (fs::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec)) {
         const std::string name = utf8_path(it->path().filename());
         std::error_code entry_ec;
         if (it->is_directory(entry_ec)) {
-            if (!inner) {
-                const auto xbe = find_extracted_xbe(it->path());
-                if (xbe && !xbe->empty()) inner = name;
-            }
-        } else if (!image && it->is_regular_file(entry_ec)) {
+            const auto xbe = find_extracted_xbe(it->path());
+            if (xbe && !xbe->empty()) inner.push_back(name);
+        } else if (it->is_regular_file(entry_ec)) {
             const std::string ext = lower(utf8_path(it->path().extension()));
-            if ((ext == ".iso" || ext == ".xiso") && Xiso::has_volume_descriptor(it->path())) {
-                image = name;
-                image_path = it->path();
-            }
+            if ((ext == ".iso" || ext == ".xiso") && Xiso::has_volume_descriptor(it->path())) images.emplace_back(name, it->path());
         }
     }
-    if (inner) return answer(2, std::format("There's no default.xbe in this folder, but the folder {} inside it has one: choose that folder.", *inner));
-    if (image) {
-        const std::string holds = std::format("This folder holds the disc image {}, not the extracted disc.", *image);
-        if (auto found = identify_image(image_path, build, releases)) {
-            if (found->code == 3) {
-                found->message = holds + " " + found->message;
-                return *found;
+    std::ranges::sort(inner);
+    std::ranges::sort(images, {}, [](const auto& image) -> const std::string& { return image.first; });
+    if (inner.size() == 1)
+        return answer(2, std::format("There's no default.xbe in this folder, but the folder {} inside it has one: choose that folder.", inner[0]));
+    if (!inner.empty()) {
+        std::string names;
+        for (size_t k = 0; k < inner.size(); ++k) names += (k ? (k + 1 == inner.size() ? " and " : ", ") : "") + inner[k];
+        return answer(2, std::format("There's no default.xbe in this folder, but the folders {} inside it each have one: choose the one "
+                                     "that holds this game.",
+                                     names));
+    }
+    if (!images.empty()) {
+        // Each image's default.xbe, ranked: 0 the right disc, 1 this game
+        // (another release), 2 another game, 3 unreadable.
+        size_t best = 0;
+        int best_rank = 4;
+        std::optional<Identity> best_found;
+        const std::string this_game = product_id(build.title_id);
+        for (size_t k = 0; k < images.size() && best_rank > 0; ++k) {
+            auto found = identify_image(images[k].second, build, releases);
+            const int rank = !found ? 3 : found->code == 0 ? 0 : found->id == this_game ? 1 : 2;
+            if (rank < best_rank) {
+                best = k;
+                best_rank = rank;
+                best_found = std::move(found);
             }
-            found->code = 2;
-            found->ok = false;
-            found->message = std::format("{} It is {}, the right disc. {}", holds, build.title, kExtract);
-            return *found;
+        }
+        const std::string others = images.size() > 1 ? std::format(" (and {} other disc image{})", images.size() - 1, images.size() > 2 ? "s" : "") : "";
+        const std::string holds = std::format("This folder holds the disc image {}{}, not the extracted disc.", images[best].first, others);
+        if (best_found) {
+            if (best_found->code == 3) {
+                best_found->message = holds + " " + best_found->message;
+                return *best_found;
+            }
+            best_found->code = 2;
+            best_found->ok = false;
+            best_found->message = std::format("{} It is {}, the right disc. {}", holds, build.title, kExtract);
+            return *best_found;
         }
         return answer(2, std::format("{} {}", holds, kExtract));
     }

@@ -38,8 +38,16 @@ bool writes_reg(const Insn& i, ZydisRegister r) {
         case ZYDIS_MNEMONIC_CALL:
             return r == ZYDIS_REGISTER_EAX || r == ZYDIS_REGISTER_ECX || r == ZYDIS_REGISTER_EDX;
         case ZYDIS_MNEMONIC_CDQ: case ZYDIS_MNEMONIC_CWDE: case ZYDIS_MNEMONIC_MUL: case ZYDIS_MNEMONIC_DIV:
-        case ZYDIS_MNEMONIC_IDIV: case ZYDIS_MNEMONIC_LAHF:
+        case ZYDIS_MNEMONIC_IDIV: case ZYDIS_MNEMONIC_LAHF: case ZYDIS_MNEMONIC_CBW: case ZYDIS_MNEMONIC_CWD:
+        case ZYDIS_MNEMONIC_XLAT: case ZYDIS_MNEMONIC_RDTSC: case ZYDIS_MNEMONIC_CMPXCHG8B:
             return r == ZYDIS_REGISTER_EAX || r == ZYDIS_REGISTER_EDX;
+        case ZYDIS_MNEMONIC_CPUID:
+            return r == ZYDIS_REGISTER_EAX || r == ZYDIS_REGISTER_EBX || r == ZYDIS_REGISTER_ECX || r == ZYDIS_REGISTER_EDX;
+        case ZYDIS_MNEMONIC_LEAVE:
+            return r == ZYDIS_REGISTER_ESP || r == ZYDIS_REGISTER_EBP;
+        case ZYDIS_MNEMONIC_CMPXCHG:  // eax (al, ax) takes the old value when the compare fails
+            if (r == ZYDIS_REGISTER_EAX) return true;
+            break;
         case ZYDIS_MNEMONIC_IMUL:
             if (i.nops == 1) return r == ZYDIS_REGISTER_EAX || r == ZYDIS_REGISTER_EDX;
             break;
@@ -54,8 +62,13 @@ bool writes_reg(const Insn& i, ZydisRegister r) {
             return r == ZYDIS_REGISTER_EDI || (i.has_rep() && r == ZYDIS_REGISTER_ECX);
         case ZYDIS_MNEMONIC_LODSB: case ZYDIS_MNEMONIC_LODSW: case ZYDIS_MNEMONIC_LODSD:
             return r == ZYDIS_REGISTER_ESI || r == ZYDIS_REGISTER_EAX || (i.has_rep() && r == ZYDIS_REGISTER_ECX);
-        case ZYDIS_MNEMONIC_CMP: case ZYDIS_MNEMONIC_TEST: case ZYDIS_MNEMONIC_PUSH:
+        case ZYDIS_MNEMONIC_CMP: case ZYDIS_MNEMONIC_TEST:
             return false;
+        case ZYDIS_MNEMONIC_PUSH:  // its operand is a source; esp moves
+            return r == ZYDIS_REGISTER_ESP;
+        case ZYDIS_MNEMONIC_POP:
+            if (r == ZYDIS_REGISTER_ESP) return true;
+            break;
         default:
             break;
     }
@@ -1668,17 +1681,20 @@ std::string Cfg::summary() const {
     out += "coverage by section (bytes decoded / raw size, % of non-padding bytes):\n";
     for (auto& sg : gaps_) {
         const XbeSection& s = *sg.section;
+        // Padding is an int3 or nop byte outside the decoded instructions
+        // (one inside an instruction, an immediate's, is code): so the
+        // share never passes 100%.
         uint64_t nonpad = 0, covered = 0, gap_bytes = 0;
-        for (uint32_t a = s.va; a < s.file_end(); ++a) {
-            const uint8_t v = xbe_.u8(a);
-            if (v != 0xCC && v != 0x90) ++nonpad;
-        }
         for (uint32_t a = s.va; a < s.file_end();) {
             if (owned_.contains(a)) {
                 const Insn* i = dec_.decode(a);
-                covered += i->len;
-                a = i->end();
+                const uint32_t n = std::min<uint32_t>(i->len, s.file_end() - a);
+                covered += n;
+                nonpad += n;
+                a += n;
             } else {
+                const uint8_t v = xbe_.u8(a);
+                if (v != 0xCC && v != 0x90) ++nonpad;
                 ++a;
             }
         }

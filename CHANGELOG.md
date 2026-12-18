@@ -11,6 +11,9 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+- `qilin identify`: a folder holding several disc images reports the right disc (or this game's other release) whichever order the folder lists them in, and says how many other images there are; several extracted discs one folder down are all named
+- The game and `qilin`, given a folder that holds only a disc image, name the image and say to extract it first
+- `qilin lift` removes stale `lifted_NNNN.cpp` chunks past 999 too, and stops with an error if one can't be removed; `qilin cfg`'s coverage percentages no longer exceed 100%, and its switch-table analysis knows the registers `cbw`, `cwd`, `xlat`, `cmpxchg`, `rdtsc`, `cpuid`, `leave`, `push` and `pop` write
 - The disc warm-up at start reads only the game's own folders, not the bonus trailers' (`Videos`, `cdxmedia`, `Other PNGs`: about 390 MB on the USA disc) or other files kept in the disc folder
 - A save-history copy left half-finished by a stop is completed the next time that save changes, instead of staying in a hidden staging folder
 - Kernel events, mutants and semaphores the game creates are freed when their last handle closes, as timers already were, and their handle is made under the same lock that made them (a close on another thread could free it first)

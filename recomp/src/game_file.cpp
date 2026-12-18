@@ -73,8 +73,21 @@ std::expected<std::vector<uint8_t>, std::string> load_game_executable(const std:
     if (fs::is_directory(status)) {
         auto executable = find_extracted_xbe(p);
         if (!executable) return std::unexpected(std::move(executable.error()));
-        if (executable->empty())
+        if (executable->empty()) {
+            // A disc image there, not yet extracted: named, with what to do.
+            std::string image;
+            std::error_code list_error;
+            for (fs::directory_iterator it(p, list_error), end; !list_error && it != end; it.increment(list_error)) {
+                std::error_code entry_error;
+                if (!it->is_regular_file(entry_error)) continue;
+                const std::string name = utf8_path(it->path().filename());
+                if (Xiso::has_volume_descriptor(it->path()) && (image.empty() || name < image)) image = name;
+            }
+            if (!image.empty())
+                return std::unexpected(path + " holds no default.xbe, but the disc image " + image +
+                                       ": extract it (qilin extract <image> --out <folder>) and give the folder it was extracted to");
             return std::unexpected(path + " holds no default.xbe: give the folder the disc was extracted to, the one holding default.xbe");
+        }
         return read_xbe_file(*executable);
     }
     // Said apart, so a mistyped path isn't taken for a file that can't be read.
