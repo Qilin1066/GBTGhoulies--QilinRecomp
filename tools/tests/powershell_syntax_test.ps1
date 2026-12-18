@@ -42,3 +42,47 @@ foreach ($relative in @("tools/build-ghoulies.ps1")) {
     }
     Write-Host "Parsed $relative"
 }
+
+# build-ghoulies.ps1's helpers that need no Visual Studio, game or window,
+# taken from the script and run here.
+$tokens = $null
+$parseErrors = $null
+$script = [System.Management.Automation.Language.Parser]::ParseFile(
+    (Join-Path $root "tools/build-ghoulies.ps1"), [ref]$tokens, [ref]$parseErrors)
+$helpers = @("Quote-GamePath", "Get-VsGenerator", "Test-DiscImage", "Read-GameSelection")
+foreach ($name in $helpers) {
+    $definition = $script.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name }, $true)
+    if (-not $definition) { throw "build-ghoulies.ps1 has no function $name" }
+    . ([scriptblock]::Create($definition.Extent.Text))
+}
+function Assert-Same($what, $got, $want) {
+    if ($got -cne $want) { throw "${what}: got [$got], want [$want]" }
+}
+# A drive's root keeps its backslash, doubled so the closing quote isn't escaped.
+Assert-Same "Quote-GamePath root" (Quote-GamePath 'E:\') '"E:\\"'
+Assert-Same "Quote-GamePath folder" (Quote-GamePath 'D:\My Games\Ghoulies [USA]') '"D:\My Games\Ghoulies [USA]"'
+# Visual Studio 2026 is built with its own generator, not 2022's.
+Assert-Same "Get-VsGenerator 2022" (Get-VsGenerator "2022") "Visual Studio 17 2022"
+Assert-Same "Get-VsGenerator 2026" (Get-VsGenerator "2026") "Visual Studio 18 2026"
+Assert-Same "Get-VsGenerator unknown" (Get-VsGenerator "2019") ""
+$scratch = Join-Path ([IO.Path]::GetTempPath()) ("qilin-ps-test-" + [guid]::NewGuid().ToString("N") + " [1]")
+[IO.Directory]::CreateDirectory($scratch) | Out-Null
+try {
+    # The remembered disc folder, written as UTF-8 without a byte order mark
+    # (PowerShell 7's Set-Content), read back whole by Windows PowerShell too.
+    $remembered = "C:\Spiele\Gr" + [char]0xFC + "ne Geister [" + [char]0x30B0 + "]"
+    $file = Join-Path $scratch "disc-folder.txt"
+    [IO.File]::WriteAllText($file, $remembered + "`r`n", (New-Object System.Text.UTF8Encoding($false)))
+    Assert-Same "Read-GameSelection" (Read-GameSelection $file) $remembered
+    Assert-Same "Read-GameSelection missing" (Read-GameSelection (Join-Path $scratch "none.txt")) ""
+    # A disc image is told apart from the extracted folder (any case).
+    $image = Join-Path $scratch "Ghoulies [USA].XISO"
+    [IO.File]::WriteAllBytes($image, [byte[]]@(0))
+    Assert-Same "Test-DiscImage image" (Test-DiscImage $image) $true
+    Assert-Same "Test-DiscImage folder" (Test-DiscImage $scratch) $false
+    Assert-Same "Test-DiscImage other file" (Test-DiscImage $file) $false
+} finally {
+    [IO.Directory]::Delete($scratch, $true)
+}
+Write-Host "build-ghoulies.ps1's helpers pass"
+

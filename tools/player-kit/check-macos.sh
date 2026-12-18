@@ -11,6 +11,7 @@
 # stand-in, linked with the kit's library), then runs it; and the
 # recompiler's identify on a stand-in folder.
 set -eu
+[ $# -eq 1 ] || { echo "usage: $0 <download.dmg>" >&2; exit 2; }
 dmg=$1
 here=$(cd "$(dirname "$0")" && pwd)
 . "$here/games.sh"

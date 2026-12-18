@@ -19,6 +19,8 @@ NON_CODE = {".rdata", ".data", "BINKDATA", "DOLBY", "$$XTIMAGE", "$$XSIMAGE",
 
 
 def main():
+    if len(sys.argv) != 3:
+        sys.exit(__doc__)
     xbe_path, out = sys.argv[1], sys.argv[2]
     os.makedirs(out, exist_ok=True)
     data = open(xbe_path, "rb").read()

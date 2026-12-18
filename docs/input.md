@@ -1,6 +1,6 @@
 # Input: controllers and the keyboard
 
-Last updated 2026-12-16 (Unreleased: each control's controller input chosen in the settings menu and ghoulies.ini; v0.36.0: the keyboard's keys set in the settings menu and ghoulies.ini, rumble switch; v0.34.0: Windows' own XInput read directly when SDL lists no controller; v0.24.0: controllers through SDL3, the keyboard as controller 1).
+Last updated 2026-12-16 (v0.52.6: each control's controller input chosen in the settings menu and ghoulies.ini; v0.36.0: the keyboard's keys set in the settings menu and ghoulies.ini, rumble switch; v0.34.0: Windows' own XInput read directly when SDL lists no controller; v0.24.0: controllers through SDL3, the keyboard as controller 1).
 
 The game reads the Xbox's four controller ports through XInput (the XDK's XPP library), which the runtime replaces natively (`recomp/runtime/host/xinput.cpp`) over SDL3's gamepad API (`recomp/runtime/platform/input.*`).
 

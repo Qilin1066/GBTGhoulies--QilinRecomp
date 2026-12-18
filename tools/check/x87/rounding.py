@@ -14,9 +14,13 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
+if len(sys.argv) > 3 or (len(sys.argv) > 1 and not sys.argv[1].lstrip("-").isdigit()):
+    sys.exit(__doc__)
 # The compiler may be a command and its options ("zig c++"); Windows runs only an .exe by that name.
 CXX = shlex.split(sys.argv[2], posix=os.name != "nt") if len(sys.argv) > 2 else ["g++-14"]
-DRIVER = str(Path(tempfile.mkdtemp()) / ("x87driver.exe" if os.name == "nt" else "x87driver"))
+# The driver's folder goes when the check ends, however it ends.
+WORK = tempfile.TemporaryDirectory(prefix="qilin-x87-")
+DRIVER = str(Path(WORK.name) / ("x87driver.exe" if os.name == "nt" else "x87driver"))
 subprocess.run([*CXX, "-std=c++23", "-O2", "-ffp-contract=off", "-I", str(ROOT / "recomp" / "runtime"),
                 str(HERE / "driver.cpp"), "-o", DRIVER], check=True)
 

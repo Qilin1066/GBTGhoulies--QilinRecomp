@@ -20,7 +20,7 @@ An unchecked release is recognised by its certificate (title ID and game regions
 
 **Please report another release:** open an issue with what the launcher or `qilin identify <folder> --json` says (its SHA-256, timestamp, title ID and regions), and if you build from source, the end of what `qilin lift <folder>/default.xbe --out gen` prints. That is what's needed to describe and pin it.
 
-**Saves:** the game's saves are kept by the certificate's title ID (`hdd/partition1/UDATA/4d530053/` in the data folder), so a release with the same title ID uses the same save folder as the USA one. Whether it accepts the USA release's saves depends on its certificate's signature key, which the game signs its saves with: untested, as no other release's disc has been read. A release with another key would take the USA saves for damaged ones, so back the folder up before trying one.
+**Saves:** the game's saves are kept by the certificate's title ID (`partition1/UDATA/4d530053/` in the data folder), so a release with the same title ID uses the same save folder as the USA one. Whether it accepts the USA release's saves depends on its certificate's signature key, which the game signs its saves with: untested, as no other release's disc has been read. A release with another key would take the USA saves for damaged ones, so back the folder up before trying one.
 
 **What to choose:**
 - the Windows download: your Xbox disc image (`.iso` or `.xiso`), which the launcher extracts once on your computer with the download's own `qilin extract`, or the extracted disc folder;
@@ -68,8 +68,8 @@ Plays from the attract sequence and save-slot menu through Chapter 1's story and
 |---|---|
 | XBE loader | ✅ headers, certificate, sections, libraries, kernel thunks, flat image |
 | x86 decoder (Zydis) | ✅ agrees with LLVM on every reachable instruction |
-| Function discovery and CFG | ✅ 8,842 functions, 556 jump tables; `qilin coverage`: 0 unknown bytes in lifted code |
-| Lifter → C++ | ✅ 6,214 functions (game, Rare libraries, C runtime, XAPI); differential test: 0 mismatches |
+| Function discovery and CFG | ✅ 8,830 functions, 556 jump tables; `qilin coverage`: 0 unknown bytes in lifted code |
+| Lifter → C++ | ✅ 7,714 functions (game, Rare libraries, C runtime, XAPI, XACT, XGraphics, D3DX); differential test: 0 mismatches |
 | Kernel and runtime | 🔨 native kernel, file system over the extracted disc and a data folder, guest threads; see `docs/runtime.md` |
 | Graphics | 🔨 Direct3D 8 on Vulkan 1.3, shaders as generated SPIR-V, SMAA, FSR 1, FSR 3, texture packs and dumps (`textures/` in the data folder); see `docs/graphics.md` |
 | Audio | 🔨 DirectSound over a software mixer, XACT lifted on top, out through SDL3; see `docs/audio.md` |
@@ -101,12 +101,12 @@ Each release has an Android app, `GBTGhoulies--QilinRecomp-<version>-android.apk
 
 ### From the source on Windows
 
-With Visual Studio 2022 (17.10 or newer, with "Desktop development with C++") and Git installed, in the project's folder:
+With Visual Studio 2022 (17.10 or newer) or Visual Studio 2026, with "Desktop development with C++", and Git installed, in the project's folder:
 
-- **`Play Ghoulies.bat`** starts the game. The first time it builds it (10 to 40 minutes), asking for your extracted disc folder.
+- **`Play Ghoulies.bat`** starts the game. The first time it builds it (10 to 40 minutes), asking for your extracted disc folder, which `qilin identify` checks before anything is built from it (another game, another release or a changed `default.xbe` is named, and the folder asked for again). If that folder has moved, it asks for it again.
 - **`Update Ghoulies.bat`** pulls the latest code, rebuilds what changed and starts the game.
 
-Both run `tools/build-ghoulies.ps1`. Messages go to `build-game\run.log` and `build-game\run-errors.log`.
+Both run `tools/build-ghoulies.ps1`. Messages go to `build-game\run.log` and `build-game\run-errors.log`. Close the game before updating: a running game can't be rebuilt.
 
 ### Linux and macOS
 

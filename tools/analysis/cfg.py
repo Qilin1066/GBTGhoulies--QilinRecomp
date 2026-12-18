@@ -172,6 +172,8 @@ def resolve_jt(P, reg, table, hist, sec):
 
 
 def main():
+    if len(sys.argv) != 4:
+        sys.exit(__doc__)
     disdir, linf, outp = sys.argv[1:4]
     P = Prog(disdir)
     lin = json.load(open(linf))["functions"]

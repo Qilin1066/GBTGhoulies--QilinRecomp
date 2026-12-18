@@ -38,6 +38,8 @@ def load_listing(path):
 
 
 def main():
+    if len(sys.argv) != 4:
+        sys.exit(__doc__)
     disdir, kexp, outp = sys.argv[1:4]
     meta = json.load(open(os.path.join(disdir, "sections.json")))
     base, kthunk = meta["base"], meta["kthunk"]

@@ -74,5 +74,6 @@ for name, n in rows:
     if name not in seen:
         seen.add(name)
         out.append(f'{{"{name}", {n}}},')
-(ROOT / "recomp/runtime/host/xdk_ret_bytes.inc").write_text("\n".join(out) + "\n")
+# LF line ends on every system, as the file is committed (Windows would write CRLF).
+(ROOT / "recomp/runtime/host/xdk_ret_bytes.inc").write_text("\n".join(out) + "\n", encoding="utf-8", newline="\n")
 print(len(seen), "functions")

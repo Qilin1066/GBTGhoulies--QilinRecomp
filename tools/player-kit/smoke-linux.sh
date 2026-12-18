@@ -14,6 +14,7 @@
 # and the launcher, the recompiler and that program need nothing newer
 # than the given glibc, and no C++ or SDL library from the system.
 set -eu
+[ $# -eq 1 ] || [ $# -eq 2 ] || { echo "usage: $0 <download.tar.gz> [oldest glibc]" >&2; exit 2; }
 tarball=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 floor=${2:-2.35}
 here=$(cd "$(dirname "$0")" && pwd)

@@ -19,6 +19,7 @@
 #   BUILD_DIR           where to build (default build-player-kit)
 #   CMAKE_EXTRA         more cmake arguments (e.g. -DFETCHCONTENT_SOURCE_DIR_SDL3=...)
 set -eu
+[ $# -eq 2 ] || { echo "usage: $0 <version> <out.zip>" >&2; exit 2; }
 version=$1
 out=$(cd "$(dirname "$2")" && pwd)/$(basename "$2")
 here=$(cd "$(dirname "$0")" && pwd)

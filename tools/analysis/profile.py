@@ -62,6 +62,8 @@ def classify(m, ops):
 
 
 def main():
+    if len(sys.argv) not in (3, 4):
+        sys.exit(__doc__)
     disdir = sys.argv[1]
     funcs = json.load(open(sys.argv[2]))["functions"]
     meta = json.load(open(os.path.join(disdir, "sections.json")))

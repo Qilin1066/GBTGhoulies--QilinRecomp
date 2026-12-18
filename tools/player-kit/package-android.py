@@ -23,9 +23,13 @@ def package_device_builder(kit, build, compiler, ndk, abi="arm64-v8a"):
     with compiler.open("rb") as source:
         if hashlib.file_digest(source, "sha256").hexdigest() != spec["zig"]:
             raise ValueError(f"Use the unmodified Zig 0.17.1 Linux executable for {abi}.")
-    if "Pkg.Revision = 29.0.14206865" not in (ndk / "source.properties").read_text():
+    properties = ndk / "source.properties"
+    if not properties.is_file() or "Pkg.Revision = 29.0.14206865" not in properties.read_text():
         raise ValueError("The device builder requires the Android NDK r29 used for the game runtime.")
-    prebuilt, = (ndk / "toolchains/llvm/prebuilt").iterdir()
+    hosts = list((ndk / "toolchains/llvm/prebuilt").iterdir())
+    if len(hosts) != 1:
+        raise ValueError(f"Expected one host toolchain in {ndk / 'toolchains/llvm/prebuilt'}, found {len(hosts)}.")
+    prebuilt = hosts[0]
     sysroot = prebuilt / "sysroot"
     clang = prebuilt / "lib/clang/21"
     triple = spec["triple"]
@@ -102,7 +106,10 @@ def main():
             "zipStoreBase=GRADLE_USER_HOME\nzipStorePath=wrapper/dists\n", encoding="utf-8")
         shutil.copytree(args.licenses, kit / "LICENSES")
         shutil.copy2(root / "LICENSE", kit / "LICENSE.txt")
-        package_device_builder(kit, args.build, args.device_zig, args.ndk, args.abi)
+        try:
+            package_device_builder(kit, args.build, args.device_zig, args.ndk, args.abi)
+        except (ValueError, FileNotFoundError) as e:  # said as the reason, not a traceback
+            parser.error(str(e))
         kit.rename(args.output)
     print(args.output)
 

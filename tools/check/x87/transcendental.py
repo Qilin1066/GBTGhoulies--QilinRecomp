@@ -124,7 +124,8 @@ def main():
             expr = call[op].format(a=f"rt::dfrom(0x{d2b(a):016X}ull)", b=f"rt::dfrom(0x{d2b(b):016X}ull)")
             print(f"        {{rt::dbits(rt::{expr}), 0x{d2b(r):016X}ull}},  // {NAMES[op]}({a!r}{', ' + repr(b) if op in 'AL' else ''}) = {r!r}")
         return
-    driver = str(Path(tempfile.mkdtemp()) / ("x87driver.exe" if os.name == "nt" else "x87driver"))
+    work = tempfile.TemporaryDirectory(prefix="qilin-x87-")  # removed when the check ends
+    driver = str(Path(work.name) / ("x87driver.exe" if os.name == "nt" else "x87driver"))
     subprocess.run([*shlex.split(args.cxx, posix=os.name != "nt"), "-std=c++23", "-O2", "-ffp-contract=off", "-I", str(ROOT / "recomp" / "runtime"),
                     str(HERE / "driver.cpp"), "-o", driver], check=True)
     rng = random.Random(args.seed)
@@ -138,9 +139,10 @@ def main():
                     b = abs(b)
                 jobs.append((op, name, a, b))
     out = subprocess.run([*args.exec.split(), driver], input="".join(f"{op} {d2b(a):x} {d2b(b):x}\n" for op, _, a, b in jobs),
-                         capture_output=True, text=True, check=True).stdout.split("\n")
+                         capture_output=True, text=True, check=True).stdout.splitlines()
     stats, bad = {}, 0
-    for (op, name, a, b), line in zip(jobs, out):
+    # strict: a driver that answered fewer cases than it was given fails the check rather than passing a part of it.
+    for (op, name, a, b), line in zip(jobs, out, strict=True):
         ours, libm = (b2d(int(t, 16)) for t in line.split())
         ref = reference(op, a, b)
         s = stats.setdefault((op, name), [0, 0, 0])
