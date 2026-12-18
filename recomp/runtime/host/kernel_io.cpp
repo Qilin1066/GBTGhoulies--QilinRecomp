@@ -53,7 +53,7 @@ std::atomic<std::chrono::steady_clock::rep> g_last_game_read{0};  // when its la
 
 // ---------------------------------------------------------------- statuses
 constexpr uint32_t kSuccess = 0, kNoMoreFiles = 0x80000006, kBufferOverflow = 0x80000005,
-                   kInfoLengthMismatch = 0xC0000004, kInvalidHandle = 0xC0000008, kInvalidParameter = 0xC000000D,
+                   kInfoLengthMismatch = 0xC0000004, kInvalidHandle = 0xC0000008, kInvalidParameter = 0xC000000D, kObjectTypeMismatch = 0xC0000024,
                    kNoSuchFile = 0xC000000F, kInvalidDeviceRequest = 0xC0000010, kBufferTooSmall = 0xC0000023, kEndOfFile = 0xC0000011,
                    kAccessDenied = 0xC0000022, kObjectNameInvalid = 0xC0000033, kNameNotFound = 0xC0000034,
                    kNameCollision = 0xC0000035, kPathNotFound = 0xC000003A, kDeletePending = 0xC0000056, kWriteProtected = 0xC00000A2,
@@ -227,7 +227,16 @@ std::optional<Resolved> resolve(std::string name, const std::string& root, uint3
             const fs::path folder = d.partition > 0 ? d.root : d.root.parent_path();
             if (!made_roots().contains(folder)) {
                 fs::create_directories(folder, ec);
-                if (!ec) made_roots().insert(folder);
+                static std::set<fs::path> said;
+                if (!ec) {
+                    made_roots().insert(folder);
+                } else if (said.insert(folder).second) {
+                    // Every save and cache the game writes there fails (the
+                    // game's own "can't save" or a damaged-disk screen):
+                    // said once, with why, for the log.
+                    std::fprintf(stderr, "qilin: the hard disk's folder %s can't be made (%s): the game can't save or cache there\n",
+                                 qilin::utf8_path(folder).c_str(), ec.message().c_str());
+                }
                 ec.clear();
             }
         }
@@ -892,6 +901,16 @@ void raw_transfer(rt::Context& c, Handle& h, bool write, const char* fn) {
     ret(c, status, 32);
 }
 
+// The KEVENT an I/O's Event handle names, or 0 with the status the kernel
+// answers: STATUS_INVALID_HANDLE for no object, STATUS_OBJECT_TYPE_MISMATCH
+// for one that isn't an event (a semaphore's count was set to 1 by the
+// completion, a timer marked signalled).
+uint32_t completion_event(uint32_t handle, uint32_t* status) {
+    const uint32_t event = sched::event_object(handle);
+    if (!event) *status = sched::handle_object(handle) ? kObjectTypeMismatch : kInvalidHandle;
+    return event;
+}
+
 // NtReadFile / NtWriteFile(HANDLE, HANDLE Event, PIO_APC_ROUTINE, PVOID ApcContext,
 //     PIO_STATUS_BLOCK, PVOID Buffer, ULONG Length, PLARGE_INTEGER ByteOffset) (219, 236)
 void transfer(rt::Context& c, bool write, const char* fn) {
@@ -903,9 +922,10 @@ void transfer(rt::Context& c, bool write, const char* fn) {
     // IoStatusBlock, 0), run at the thread's next alertable wait) follow it.
     uint32_t event_object = 0;
     if (event) {
-        event_object = sched::handle_object(event);
+        uint32_t status = kSuccess;
+        event_object = completion_event(event, &status);
         if (!event_object) {
-            ret(c, kInvalidHandle, 32);
+            ret(c, status, 32);
             return;
         }
     }
@@ -1173,7 +1193,15 @@ void nt_query_full_attributes_file(rt::Context& c) {
     const auto r = resolve_attributes(c, arg(c, 0), &status);
     std::error_code ec;
     if (r && (r->host.empty() || !fs::exists(r->host, ec))) {
-        status = r->host.empty() ? kInvalidParameter : kNameNotFound;
+        // As NtCreateFile answers it: a folder on the way that isn't there
+        // is the path not found (XAPI's GetFileAttributes: ERROR_PATH_NOT_FOUND),
+        // or not a folder; only a missing last name is the name not found.
+        std::error_code parent_ec;
+        const auto parent = r->host.empty() ? fs::file_status{} : fs::status(r->host.parent_path(), parent_ec);
+        status = r->host.empty()             ? kInvalidParameter
+                 : !fs::exists(parent)       ? kPathNotFound
+                 : !fs::is_directory(parent) ? kNotADirectory
+                                             : kNameNotFound;
         if (!r->host.empty()) note_missing(*r);
     }
     if (r && !status) network_open_info(c, arg(c, 1), r->host, r->device->writable);
@@ -1315,9 +1343,10 @@ bool wildcard(std::string_view mask, std::string_view name) {  // * and ?, case-
 // for the scheduler's next alertable wait, like NtReadFile and NtWriteFile.
 bool begin_io_completion(rt::Context& c, uint32_t& event_object) {
     const uint32_t event = arg(c, 1);
-    event_object = event ? sched::handle_object(event) : 0;
+    uint32_t status = kSuccess;
+    event_object = event ? completion_event(event, &status) : 0;
     if (event && !event_object) {
-        ret(c, kInvalidHandle, 40);
+        ret(c, status, 40);
         return false;
     }
     if (event_object) st(c, event_object + 4, 0);

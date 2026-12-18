@@ -433,9 +433,21 @@ void mmio_write32(uint32_t addr, uint32_t value, uint32_t at) {
     std::fflush(stdout);
     say_build_line(stderr);
     std::fprintf(stderr, "qilin: stopped at %08X: %s\n", guest_addr, why);
-    if (const Context* c = host::g_current)
+    if (const Context* c = host::g_current) {
         std::fprintf(stderr, "  eax %08X ecx %08X edx %08X ebx %08X esp %08X ebp %08X esi %08X edi %08X\n", c->eax,
                      c->ecx, c->edx, c->ebx, c->esp, c->ebp, c->esi, c->edi);
+        // Which guest thread was running (the KPCR's CurrentThread, its
+        // ETHREAD's UniqueThread): the number the log's "thread N started"
+        // lines give it. Read by hand, as a checked access could stop again.
+        const auto word = [c](uint32_t a, uint32_t& v) {
+            if (!c->mem || uint64_t(a) + 4 > c->mem_size) return false;
+            std::memcpy(&v, c->mem + a, 4);
+            return true;
+        };
+        uint32_t thread = 0, id = 0;
+        if (c->fs_base && word(c->fs_base + 0x28, thread) && thread && word(thread + 0x12C, id) && id)
+            std::fprintf(stderr, "  on guest thread %u\n", id);
+    }
     std::fflush(stderr);
     qilin::report_fatal(strf("Stopped at %08X: %s", guest_addr, why).c_str());  // shown on iPadOS (fatal.hpp)
     std::_Exit(3);  // other guest threads may be blocked: no static destructors

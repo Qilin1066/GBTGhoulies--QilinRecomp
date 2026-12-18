@@ -82,6 +82,13 @@ LONG WINAPI crashed(EXCEPTION_POINTERS* e) {
         }
         const unsigned long long offset = module ? static_cast<unsigned long long>(uintptr_t(at) - uintptr_t(module)) : 0;
         char access[96] = "";
+        // What the code is, for the common ones (a player pasting the line
+        // can't look a number up): the access's kind and address for an
+        // access violation.
+        if (code == EXCEPTION_STACK_OVERFLOW) std::snprintf(access, sizeof access, " (stack overflow)");
+        else if (code == EXCEPTION_INT_DIVIDE_BY_ZERO) std::snprintf(access, sizeof access, " (integer division by zero)");
+        else if (code == EXCEPTION_ILLEGAL_INSTRUCTION) std::snprintf(access, sizeof access, " (illegal instruction)");
+        else if (code == EXCEPTION_IN_PAGE_ERROR) std::snprintf(access, sizeof access, " (a mapped file's page couldn't be read)");
         if (code == EXCEPTION_ACCESS_VIOLATION && e->ExceptionRecord->NumberParameters >= 2) {
             const ULONG_PTR kind = e->ExceptionRecord->ExceptionInformation[0];
             std::snprintf(access, sizeof access, " (%s host address %p)", kind == 0 ? "reading" : kind == 1 ? "writing" : "executing",
@@ -89,7 +96,7 @@ LONG WINAPI crashed(EXCEPTION_POINTERS* e) {
         }
         say_build_line(stderr);
         std::fprintf(stderr, "qilin: crashed: exception %08lX%s at %p (%s+0x%llX), thread %lu\n", static_cast<unsigned long>(code),
-                     code == EXCEPTION_STACK_OVERFLOW ? " (stack overflow)" : access, at, name, offset,
+                     access, at, name, offset,
                      static_cast<unsigned long>(GetCurrentThreadId()));
         std::fflush(stderr);
     }
@@ -112,7 +119,14 @@ void crashed(int sig, siginfo_t* info, void*) {
     };
     text("qilin: crashed: signal ");
     hex(static_cast<unsigned>(sig), 2);
-    text(" (hex) at host address ");
+    // Its name, which a player pasting the line can't look up for a number
+    // (SIGBUS is 7 on Linux and 10 on macOS).
+    text(sig == SIGSEGV ? " (hex, SIGSEGV: a bad memory access)"
+         : sig == SIGBUS ? " (hex, SIGBUS: a bad memory access)"
+         : sig == SIGILL ? " (hex, SIGILL: an illegal instruction)"
+         : sig == SIGFPE ? " (hex, SIGFPE: an arithmetic error)"
+                         : " (hex)");
+    text(" at host address ");
     hex(reinterpret_cast<unsigned long long>(info ? info->si_addr : nullptr), 16);
     text("\n");
     [[maybe_unused]] const ssize_t written = write(2, line, n);

@@ -11,6 +11,10 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+- A data folder that can't be used (a file in its place or on its path, no permission) is named at start with the reason; with `--data-dir` the game stops instead of running without saves. A `--game-dir` with no `default.xbe` at its top is warned about (it showed only the game's disc-error screen), and a hard-disk partition folder that can't be made is named in the log once
+- Waits and sleeps that should run queued I/O completion routines always do now, whatever the caller left above the wait-mode byte
+- Kernel: asking for a file's attributes under a missing folder answers "path not found", as `NtCreateFile` does and as the game asks at start; an I/O request given a semaphore or timer as its event is refused instead of changing it
+- Crash and stop reports name the exception or signal (division by zero, illegal instruction, SIGSEGV/SIGBUS...) and the guest thread that was running
 - `qilin identify`'s answer, and `qilin info`/`cfg --json`, are always valid JSON, even for a file or folder name (Linux) or an XBE's section, library or debug path that isn't UTF-8; `info`'s `title_id_str` gives the number when the title ID's top bytes aren't letters (it printed a NUL)
 - A disc image whose `default.xbe` is damaged is said to be damaged, with a new copy of the disc to make, instead of being told to extract the disc again
 - `qilin` refuses to write an output (`--json`, `image`, `insns -o`) over the game's own `default.xbe` or disc image

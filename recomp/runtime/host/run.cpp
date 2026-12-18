@@ -327,6 +327,45 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "qilin_run: the disc folder %s isn't a folder%s%s\n", game_dir, ec ? ": " : "", ec ? ec.message().c_str() : "");
         return 2;
     }
+    // A folder that isn't the extracted disc (its parent, or another game's)
+    // shows only as the game's disc-error screen: every extracted disc has
+    // its default.xbe at the top.
+    if (std::error_code ec; game_dir && !std::filesystem::exists(qilin::existing_any_case(qilin::native_path(game_dir) / "default.xbe"), ec))
+        std::fprintf(stderr, "qilin_run: the disc folder %s has no default.xbe: is it the extracted disc's own folder?\n", game_dir);
+    const std::filesystem::path data_folder = data_dir ? qilin::native_path(data_dir) : default_data_dir();
+    // The data folder holds the saves, the settings and the game's caches.
+    // One that can't be made (a file by that name, no permission) only showed
+    // as the game failing to save: said here. A --data-dir given stops the
+    // run, as a --game-dir that isn't a folder does; the default goes on,
+    // the game as it would be with a damaged hard disk.
+    if (std::error_code made_ec, folder_ec; !std::filesystem::create_directories(data_folder, made_ec) &&
+                                            !std::filesystem::is_directory(data_folder, folder_ec)) {
+        std::error_code absolute_ec;
+        const std::filesystem::path shown = std::filesystem::absolute(data_folder, absolute_ec);
+        // A file where the folder (or one it's in) would be: said as that,
+        // not as the system's "a file already exists".
+        std::filesystem::path in_the_way;
+        for (std::filesystem::path p = data_folder; !p.empty(); p = p.parent_path()) {
+            std::error_code exists_ec;
+            if (std::filesystem::exists(p, exists_ec)) {
+                if (!std::filesystem::is_directory(p, exists_ec)) in_the_way = p;
+                break;
+            }
+            if (p == p.parent_path()) break;
+        }
+        const std::string why = !in_the_way.empty() ? "a file, " + qilin::utf8_path(in_the_way) + ", is where a folder should be"
+                                : made_ec          ? made_ec.message()
+                                : folder_ec        ? folder_ec.message()
+                                                   : "it isn't a folder";
+        const std::string text = "The data folder " + qilin::utf8_path(absolute_ec ? data_folder : shown) + " can't be used (" + why +
+                                 "): the game's saves, settings and caches are kept there.";
+        if (data_dir) {
+            std::fprintf(stderr, "qilin_run: %s Give --data-dir a folder that can be written to.\n", text.c_str());
+            qilin::report_fatal(text.c_str());  // shown on iPadOS (fatal.hpp)
+            return 2;
+        }
+        std::fprintf(stderr, "qilin_run: %s The game runs without them.\n", text.c_str());
+    }
     if (!d3d.dump_dir.empty()) {
         std::error_code error;
         std::filesystem::create_directories(qilin::native_path(d3d.dump_dir), error);
@@ -440,7 +479,6 @@ int main(int argc, char** argv) {
     host::register_xapi();
     host::register_game_fixes();
     // The settings (ghoulies.ini in the data folder): written with the defaults the first time.
-    const std::filesystem::path data_folder = data_dir ? qilin::native_path(data_dir) : default_data_dir();
     static platform::Settings settings = platform::load_settings(data_folder);
     // One copy of the game at a time on the data folder (a second
     // double-click, a shortcut while the launcher's copy runs): two would

@@ -115,6 +115,20 @@ struct Guest {
     }
 };
 
+// A folder of this run's own under the system's temporary one, for the
+// tests' scratch files: two runs at once (several build folders, ctest -j)
+// shared fixed names there and removed each other's files mid-test.
+// Removed, with what the tests left in it, as main ends.
+const std::filesystem::path& scratch() {
+    static const std::filesystem::path folder = [] {
+        std::random_device random;
+        auto f = std::filesystem::temp_directory_path() / strf("qilin_host_tests-%08x%08x", unsigned(random()), unsigned(random()));
+        std::filesystem::create_directories(f);
+        return f;
+    }();
+    return folder;
+}
+
 uint32_t g_seen = 0;
 std::vector<uint32_t> g_io_completion;  // the scheduler test's user APC routine calls
 void fake_create_file(rt::Context& c) {  // stdcall, two arguments: returns their sum
@@ -395,7 +409,7 @@ int main() {
     // The I/O manager, over a disc and a hard disk in a scratch directory.
     {
         namespace fs = std::filesystem;
-        const fs::path root = fs::temp_directory_path() / "qilin_host_tests_io";
+        const fs::path root = scratch() / "qilin_host_tests_io";
         std::error_code ec;
         fs::remove_all(root, ec);
         fs::create_directories(root / "disc" / "Bundles");
@@ -408,6 +422,27 @@ int main() {
 
         CHECK(g.call("IoCreateSymbolicLink", {g.object_string("\\??\\D:"), g.object_string("\\Device\\CdRom0")}) == 0);
         CHECK(g.call("IoCreateSymbolicLink", {g.object_string("\\??\\D:"), g.object_string("\\Device\\CdRom0")}) == 0xC0000035);
+        // A link's target as XAPI reads it back (NtOpenSymbolicLinkObject,
+        // NtQuerySymbolicLinkObject): without the trailing backslash it was
+        // made with; a buffer too short says how long it is; a deleted link is gone.
+        {
+            CHECK(g.call("IoCreateSymbolicLink", {g.object_string("\\??\\T:"), g.object_string("\\Device\\Harddisk0\\Partition1\\")}) == 0);
+            const uint32_t target = g.alloc(8), text = g.alloc(64), length = g.alloc(4);
+            CHECK(g.call("NtOpenSymbolicLinkObject", {handle, g.attributes("\\??\\t:")}) == 0);
+            const uint32_t link = g.u32(handle);
+            g.put32(target, 64u << 16);  // Length 0, MaximumLength 64
+            g.put32(target + 4, text);
+            CHECK(g.call("NtQuerySymbolicLinkObject", {link, target, length}) == 0);
+            CHECK(g.u32(length) == 28 && (g.u32(target) & 0xFFFF) == 28);
+            CHECK(std::memcmp(g.ram.get() + text, "\\Device\\Harddisk0\\Partition1", 28) == 0);
+            g.put32(target, 8u << 16);
+            CHECK(g.call("NtQuerySymbolicLinkObject", {link, target, length}) == 0x80000005 && g.u32(length) == 28);
+            CHECK(g.call("NtQuerySymbolicLinkObject", {0xFFFCu, target, length}) == 0xC0000008);
+            CHECK(g.call("NtClose", {link}) == 0);
+            CHECK(g.call("IoDeleteSymbolicLink", {g.object_string("\\??\\T:")}) == 0);
+            CHECK(g.call("IoDeleteSymbolicLink", {g.object_string("\\??\\T:")}) == 0xC0000034);
+            CHECK(g.call("NtOpenSymbolicLinkObject", {handle, g.attributes("\\??\\T:")}) == 0xC0000034);
+        }
 
         // A disc file through the drive letter, matched case-insensitively;
         // reads at an offset and then from the file position, to the end.
@@ -539,6 +574,16 @@ int main() {
         CHECK(saved == "abcabcabc");
         CHECK(g.call("NtQueryFullAttributesFile", {g.attributes("\\Device\\Harddisk0\\Partition1\\SAVE.DAT"), buf}) == 0);
         CHECK(g.u32(buf + 40) == 9 && g.u32(buf + 48) == 0x80);  // EndOfFile; FILE_ATTRIBUTE_NORMAL
+        // A folder on the way that isn't there is the path not found (XAPI's
+        // GetFileAttributes: ERROR_PATH_NOT_FOUND), as NtCreateFile answers;
+        // a file on the way isn't a folder; only a missing last name is the name.
+        for (const char* name : {"\\Device\\Harddisk0\\Partition1\\nofolder\\save.dat", "D:\\nofolder\\common.dat"}) {
+            const uint32_t oa = g.attributes(name, name[0] == 'D' ? kDos : 0);
+            CHECK(g.call("NtQueryFullAttributesFile", {oa, buf}) == 0xC000003A);
+            CHECK(g.call("NtOpenFile", {handle, 0x80100000, oa, iosb, 1, 0x60}) == 0xC000003A);
+        }
+        CHECK(g.call("NtQueryFullAttributesFile", {g.attributes("\\Device\\Harddisk0\\Partition1\\nosave.dat"), buf}) == 0xC0000034);
+        CHECK(g.call("NtQueryFullAttributesFile", {g.attributes("\\Device\\Harddisk0\\Partition1\\save.dat\\x"), buf}) == 0xC0000103);
 
         // The save history: five copies from before each change, one per
         // handle however many writes it makes, the newest 1.bin.
@@ -665,6 +710,36 @@ int main() {
             CHECK(g.call("NtClose", {full}) == 0xC0000022);
         }
 #endif
+        // Past the end of a file: a write there fills the gap with zeros, a
+        // read there is the end of the file and leaves the position where it
+        // was, and the size set on the file (FileEndOfFileInformation) grows
+        // it with zeros or cuts it short.
+        {
+            CHECK(g.call("NtCreateFile", {handle, 0xC0100000, g.attributes("\\Device\\Harddisk0\\Partition3\\gap.bin"), iosb, 0, 0x80, 0, 5, 0x60}) == 0);
+            const uint32_t gap = g.u32(handle), at = g.alloc(8), eof = g.alloc(8);
+            CHECK(g.call("NtWriteFile", {gap, 0, 0, 0, iosb, g.bytes("abc", 3), 3, 0}) == 0);
+            g.put32(at, 8);
+            g.put32(at + 4, 0);
+            CHECK(g.call("NtWriteFile", {gap, 0, 0, 0, iosb, g.bytes("Z", 1), 1, at}) == 0 && g.u32(iosb + 4) == 1);
+            std::memset(g.ram.get() + buf, 0xEE, 16);
+            g.put32(at, 0);
+            CHECK(g.call("NtReadFile", {gap, 0, 0, 0, iosb, buf, 16, at}) == 0 && g.u32(iosb + 4) == 9);
+            CHECK(std::memcmp(g.ram.get() + buf, "abc\0\0\0\0\0Z", 9) == 0);
+            g.put32(at, 20);
+            CHECK(g.call("NtReadFile", {gap, 0, 0, 0, iosb, buf, 4, at}) == 0xC0000011 && g.u32(iosb + 4) == 0);
+            CHECK(g.call("NtQueryInformationFile", {gap, iosb, buf, 8, 14}) == 0 && g.u32(buf) == 9);  // position unmoved
+            g.put32(eof, 16);
+            g.put32(eof + 4, 0);
+            CHECK(g.call("NtSetInformationFile", {gap, iosb, eof, 8, 20}) == 0);
+            CHECK(g.call("NtQueryInformationFile", {gap, iosb, buf, 24, 5}) == 0 && g.u32(buf + 8) == 16);
+            g.put32(eof, 2);
+            CHECK(g.call("NtSetInformationFile", {gap, iosb, eof, 8, 20}) == 0);
+            g.put32(at, 0);
+            CHECK(g.call("NtReadFile", {gap, 0, 0, 0, iosb, buf, 16, at}) == 0 && g.u32(iosb + 4) == 2);
+            CHECK(g.call("NtClose", {gap}) == 0);
+            host::finish_file_work();
+            CHECK(fs::file_size(root / "hdd" / "partition3" / "gap.bin") == 2);
+        }
         g.put32(off, 0);
         g.put32(off + 4, 0);  // later raw-device tests use ordinary offsets
 
@@ -789,7 +864,7 @@ int main() {
     // A real DirectSound mixer starts on another thread and must be joined
     // before its guest RAM goes away. Shutdown finalises the capture, twice safely.
     {
-        const auto wav_path = std::filesystem::temp_directory_path() / std::filesystem::path(u8"ghoulies-mixer-é.wav");
+        const auto wav_path = scratch() / std::filesystem::path(u8"ghoulies-mixer-é.wav");
         Guest guest;
         host::vm().init(guest.ram.get(), 0x10000, 0x80000);
         host::register_dsound(utf8_path(wav_path), nullptr);
@@ -952,7 +1027,7 @@ int main() {
         CHECK(px.size() == 8 + 2 + 1);
         CHECK(px[8] == 0x00004040u && px[9] == 0x40400000u && px[10] == 0x20202020u);
 
-        const std::filesystem::path dir = std::filesystem::temp_directory_path() / "qilin_texture_packs_test";
+        const std::filesystem::path dir = scratch() / "qilin_texture_packs_test";
         std::error_code ec;
         std::filesystem::remove_all(dir, ec);
         const std::string name = host::pack_name(4, 2, key);
@@ -1143,6 +1218,30 @@ int main() {
         CHECK((g.call("RtlTimeFieldsToTime", {fields, back}) & 0xFF) == 0 && get64(back) == 0x1234);
         std::memcpy(g.ram.get() + fields, bad2, 16);
         CHECK((g.call("RtlTimeFieldsToTime", {fields, back}) & 0xFF) == 0);
+    }
+
+    // Sections loaded on demand (XeLoadSection, XeUnloadSection): the first
+    // load copies the section's file data in and zeroes the rest, the last
+    // unload zeroes it again, each counting the section and its shared pages.
+    {
+        Guest g;
+        constexpr uint32_t va = 0x20000;
+        const uint32_t header = g.alloc(0x24), head = g.alloc(2), tail = g.alloc(2);
+        g.put32(header + 0x18, 0);
+        g.put32(header + 0x1C, head);
+        g.put32(header + 0x20, tail);
+        std::memset(g.ram.get() + va, 0xCC, 0x100);
+        host::set_demand_sections({{header, va, 0x100, {'d', 'a', 't', 'a'}}});
+        CHECK(g.call("XeLoadSection", {header}) == 0 && g.u32(header + 0x18) == 1);
+        CHECK(std::memcmp(g.ram.get() + va, "data", 4) == 0 && g.ram[va + 4] == 0 && g.ram[va + 0xFF] == 0);
+        CHECK(g.ram[head] == 1 && g.ram[tail] == 1);
+        g.ram[va + 4] = 0x77;  // the game's own change, kept while the section stays loaded
+        CHECK(g.call("XeLoadSection", {header}) == 0 && g.u32(header + 0x18) == 2 && g.ram[va + 4] == 0x77 && g.ram[head] == 1);
+        CHECK(g.call("XeUnloadSection", {header}) == 0 && g.u32(header + 0x18) == 1 && g.ram[va] == 'd');
+        CHECK(g.call("XeUnloadSection", {header}) == 0 && g.u32(header + 0x18) == 0);
+        CHECK(g.ram[va] == 0 && g.ram[va + 4] == 0 && g.ram[head] == 0 && g.ram[tail] == 0);
+        CHECK(g.call("XeUnloadSection", {header}) == 0xC000000D);  // STATUS_INVALID_PARAMETER: not loaded
+        host::set_demand_sections({});
     }
 
     // Virtual time (last: it can't be switched off): still until the guest
@@ -1431,6 +1530,17 @@ int main() {
             const uint32_t far_timer = g.alloc(40), near_timer = g.alloc(40);
             g.call("KeInitializeTimerEx", {far_timer, 0});
             g.call("KeInitializeTimerEx", {near_timer, 1});
+            // KPROCESSOR_MODE and BOOLEAN are bytes: what a caller left above
+            // them doesn't make an alertable user-mode wait an ordinary one
+            // (whose queued APCs then never ran).
+            host::sched::queue_apc_self(0x12345, 4, 5, 6);
+            CHECK(g.call("KeDelayExecutionThread", {0xFFFFFF01u, 0xFFFFFF01u, immediate}) == 0xC0);
+            CHECK(g_io_completion == std::vector<uint32_t>({0x12345, 4, 5, 6}));
+            g_io_completion.clear();
+            host::sched::queue_apc_self(0x12345, 7, 8, 9);
+            CHECK(g.call("KeWaitForSingleObject", {far_timer, 0, 0xFFFFFF01u, 0xFFFFFF01u, immediate}) == 0xC0);
+            CHECK(g_io_completion == std::vector<uint32_t>({0x12345, 7, 8, 9}));
+            g_io_completion.clear();
             CHECK(host::sched::set_timer(g.c, far_timer, INT64_MIN, 0, 0) == 0);
             CHECK(host::sched::set_timer(g.c, near_timer, -50, 0, 0) == 0);
             const auto start = host::clock::now();
@@ -1579,7 +1689,7 @@ int main() {
         // Directory and device completions signal events immediately and
         // deliver their callbacks only when the calling thread waits alertably.
         namespace fs = std::filesystem;
-        const auto root = fs::temp_directory_path() / "qilin_io_completion_tests";
+        const auto root = scratch() / "qilin_io_completion_tests";
         fs::create_directories(root / "disc");
         std::ofstream(root / "disc" / "entry.dat") << "test";
         host::register_kernel_io({root / "disc", root / "disk"});
@@ -1589,6 +1699,14 @@ int main() {
         CHECK(g.call("NtCreateEvent", {out, 0, 0, 0}) == 0);
         const uint32_t completion_event = g.u32(out);
         CHECK(g.call("NtQueryDirectoryFile", {directory, 0xFFFFFFFF, 0, 0, iosb, buffer, 128, 1, mask, 0}) == 0xC0000008);
+        // An Event that isn't an event (a semaphore) is refused, as the kernel's
+        // object type check refuses it, and the semaphore's count is left alone.
+        CHECK(g.call("NtCreateSemaphore", {out, 0, 0, 5}) == 0);
+        const uint32_t not_an_event = g.u32(out), count = g.alloc(8);
+        CHECK(g.call("NtQueryDirectoryFile", {directory, not_an_event, 0, 0, iosb, buffer, 128, 1, mask, 0}) == 0xC0000024);
+        CHECK(g.call("NtReadFile", {directory, not_an_event, 0, 0, iosb, buffer, 1, 0}) == 0xC0000024);
+        CHECK(g.call("NtQuerySemaphore", {not_an_event, count}) == 0 && g.u32(count) == 0);
+        CHECK(g.call("NtClose", {not_an_event}) == 0);
         CHECK(g.call("NtQueryDirectoryFile", {directory, completion_event, 0x12345, 0x54321, iosb, buffer, 128, 1, mask, 0}) == 0);
         CHECK(g.u32(iosb + 4) == 73 && g_io_completion.empty());
         CHECK(g.call("NtWaitForSingleObject", {completion_event, 0, immediate}) == 0);
@@ -1656,6 +1774,9 @@ int main() {
         CHECK(!(host::scripted_ports() & 8));
     }
 
+    host::finish_file_work();  // nothing still being closed in the scratch folder
+    std::error_code scratch_ec;
+    std::filesystem::remove_all(scratch(), scratch_ec);
     if (failures) std::fprintf(stderr, "%d check(s) failed\n", failures);
     else std::printf("all host tests passed\n");
     return failures != 0;

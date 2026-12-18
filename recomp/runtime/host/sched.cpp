@@ -1194,7 +1194,8 @@ void nt_query_semaphore(rt::Context& c) {
 // (I/O completes at once), so an alertable wait is an ordinary one.
 void ke_wait_for_single_object(rt::Context& c) {
     const uint32_t o = arg(c, 0), timeout = arg(c, 4);
-    const bool alertable = arg(c, 2) == 1 && (arg(c, 3) & 0xFF);
+    // KPROCESSOR_MODE and BOOLEAN are bytes: what the caller pushed above them is no part of them.
+    const bool alertable = (arg(c, 2) & 0xFF) == 1 && (arg(c, 3) & 0xFF);
     const uint32_t r = deliver_apcs(c, wait_single(o, timeout_at(c, timeout), alertable));
     ret(c, r, 20);
 }
@@ -1261,7 +1262,7 @@ void nt_signal_and_wait_for_single_object_ex(rt::Context& c) {
 void nt_wait_for_single_object_ex(rt::Context& c) {
     const uint32_t o = object_of(arg(c, 0));
     if (!o) return ret(c, kStatusInvalidHandle, 16);
-    const bool alertable = arg(c, 1) == 1 && (arg(c, 2) & 0xFF);
+    const bool alertable = (arg(c, 1) & 0xFF) == 1 && (arg(c, 2) & 0xFF);
     const uint32_t r = deliver_apcs(c, wait_single(o, timeout_at(c, arg(c, 3)), alertable));
     ret(c, r, 16);
 }
@@ -1295,7 +1296,7 @@ void nt_wait_for_multiple_objects_ex(rt::Context& c) {
 uint32_t yield();
 void ke_delay_execution_thread(rt::Context& c) {
     const auto until = timeout_at(c, arg(c, 2));
-    const bool alertable = arg(c, 0) == 1 && (arg(c, 1) & 0xFF);
+    const bool alertable = (arg(c, 0) & 0xFF) == 1 && (arg(c, 1) & 0xFF);
     uint32_t r = kStatusSuccess;
     const bool elapsed = !until || *until <= clock::now();
     if (alertable) {
