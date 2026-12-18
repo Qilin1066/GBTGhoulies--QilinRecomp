@@ -81,7 +81,7 @@ uint32_t contiguous(uint32_t bytes, uint32_t lowest, uint32_t highest, uint32_t 
                                   std::min<uint32_t>(highest, kPhysicalLimit - 1))
                       : 0;
     if (at) v.commit(at, v.region_size(at), protect);
-    else if (report_failure) out_of_memory("contiguous memory", bytes);
+    else if (report_failure && bytes) out_of_memory("contiguous memory", bytes);  // (0 bytes gets 0, as from the kernel: not a lack of memory)
     return at;
 }
 

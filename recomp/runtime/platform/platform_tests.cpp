@@ -71,6 +71,19 @@ int main() {
         CHECK(load_settings(locked).volume == default_settings().volume);
         CHECK(fs::is_directory(settings_file(locked)));
     }
+    // A hand edit with a line that can't be read: the file as it was is kept
+    // as ghoulies.ini.bak, since the menu's next save replaces that line.
+    {
+        const fs::path edited = root / "edited";
+        fs::create_directories(edited);
+        std::ofstream(settings_file(edited), std::ios::binary) << "[sound]\nvolume = 33\n[display]\nvsync = of\n";
+        CHECK(load_settings(edited).volume == 33);
+        fs::path backup = settings_file(edited);
+        backup += ".bak";
+        std::string kept;
+        CHECK(read_file(backup, kept) && kept.contains("vsync = of"));
+        CHECK(no_temporaries(edited));
+    }
     // Keys the program keeps (the menu, captures, full screen) can't be bound to a control.
     CHECK(key_reserved("Escape") && key_reserved("F1") && key_reserved("F3") && key_reserved("F9") && key_reserved("F11") && !key_reserved("Space"));
     {
@@ -125,6 +138,21 @@ int main() {
     CHECK(!read_file(blocked, unchanged) && unchanged == "untouched");
     CHECK(!read_file(root / "missing", unchanged) && unchanged == "untouched");
     CHECK(no_temporaries(root));
+    // Temporaries a crash left mid-write are removed at the next start; other
+    // files, and temporaries in subfolders, are left alone.
+    {
+        const fs::path crashed = root / "crashed";
+        fs::create_directories(crashed / "partition1");
+        std::ofstream(crashed / ".qilin.tmp.write.123.0", std::ios::binary) << "half";
+        std::ofstream(crashed / ".qilin.tmp.write.123.1", std::ios::binary) << "half";
+        std::ofstream(crashed / "keep.bin", std::ios::binary) << "keep";
+        std::ofstream(crashed / "partition1" / ".qilin.tmp.write.9.0", std::ios::binary) << "x";
+        CHECK(remove_stale_temporaries(crashed) == 2);
+        CHECK(fs::exists(crashed / "keep.bin") && fs::exists(crashed / "partition1" / ".qilin.tmp.write.9.0"));
+        CHECK(!fs::exists(crashed / ".qilin.tmp.write.123.0") && remove_stale_temporaries(crashed) == 0);
+        CHECK(remove_stale_temporaries(root / "no-such-folder") == 0);
+        fs::remove_all(crashed);
+    }
     // Save-history copies stream beyond a chunk, preserve bytes and replace
     // existing destinations. Failures leave the previous destination intact.
     const auto source = root / fs::path(u8"source-é.bin"), destination = root / "snapshot.bin";
@@ -171,6 +199,12 @@ int main() {
         CHECK(!(pad.buttons & kPadStart) && pad.analog[kPadA] == 0 && pad.analog[kPadB] == 255);
         in[kCtlLeftTrigger] = 20000;
         CHECK(map_pad(in, m).buttons & kPadStart);
+        // Held, it's let go only below three eighths: a trigger resting near
+        // halfway doesn't press and let go from frame to frame.
+        in[kCtlLeftTrigger] = 14000;
+        CHECK((map_pad(in, m, kPadStart).buttons & kPadStart) && !(map_pad(in, m).buttons & kPadStart));
+        in[kCtlLeftTrigger] = 12000;
+        CHECK(!(map_pad(in, m, kPadStart).buttons & kPadStart));
     }
 
     CHECK(SDL_Init(SDL_INIT_GAMEPAD | SDL_INIT_EVENTS));

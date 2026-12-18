@@ -280,8 +280,17 @@ while ($true) {
     $Disc = Resolve-DiscFolder (Select-DiscFolder)
 }
 $xbe = Join-Path $Disc "default.xbe"
+# Remembered as soon as it checks out: a build that fails later (a full
+# disk, a compiler problem) doesn't ask for the folder again next time.
+Set-Content -LiteralPath $discFile -Value $Disc -Encoding UTF8
 
 Invoke-Step "Recompiling default.xbe into C++" $qilin @("lift", $xbe, "--out", $gen)
+# A function that didn't lift would stop the game when it's reached, long
+# after the build: said now, with the list.
+$failures = Join-Path $gen "failures.txt"
+if ((Test-Path -LiteralPath $failures -PathType Leaf) -and (Get-Item -LiteralPath $failures).Length -gt 0) {
+    throw "qilin couldn't recompile all of default.xbe (see $failures)"
+}
 Invoke-Step "Configuring with the recompiled code" "cmake" @("-S", $root, "-B", $build)
 if (Get-RunningGame (Find-Built "qilin_run")) {
     throw "Grabbed by the Ghoulies is running, so it can't be rebuilt: close it, then start this again."
@@ -290,7 +299,6 @@ Invoke-Step "Building Grabbed by the Ghoulies (the first time compiles the whole
 $game = Find-Built "qilin_run"
 if (-not $game) { throw "built, but qilin_run$exe isn't where it should be" }
 
-Set-Content -LiteralPath $discFile -Value $Disc -Encoding UTF8
 Write-Host "Built: $game" -ForegroundColor Green
 if ($Run) {
     Write-Host "Starting Grabbed by the Ghoulies..."

@@ -520,6 +520,11 @@ int main(int argc, char** argv) {
     } else if (!note.empty()) {
         std::printf("qilin_run: %s\n", note.c_str());
     }
+    // What a crash or a power cut in the middle of a write left (the
+    // settings, the pipeline cache): the folder is this run's alone now.
+    if (const size_t stale = platform::remove_stale_temporaries(data_folder))
+        std::printf("qilin_run: removed %zu unfinished temporary file%s left in the data folder by an earlier run\n", stale,
+                    stale == 1 ? "" : "s");
     fullscreen = fullscreen || settings.fullscreen;
     if (!audio_channels) audio_channels = settings.channels;
     host::set_console_language(settings.language);

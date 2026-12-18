@@ -234,12 +234,16 @@ bool Window::background() const { return g_background.load(); }
 void Window::set_parked(bool parked) { g_parked.store(parked); }
 void Window::set_park_pause(void (*pause)()) { g_park_pause.store(pause); }
 bool Window::fullscreen() const { return true; }  // always, on iPadOS
-void Window::set_fullscreen(bool) {}
+bool Window::set_fullscreen(bool) { return true; }
 #else
 bool Window::minimized() const { return (SDL_GetWindowFlags(window_) & SDL_WINDOW_MINIMIZED) != 0; }
 bool Window::fullscreen() const { return (SDL_GetWindowFlags(window_) & SDL_WINDOW_FULLSCREEN) != 0; }
-void Window::set_fullscreen(bool on) {
-    if (on != fullscreen()) SDL_SetWindowFullscreen(window_, on);
+bool Window::set_fullscreen(bool on) {
+    if (on == fullscreen()) return true;
+    if (SDL_SetWindowFullscreen(window_, on)) return true;
+    std::printf("qilin_run: can't switch full screen %s (SDL: %s)\n", on ? "on" : "off", SDL_GetError());
+    std::fflush(stdout);
+    return false;
 }
 #endif
 bool Window::take_fullscreen_switch(bool* on) {

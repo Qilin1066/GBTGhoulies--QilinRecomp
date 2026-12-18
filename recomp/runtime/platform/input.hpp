@@ -52,9 +52,11 @@ enum PadAnalog : uint8_t { kPadA, kPadB, kPadX, kPadY, kPadBlack, kPadWhite, kPa
 // pressed, 0 (released) to 32768 (a button down, a trigger or a stick fully
 // that way). map_pad makes the Xbox controller's state from them, each
 // control reading the input `pad` gives it (a stick or trigger counts as a
-// button from halfway); `connected` is left false.
+// button from halfway, and is let go below three eighths, so one resting
+// near halfway doesn't chatter: `held` is the buttons pressed before);
+// `connected` is left false.
 using PadInputs = std::array<int32_t, kControlCount>;
-PadState map_pad(const PadInputs& in, const PadMap& pad);
+PadState map_pad(const PadInputs& in, const PadMap& pad, uint16_t held = 0);
 
 class Input {
 public:
@@ -125,6 +127,7 @@ private:
     bool started_ = false;
     bool rumble_on_ = true;
     uint32_t rumble_paused_ = 0;  // pause_rumble(true)s not yet undone (the menu, and on iPadOS the app away, can overlap)
+    mutable std::array<std::atomic<uint16_t>, kPorts> pad_held_{};  // the controller's digital buttons last read (map_pad's held)
     mutable std::array<std::atomic<bool>, kPorts> wait_release_{};  // hold_until_released, until each port's are
     void apply_rumble(uint32_t port, bool again = false);  // the motors to what's asked (now resting or not)
     bool focused_ = true;  // the window has the keyboard focus (true with no window)

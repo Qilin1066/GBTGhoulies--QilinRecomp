@@ -300,6 +300,19 @@ bool lock_folder(const std::filesystem::path& folder, const char* name, unsigned
     }
 }
 
+size_t remove_stale_temporaries(const std::filesystem::path& folder) {
+    size_t removed = 0;
+    const std::filesystem::path::string_type prefix = std::filesystem::path(".qilin.tmp.write.").native();
+    std::error_code ec;
+    for (std::filesystem::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec)) {
+        std::error_code entry_ec;
+        if (!it->is_regular_file(entry_ec)) continue;
+        if (!it->path().filename().native().starts_with(prefix)) continue;  // (any name: no conversion that can throw)
+        if (std::filesystem::remove(it->path(), entry_ec)) ++removed;
+    }
+    return removed;
+}
+
 void unlock_folder() {
     const std::lock_guard lock(g_held_mutex);
 #ifdef _WIN32

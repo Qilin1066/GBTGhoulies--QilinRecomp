@@ -30,6 +30,16 @@
 namespace qilin::ui {
 namespace {
 
+// A key as the player's keyboard layout names it: the settings keep SDL's
+// scancode names (the key's place on a US keyboard), which on AZERTY or
+// QWERTZ name another key than the one written on it.
+std::string key_label(const std::string& scancode_name) {
+    const SDL_Scancode scancode = SDL_GetScancodeFromName(scancode_name.c_str());
+    if (scancode == SDL_SCANCODE_UNKNOWN) return scancode_name;
+    const char* name = SDL_GetKeyName(SDL_GetKeyFromScancode(scancode, SDL_KMOD_NONE, false));
+    return name && *name ? std::string(name) : scancode_name;
+}
+
 VkFormat g_format = VK_FORMAT_UNDEFINED;  // the window's, which ImGui's pipeline info points at while it lives
 
 void check_vk(VkResult r) {
@@ -751,8 +761,9 @@ void Menu::display_page() {
     ImGui::SeparatorText("Window");
     bool full = window_.fullscreen();
     if (ImGui::Checkbox("Full screen (F11 or Alt+Enter)", &full)) {
-        window_.set_fullscreen(full);
-        s_.fullscreen = full;
+        // Saved only as the window is: a switch the system refused isn't
+        // kept as full screen for the next start.
+        if (window_.set_fullscreen(full)) s_.fullscreen = full;
     }
 #endif
     ImGui::SeparatorText("Picture");
@@ -909,8 +920,11 @@ void Menu::controls_page() {
                 ImGui::PushID(int(k));
                 // Chosen (a click, Enter, or the controller's A) or right-clicked: removed. Right-click
                 // alone left a player on the keyboard or a controller no way to take a key off.
-                const bool chosen = ImGui::SmallButton(list[k].c_str());
-                ImGui::SetItemTooltip("Remove %s from %s", list[k].c_str(), platform::control_label(platform::Control(c)));
+                // Shown as the keyboard's layout names the key (AZERTY's "Z"
+                // for the key saved by its US position, "W"); saved as before.
+                const std::string shown = key_label(list[k]);
+                const bool chosen = ImGui::SmallButton((shown + "##key").c_str());
+                ImGui::SetItemTooltip("Remove %s from %s", shown.c_str(), platform::control_label(platform::Control(c)));
                 if (chosen || ImGui::IsItemClicked(ImGuiMouseButton_Right)) {
                     list.erase(list.begin() + long(k));
                     changed();

@@ -26,4 +26,9 @@ bool lock_folder(const std::filesystem::path& folder, const char* name, unsigned
 // Lets go of the folders lock_folder took (for tests: the game holds its lock to its end).
 // On Windows the lock file is deleted when let go, or when the process ends however it ends.
 void unlock_folder();
+// The temporaries atomic_write and the others left in `folder` (not in its
+// subfolders) by a run that crashed or lost power while writing: removed,
+// their count returned. Only while holding the folder's lock (lock_folder),
+// when no other process can be writing one.
+size_t remove_stale_temporaries(const std::filesystem::path& folder);
 }

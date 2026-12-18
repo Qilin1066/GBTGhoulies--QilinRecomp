@@ -21,6 +21,7 @@
 #include <thread>
 #include <vector>
 
+#include "command_line.hpp"
 #include "gfx.hpp"
 #include "input.hpp"
 #include "menu.hpp"
@@ -102,13 +103,18 @@ void draw_card(gfx::Renderer& r, uint64_t frame) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    // On Windows the arguments as UTF-16 made UTF-8 (a data folder outside
+    // the code page), as qilin_run reads them.
+    const qilin::CommandLine command_line(argc, argv);
+    argc = command_line.count();
+    argv = command_line.values();
     std::filesystem::path folder = default_data_folder();
     long frames = -1;
     bool open_menu = false;
     int gpu = -1;
     for (int k = 1; k < argc; ++k) {
         const std::string a = argv[k];
-        if (a == "--data-dir" && k + 1 < argc) folder = argv[++k];
+        if (a == "--data-dir" && k + 1 < argc) folder = qilin::native_path(argv[++k]);
         else if (a == "--frames" && k + 1 < argc) frames = std::atol(argv[++k]);
         else if (a == "--gpu" && k + 1 < argc) gpu = std::atoi(argv[++k]);
         else if (a == "--open-menu") open_menu = true;

@@ -2,7 +2,7 @@
 
 **Plays on Windows, macOS, Linux and iPad / iPhone (iOS).** The Mac download installs it on your iPad or iPhone.
 
-A static recompilation of **Grabbed by the Ghoulies** (Rare / Microsoft Game Studios, original Xbox, 2003) into portable C++23 with a Vulkan 1.3 renderer, for 64-bit Windows, Linux and macOS on x86-64 or ARM64. Any GPU with a Vulkan 1.3 driver is in scope, down to the Raspberry Pi 4 (Mesa 24.3+). Macs run it through MoltenVK (macOS 10.15 or later).
+A static recompilation of **Grabbed by the Ghoulies** (Rare / Microsoft Game Studios, original Xbox, 2003) into portable C++23 with a Vulkan 1.3 renderer, for 64-bit Windows, Linux and macOS on x86-64 or ARM64. Any GPU with a Vulkan 1.3 driver is in scope, down to the Raspberry Pi 4 (Mesa 24.3+). Macs run it through MoltenVK: the download needs macOS 14.5 or later (the game is compiled on your Mac with Apple's Command Line Tools, which need it); built from source, the game itself runs from macOS 10.15.
 
 > **No game data is included, and none ever will be.** You need your own copy of the game: the USA release (MS-083), as an Xbox disc image (the Windows download) or extracted to a folder holding `default.xbe` and the disc files. You point the game at it the first time you play.
 

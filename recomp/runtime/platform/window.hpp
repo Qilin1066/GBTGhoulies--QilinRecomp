@@ -50,7 +50,7 @@ public:
     // On desktop, F11 and Alt+Enter toggle fullscreen.
     void pump(Input* input = nullptr, const std::function<bool(const SDL_Event&)>& hook = {});
     bool fullscreen() const;
-    void set_fullscreen(bool on);
+    bool set_fullscreen(bool on);  // false if the system refused (logged)
     // F11 or Alt+Enter switched full screen since the last call: true once,
     // with *on what was asked for (the window may still be on its way), so
     // the setting can follow it.

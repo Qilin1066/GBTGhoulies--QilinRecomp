@@ -665,6 +665,15 @@ Settings load_settings(const std::filesystem::path& folder) {
     Settings s = parse_settings(text, warnings);
     for (const std::string& w : warnings) std::printf("qilin_run: %s, %s\n", qilin::utf8_path(path).c_str(), w.c_str());
     for (const std::string& k : shared_keys(s)) std::printf("qilin_run: %s: the keyboard's %s\n", qilin::utf8_path(path).c_str(), k.c_str());
+    // A line whose value couldn't be read (a hand edit such as `vsync = of`)
+    // is written back with the setting's default when the menu next saves:
+    // the file as it was is kept beside it, so the edit isn't lost.
+    if (!warnings.empty()) {
+        std::filesystem::path backup = path;
+        backup += ".bak";
+        if (atomic_write(backup, text))
+            std::printf("qilin_run: the settings file as it was is kept in %s\n", qilin::utf8_path(backup).c_str());
+    }
     return s;
 }
 

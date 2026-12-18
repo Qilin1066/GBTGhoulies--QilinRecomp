@@ -11,6 +11,16 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+- Controllers: a stick direction or trigger given to a button (the D-pad on the stick, Start on a trigger) presses it from halfway and lets go a little below, instead of at one line, so one resting near halfway no longer presses it over and over
+- Settings menu: keys on the Controls page are shown as your keyboard's layout names them (AZERTY's Z for the key saved by its US place, W); a full-screen switch the system refuses isn't saved as full screen for the next start; two sound devices with the same name are listed apart ("Name", "Name (2)") and either can be chosen
+- A settings file with a line that can't be read (a hand edit such as `vsync = of`) is kept as `ghoulies.ini.bak` before the menu writes it again
+- Temporary files a crash or power cut left in the data folder mid-write are removed at the next start
+- Graphics: LoadVertexShader at an address other than 0 loads the program at that slot (it took the address as a word); the CPU's frame-buffer copies are checked against guest memory; a pixel shader with an output mapping or alpha test the GPU can't do is named as such instead of an exception
+- Kernel: NtOpenSymbolicLinkObject finds a drive letter named under ObDosDevicesDirectory() ("D:"); asking for 0 bytes of contiguous memory no longer prints an out-of-memory line
+- `qilin`: a generated file cut short by a full disk is an error, not a later compiler failure; `--help` lists the exit codes; tools/difftest shows qilin's error when the lift fails
+- "Play Ghoulies.bat" from a clone remembers the disc folder as soon as it checks out (a failed build asked for it again) and stops when a game function didn't recompile, instead of building a game that stops when it's reached
+- `qilin_menu_preview --data-dir` takes a folder named outside the Windows code page
+- macOS: the app asks for macOS 14.5 or later, which its compiler needs (it opened on 13.3 and failed at the build); the README says so
 - macOS, Linux and Android: the game's threads get a 16 MB stack, as on Windows (they had the system's default: 512 KB on macOS, about 1 MB on Android); Linux and macOS: a crash from a stack overflow is now said in run-errors.log (the crash handler runs on a stack of its own)
 - A stop the port reports (a part of the game it doesn't do yet) first finishes writing the files the game wrote and the save history's copies, so a save the game had just begun rewriting isn't lost with its backup
 - A save that can't be written because the disk is full is reported to the game as a full disk, not as "access denied"

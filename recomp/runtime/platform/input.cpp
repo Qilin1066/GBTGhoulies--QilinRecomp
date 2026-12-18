@@ -175,11 +175,14 @@ bool xinput_inputs(uint32_t port, PadInputs& in) {
 
 }  // namespace
 
-PadState map_pad(const PadInputs& in, const PadMap& pad) {
+PadState map_pad(const PadInputs& in, const PadMap& pad, uint16_t held) {
     PadState s;
     auto value = [&](Control c) { return pad[c] < kControlCount ? std::clamp(in[pad[c]], 0, 32768) : 0; };
+    // Pressed from halfway, let go below three eighths (a stick or trigger
+    // given a button): at one line, one resting near it pressed and let go
+    // from frame to frame and skipped a menu's cursor along.
     for (const auto& [c, bit] : kButtons)
-        if (value(c) >= 16384) s.buttons |= bit;
+        if (value(c) >= ((held & bit) ? 12288 : 16384)) s.buttons |= bit;
     // SDL's 0-32767 to the Xbox's 0-255, as a trigger reads.
     for (const auto& [c, a] : kAnalog) s.analog[a] = uint8_t(std::min(value(c), 32767) * 255 / 32767);
     auto axis = [&](Control neg, Control pos) { return int16_t(std::clamp(value(pos) - value(neg), -32768, 32767)); };
@@ -357,16 +360,17 @@ PadState Input::state(uint32_t port) const {
         halves(in, kCtlLeftStickUp, kCtlLeftStickDown, axis(SDL_GAMEPAD_AXIS_LEFTY));
         halves(in, kCtlRightStickLeft, kCtlRightStickRight, axis(SDL_GAMEPAD_AXIS_RIGHTX));
         halves(in, kCtlRightStickUp, kCtlRightStickDown, axis(SDL_GAMEPAD_AXIS_RIGHTY));
-        s = map_pad(in, pad_);
+        s = map_pad(in, pad_, pad_held_[port].load(std::memory_order_relaxed));
         s.connected = true;
     }
 #ifdef _WIN32
     // No controller through SDL: Windows' XInput slot of the same number.
     if (PadInputs in{}; !any_sdl_pad() && xinput_inputs(port, in)) {
-        s = map_pad(in, pad_);
+        s = map_pad(in, pad_, pad_held_[port].load(std::memory_order_relaxed));
         s.connected = true;
     }
 #endif
+    pad_held_[port].store(s.buttons, std::memory_order_relaxed);
     if (stick_deadzone_) {  // the controller's sticks (not the keyboard's, added below)
         stick_dead_zone(&s.thumbs[0], &s.thumbs[1], stick_deadzone_);
         stick_dead_zone(&s.thumbs[2], &s.thumbs[3], stick_deadzone_);

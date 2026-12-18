@@ -888,6 +888,24 @@ mad oPos.xyz, oPos.xyzz, r1.x, c-37.xyzz
         cs.texture_dims[0] = 2;
         cs.alpha_func = 0x204;
         CHECK(gfx::nv2a::combiners_unsupported(cs) == nullptr);
+        {
+            // Output mappings 5 and 7 and an alpha function outside D3DCMP_*:
+            // named here, not thrown out of combiners() through the game's code.
+            gfx::nv2a::CombinerSetup bad = cs;
+            bad.rgb_outputs[0] |= 5u << 15;
+            CHECK(gfx::nv2a::combiners_unsupported(bad) != nullptr);
+            bad = cs;
+            bad.alpha_outputs[0] |= 7u << 15;
+            CHECK(gfx::nv2a::combiners_unsupported(bad) != nullptr);
+            bad = cs;
+            bad.rgb_outputs[1] = 5u << 15 | 0xC00u;  // past the stages in use: not looked at
+            CHECK(gfx::nv2a::combiners_unsupported(bad) == nullptr);
+            bad = cs;
+            bad.alpha_func = 0x208;
+            CHECK(gfx::nv2a::combiners_unsupported(bad) != nullptr);
+            bad.alpha_func = 0x207;  // ALWAYS
+            CHECK(gfx::nv2a::combiners_unsupported(bad) == nullptr);
+        }
         const auto spv = gfx::nv2a::combiners(cs);
         CHECK(spv.size() > 5 && spv[0] == 0x07230203u);
         // D3DTSS_ALPHAKILL: one more OpKill (the alpha test has one) for a stage

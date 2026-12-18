@@ -129,8 +129,9 @@ int usage() {
                "  qilin xdk-symbols <game>\n"
                "  qilin anchors  <game>\n"
                "  qilin identify <disc folder> --json [--build <title>] [--allow-disc-image]\n"
-               "  qilin --version\n"
-               "  --any-build: read an executable that is not the supported build\n");
+               "  qilin --version | --help\n"
+               "  --any-build: read an executable that is not the supported build\n"
+               "exit status: 0 done, 1 an error, 2 a usage error, 3 a check failed, 4 not the supported build\n");
     return 2;
 }
 
@@ -228,6 +229,10 @@ void write_file(const std::filesystem::path& path, std::string_view s) {
     }
     std::ofstream f(path, std::ios::binary);
     if (!f || !f.write(s.data(), std::streamsize(s.size()))) throw Failure{"cannot write " + qilin::utf8_path(path)};
+    // The last bytes reach the file at the close: a full disk shows there,
+    // and a cut-off generated file would otherwise fail later, in the compiler.
+    f.close();
+    if (!f) throw Failure{"cannot finish writing " + qilin::utf8_path(path) + " (is the disk full?)"};
 }
 
 using File = std::unique_ptr<FILE, int (*)(FILE*)>;

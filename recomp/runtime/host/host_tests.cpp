@@ -426,6 +426,10 @@ int main() {
 
         CHECK(g.call("IoCreateSymbolicLink", {g.object_string("\\??\\D:"), g.object_string("\\Device\\CdRom0")}) == 0);
         CHECK(g.call("IoCreateSymbolicLink", {g.object_string("\\??\\D:"), g.object_string("\\Device\\CdRom0")}) == 0xC0000035);
+        // Opened by its full name, or as "D:" under ObDosDevicesDirectory().
+        CHECK(g.call("NtOpenSymbolicLinkObject", {handle, g.attributes("\\??\\D:", 0)}) == 0 && g.u32(handle));
+        CHECK(g.call("NtOpenSymbolicLinkObject", {handle, g.attributes("D:", kDos)}) == 0 && g.u32(handle));
+        CHECK(g.call("NtOpenSymbolicLinkObject", {handle, g.attributes("Q:", kDos)}) == 0xC0000034);
         // A link's target as XAPI reads it back (NtOpenSymbolicLinkObject,
         // NtQuerySymbolicLinkObject): without the trailing backslash it was
         // made with; a buffer too short says how long it is; a deleted link is gone.

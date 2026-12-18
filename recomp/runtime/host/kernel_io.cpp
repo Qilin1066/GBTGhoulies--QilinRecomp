@@ -1553,7 +1553,11 @@ void io_delete_symbolic_link(rt::Context& c) {
 }
 // NTSTATUS NtOpenSymbolicLinkObject(PHANDLE, POBJECT_ATTRIBUTES) (203)
 void nt_open_symbolic_link_object(rt::Context& c) {
-    const std::string name = lower(ansi(c, ld(c, arg(c, 1) + 4)));
+    // OBJECT_ATTRIBUTES: RootDirectory, ObjectName. A name under
+    // ObDosDevicesDirectory() ("D:" with the root 0xFFFFFFFD) is \??\D:.
+    const uint32_t oa = arg(c, 1), root = ld(c, oa);
+    std::string name = lower(ansi(c, ld(c, oa + 4)));
+    if (root == 0xFFFFFFFDu && !name.starts_with('\\')) name = "\\??\\" + name;
     const auto it = links().find(name);
     if (it == links().end()) {
         ret(c, kNameNotFound, 8);

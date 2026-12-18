@@ -16,13 +16,20 @@ constexpr uint64_t kDeviceCheckMs = 1000;
 // SDL's subsystem reference counts are shared with the game menu.
 std::mutex audio_subsystem_mutex;
 
+// Two devices of one name (two of the same headset) are listed apart as
+// "Name", "Name (2)", ...: the k-th of that name in the system's order.
+std::string numbered_name(const std::string& name, int k) { return k == 1 ? name : name + " (" + std::to_string(k) + ")"; }
+
 SDL_AudioDeviceID find_playback_device(const std::string& device) {
     int count = 0;
     SDL_AudioDeviceID* ids = SDL_GetAudioPlaybackDevices(&count);
     SDL_AudioDeviceID found = 0;
+    std::vector<std::string> seen;
     for (int i = 0; ids && i < count; ++i) {
         const char* name = SDL_GetAudioDeviceName(ids[i]);
-        if (name && device == name) {
+        if (!name) continue;
+        seen.emplace_back(name);
+        if (numbered_name(name, int(std::count(seen.begin(), seen.end(), seen.back()))) == device) {
             found = ids[i];
             break;
         }
@@ -47,9 +54,12 @@ std::vector<std::string> AudioOut::playback_devices() {
     if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) return names;
     int n = 0;
     if (SDL_AudioDeviceID* ids = SDL_GetAudioPlaybackDevices(&n)) {
+        std::vector<std::string> seen;
         for (int i = 0; i < n; ++i)
-            if (const char* name = SDL_GetAudioDeviceName(ids[i]); name && *name &&
-                std::find(names.begin(), names.end(), name) == names.end()) names.emplace_back(name);
+            if (const char* name = SDL_GetAudioDeviceName(ids[i]); name && *name) {
+                seen.emplace_back(name);
+                names.push_back(numbered_name(name, int(std::count(seen.begin(), seen.end(), seen.back()))));
+            }
         SDL_free(ids);
     }
     SDL_QuitSubSystem(SDL_INIT_AUDIO);
