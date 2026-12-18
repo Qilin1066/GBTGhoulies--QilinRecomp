@@ -481,9 +481,11 @@ uint32_t guest_alloc(Device& d, uint32_t bytes) {
 
 // A D3DSurface header: Common, Data, Lock, Format, Size, Parent (24 bytes).
 // Frame buffers are linear, so the size goes in Size: width - 1, height - 1
-// and the pitch in 64-byte units, less one.
+// and the pitch in 64-byte units, less one. The rows are that pitch apart
+// (a width whose row isn't a whole number of units is padded, as D3D pads
+// it), so the pitch the Size word says is the one the pixels have.
 uint32_t make_surface(rt::Context& c, Device& d, uint32_t format, uint32_t width, uint32_t height, uint32_t bytes_per_pixel) {
-    const uint32_t s = guest_alloc(d, 24), pitch = width * bytes_per_pixel;
+    const uint32_t s = guest_alloc(d, 24), pitch = (width * bytes_per_pixel + 63) & ~63u;
     // The pixels: contiguous memory, as the original allocates frame
     // buffers, so a CPU lock (the disc-error screen draws into the front
     // buffer) writes guest memory. The renderer's image is what's drawn and shown.
@@ -800,6 +802,9 @@ void create_device(rt::Context& c) {
     const uint32_t width = ld(c, pp), height = ld(c, pp + 4), format = ld(c, pp + 8), count = std::max<uint32_t>(ld(c, pp + 12), 1);
     const uint32_t multisample = ld(c, pp + 16), auto_depth = ld(c, pp + 32), depth_format = ld(c, pp + 36);
     const uint32_t interval = ld(c, pp + 48);
+    // A frame buffer's Size word has 12 bits for each side: 1 to 4096.
+    if (width == 0 || height == 0 || width > 4096 || height > 4096)
+        unmodelled("Direct3D_CreateDevice", strf("a %ux%u back buffer", width, height));
     if (ld(c, pp + 52) || ld(c, pp + 56) || ld(c, pp + 60) || ld(c, pp + 64))
         unmodelled("Direct3D_CreateDevice", "frame buffers the title allocates itself (BufferSurfaces)");
     if (format != kFmtA8R8G8B8 && format != kFmtX8R8G8B8 && format != kFmtLinA8R8G8B8 && format != kFmtLinX8R8G8B8)
@@ -1861,6 +1866,8 @@ void copy_rects(rt::Context& c) {
                         to.width, to.height, count));
     if (to.frame_buffer >= 0) unmodelled(fn, "a copy into a frame buffer");
     if (count == 0 && rects) unmodelled(fn, "a rectangle list with no rectangles");
+    // (Before the list is sized by it: more rectangles than guest memory holds.)
+    if (rects && uint64_t(count) * 16 > c.mem_size) unmodelled(fn, strf("%u rectangles", count));
     // The rectangles: source (left, top, right, bottom) and where each goes.
     struct Move {
         int32_t l, t, r, b, x, y;
@@ -1879,8 +1886,10 @@ void copy_rects(rt::Context& c) {
         }
         mv.x = mv.l, mv.y = mv.t;
         if (points) mv.x = int32_t(ld(c, points + 8 * k)), mv.y = int32_t(ld(c, points + 8 * k + 4));
+        // (The destination's far edge in 64 bits: a point near INT32_MAX
+        // overflowed the sum, which then passed and the copy wrote past the surface.)
         if (mv.l < 0 || mv.t < 0 || mv.r > int32_t(from.width) || mv.b > int32_t(from.height) || mv.l > mv.r || mv.t > mv.b || mv.x < 0 ||
-            mv.y < 0 || mv.x + (mv.r - mv.l) > int32_t(to.width) || mv.y + (mv.b - mv.t) > int32_t(to.height))
+            mv.y < 0 || int64_t(mv.x) + (mv.r - mv.l) > int64_t(to.width) || int64_t(mv.y) + (mv.b - mv.t) > int64_t(to.height))
             unmodelled(fn, strf("a rectangle (%d,%d)-(%d,%d) to (%d,%d) outside a surface (%ux%u to %ux%u)", mv.l, mv.t, mv.r, mv.b, mv.x, mv.y,
                                 from.width, from.height, to.width, to.height));
         moves[k] = mv;
@@ -1983,7 +1992,9 @@ void make_space(rt::Context& c) {
 void begin_state_big(rt::Context& c) {
     const Device& d = device("D3DDevice_BeginStateBig");
     const uint32_t dwords = arg(c, 0);
-    if (4 * dwords > kPushSinkBytes - kPushSinkLimit - 0x200) unmodelled("D3DDevice_BeginStateBig", strf("%u dwords", dwords));
+    // (Divided, not 4 * dwords: a count of 2^30 or more wrapped past the check,
+    // and the game wrote that many dwords from the sink on.)
+    if (dwords > (kPushSinkBytes - kPushSinkLimit - 0x200) / 4) unmodelled("D3DDevice_BeginStateBig", strf("%u dwords", dwords));
     uint32_t at = ld(c, g_device_storage);
     if (at + 4 * dwords >= ld(c, g_device_storage + 4) + 0x200) st(c, g_device_storage, at = d.push_sink);
     ret(c, at, 4);
@@ -2504,12 +2515,17 @@ Vertices vertex_arrays(rt::Context& c, const char* fn, uint32_t base, uint32_t f
         }
         const uint32_t at = stream_at + sl[n].offset;
         v.mask |= 1u << n;
-        v.attr[n].resize(size_t(count) * 4);
-        if (!count) continue;
-        // The whole run, checked once (as the byte loads it replaces were), then read in place.
+        if (!count) {
+            v.attr[n].clear();
+            continue;
+        }
+        // The whole run, checked once (as the byte loads it replaces were),
+        // then read in place; checked before the floats are sized by the
+        // count (a count past guest memory was a bad_alloc, not a guest fault).
         const uint64_t span = uint64_t(stride) * (count - 1) + sl[n].bytes;
         if (uint64_t(at) + span > 0x100000000ull) unmodelled(fn, strf("vertex attribute %u runs past 4 GB", n));
         rt::check(mem(c), at, span, 0);
+        v.attr[n].resize(size_t(count) * 4);
         convert_attribute_run(mem(c).base + at, stride, count, sl[n].format, v.attr[n].data());
     }
     return v;
@@ -5131,7 +5147,8 @@ void set_pixel_shader_constant(rt::Context& c) {
     const uint32_t first = arg(c, 0), data = arg(c, 1), count = arg(c, 2);
     const uint32_t shader = ld(c, g_device_storage + 0x780);
     if (count && !shader) unmodelled(fn, "constants with no pixel shader set");
-    if (first + count > 16) unmodelled(fn, strf("registers %u..%u", first, first + count));
+    // (Not first + count > 16: a huge count wrapped the sum, and the loop wrote far past the 16 registers.)
+    if (first > 16 || count > 16 - first) unmodelled(fn, strf("%u registers from %u", count, first));
     const uint32_t def = count ? ld(c, shader + 8) : 0;
     auto f = [&](uint32_t a) { return std::bit_cast<float>(ld(c, a)); };
     for (uint32_t k = 0; k < count; ++k) {
@@ -5182,7 +5199,9 @@ void load_vertex_shader_impl(rt::Context& c, const char* fn, uint32_t handle, ui
             // program again before many of its draws, and a count makes
             // issue_draw gather and hash the program's words again.
             // (Compared and copied whole: the GPU's slots are one run of words.)
-            if (count && program_slot + count > 136 * 4) unmodelled(fn, "a program past the GPU's 136 slots");
+            // (Not program_slot + count: an Address near 2^32 wrapped the sum
+            // past the check, and the copy wrote outside the device's slots.)
+            if (count && (program_slot > 136 * 4 || count > 136 * 4 - program_slot)) unmodelled(fn, "a program past the GPU's 136 slots");
             static_assert(sizeof d.vs_program == 136 * 4 * 4);
             rt::check(mem(c), at, uint64_t(count) * 4, 0);
             uint32_t* words = &d.vs_program[0][0] + program_slot;
@@ -5193,7 +5212,9 @@ void load_vertex_shader_impl(rt::Context& c, const char* fn, uint32_t handle, ui
             }
             program_slot += count;
         } else if (method == 0x1EA4 && count == 1) {
-            constant = ld(c, at) * 4;
+            // (In 64 bits: a register of 2^30 or more times 4 wrapped to a
+            // valid slot. Past 191, a load into it stops below.)
+            constant = uint32_t(std::min<uint64_t>(uint64_t(ld(c, at)) * 4, 192 * 4));
         } else if (method == 0x0B80) {
             for (uint32_t k = 0; k < count; ++k, ++constant) {
                 if (constant >= 192 * 4) unmodelled(fn, "constants past the GPU's 192");

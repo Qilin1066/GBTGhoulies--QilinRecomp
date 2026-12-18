@@ -11,6 +11,9 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+- Texture packs: a PNG that can't be used says why in the log (too short, not a PNG, the picture's size, damaged), and the game's own texture is drawn
+- Direct3D: a frame or depth buffer whose row isn't a whole number of 64 bytes is padded as on the console, so a CPU write to the frame stays inside it; a back buffer of 0 or more than 4096 pixels a side is refused by name
+- Direct3D: CopyRects, pixel-shader constants, vertex-program loads, BeginStateBig and vertex counts no longer wrap on out-of-range values and write outside their buffers (or crash out of memory); the run stops naming the call instead
 - A data folder that can't be used (a file in its place or on its path, no permission) is named at start with the reason; with `--data-dir` the game stops instead of running without saves. A `--game-dir` with no `default.xbe` at its top is warned about (it showed only the game's disc-error screen), and a hard-disk partition folder that can't be made is named in the log once
 - Waits and sleeps that should run queued I/O completion routines always do now, whatever the caller left above the wait-mode byte
 - Kernel: asking for a file's attributes under a missing folder answers "path not found", as `NtCreateFile` does and as the game asks at start; an I/O request given a semaphore or timer as its event is refused instead of changing it
