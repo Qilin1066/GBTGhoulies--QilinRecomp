@@ -470,10 +470,24 @@ bool write_png(const std::string& path, const Image& image) try {
         remaining = remaining.subspan(size);
     }
     chunk(out, "IEND", {});
-    std::FILE* f = qilin::open_file(qilin::native_path(path), "wb");  // a UTF-8 name
+    // Written beside it under another name, then renamed over it: a full
+    // disk or a failed write leaves no truncated PNG (nor spoils the one
+    // there before), only nothing.
+    const std::filesystem::path final_path = qilin::native_path(path);
+    std::filesystem::path part = final_path;
+    part += ".part";
+    std::FILE* f = qilin::open_file(part, "wb");  // a UTF-8 name
     if (!f) return false;
-    const bool ok = std::fwrite(out.data(), 1, out.size(), f) == out.size();
-    return std::fclose(f) == 0 && ok;
+    const bool written = std::fwrite(out.data(), 1, out.size(), f) == out.size();
+    std::error_code ec;
+    if (std::fclose(f) != 0 || !written) {
+        std::filesystem::remove(part, ec);
+        return false;
+    }
+    std::filesystem::rename(part, final_path, ec);
+    if (!ec) return true;
+    std::filesystem::remove(part, ec);
+    return false;
 } catch (const std::bad_alloc&) {
     return false;
 } catch (const std::length_error&) {

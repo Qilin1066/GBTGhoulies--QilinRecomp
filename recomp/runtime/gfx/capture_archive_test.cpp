@@ -1,5 +1,6 @@
 #include "capture_archive.hpp"
 
+#include <cstdlib>
 #include <stdexcept>
 
 int main() {
@@ -34,6 +35,9 @@ int main() {
         char name[5]{};
         if (!packed.read(name, sizeof name) || std::string_view(name, sizeof name) != "a.txt") return 9;
         if (!packed.seekg(1024) || !packed.read(name, sizeof name) || std::string_view(name, sizeof name) != "z.txt") return 10;
+        // Dated now, not 1970: the header's mtime (octal seconds) is after 2020.
+        char mtime[12]{};
+        if (!packed.seekg(1024 + 136) || !packed.read(mtime, 11) || std::strtoull(mtime, nullptr, 8) < 1577836800ull) return 14;
     }
     fs::remove(archive_for(second));
     fs::remove(reserved);

@@ -630,6 +630,15 @@ int main(int argc, char** argv) {
         const gfx::Image invalid{0x80000000u, 0x80000000u, {}};
         CHECK(!gfx::write_png((dir / "invalid.png").string(), invalid));
         CHECK(!std::filesystem::exists(dir / "invalid.png"));
+        // Written under another name and renamed: a write that can't finish
+        // (here: a folder where the file would go) leaves nothing behind,
+        // and one over an older picture leaves no part file either.
+        std::filesystem::create_directories(dir / "taken.png");
+        CHECK(!gfx::write_png((dir / "taken.png").string(), scene));
+        CHECK(!std::filesystem::exists(dir / "taken.png.part") && std::filesystem::is_directory(dir / "taken.png"));
+        CHECK(gfx::write_png((dir / "scene.png").string(), noise) && file(dir / "scene.png") == b);
+        CHECK(gfx::write_png((dir / "scene.png").string(), scene) && file(dir / "scene.png") == a);
+        CHECK(!std::filesystem::exists(dir / "scene.png.part"));
         gfx::Image multi{520, 520, {}};
         multi.rgba.resize(size_t(multi.width) * multi.height * 4);
         for (uint8_t& channel : multi.rgba) channel = next();
@@ -683,6 +692,38 @@ int main(int argc, char** argv) {
         }
         std::error_code ec;
         std::filesystem::remove_all(dir, ec);
+    }
+
+    // A texture larger than the device's images (a texture pack's
+    // replacement): its largest levels dropped while smaller ones remain,
+    // then halved with each texel the average of the 2 x 2 it covered;
+    // what fits already, a cube or blocks are left alone.
+    {
+        gfx::TextureData t;
+        t.width = 8, t.height = 4, t.levels = 3;  // 8x4, 4x2, 2x1
+        for (uint32_t l = 0; l < 3; ++l)
+            for (size_t i = 0; i < size_t(t.level_width(l)) * t.level_height(l); ++i)
+                for (uint8_t v : {uint8_t(10 * l), uint8_t(i), uint8_t(0), uint8_t(255)}) t.rgba.push_back(v);
+        gfx::TextureData fits = t;
+        CHECK(!gfx::shrink_to_fit(fits, 8) && fits.width == 8 && fits.rgba == t.rgba);
+        gfx::TextureData dropped = t;
+        CHECK(gfx::shrink_to_fit(dropped, 4) && dropped.width == 4 && dropped.height == 2 && dropped.levels == 2 &&
+              dropped.has_complete_data() && dropped.rgba[0] == 10 && dropped.rgba.size() == (8 + 2) * 4u);
+        gfx::TextureData one;
+        one.width = 4, one.height = 3;  // odd height: the last row is left out
+        for (uint32_t y = 0; y < 3; ++y)
+            for (uint32_t x = 0; x < 4; ++x)
+                for (uint8_t v : {uint8_t(x < 2 ? 10 * (x + 2 * y) : 200), uint8_t(255), uint8_t(0), uint8_t(255)}) one.rgba.push_back(v);
+        CHECK(gfx::shrink_to_fit(one, 2) && one.width == 2 && one.height == 1 && one.has_complete_data());
+        CHECK(one.rgba[0] == 15 && one.rgba[1] == 255 && one.rgba[4] == 200);  // (0 + 10 + 20 + 30) / 4, rounded
+        gfx::TextureData tall;
+        tall.width = 1, tall.height = 9;
+        tall.rgba.assign(9 * 4, 7);
+        CHECK(gfx::shrink_to_fit(tall, 4) && tall.width == 1 && tall.height == 4 && tall.has_complete_data() && tall.rgba[0] == 7);
+        gfx::TextureData cube;
+        cube.width = cube.height = 8, cube.faces = 6;
+        cube.rgba.assign(8 * 8 * 4 * 6, 1);
+        CHECK(!gfx::shrink_to_fit(cube, 4) && cube.width == 8);
     }
 
     // Vertex programs, before the renderer (no GPU needed): one of the game's
@@ -1181,6 +1222,18 @@ mad oPos.xyz, oPos.xyzz, r1.x, c-37.xyzz
         r->destroy_texture(target);
         r->destroy_texture(id);
         CHECK(!r->update_texture(id, tex));
+    }
+
+    // A texture wider than any device's images (a texture pack's
+    // replacement past maxImageDimension2D): made, shrunk to fit, not the
+    // end of the run as vkCreateImage failing was.
+    {
+        gfx::TextureData wide;
+        wide.width = 65536, wide.height = 1;
+        wide.rgba.assign(size_t(wide.width) * 4, 0x80);
+        const uint32_t id = r->create_texture(wide);
+        CHECK(id);
+        if (id) r->destroy_texture(id);
     }
 
     // A short render-target image must not read beyond its CPU pixels.

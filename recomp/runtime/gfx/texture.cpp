@@ -287,6 +287,33 @@ size_t TextureData::level_offset(uint32_t face, uint32_t level) const {
     return off;
 }
 
+bool shrink_to_fit(TextureData& t, uint32_t max_size) {
+    if (!max_size || (t.width <= max_size && t.height <= max_size) || t.faces != 1 || t.depth != 1 || t.blocks != Blocks::None ||
+        !t.has_complete_data())
+        return false;
+    while (t.levels > 1 && (t.width > max_size || t.height > max_size)) {
+        t.rgba.erase(t.rgba.begin(), t.rgba.begin() + std::ptrdiff_t(t.level_bytes(0)));
+        t.width = t.level_width(1), t.height = t.level_height(1);
+        --t.levels;
+    }
+    while (t.width > max_size || t.height > max_size) {
+        const uint32_t w = std::max(1u, t.width / 2), h = std::max(1u, t.height / 2);
+        const uint32_t sx = t.width > 1 ? 2 : 1, sy = t.height > 1 ? 2 : 1;
+        std::vector<uint8_t> out(size_t(w) * h * 4);
+        for (uint32_t y = 0; y < h; ++y)
+            for (uint32_t x = 0; x < w; ++x)
+                for (uint32_t c = 0; c < 4; ++c) {
+                    uint32_t sum = 0;
+                    for (uint32_t j = 0; j < sy; ++j)
+                        for (uint32_t i = 0; i < sx; ++i) sum += t.rgba[((size_t(y) * sy + j) * t.width + size_t(x) * sx + i) * 4 + c];
+                    out[(size_t(y) * w + x) * 4 + c] = uint8_t((sum + sx * sy / 2) / (sx * sy));
+                }
+        t.rgba = std::move(out);
+        t.width = w, t.height = h;
+    }
+    return true;
+}
+
 bool texture_shape(uint32_t format, uint32_t size, TextureShape* out, std::string* why) {
     const auto reject = [why](const std::string& message) {
         if (why) *why = message;

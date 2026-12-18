@@ -45,7 +45,9 @@ inline std::filesystem::path reserve_folder(const std::filesystem::path& parent)
 
 namespace detail {
 
-inline bool add_file(std::FILE* out, const std::filesystem::path& file) {
+// `mtime`: seconds since 1970, each entry's date (the files were all made
+// moments ago; 0 showed them dated 1970 once extracted).
+inline bool add_file(std::FILE* out, const std::filesystem::path& file, uint64_t mtime) {
     static constexpr uint64_t max_size = (uint64_t{1} << 33) - 1;
     const auto name = qilin::utf8_path(file.filename());
     if (name.empty() || name.size() > 99) return false;
@@ -61,7 +63,7 @@ inline bool add_file(std::FILE* out, const std::filesystem::path& file) {
     std::snprintf(header + 108, 8, "%07o", 0u);
     std::snprintf(header + 116, 8, "%07o", 0u);
     std::snprintf(header + 124, 12, "%011llo", static_cast<unsigned long long>(size));
-    std::snprintf(header + 136, 12, "%011o", 0u);
+    std::snprintf(header + 136, 12, "%011llo", static_cast<unsigned long long>(std::min<uint64_t>(mtime, (uint64_t{1} << 33) - 1)));
     std::memset(header + 148, ' ', 8);
     header[156] = '0';
     std::memcpy(header + 257, "ustar", 6);
@@ -100,9 +102,11 @@ inline bool pack_flat_capture(const std::filesystem::path& folder) {
     });
     const auto path = archive_for(folder);
     if (std::filesystem::exists(path, ec) || ec) return false;
+    const auto now = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+    const uint64_t mtime = now > 0 ? static_cast<uint64_t>(now) : 0;
     if (!qilin::platform::atomic_create(path, [&](std::FILE* archive) {
         for (const auto& file : files)
-            if (!detail::add_file(archive, file)) return false;
+            if (!detail::add_file(archive, file, mtime)) return false;
         static const char end[1024] = {};
         return std::fwrite(end, 1, sizeof end, archive) == sizeof end;
     })) return false;

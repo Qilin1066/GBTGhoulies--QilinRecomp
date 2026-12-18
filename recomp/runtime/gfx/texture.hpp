@@ -32,6 +32,14 @@ struct TextureData {
     uint32_t dims() const { return faces == 6 ? 6 : depth > 1 ? 3 : 2; }
 };
 
+// Makes a 2D RGBA texture (one face, no blocks, complete data) no wider or
+// taller than max_size, for a GPU whose images can't be as large (a texture
+// pack's replacement past maxImageDimension2D, as 8192 on a 4096 phone):
+// its largest levels are dropped while smaller ones remain, then the last
+// one is halved, each texel the average of the 2 x 2 it covers. False (and
+// unchanged) when it fits already or isn't such a texture.
+bool shrink_to_fit(TextureData& t, uint32_t max_size);
+
 // What a texture's Format and Size words describe, without the texels.
 struct TextureShape {
     uint32_t color_format = 0;  // the X_D3DFMT code (Format bits 8-15)

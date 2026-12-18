@@ -66,7 +66,7 @@ bool start_video(std::string* error) {
     SDL_SetMainReady();
     SDL_SetHint(SDL_HINT_APP_NAME, "Grabbed by the Ghoulies");
     if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) {
-        *error = std::string("can't start SDL's video: ") + SDL_GetError();
+        if (error) *error = std::string("can't start SDL's video: ") + SDL_GetError();
         return false;
     }
     g_sdl_video = true;
@@ -133,12 +133,12 @@ std::unique_ptr<Window> Window::create(const std::string& title, uint32_t width,
     std::unique_ptr<Window> w(new Window);
     w->window_ = SDL_CreateWindow(title.c_str(), screen.w, screen.h, SDL_WINDOW_METAL | SDL_WINDOW_FULLSCREEN | SDL_WINDOW_BORDERLESS | SDL_WINDOW_HIGH_PIXEL_DENSITY);
     if (!w->window_) {
-        *error = std::string("can't open a window: ") + SDL_GetError();
+        if (error) *error = std::string("can't open a window: ") + SDL_GetError();
         return nullptr;
     }
     w->metal_view_ = SDL_Metal_CreateView(w->window_);
     if (!w->metal_view_) {
-        *error = std::string("can't make a Metal view for the window: ") + SDL_GetError();
+        if (error) *error = std::string("can't make a Metal view for the window: ") + SDL_GetError();
         return nullptr;
     }
     SDL_AddEventWatch(on_app_event, nullptr);
@@ -152,7 +152,7 @@ std::unique_ptr<Window> Window::create(const std::string& title, uint32_t width,
     std::unique_ptr<Window> w(new Window);
     w->window_ = SDL_CreateWindow(title.c_str(), w0, h0, flags);
     if (!w->window_) {
-        *error = std::string("can't open a window: ") + SDL_GetError();
+        if (error) *error = std::string("can't open a window: ") + SDL_GetError();
         return nullptr;
     }
     SDL_SetWindowMinimumSize(w->window_, 160, 120);
@@ -194,7 +194,7 @@ uint64_t Window::create_surface(void* instance, std::string* error) const {
 #else
     VkSurfaceKHR surface{};
     if (!SDL_Vulkan_CreateSurface(window_, static_cast<VkInstance>(instance), nullptr, &surface)) {
-        *error = std::string("can't make a Vulkan surface for the window: ") + SDL_GetError();
+        if (error) *error = std::string("can't make a Vulkan surface for the window: ") + SDL_GetError();
         return 0;
     }
     return uint64_t(surface);
