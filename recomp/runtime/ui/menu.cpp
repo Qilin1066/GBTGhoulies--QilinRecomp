@@ -234,7 +234,11 @@ bool Menu::handle(const SDL_Event& e) {
             const char* name = SDL_GetScancodeName(e.key.scancode);
             if (e.key.scancode == SDL_SCANCODE_ESCAPE) {
                 capture_ = -1, note_ = "Unchanged.";
-            } else if (name && *name && !platform::key_reserved(name)) {
+            } else if (name && *name && platform::key_reserved(name)) {
+                // Said, rather than the press doing nothing at all: the wait goes on for another key.
+                note_ = std::string(name) + " is kept for the program (F1: this menu, F3: frame times, F9: a capture, F11: full screen). "
+                        "Press another key, or Esc to cancel.";
+            } else if (name && *name) {
                 const std::string key = name;
                 note_.clear();
                 // In any case, as the keys are read ("a = space" written by
@@ -273,6 +277,10 @@ bool Menu::handle(const SDL_Event& e) {
                     settings_not_saved();
                 return true;
             }
+            // F11 and Alt+Enter are the window's (full screen), the menu open
+            // or not: taken as the menu's keys while it was up, they did
+            // nothing there, though its Full screen box names them.
+            if (!e.key.repeat && (e.key.key == SDLK_F11 || (e.key.key == SDLK_RETURN && (e.key.mod & SDL_KMOD_ALT)))) return false;
             break;
         case SDL_EVENT_GAMEPAD_BUTTON_DOWN: {
             // Back and Start together (alone they're the game's); with the
@@ -326,6 +334,7 @@ void Menu::toggle() {
     }
     open_ = true;
     focus_next_ = true;  // (see draw: the window is focused at each visit's first frame)
+    sound_devices_ = platform::AudioOut::playback_devices();  // as they are now, for the Game page
     hint_until_ = 0;
     ImGui::GetIO().ClearEventsQueue();
     ImGui::GetIO().ClearInputKeys();
@@ -733,7 +742,9 @@ void Menu::display_page() {
     ImGui::SeparatorText("Enhancements");
     const uint32_t most = renderer_.max_anisotropy();
     if (most > 1) {
-        const std::string label = s_.anisotropy <= 1 ? std::string("Off (the console's)") : std::to_string(s_.anisotropy) + "x";
+        // A level from the file past what this GPU does is drawn at the GPU's most: said so.
+        std::string label = s_.anisotropy <= 1 ? std::string("Off (the console's)") : std::to_string(s_.anisotropy) + "x";
+        if (s_.anisotropy > most) label += " (this GPU: " + std::to_string(most) + "x at most)";
         if (ImGui::BeginCombo("Anisotropic filtering", label.c_str())) {
             for (uint32_t level = 1; level <= most; level *= 2)
                 if (ImGui::Selectable(level == 1 ? "Off (the console's)" : (std::to_string(level) + "x").c_str(), s_.anisotropy == level))
@@ -775,7 +786,7 @@ void Menu::controls_page() {
     ImGui::TextDisabled("(0: the game's own only)");
     ImGui::SeparatorText("Keys and buttons");
     ImGui::TextWrapped("Controllers use the Xbox controller's layout (Black and White are the shoulder buttons). "
-                       "The keyboard is controller 1; click a control's keys to add one, right-click a key to remove it. "
+                       "The keyboard is controller 1; choose Add to give a control another key, or choose a key to remove it. "
                        "Click a control's controller button, then press the button, trigger or stick direction to use for it.");
     if (!note_.empty()) ImGui::TextColored(ImVec4(1, 0.85f, 0.4f, 1), "%s", note_.c_str());
     if (ImGui::BeginTable("keys", 3, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH)) {
@@ -792,8 +803,11 @@ void Menu::controls_page() {
             auto& list = s_.keys[c];
             for (size_t k = 0; k < list.size(); ++k) {
                 ImGui::PushID(int(k));
-                ImGui::SmallButton(list[k].c_str());
-                if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) {
+                // Chosen (a click, Enter, or the controller's A) or right-clicked: removed. Right-click
+                // alone left a player on the keyboard or a controller no way to take a key off.
+                const bool chosen = ImGui::SmallButton(list[k].c_str());
+                ImGui::SetItemTooltip("Remove %s from %s", list[k].c_str(), platform::control_label(platform::Control(c)));
+                if (chosen || ImGui::IsItemClicked(ImGuiMouseButton_Right)) {
                     list.erase(list.begin() + long(k));
                     changed();
                     ImGui::PopID();
@@ -814,11 +828,16 @@ void Menu::controls_page() {
             if (capture_pad_ == int(c)) {
                 ImGui::TextColored(ImVec4(1, 0.85f, 0.4f, 1), pad_armed_ ? "Press a button (Esc: cancel)" : "Let go of the controller");
             } else if (ImGui::SmallButton(platform::pad_input_label(s_.pad[c]))) {
-                capture_pad_ = int(c);
-                pad_armed_ = false;
-                capture_ = -1;
-                capture_until_ = SDL_GetTicks() + 5000;
-                note_.clear();
+                if (n == 0) {
+                    // Nothing could be pressed: said, rather than five seconds' wait for it.
+                    note_ = "No controller is listed above: connect one first (its buttons are set by pressing them).";
+                } else {
+                    capture_pad_ = int(c);
+                    pad_armed_ = false;
+                    capture_ = -1;
+                    capture_until_ = SDL_GetTicks() + 5000;
+                    note_.clear();
+                }
             }
             ImGui::PopID();
         }
@@ -845,11 +864,17 @@ void Menu::game_page() {
     // The playback device: the system's default (followed when it changes:
     // a controller with a headset socket, a streaming app or a monitor can
     // take the default over while the game runs), or one by name.
-    if (ImGui::BeginCombo("Sound device (from the next start)", s_.sound_device.empty() ? "The system's default" : s_.sound_device.c_str())) {
-        static std::vector<std::string> devices;
-        if (ImGui::IsWindowAppearing()) devices = platform::AudioOut::playback_devices();
+    // A chosen device that isn't there now (unplugged, renamed) is said so:
+    // the sound goes to the system's default meanwhile (audio_out.cpp).
+    const bool missing = !s_.sound_device.empty() &&
+                         std::ranges::find(sound_devices_, s_.sound_device) == sound_devices_.end();
+    const std::string device_label = s_.sound_device.empty() ? std::string("The system's default")
+                                     : missing ? s_.sound_device + " (not connected: the system's default plays)"
+                                               : s_.sound_device;
+    if (ImGui::BeginCombo("Sound device (from the next start)", device_label.c_str())) {
+        if (ImGui::IsWindowAppearing()) sound_devices_ = platform::AudioOut::playback_devices();
         if (ImGui::Selectable("The system's default", s_.sound_device.empty())) s_.sound_device.clear(), changed();
-        for (const std::string& name : devices)
+        for (const std::string& name : sound_devices_)
             if (ImGui::Selectable(name.c_str(), s_.sound_device == name)) s_.sound_device = name, changed();
         ImGui::EndCombo();
     }

@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <initializer_list>
+#include <set>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -230,16 +231,23 @@ void Input::attach(uint32_t id) {
         if (switching_from_fallback) xinput().stop_rumble();
 #endif
         p.id = id;
+        std::erase(unused_, id);
         p.left = p.right = 0;
         SDL_SetGamepadPlayerIndex(p.pad, int(n));  // the player light, where the controller has one
         const char* name = SDL_GetGamepadName(p.pad);
         std::printf("qilin_run: controller %u: %s\n", n + 1, name ? name : "(unnamed)");
         return;
     }
-    std::printf("qilin_run: a fifth controller isn't used (the Xbox has four ports)\n");
+    // Said once a controller: SDL announces each twice (as a joystick and a
+    // gamepad), and every removal looks again for one to take the vacancy.
+    if (std::ranges::find(unused_, id) == unused_.end()) {
+        unused_.push_back(id);
+        std::printf("qilin_run: a fifth controller isn't used (the Xbox has four ports)\n");
+    }
 }
 
 void Input::detach(uint32_t id) {
+    std::erase(unused_, id);
     for (uint32_t n = 0; n < kPorts; ++n) {
         Port& p = ports_[n];
         if (p.id != id) continue;
@@ -372,8 +380,16 @@ void Input::set_keys(const std::vector<std::string> (&names)[kControlCount]) {
         keys_[c].clear();
         for (const std::string& n : names[c]) {
             const SDL_Scancode s = SDL_GetScancodeFromName(n.c_str());
-            if (s != SDL_SCANCODE_UNKNOWN) keys_[c].push_back(int(s));
-            else std::printf("qilin_run: no key is called \"%s\" (for %s)\n", n.c_str(), control_label(Control(c)));
+            if (s != SDL_SCANCODE_UNKNOWN) {
+                keys_[c].push_back(int(s));
+                continue;
+            }
+            // Said once a name and control: the keys are set again with every
+            // change in the settings menu (each step of a slider dragged), which
+            // repeated this line in the log dozens of times.
+            static std::set<std::pair<std::string, uint32_t>> said;
+            if (said.emplace(n, c).second)
+                std::printf("qilin_run: no key is called \"%s\" (for %s): it does nothing\n", n.c_str(), control_label(Control(c)));
         }
     }
 }

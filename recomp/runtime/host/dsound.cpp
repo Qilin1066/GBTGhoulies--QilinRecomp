@@ -572,8 +572,14 @@ void buffer_release(rt::Context& c) {
     const uint32_t refs = --b.refs;
     if (refs == 0) {
         catch_up(c);
-        for (auto& [addr, other] : ds().buffers)
-            if (other->output == a) unmodelled("IDirectSoundBuffer_Release", "releasing a submix buffer other buffers still feed");
+        for (auto& [addr, other] : ds().buffers) {
+            if (other->output != a) continue;
+            // A stream the game has released already, kept only until its
+            // flushed packets are reported (stream_release, at a raised IRQL),
+            // plays nothing more: it lets go of the submix rather than stopping the runtime.
+            if (other->refs == 0 && other->stream && !other->voice.playing()) other->output = 0;
+            else unmodelled("IDirectSoundBuffer_Release", "releasing a submix buffer other buffers still feed");
+        }
         if (b.own) ds().spare_memory.emplace(b.own_bytes, b.own);
         ds().buffers.erase(a);
         free_guest_object(a);
@@ -1290,8 +1296,10 @@ void voice_properties(rt::Context& c) {
         uint32_t bin = 0xFFFFFFFFu;
         int32_t volume = -10000;
         if (i < bins.size()) {
-            const int64_t attenuation = -(int64_t(bins[i].volume) + v.volume - v.headroom);  // millibels, >= 0
-            const uint32_t hw = std::min<uint32_t>(0xFFF, uint32_t(uint32_t(attenuation) * 64u / 100u));
+            // The route's level in millibels, through the same conversion the
+            // mixer uses: above full scale (a bin's positive volume) is no
+            // attenuation, not the wrapped-around maximum (silence) it read as.
+            const uint32_t hw = audio::attenuation_for(int64_t(bins[i].volume) + v.volume - v.headroom);
             bin = bins[i].bin;
             volume = -int32_t((hw * 100u) >> 6);
         }

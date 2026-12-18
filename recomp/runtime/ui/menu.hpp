@@ -111,6 +111,7 @@ private:
     bool pad_armed_ = false;      // capture_pad_ waits: what was held when it began (a stick still pushed) has been let go
     uint64_t capture_until_ = 0;  // when waiting gives up
     std::string note_;
+    std::vector<std::string> sound_devices_;  // the playback devices, listed when the menu opens and its list does
 };
 
 }  // namespace qilin::ui

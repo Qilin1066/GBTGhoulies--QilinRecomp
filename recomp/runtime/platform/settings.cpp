@@ -124,6 +124,53 @@ bool same_key(std::string_view a, std::string_view b) {
     return std::ranges::equal(a, b, [&](char x, char y) { return lower(x) == lower(y); });
 }
 
+// The file's text as UTF-8 with one '\n' a line: a file saved as UTF-16
+// (Windows Notepad's "Unicode" and "Unicode big endian", told by their
+// byte-order mark) converted, a UTF-8 byte-order mark dropped, and lines
+// ended by "\r\n" or a lone '\r' (an old Mac editor's) taken as lines.
+// Without this a UTF-16 file read as one warning a line and every setting
+// at its default, and a '\r'-only one as a single line.
+std::string normalized_text(const std::string& text) {
+    std::string utf8;
+    const bool le = text.starts_with("\xff\xfe"), be = text.starts_with("\xfe\xff");
+    if (le || be) {
+        const auto unit = [&](size_t at) {
+            const uint32_t first = uint8_t(text[at]), second = uint8_t(text[at + 1]);
+            return be ? (first << 8 | second) : (second << 8 | first);
+        };
+        utf8.reserve(text.size());
+        for (size_t i = 2; i + 1 < text.size(); i += 2) {
+            uint32_t cp = unit(i);
+            if (cp >= 0xD800 && cp < 0xDC00 && i + 3 < text.size()) {
+                const uint32_t low = unit(i + 2);
+                if (low >= 0xDC00 && low < 0xE000) cp = 0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00), i += 2;
+            }
+            if (cp >= 0xD800 && cp < 0xE000) cp = 0xFFFD;  // an unpaired surrogate
+            if (cp < 0x80) {
+                utf8.push_back(char(cp));
+            } else if (cp < 0x800) {
+                utf8.push_back(char(0xC0 | cp >> 6)), utf8.push_back(char(0x80 | (cp & 0x3F)));
+            } else if (cp < 0x10000) {
+                utf8.push_back(char(0xE0 | cp >> 12)), utf8.push_back(char(0x80 | (cp >> 6 & 0x3F)));
+                utf8.push_back(char(0x80 | (cp & 0x3F)));
+            } else {
+                utf8.push_back(char(0xF0 | cp >> 18)), utf8.push_back(char(0x80 | (cp >> 12 & 0x3F)));
+                utf8.push_back(char(0x80 | (cp >> 6 & 0x3F))), utf8.push_back(char(0x80 | (cp & 0x3F)));
+            }
+        }
+    } else {
+        utf8 = text.starts_with("\xef\xbb\xbf") ? text.substr(3) : text;
+    }
+    if (utf8.find('\r') == std::string::npos) return utf8;
+    std::string lines;
+    lines.reserve(utf8.size());
+    for (size_t i = 0; i < utf8.size(); ++i) {
+        if (utf8[i] != '\r') lines.push_back(utf8[i]);
+        else if (i + 1 == utf8.size() || utf8[i + 1] != '\n') lines.push_back('\n');
+    }
+    return lines;
+}
+
 bool read_bool(const std::string& v, bool* out) {
     if (v == "on" || v == "true" || v == "yes" || v == "1") return *out = true, true;
     if (v == "off" || v == "false" || v == "no" || v == "0") return *out = false, true;
@@ -359,14 +406,16 @@ std::string settings_text(const Settings& s) {
 
 Settings parse_settings(const std::string& text, std::vector<std::string>& warnings) {
     Settings s = default_settings();
-    std::istringstream in(text.starts_with("\xef\xbb\xbf") ? text.substr(3) : text);
+    std::istringstream in(normalized_text(text));
     std::string line, section;
     bool aspect_given = false, widescreen = true;  // 0.36's [console] widescreen = off, without an aspect: 4:3
     bool fsr3_on = false;                          // antialiasing = fsr3, in fsr3_mode
     Settings::Fsr3 fsr3_mode = Settings::Fsr3::Native;
     for (int n = 1; std::getline(in, line); ++n) {
         line = trim(line.substr(0, separator(line, '#')));
-        if (line.empty()) continue;
+        // Empty, or a whole-line comment in the other INI convention (';'),
+        // which a hand edit may use: neither is a setting.
+        if (line.empty() || line.front() == ';') continue;
         if (line.front() == '[' && line.back() == ']') {
             section = lower(trim(line.substr(1, line.size() - 2)));
             continue;
@@ -380,23 +429,36 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
         // Names and words are read whatever their case ("VSync = On", as a
         // hand edit may have it); the keyboard keys and the sound device keep theirs.
         const std::string key = lower(trim(line.substr(0, eq))), v = trim(line.substr(eq + 1)), lv = lower(v);
-        bool ok = true;
+        bool ok = true, known = true;
+        // What a refused value should have been, for the warning ("0-100", "on or off").
+        std::string expect;
+        const auto flag = [&](bool* out) {
+            expect = "on or off";
+            return read_bool(lv, out);
+        };
+        const auto number = [&](uint32_t lo, uint32_t hi, uint32_t* out) {
+            expect = std::to_string(lo) + "-" + std::to_string(hi);
+            return read_uint(v, lo, hi, out);
+        };
         if (section == "display") {
-            if (key == "fullscreen") ok = read_bool(lv, &s.fullscreen);
+            if (key == "fullscreen") ok = flag(&s.fullscreen);
             else if (key == "scaling") {
+                expect = "integer, fit or stretch";
                 if (lv == "integer") s.scaling = Settings::Scaling::Integer;
                 else if (lv == "fit") s.scaling = Settings::Scaling::Fit;
                 else if (lv == "stretch") s.scaling = Settings::Scaling::Stretch;
                 else ok = false;
-            } else if (key == "smooth") ok = read_bool(lv, &s.smooth);
-            else if (key == "fsr") ok = read_bool(lv, &s.fsr);
-            else if (key == "sharpness") ok = read_uint(v, 0, 100, &s.sharpness);
+            } else if (key == "smooth") ok = flag(&s.smooth);
+            else if (key == "fsr") ok = flag(&s.fsr);
+            else if (key == "sharpness") ok = number(0, 100, &s.sharpness);
             else if (key == "antialiasing") {
+                expect = "off, smaa or fsr3";
                 ok = lv == "smaa" || lv == "off" || lv == "fsr3";
                 if (ok) s.smaa = lv == "smaa", fsr3_on = lv == "fsr3";
             } else if (key == "fsr3_frame_generation") {
-                ok = read_bool(lv, &s.fsr3_fg);
+                ok = flag(&s.fsr3_fg);
             } else if (key == "fsr3_mode") {
+                expect = "native, quality, balanced or performance";
                 ok = true;
                 if (lv == "native") fsr3_mode = Settings::Fsr3::Native;
                 else if (lv == "quality") fsr3_mode = Settings::Fsr3::Quality;
@@ -405,50 +467,59 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
                 else ok = false;
             }
             else if (key == "look") {
+                expect = "plain or crt";
                 if (lv == "plain") s.look = Settings::Look::Plain;
                 else if (lv == "crt") s.look = Settings::Look::Crt;
                 else ok = false;
-            } else if (key == "scanlines") ok = read_uint(v, 0, 100, &s.scanlines);
-            else if (key == "mask") ok = read_uint(v, 0, 100, &s.mask);
-            else if (key == "vsync") ok = read_bool(lv, &s.vsync);
+            } else if (key == "scanlines") ok = number(0, 100, &s.scanlines);
+            else if (key == "mask") ok = number(0, 100, &s.mask);
+            else if (key == "vsync") ok = flag(&s.vsync);
             else if (key == "frame_rate") {
+                expect = "original, 60, display or unlimited";
                 if (lv == "original" || lv == "30") s.frame_rate = Settings::FrameRate::Original;
                 else if (lv == "60") s.frame_rate = Settings::FrameRate::Sixty;
                 else if (lv == "display") s.frame_rate = Settings::FrameRate::Display;
                 else if (lv == "unlimited") s.frame_rate = Settings::FrameRate::Unlimited;
                 else ok = false;
-            } else if (key == "low_latency") ok = read_bool(lv, &s.low_latency);
-            else if (key == "performance_overlay") ok = read_bool(lv, &s.performance_overlay);
-            else if (key == "anisotropy") ok = read_uint(v, 1, 16, &s.anisotropy);
-            else if (key == "texture_packs") ok = read_bool(lv, &s.texture_packs);
-            else if (key == "dump_textures") ok = read_bool(lv, &s.dump_textures);
-            else if (key == "aspect") ok = aspect_given = read_aspect(lv, &s.aspect_w, &s.aspect_h);
-            else if (key == "hud") {
+            } else if (key == "low_latency") ok = flag(&s.low_latency);
+            else if (key == "performance_overlay") ok = flag(&s.performance_overlay);
+            else if (key == "anisotropy") ok = number(1, 16, &s.anisotropy);
+            else if (key == "texture_packs") ok = flag(&s.texture_packs);
+            else if (key == "dump_textures") ok = flag(&s.dump_textures);
+            else if (key == "aspect") {
+                expect = "auto or width:height";
+                ok = aspect_given = read_aspect(lv, &s.aspect_w, &s.aspect_h);
+            } else if (key == "hud") {
+                expect = "edges, middle or stretched";
                 if (lv == "edges") s.hud = Settings::Hud::Edges;
                 else if (lv == "middle") s.hud = Settings::Hud::Middle;
                 else if (lv == "stretched") s.hud = Settings::Hud::Stretched;
                 else ok = false;
             } else if (key == "hud_placement") {
+                expect = "original or custom";
                 if (lv == "original") s.hud_placement = Settings::HudPlacement::Original;
                 else if (lv == "custom") s.hud_placement = Settings::HudPlacement::Custom;
                 else ok = false;
-            } else if (key == "hud_inset_x") ok = read_uint(v, 0, 25, &s.hud_inset_x);
-            else if (key == "hud_inset_y") ok = read_uint(v, 0, 25, &s.hud_inset_y);
-            else if (key == "resolution") ok = lv == "auto" ? (s.resolution = 0, true) : read_uint(v, 1, 4, &s.resolution);
-            else ok = false;
+            } else if (key == "hud_inset_x") ok = number(0, 25, &s.hud_inset_x);
+            else if (key == "hud_inset_y") ok = number(0, 25, &s.hud_inset_y);
+            else if (key == "resolution") {
+                ok = lv == "auto" ? (s.resolution = 0, true) : number(1, 4, &s.resolution);
+                expect = "auto or 1-4";
+            } else ok = known = false;
         } else if (section == "controls") {
             if (key == "rumble") {
-                ok = read_bool(lv, &s.rumble);
+                ok = flag(&s.rumble);
             } else if (key == "rumble_strength") {
-                ok = read_uint(v, 0, 100, &s.rumble_strength);
+                ok = number(0, 100, &s.rumble_strength);
             } else if (key == "stick_deadzone") {
-                ok = read_uint(v, 0, 50, &s.stick_deadzone);
+                ok = number(0, 50, &s.stick_deadzone);
             } else {
                 uint32_t c = 0;
                 while (c < kControlCount && key != control_name(Control(c))) ++c;
                 if (c == kControlCount) {
-                    ok = false;
+                    ok = known = false;
                 } else {
+                    expect = "key names separated by commas, any quotes closed";
                     std::vector<std::string> keys;
                     for (size_t start = 0; start < v.size();) {
                         const size_t size = separator(std::string_view(v).substr(start), ',');
@@ -470,32 +541,45 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
             uint32_t c = 0, from = 0;
             while (c < kControlCount && key != control_name(Control(c))) ++c;
             while (from < kControlCount && lv != control_name(Control(from))) ++from;
-            ok = c < kControlCount && (from < kControlCount || lv == "none");
+            known = c < kControlCount;
+            expect = "a control's name (as on the left) or none";
+            ok = known && (from < kControlCount || lv == "none");
             if (ok) s.pad[c] = Control(from);
         } else if (section == "sound") {
-            if (key == "volume") ok = read_uint(v, 0, 100, &s.volume);
-            else if (key == "mute_unfocused") ok = read_bool(lv, &s.mute_unfocused);
+            if (key == "volume") ok = number(0, 100, &s.volume);
+            else if (key == "mute_unfocused") ok = flag(&s.mute_unfocused);
             else if (key == "channels") {
                 // Read aside: a value refused (4, say) leaves the setting as it was, as the warning says.
                 uint32_t ch = 0;
                 ok = read_uint(v, 0, 6, &ch) && (ch == 0 || ch == 2 || ch == 6);
                 if (ok) s.channels = ch;
+                expect = "0, 2 or 6";
             } else if (key == "device") {
                 ok = read_string(v, s.sound_device);
+                expect = "a device's name, any quotes closed";
             }
-            else ok = false;
+            else ok = known = false;
         } else if (section == "console") {
             if (key == "language") {
                 uint32_t lang = 0;
                 ok = read_uint(v, 1, 6, &lang) && lang != 2;  // 2 Japanese: not on this disc
                 if (ok) s.language = lang;
+                expect = "1, 3, 4, 5 or 6";
             }
-            else if (key == "widescreen") ok = read_bool(lv, &widescreen);
-            else ok = false;
+            else if (key == "widescreen") ok = flag(&widescreen);
+            else ok = known = false;
         } else {
-            ok = false;
+            ok = known = false;
         }
-        if (!ok) warn("can't read \"" + line + "\"");
+        if (ok) continue;
+        // Said so a hand edit can be put right: a name no section has, or a
+        // section no file has, or the values the setting takes.
+        if (!known && section.empty()) warn("\"" + line + "\" is before any [section]");
+        else if (!known && section != "display" && section != "controls" && section != "controller" && section != "sound" &&
+                 section != "console")
+            warn("[" + section + "] isn't a section of this file, so \"" + line + "\" isn't read");
+        else if (!known) warn("\"" + key + "\" isn't a setting in [" + section + "]");
+        else warn("can't read \"" + line + "\"" + (expect.empty() ? std::string() : ": " + expect + " expected"));
     }
     if (!widescreen && !aspect_given) s.aspect_w = 4, s.aspect_h = 3;
     s.fsr3 = fsr3_on ? fsr3_mode : Settings::Fsr3::Off;
@@ -533,7 +617,15 @@ bool save_settings(const std::filesystem::path& folder, const Settings& s) {
     std::error_code ec;
     std::filesystem::create_directories(folder, ec);
     if (ec) return false;
-    return atomic_write(settings_file(folder), settings_text(s));
+    // A settings file that is a link (to a copy kept in a synced or shared
+    // folder) is written where it points: replacing the link itself with a
+    // file cut the player's copy off without a word.
+    std::filesystem::path path = settings_file(folder);
+    if (std::filesystem::is_symlink(std::filesystem::symlink_status(path, ec)) && !ec) {
+        const std::filesystem::path target = std::filesystem::canonical(path, ec);
+        if (!ec) path = target;
+    }
+    return atomic_write(path, settings_text(s));
 }
 
 }  // namespace qilin::platform

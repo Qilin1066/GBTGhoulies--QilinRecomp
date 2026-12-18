@@ -216,6 +216,79 @@ int main() {
         CHECK(warnings.empty() && s.keys[kCtlA] == std::vector<std::string>({"Z"}));
     }
 
+    // A file saved as UTF-16 (Notepad's "Unicode", either byte order, with
+    // its byte-order mark) reads as the same text in UTF-8, characters
+    // outside the basic plane too; and lines ended by a lone CR (an old Mac
+    // editor's) are lines.
+    {
+        const std::u16string text = u"[sound]\r\nvolume = 33\r\ndevice = Kopfhörer \U0001F3A7\r\n[display]\r\nvsync = off\r\n";
+        for (const bool big : {false, true}) {
+            std::string bytes = big ? "\xfe\xff" : "\xff\xfe";
+            for (const char16_t unit : text) {
+                const char high = char(unit >> 8), low = char(unit & 0xFF);
+                bytes.push_back(big ? high : low);
+                bytes.push_back(big ? low : high);
+            }
+            std::vector<std::string> warnings;
+            const Settings s = parse_settings(bytes, warnings);
+            CHECK(warnings.empty() && s.volume == 33 && !s.vsync);
+            CHECK(s.sound_device == "Kopfh\xc3\xb6rer \xf0\x9f\x8e\xa7");
+        }
+        std::vector<std::string> warnings;
+        const Settings mac = parse_settings("[sound]\rvolume = 44\r[display]\rvsync = off\r", warnings);
+        CHECK(warnings.empty() && mac.volume == 44 && !mac.vsync);
+    }
+    // Comments in either INI convention, '#' after a value or ';' starting a
+    // line, are skipped, not warned about.
+    {
+        std::vector<std::string> warnings;
+        const Settings s = parse_settings("; written by hand\n[sound]\n; volume = 3\nvolume = 7 # quieter\n[controls]\na = ;, Z\n", warnings);
+        CHECK(warnings.empty() && s.volume == 7 && s.keys[kCtlA] == std::vector<std::string>({";", "Z"}));
+    }
+    // A warning says what was wrong, so a hand edit can be put right: the
+    // values a setting takes, a name no section has, a section no file has,
+    // a setting before any section.
+    {
+        std::vector<std::string> warnings;
+        (void)parse_settings("volume = 3\n[sound]\nvolume = 150\nchannels = 4\n[display]\nvsink = on\nvsync = maybe\n[audio]\nvolume = 5\n",
+                             warnings);
+        CHECK(warnings.size() == 6);
+        if (warnings.size() == 6) {
+            CHECK(has(warnings[0], "line 1: ") && has(warnings[0], "before any [section]"));
+            CHECK(has(warnings[1], "line 3: ") && has(warnings[1], "0-100 expected"));
+            CHECK(has(warnings[2], "0, 2 or 6 expected"));
+            CHECK(has(warnings[3], "\"vsink\" isn't a setting in [display]"));
+            CHECK(has(warnings[4], "on or off expected"));
+            CHECK(has(warnings[5], "[audio] isn't a section"));
+        }
+        for (const std::string& w : warnings) CHECK(w.ends_with("(ignored)"));
+    }
+    // A settings file that is a link to a copy elsewhere (a synced folder):
+    // saved through the link, which stays a link. (Where links can't be made
+    // without rights, as on Windows outside developer mode, not checked.)
+    {
+        namespace fs = std::filesystem;
+        const fs::path base = fs::temp_directory_path() / "qilin-ghoulies-settings-link";
+        std::error_code ec;
+        fs::remove_all(base, ec);
+        fs::create_directories(base / "synced", ec);
+        fs::create_directories(base / "data", ec);
+        const fs::path copy = base / "synced" / "ghoulies.ini";
+        Settings s = default_settings();
+        CHECK(atomic_write(copy, settings_text(s)));
+        fs::create_symlink(copy, settings_file(base / "data"), ec);
+        if (!ec) {
+            s.volume = 12;
+            CHECK(save_settings(base / "data", s));
+            CHECK(fs::is_symlink(fs::symlink_status(settings_file(base / "data"))));
+            std::string text;
+            CHECK(read_file(copy, text));
+            std::vector<std::string> warnings;
+            CHECK(parse_settings(text, warnings).volume == 12 && load_settings(base / "data").volume == 12);
+        }
+        fs::remove_all(base, ec);
+    }
+
     // A data folder outside the code page (on Windows, a Japanese or accented
     // user name in LOCALAPPDATA, which host/run.cpp's data folder starts
     // from): the settings are saved there and read back, and a log written

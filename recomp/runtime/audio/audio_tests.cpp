@@ -79,6 +79,61 @@ int main() {
         CHECK(!boundary.playing() && boundary.position_bytes() == 0);
     }
 
+    // Sample data the guest points past the end of its memory: what is in
+    // memory plays, the rest is silence (never a read past the end), and
+    // the voice still ends where its data does.
+    {
+        audio::Voice tail;
+        tail.set_format(audio::Format{});
+        const int16_t last = 16384;
+        std::memcpy(mem.data() + mem.size() - 2, &last, sizeof last);
+        tail.set_data(uint32_t(mem.size() - 2), 8);  // four frames, three past the end
+        tail.play(false);
+        const auto o = stereo(tail, 6);
+        CHECK(near(o[0], 0.5f) && o[2] == 0.0f && o[4] == 0.0f && o[6] == 0.0f && !tail.playing());
+        mem[mem.size() - 2] = mem[mem.size() - 1] = 0;
+
+        audio::Voice adpcm;
+        adpcm.set_format(audio::Format{audio::Format::Codec::XboxAdpcm, 1, 48000, 4});
+        adpcm.set_data(uint32_t(mem.size() - 20), 36);  // one block, 16 bytes of it past the end
+        adpcm.play(false);
+        const auto a = stereo(adpcm, 70);
+        CHECK(std::all_of(a.begin(), a.end(), [](float x) { return x == 0.0f; }) && !adpcm.playing());
+    }
+    // A buffer with no data doesn't start; a play region starting past the
+    // data's end stops at once at the end; a loop region past the end
+    // doesn't loop: the voice plays to the end and stops.
+    {
+        const int16_t ramp[4] = {8192, 16384, -8192, -16384};
+        std::memcpy(mem.data() + 0x200, ramp, sizeof ramp);
+        audio::Voice edge;
+        edge.set_format(audio::Format{});
+        edge.set_data(0x200, 0);
+        edge.play(true);
+        CHECK(!edge.playing());
+        edge.set_data(0x200, sizeof ramp);
+        edge.set_play_region(100, 0);
+        edge.play(false);
+        (void)stereo(edge, 2);
+        CHECK(!edge.playing() && edge.position_bytes() == sizeof ramp);
+        edge.set_play_region(0, 0);
+        edge.set_loop_region(100, 8);
+        edge.play(true);
+        const auto o = stereo(edge, 6);
+        CHECK(near(o[0], 0.25f) && near(o[6], -0.5f) && o[8] == 0.0f && !edge.playing());
+    }
+    // 8-bit PCM is unsigned: 0x80 is silence, 0x00 full scale down, 0xFF a step short of up.
+    {
+        const uint8_t bytes[3] = {0x80, 0x00, 0xFF};
+        std::memcpy(mem.data() + 0x300, bytes, sizeof bytes);
+        audio::Voice eight;
+        eight.set_format(audio::Format{audio::Format::Codec::Pcm, 1, 48000, 8});
+        eight.set_data(0x300, sizeof bytes);
+        eight.play(false);
+        const auto o = stereo(eight, 3);
+        CHECK(o[0] == 0.0f && o[2] == -1.0f && o[4] == 127.0f / 128.0f && o[5] == o[4]);
+    }
+
     // A 16-bit mono PCM voice at 48 kHz: plays sample for sample to both
     // sides (default mix bins), then stops at the end of its data.
     const int16_t pcm[4] = {16384, -16384, 8192, 0};

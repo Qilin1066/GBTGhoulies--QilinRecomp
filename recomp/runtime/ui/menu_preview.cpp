@@ -56,6 +56,9 @@ void apply(gfx::Renderer& r, platform::Input& input, const platform::Settings& s
     input.set_keys(s.keys);
     input.set_pad(s.pad);
     input.set_rumble(s.rumble);
+    // As the game applies them (d3d.cpp), so the preview's controller feels the same.
+    input.set_rumble_strength(s.rumble_strength);
+    input.set_stick_deadzone(s.stick_deadzone);
 }
 
 // The player's data folder, as host/run.cpp's default_data_dir finds it.
@@ -157,7 +160,11 @@ int main(int argc, char** argv) {
     for (uint64_t frame = 0; frames < 0 || frame < uint64_t(frames); ++frame) {
         if (menu) window->pump(&input, [&](const SDL_Event& e) { return menu->handle(e); });
         else window->pump(&input);
-        if (window->quit_requested() || (menu && menu->quit_requested())) break;
+        if (window->quit_requested() || (menu && menu->quit_requested())) {
+            // The window closed with the menu up: its changes saved, as the game does (d3d.cpp), not lost.
+            if (menu && menu->open()) menu->close_and_save();
+            break;
+        }
         draw_card(*renderer, frame);
         if (menu) menu->tick();
         renderer->present();

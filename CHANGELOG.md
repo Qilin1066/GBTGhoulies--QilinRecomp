@@ -11,6 +11,12 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+- Settings file: one saved as UTF-16 (Notepad's "Unicode") or with old Mac line endings now reads correctly (every setting fell back to its default, with a warning a line); `;` comment lines are allowed; each warning says what the setting takes (`0-100 expected`, `"vsink" isn't a setting in [display]`)
+- A `ghoulies.ini` that is a link to a copy elsewhere (a synced folder) is saved through the link instead of being replaced by a file
+- Settings menu: F11 and Alt+Enter switch full screen while the menu is open; a key can be removed with the keyboard or a controller (choose it), not only by right-clicking; pressing a reserved key while binding says why nothing happened; binding a controller button with no controller connected says so instead of waiting; an unplugged sound device is marked "not connected"; an anisotropy level above the GPU's maximum is labelled
+- The log names an unknown key name, and a fifth controller, once instead of on every settings change or reconnect
+- Sound: a voice routed at above full volume no longer reports itself silent to the game, and releasing a submix buffer that a finished, released stream still pointed at no longer stops the game
+
 ## [0.53.0] - 2026-12-17
 
 - `qilin identify` names the release with `build.hpp`'s `select_build`: the USA build by its `default.xbe`'s SHA-256 (it went by the title ID and timestamp, leaving a changed `default.xbe` to `qilin_run`); a Europe and Japan disc as an unchecked release, with its SHA-256, timestamp, title ID and regions, and that it can't be built yet (exit 3); the USA certificate on another SHA-256 as changed or damaged. Its JSON adds `"build"` and `"checked"`. `qilin_run` runs the `default.xbe` the game was lifted from (the lift records its SHA-256 in `gen/build.cpp`, `kBuildSha256`), not only the USA one.
