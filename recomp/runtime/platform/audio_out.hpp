@@ -42,6 +42,11 @@ public:
     // Before a mixer catch-up: after a long stall, discard stale output and
     // play only the last cushion of newly mixed frames. Captures are separate.
     void prepare_catch_up(uint64_t frames);
+    // Silence up to the cushion, where the queue has run short of it: when
+    // the mix starts (DirectSoundCreate, seconds after the device opened)
+    // and resumes after a pause, so the first blocks after don't arrive at
+    // an empty queue and crackle while the slow trim rebuilds it.
+    void prime();
 
     uint32_t channels() const { return channels_; }
     // For the sound log: frames queued for the device (-1 if unknown), and

@@ -450,6 +450,10 @@ void mmio_write32(uint32_t addr, uint32_t value, uint32_t at) {
     }
     std::fflush(stderr);
     qilin::report_fatal(strf("Stopped at %08X: %s", guest_addr, why).c_str());  // shown on iPadOS (fatal.hpp)
+    // The files the game wrote, closed, and the save history's copies still
+    // queued, written: a save the game has just begun rewriting is otherwise
+    // lost with its copy (kernel_io.cpp's Closer).
+    host::finish_file_work();
     std::_Exit(3);  // other guest threads may be blocked: no static destructors
 }
 

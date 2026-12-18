@@ -68,6 +68,7 @@ constexpr uint32_t kDsOk = 0;
 // E_OUTOFMEMORY, DSERR_FXUNAVAILABLE, E_INVALIDARG: what the library returns
 // when its memory runs out, a hardware limit is reached, or a parameter is bad.
 constexpr uint32_t kDsOutOfMemory = 0x8007000E, kDsFxUnavailable = 0x88780032, kDsInvalidParam = 0x80070057;
+constexpr uint32_t kDsInvalidCall = 0x88780032;  // DSERR_INVALIDCALL, MAKE_DSHRESULT(50)
 constexpr uint32_t kNotifyStop = 0xFFFFFFFFu;  // DSBPN_OFFSETSTOP
 // XMEDIAPACKET status values (the XDK's: S_OK, E_PENDING, E_ABORT).
 constexpr uint32_t kPacketSuccess = 0, kPacketPending = 0x8000000Au, kPacketFlushed = 0x80004004u;
@@ -324,6 +325,22 @@ void mix_block(DirectSound& d, uint32_t n) {
     }
 }
 
+// The cursor moved, or the voice started or stopped, between mix blocks
+// (Play, Stop, SetCurrentPosition, SetBufferData; the lock held): the next
+// block judges its notifications from here. Without it a Stop fired every
+// offset past the stop point, a jump every offset between the old and the
+// new cursor, and the block after a Play none at all. A stop signals
+// DSBPN_OFFSETSTOP, as the original's does, and no offset on the way.
+void notify_moved(Buffer& b) {
+    if (b.notifies.empty()) return;
+    const bool on = b.voice.playing();
+    if (b.notify_playing && !on)
+        for (const Buffer::Notify& note : b.notifies)
+            if (note.offset == kNotifyStop) ds().notify_events.push_back(note.event);
+    b.notify_pos = b.voice.position_bytes();
+    b.notify_playing = on;
+}
+
 // Brings the mix up to now (the lock held).
 void catch_up_locked() {
     DirectSound& d = ds();
@@ -482,6 +499,7 @@ void direct_sound_create(rt::Context& c) {
     if (!d.object) {
         d.object = guest_object(c);
         d.epoch = host::clock::now();
+        if (d.out) d.out->prime();
         d.mem = c.mem, d.mem_size = c.mem_size;
         // With virtual time the mix is brought up to the clock only from the
         // game's own threads (pump_audio, the calls), so completions come at
@@ -607,6 +625,7 @@ void set_buffer_data(rt::Context& c) {
     Buffer& b = buffer(c, arg(c, 0), "IDirectSoundBuffer_SetBufferData");
     if (b.voice.submix()) unmodelled("IDirectSoundBuffer_SetBufferData", "sample data for a submix buffer");
     b.voice.stop();
+    notify_moved(b);
     b.synchronized_loop.reset();
     uint32_t data = arg(c, 1);
     const uint32_t bytes = arg(c, 2);
@@ -713,11 +732,15 @@ BUFFER_SETTER(use_3d_voice_data, 8, {
 })
 BUFFER_SETTER(set_loop_region, 12, b.voice.set_loop_region(arg(c, 1), arg(c, 2)))
 BUFFER_SETTER(set_play_region, 12, b.voice.set_play_region(arg(c, 1), arg(c, 2)))
-BUFFER_SETTER(set_current_position, 8, b.voice.set_position(arg(c, 1)))
+BUFFER_SETTER(set_current_position, 8, {
+    b.voice.set_position(arg(c, 1));
+    notify_moved(b);
+})
 BUFFER_SETTER(stop, 4, {
     b.synchronized_loop.reset();
     if (b.voice.submix()) b.submix_played = false;
     else b.voice.stop();
+    notify_moved(b);
 })
 
 // HRESULT Set3DVoiceData(LPDIRECTSOUNDBUFFER, LPCDS3DVOICEDATA): the 3D
@@ -884,6 +907,7 @@ void play(rt::Context& c) {
         if (flags & 2) b.voice.set_position(0);
         if (arm || b.synchronized_loop) b.synchronized_loop = (flags & 1) != 0;
         else b.voice.play((flags & 1) != 0);
+        notify_moved(b);
     }
     ret(c, kDsOk, 16);
 }
@@ -907,6 +931,7 @@ void stop_ex(rt::Context& c) {
     } else {
         b.voice.stop();
     }
+    notify_moved(b);
     ret(c, kDsOk, 16);
 }
 
@@ -1268,6 +1293,7 @@ void synch_playback(rt::Context& c) {
         if (b->synchronized_loop) {
             b->voice.play(*b->synchronized_loop);
             b->synchronized_loop.reset();
+            notify_moved(*b);
         }
     }
     ret(c, kDsOk, 4);
@@ -1306,7 +1332,7 @@ void voice_properties(rt::Context& c) {
         st(c, out + 4 + 8 * i, bin);
         st(c, out + 8 + 8 * i, uint32_t(volume));
     }
-    st(c, out + 0x44, uint32_t(int32_t(int16_t(v.pitch))));
+    st(c, out + 0x44, uint32_t(std::clamp<int32_t>(v.pitch, -32768, 32767)));  // as the mixer has it (wrapped, SetPitch(40000) read back as a low pitch)
     for (uint32_t k = 0; k < 5; ++k) st(c, out + 0x48 + 4 * k, 0);
     ret(c, kDsOk, 8);
 }
@@ -1354,7 +1380,7 @@ void set_notification_positions(rt::Context& c) {
     Lock lock_(ds().m);
     catch_up(c);
     Buffer& b = buffer(c, arg(c, 0), fn);
-    if (b.voice.playing()) unmodelled(fn, "changing a playing buffer's notifications (the original refuses: DSERR_INVALIDCALL)");
+    if (b.voice.playing()) return ret(c, kDsInvalidCall, 12);  // the original refuses a playing buffer's
     b.notifies = std::move(notifies);
     b.notify_pos = b.voice.position_bytes();
     b.notify_playing = false;
@@ -1473,6 +1499,7 @@ void pause_audio(bool paused) {
     } else {
         d.epoch += host::clock::now() - d.paused_at;
         d.paused = false;
+        if (d.out) d.out->prime();
     }
 }
 

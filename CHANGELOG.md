@@ -11,6 +11,19 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+- macOS, Linux and Android: the game's threads get a 16 MB stack, as on Windows (they had the system's default: 512 KB on macOS, about 1 MB on Android); Linux and macOS: a crash from a stack overflow is now said in run-errors.log (the crash handler runs on a stack of its own)
+- A stop the port reports (a part of the game it doesn't do yet) first finishes writing the files the game wrote and the save history's copies, so a save the game had just begun rewriting isn't lost with its backup
+- A save that can't be written because the disk is full is reported to the game as a full disk, not as "access denied"
+- XcSHAUpdate and XcHMAC (the save signatures) hash the game's memory where it is, and a length past the end of the address space stops with a message naming it instead of an out-of-memory exception
+- Kernel: NtYieldExecution gives way to a ready thread of lower priority too, as the console's does; an alertable wait on an object that is already signalled returns it, leaving a queued APC for the next alertable wait; a thread suspended while waiting takes nothing it waits on until it's resumed
+- Kernel: NtQueryDirectoryFile refuses a buffer too small for an entry before resetting its event, and on a short buffer gives the name's length as written; RtlTimeToTimeFields reads a time before 1601 (an unset FILETIME) as 1601-01-01 instead of stopping the game; NtQuerySymbolicLinkObject's buffer too small is STATUS_BUFFER_TOO_SMALL, an error, as the kernel's
+- Sound: play-cursor notifications follow Stop, Play and SetCurrentPosition made between mix blocks (a Stop signalled every position past the cursor, a jump every position between, and the first block after a Play none); the 60 ms cushion ahead of the sound device is put back when the game's sound starts and after the settings menu closes; SetNotificationPositions on a playing buffer gets DSERR_INVALIDCALL instead of stopping the game; GetVoiceProperties reads a pitch past the mixer's range at its end, not wrapped
+- `qilin_run` refuses options that would be ignored or replaced without a word: `--press ""`, an option given twice, two scripts for one controller port, `--frames 0` and `--dump-every` without `--dump-frames`
+- `aspect` in ghoulies.ini outside 4:3 to 4:1 is named in the log and left at its default, as the file's comment says
+- `qilin identify` finds the disc's folders where a file of the same name in other capitals is beside them (a case-sensitive folder: `Bundles` the file, `bundles` the folder)
+- `qilin anchors`: a pattern whose address is past its last byte keeps its `|`
+- SetTextureState_BumpEnv with a state number that isn't a bump-environment one stops with its name instead of writing another state's slot
+- docs: recompiler-core.md and the roadmap give `qilin cfg`'s 8,830 functions (111 data-as-code functions dropped)
 - Launcher settings: the full-screen choice says `on`/`off`, as the game writes `fullscreen` in ghoulies.ini (it said `true`/`false`, so once the game had saved its settings neither of the launcher's choices showed as the one set)
 - Settings: lines from a newer version, or sections this version doesn't know, are kept when the settings are saved; a key given to two controls by hand is named in the log and on the Controls page; a settings file that exists but can't be read (a cloud copy not downloaded, no permission) is no longer replaced with the defaults when the menu closes or F3/F11 is pressed
 - Rumble: a long rumble no longer stops after about 65 seconds, and the game's rumble resumes after the window gets the focus back or the settings menu closes

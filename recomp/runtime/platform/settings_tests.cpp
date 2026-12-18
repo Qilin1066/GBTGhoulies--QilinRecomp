@@ -176,6 +176,16 @@ int main() {
     // The picture's shape and the render resolution.
     {
         Settings s = default_settings();
+        {
+            // Shapes outside 4:3 to 4:1 are named and left at the default.
+            std::vector<std::string> aspect_warnings;
+            const Settings narrow = parse_settings("[display]\naspect = 1:1\n", aspect_warnings);
+            const Settings wide = parse_settings("[display]\naspect = 5:1\n", aspect_warnings);
+            CHECK(aspect_warnings.size() == 2 && narrow.aspect_w == default_settings().aspect_w && wide.aspect_h == default_settings().aspect_h);
+            const Settings edge = parse_settings("[display]\naspect = 4:1\n", aspect_warnings);
+            const Settings original = parse_settings("[display]\naspect = 4:3\n", aspect_warnings);
+            CHECK(aspect_warnings.size() == 2 && edge.aspect_w == 4 && edge.aspect_h == 1 && original.aspect_h == 3);
+        }
         CHECK(aspect_ratio(s, 2.0f) == 2.0f);  // auto: the screen's own
         s.aspect_w = 4, s.aspect_h = 3;
         CHECK(aspect_ratio(s, 2.0f) > 1.33f && aspect_ratio(s, 2.0f) < 1.34f);

@@ -169,6 +169,13 @@ void AudioOut::failed() {
     retry_at_ = SDL_GetTicks() + kDeviceCheckMs;
 }
 
+void AudioOut::prime() {
+    const int queued = queued_frames();
+    if (queued < 0 || uint32_t(queued) >= target_frames_) return;
+    const std::vector<float> silence(size_t(target_frames_ - uint32_t(queued)) * channels_, 0.0f);
+    if (!SDL_PutAudioStreamData(stream_, silence.data(), int(silence.size() * sizeof(float)))) failed();
+}
+
 int AudioOut::queued_frames() const {
     if (!stream_) return -1;
     const int bytes = SDL_GetAudioStreamQueued(stream_);

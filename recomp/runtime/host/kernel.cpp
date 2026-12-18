@@ -799,8 +799,9 @@ int64_t days_from_civil(int64_t y, unsigned m, unsigned d) {
 // VOID RtlTimeToTimeFields(PLARGE_INTEGER Time, PTIME_FIELDS) (305)
 void rtl_time_to_time_fields(rt::Context& c) {
     const rt::Mem m = mem(c);
-    const int64_t t = int64_t(rt::ld64(m, arg(c, 0), 0));
-    if (t < 0) rt::trap(kernel_addr(305), "RtlTimeToTimeFields: a time before 1601 isn't modelled");
+    // A time before 1601 (a FILETIME never set, a damaged save's) reads as
+    // 1601-01-01: the console's gives meaningless fields, not a stop.
+    const int64_t t = std::max<int64_t>(0, int64_t(rt::ld64(m, arg(c, 0), 0)));
     const uint32_t f = arg(c, 1);
     const int64_t ms = t / kTicksPerMs, days = ms / kMsPerDay;
     const uint32_t in_day = uint32_t(ms % kMsPerDay);

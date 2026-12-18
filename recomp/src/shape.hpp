@@ -34,6 +34,9 @@ struct BytePattern {
     static std::expected<BytePattern, std::string> parse(std::string_view text);
 };
 
+// The pattern as parse() reads it: hex bytes, "??", and the "|" before the address.
+std::string pattern_text(const BytePattern& p);
+
 // Where the pattern matches in the XBE's code sections (their file-backed
 // bytes), at most `limit` matches.
 std::vector<uint32_t> find_pattern(const Xbe& xbe, const BytePattern& pattern, size_t limit = 2);

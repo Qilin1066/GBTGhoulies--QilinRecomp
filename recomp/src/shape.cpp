@@ -85,6 +85,19 @@ std::expected<BytePattern, std::string> BytePattern::parse(std::string_view text
     return p;
 }
 
+std::string pattern_text(const BytePattern& p) {
+    std::string text;
+    for (size_t k = 0; k < p.bytes.size(); ++k) {
+        if (p.offset && k == p.offset) text += '|';
+        text += p.fixed[k] ? std::format("{:02X}", p.bytes[k]) : "??";
+    }
+    // An address just past every byte (only a lead matched: the code at it
+    // didn't decode) keeps its "|": without it the pattern named the lead's
+    // first byte instead.
+    if (p.offset && p.offset == p.bytes.size()) text += '|';
+    return text;
+}
+
 std::vector<uint32_t> find_pattern(const Xbe& xbe, const BytePattern& pattern, size_t limit) {
     return find_in_code(xbe, pattern, limit);
 }
@@ -124,15 +137,6 @@ bool append_masked(const Xbe& xbe, const XbeSection& section, uint32_t from, uin
         a += ins.length;
     }
     return true;
-}
-
-std::string pattern_text(const BytePattern& p) {
-    std::string text;
-    for (size_t k = 0; k < p.bytes.size(); ++k) {
-        if (p.offset && k == p.offset) text += '|';
-        text += p.fixed[k] ? std::format("{:02X}", p.bytes[k]) : "??";
-    }
-    return text;
 }
 
 // The end of the instruction at `a`, or 0 where the bytes don't decode.

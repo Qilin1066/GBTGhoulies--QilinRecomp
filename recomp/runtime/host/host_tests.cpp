@@ -440,7 +440,7 @@ int main() {
             CHECK(g.u32(length) == 28 && (g.u32(target) & 0xFFFF) == 28);
             CHECK(std::memcmp(g.ram.get() + text, "\\Device\\Harddisk0\\Partition1", 28) == 0);
             g.put32(target, 8u << 16);
-            CHECK(g.call("NtQuerySymbolicLinkObject", {link, target, length}) == 0x80000005 && g.u32(length) == 28);
+            CHECK(g.call("NtQuerySymbolicLinkObject", {link, target, length}) == 0xC0000023 && g.u32(length) == 28);
             CHECK(g.call("NtQuerySymbolicLinkObject", {0xFFFCu, target, length}) == 0xC0000008);
             CHECK(g.call("NtClose", {link}) == 0);
             CHECK(g.call("IoDeleteSymbolicLink", {g.object_string("\\??\\T:")}) == 0);
@@ -539,6 +539,12 @@ int main() {
         CHECK(g.call("NtQueryDirectoryFile", {dir, 0, 0, 0, iosb, buf, 0x200, 1, mask, 0}) == 0);
         CHECK(g.u32(buf + 40) == 10 && g.u32(buf + 60) == 10 && std::memcmp(g.ram.get() + buf + 64, "Common.dat", 10) == 0);
         CHECK(g.call("NtQueryDirectoryFile", {dir, 0, 0, 0, iosb, buf, 0x200, 1, 0, 0}) == 0x80000006);  // STATUS_NO_MORE_FILES
+        // A buffer short of the name: what fitted, and its length; one short
+        // of the fixed part: refused before anything is read.
+        CHECK(g.call("NtQueryDirectoryFile", {dir, 0, 0, 0, iosb, buf, 64 + 4, 1, mask, 1}) == 0x80000005);
+        CHECK(g.u32(buf + 60) == 4 && g.u32(iosb + 4) == 68);
+        CHECK(g.call("NtQueryDirectoryFile", {dir, 0, 0, 0, iosb, buf, 63, 1, mask, 1}) == 0xC0000004);
+        CHECK(g.call("NtQueryDirectoryFile", {dir, 0, 0, 0, iosb, buf, 0x200, 1, 0, 0}) == 0x80000006);
         // A mask that matches nothing, in a directory that isn't empty, is no
         // such file (XAPI's FindFirstFile: ERROR_FILE_NOT_FOUND), on the
         // restarted scan and on the calls after it.
@@ -944,6 +950,22 @@ int main() {
                     CHECK(guest.call_xdk("IDirectSoundBuffer_Release", {handle}) == 0);
                 }
             }
+            {
+                // A playing buffer's notifications aren't changed: the
+                // original's DSERR_INVALIDCALL, not a stop. A pitch past the
+                // mixer's range reads back at its end, not wrapped.
+                guest.put32(desc + 8, 4096);
+                CHECK(guest.call_xdk("IDirectSound_CreateSoundBuffer", {device, desc, result, 0}) == 0);
+                const uint32_t handle = guest.u32(result), props = guest.alloc(0x5C);
+                CHECK(guest.call_xdk("IDirectSoundBuffer_Play", {handle, 0, 0, 1}) == 0);
+                CHECK(guest.call_xdk("IDirectSoundBuffer_SetNotificationPositions", {handle, 0, 0}) == 0x88780032);
+                CHECK(guest.call_xdk("IDirectSoundBuffer_Stop", {handle}) == 0);
+                CHECK(guest.call_xdk("IDirectSoundBuffer_SetNotificationPositions", {handle, 0, 0}) == 0);
+                CHECK(guest.call_xdk("IDirectSoundBuffer_SetPitch", {handle, 40000}) == 0);
+                CHECK(guest.call_xdk("IDirectSoundBuffer_GetVoiceProperties", {handle, props}) == 0);
+                CHECK(guest.u32(props + 0x44) == 32767);
+                CHECK(guest.call_xdk("IDirectSoundBuffer_Release", {handle}) == 0);
+            }
             std::this_thread::sleep_for(std::chrono::milliseconds(15));
             host::pump_audio(guest.c);
         }
@@ -1236,6 +1258,9 @@ int main() {
         put64(time, 0);
         g.call("RtlTimeToTimeFields", {time, fields});
         CHECK(is(1601, 1, 1, 0, 0, 0, 0, 1));  // a Monday
+        put64(time, ~uint64_t(0));  // before 1601 (an unset FILETIME): the earliest, not a stop
+        g.call("RtlTimeToTimeFields", {time, fields});
+        CHECK(is(1601, 1, 1, 0, 0, 0, 0, 1));
         put64(time, 116444736000000000ull);    // the Unix epoch
         g.call("RtlTimeToTimeFields", {time, fields});
         CHECK(is(1970, 1, 1, 0, 0, 0, 0, 4));  // a Thursday
@@ -1317,7 +1342,7 @@ int main() {
         host::set_memory_map(map);
         host::vm().init(g.ram.get(), 0x10000, 0x80000);
         host::init_main_thread(g.c, map.kpcr(), map.kthread(), map.stack_top(), 0x10000, 0);
-        constexpr uint32_t return_thread = 0x12340000, exit_thread = 0x12340004, abandon_mutants = 0x12340008;
+        constexpr uint32_t return_thread = 0x12340000, exit_thread = 0x12340004, abandon_mutants = 0x12340008, wait_event = 0x12340010;
         host::sched::init_main(g.c, map.kthread(),
             [](rt::Context& thread_context, uint32_t fn, std::initializer_list<uint32_t> args) {
                 if (fn == return_thread) return;
@@ -1334,6 +1359,11 @@ int main() {
                     rt::call_unlifted(thread_context, host::kernel_addr(api->ordinal));
                     return thread_context.eax;
                 };
+                if (fn == wait_event) {
+                    CHECK(call_kernel("NtWaitForSingleObject", {*args.begin(), 0, 0}) == 0);
+                    g_io_completion = {fn};
+                    return;
+                }
                 if (fn == abandon_mutants) {
                     const uint32_t handles = *args.begin();
                     const uint32_t existing = rt::ld32(mem, handles + 4, 0);
@@ -1624,6 +1654,41 @@ int main() {
             CHECK(g.call("NtQueueApcThread", {thread, 1, 2, 3, 4}) == 0xC0000001);
             CHECK(g.call("NtClose", {thread}) == 0);
         }
+        {
+            // NtYieldExecution gives way to a ready thread below the caller's
+            // priority too (SwitchToThread waiting on a lower one's work).
+            constexpr uint32_t lower_work = 0x1234000C;
+            g_io_completion.clear();
+            CHECK(g.call("PsCreateSystemThreadEx", {out, 0, 0, 0, 0, lower_work, 0, 0, 0, 0}) == 0);
+            const uint32_t worker = g.u32(out);
+            g.call("KeSetBasePriorityThread", {map.kthread(), 2});
+            CHECK(g_io_completion.empty());
+            CHECK(g.call("NtYieldExecution", {}) == 0);
+            CHECK(!g_io_completion.empty() && g_io_completion.front() == lower_work);
+            g.call("KeSetBasePriorityThread", {map.kthread(), 0});
+            CHECK(g.call("NtWaitForSingleObject", {worker, 0, 0}) == 0 && g.call("NtClose", {worker}) == 0);
+            CHECK(g.call("NtYieldExecution", {}) == 0x40000024);  // nothing ready: STATUS_NO_YIELD_PERFORMED
+            g_io_completion.clear();
+        }
+        {
+            // A suspended waiter takes nothing: the sync event set meanwhile
+            // stays set, and goes to it when it's resumed.
+            const uint32_t snapshot = g.alloc(8);
+            CHECK(g.call("NtCreateEvent", {out, 0, 1, 0}) == 0);
+            const uint32_t sync_event = g.u32(out);
+            CHECK(g.call("PsCreateSystemThreadEx", {out, 0, 0, 0, 0, wait_event, sync_event, 0, 0, 0}) == 0);
+            const uint32_t waiter = g.u32(out);
+            CHECK(g.call("KeDelayExecutionThread", {0, 0, immediate}) == 0);  // it runs, and waits
+            CHECK(g.call("NtSuspendThread", {waiter, previous}) == 0 && g.u32(previous) == 0);
+            CHECK(g.call("NtSetEvent", {sync_event, previous}) == 0);
+            CHECK(g.call("NtQueryEvent", {sync_event, snapshot}) == 0 && g.u32(snapshot + 4) == 1 && g_io_completion.empty());
+            CHECK(g.call("NtResumeThread", {waiter, previous}) == 0 && g.u32(previous) == 1);
+            CHECK(g.call("NtQueryEvent", {sync_event, snapshot}) == 0 && g.u32(snapshot + 4) == 0);
+            CHECK(g.call("NtWaitForSingleObject", {waiter, 0, 0}) == 0);
+            CHECK(g_io_completion == std::vector<uint32_t>({wait_event}));
+            g_io_completion.clear();
+            CHECK(g.call("NtClose", {waiter}) == 0 && g.call("NtClose", {sync_event}) == 0);
+        }
         const uint32_t mutant_handles = g.alloc(8);
         CHECK(g.call("NtCreateMutant", {mutant_handles + 4, 0, 0}) == 0);
         CHECK(g.call("PsCreateSystemThreadEx", {out, 0, 0, 0, 0, abandon_mutants, mutant_handles, 0, 0, 0}) == 0);
@@ -1762,7 +1827,8 @@ int main() {
         CHECK(g.call("NtQueryDirectoryFile", {directory, completion_event, 0x12345, 0x54321, iosb, buffer, 128, 1, mask, 0}) == 0);
         CHECK(g.u32(iosb + 4) == 73 && g_io_completion.empty());
         CHECK(g.call("NtWaitForSingleObject", {completion_event, 0, immediate}) == 0);
-        CHECK(g.call("NtWaitForSingleObject", {completion_event, 1, immediate}) == 0xC0);
+        CHECK(g.call("NtWaitForSingleObject", {completion_event, 1, immediate}) == 0 && g_io_completion.empty());  // the set event first
+        CHECK(g.call("KeDelayExecutionThread", {1, 1, immediate}) == 0xC0);
         CHECK(g_io_completion == std::vector<uint32_t>({0x12345, 0x54321, iosb, 0}));
         CHECK(g.call("NtClearEvent", {completion_event}) == 0);
         CHECK(g.call("NtQueryDirectoryFile", {directory, completion_event, 0, 0, iosb, buffer, 128, 1, 0, 0}) == 0x80000006);
@@ -1776,7 +1842,8 @@ int main() {
         CHECK(g.call("NtDeviceIoControlFile", {device, completion_event, 0x12345, 0x54321, iosb, 0x74004, 0, 0, buffer, 32}) == 0);
         CHECK(g.u32(iosb + 4) == 32);
         CHECK(g.call("NtWaitForSingleObject", {completion_event, 0, immediate}) == 0);
-        CHECK(g.call("NtWaitForSingleObject", {completion_event, 1, immediate}) == 0xC0);
+        CHECK(g.call("NtWaitForSingleObject", {completion_event, 1, immediate}) == 0 && g_io_completion.empty());  // the set event first
+        CHECK(g.call("KeDelayExecutionThread", {1, 1, immediate}) == 0xC0);
         CHECK(g_io_completion == std::vector<uint32_t>({0x12345, 0x54321, iosb, 0}));
         CHECK(g.call("NtClearEvent", {completion_event}) == 0);
         CHECK(g.call("NtFsControlFile", {device, completion_event, 0, 0, iosb, 0x90020, 0, 0, 0, 0}) == 0);
@@ -1789,7 +1856,8 @@ int main() {
         CHECK(g.call("NtReadFile", {raw, completion_event, 0x12345, 0x54321, iosb, sector, 512, offset}) == 0);
         CHECK(g.u32(iosb + 4) == 512);
         CHECK(g.call("NtWaitForSingleObject", {completion_event, 0, immediate}) == 0);
-        CHECK(g.call("NtWaitForSingleObject", {completion_event, 1, immediate}) == 0xC0);
+        CHECK(g.call("NtWaitForSingleObject", {completion_event, 1, immediate}) == 0 && g_io_completion.empty());  // the set event first
+        CHECK(g.call("KeDelayExecutionThread", {1, 1, immediate}) == 0xC0);
         CHECK(g_io_completion == std::vector<uint32_t>({0x12345, 0x54321, iosb, 0}));
         CHECK(g.call("NtClose", {raw}) == 0);
         CHECK(g.call("NtClose", {completion_event}) == 0);

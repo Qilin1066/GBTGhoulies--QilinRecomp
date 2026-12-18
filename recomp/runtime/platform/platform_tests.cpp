@@ -340,6 +340,13 @@ int main() {
         output.prepare_catch_up(480);
         output.push(samples, 480);
         CHECK(output.pushed() - pushed == 3360);
+        // Once the queue has played out, prime() puts the cushion back
+        // (silence, not counted as pushed); a full queue is left alone.
+        SDL_Delay(200);
+        output.prime();
+        CHECK(output.queued_frames() >= 1800 && output.queued_frames() <= 2880);
+        output.prime();
+        CHECK(output.queued_frames() <= 2880 && output.pushed() - pushed == 3360);
     }
     CHECK(!SDL_WasInit(SDL_INIT_AUDIO)); // balanced subsystem ownership
     return failures ? 1 : 0;

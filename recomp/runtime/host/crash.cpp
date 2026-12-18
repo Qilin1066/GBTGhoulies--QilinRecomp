@@ -38,6 +38,7 @@
 #include <unistd.h>
 
 #include <cstddef>
+#include <vector>
 #endif
 
 #ifndef QILIN_VERSION
@@ -181,7 +182,9 @@ void report_crashes() {
 #else
     struct sigaction action {};
     action.sa_sigaction = crashed;
-    action.sa_flags = SA_SIGINFO | SA_RESETHAND;
+    // On the thread's alternate stack (guard_thread_stack): a stack overflow
+    // faults with no room left on the thread's own stack to run the handler.
+    action.sa_flags = SA_SIGINFO | SA_RESETHAND | SA_ONSTACK;
     sigemptyset(&action.sa_mask);
     for (const int sig : {SIGSEGV, SIGBUS, SIGILL, SIGFPE}) sigaction(sig, &action, nullptr);
 #endif
@@ -194,6 +197,31 @@ void guard_thread_stack() {
     // it a stack overflow ends the process with nothing said.
     ULONG size = 64 * 1024;
     SetThreadStackGuarantee(&size);
+#else
+    // The same elsewhere: an alternate signal stack for this thread, which
+    // the crash handler and guest_ram.cpp's fault handler (both SA_ONSTACK)
+    // run on, so a stack overflow is still reported in run-errors.log.
+    // Released when the thread ends.
+    struct AltStack {
+        std::vector<char> memory;
+        bool installed = false;
+        AltStack() : memory(size_t(64) * 1024) {
+            stack_t ss{};
+            ss.ss_sp = memory.data();
+            ss.ss_size = memory.size();
+            installed = sigaltstack(&ss, nullptr) == 0;
+        }
+        ~AltStack() {
+            if (!installed) return;
+            stack_t ss{};
+            ss.ss_flags = SS_DISABLE;
+            sigaltstack(&ss, nullptr);
+        }
+        AltStack(const AltStack&) = delete;
+        AltStack& operator=(const AltStack&) = delete;
+    };
+    thread_local AltStack alt;
+    (void)alt;
 #endif
 }
 

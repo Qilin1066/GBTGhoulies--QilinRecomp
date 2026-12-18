@@ -55,7 +55,7 @@ std::atomic<std::chrono::steady_clock::rep> g_last_game_read{0};  // when its la
 constexpr uint32_t kSuccess = 0, kNoMoreFiles = 0x80000006, kBufferOverflow = 0x80000005,
                    kInfoLengthMismatch = 0xC0000004, kInvalidHandle = 0xC0000008, kInvalidParameter = 0xC000000D, kObjectTypeMismatch = 0xC0000024,
                    kNoSuchFile = 0xC000000F, kInvalidDeviceRequest = 0xC0000010, kBufferTooSmall = 0xC0000023, kEndOfFile = 0xC0000011,
-                   kAccessDenied = 0xC0000022, kObjectNameInvalid = 0xC0000033, kNameNotFound = 0xC0000034,
+                   kAccessDenied = 0xC0000022, kDiskFull = 0xC000007F, kObjectNameInvalid = 0xC0000033, kNameNotFound = 0xC0000034,
                    kNameCollision = 0xC0000035, kPathNotFound = 0xC000003A, kDeletePending = 0xC0000056, kWriteProtected = 0xC00000A2,
                    kFileIsADirectory = 0xC00000BA, kDirectoryNotEmpty = 0xC0000101, kNotADirectory = 0xC0000103;
 
@@ -63,6 +63,9 @@ uint32_t filesystem_status(const std::error_code& ec, uint32_t missing = kPathNo
     if (ec == std::errc::no_such_file_or_directory) return missing;
     if (ec == std::errc::not_a_directory) return kNotADirectory;
     if (ec == std::errc::directory_not_empty) return kDirectoryNotEmpty;
+    // A full disk is the game's "disk full", not "access denied" (XAPI's
+    // ERROR_DISK_FULL), which a save screen tells apart.
+    if (ec == std::errc::no_space_on_device || ec == std::errc::file_too_large) return kDiskFull;
     return kAccessDenied;
 }
 
@@ -1003,7 +1006,11 @@ void transfer(rt::Context& c, bool write, const char* fn) {
         } else if (file_io::write(*h->file, off, reinterpret_cast<const char*>(c.mem + buf), len)) {
             done = len;
         } else {
-            status = kAccessDenied;
+            // A stream doesn't say why; a disk without room for the bytes is
+            // the game's "disk full" (XAPI's ERROR_DISK_FULL).
+            std::error_code space_error;
+            const fs::space_info space = fs::space(h->host.parent_path(), space_error);
+            status = !space_error && space.available < len ? kDiskFull : kAccessDenied;
             h->write_failed = true;
         }
     } else {
@@ -1404,6 +1411,12 @@ void nt_query_directory_file(rt::Context& c) {
         ret(c, h ? kInvalidParameter : kInvalidHandle, 40);
         return;
     }
+    // Too small for an entry's fixed part: refused as the call's parameters
+    // are checked (NT's), before its event is reset or an APC queued.
+    if (len < 64) {
+        ret(c, kInfoLengthMismatch, 40);
+        return;
+    }
     uint32_t event_object;
     if (!begin_io_completion(c, event_object)) return;
     if (!h->scanned || restart) {
@@ -1434,10 +1447,6 @@ void nt_query_directory_file(rt::Context& c) {
     const fs::path p = h->entries[h->cursor].path();
     const std::string name = qilin::utf8_path(p.filename());
     const uint32_t need = 64 + uint32_t(name.size());
-    if (len < 64) {
-        complete_io(c, event_object, kInfoLengthMismatch, 0);
-        return;
-    }
     const uint64_t t = filetime(p), n = host_size(p);
     st(c, out, 0);
     st(c, out + 4, uint32_t(h->cursor));
@@ -1445,8 +1454,10 @@ void nt_query_directory_file(rt::Context& c) {
     st64(c, out + 40, n);
     st64(c, out + 48, (n + 0xFFF) & ~uint64_t(0xFFF));
     st(c, out + 56, attributes(p, h->device->writable));
-    st(c, out + 60, uint32_t(name.size()));
+    // The name's length as written: on a short buffer, what fitted (FastFat's),
+    // so a caller reading FileNameLength bytes stays within what it was given.
     const uint32_t fit = std::min<uint32_t>(uint32_t(name.size()), len - 64);
+    st(c, out + 60, fit);
     for (uint32_t k = 0; k < fit; ++k) rt::st8(mem(c), out + 64 + k, uint8_t(name[k]), 0);
     ++h->cursor;
     h->returned = true;
@@ -1565,7 +1576,10 @@ void nt_query_symbolic_link_object(rt::Context& c) {
     const uint32_t n = uint32_t(h->object.size());
     if (plen) st(c, plen, n);
     if (n > max) {
-        ret(c, kBufferOverflow, 12);
+        // An error, as the kernel's (STATUS_BUFFER_TOO_SMALL): nothing was
+        // copied. BUFFER_OVERFLOW is a warning, which a caller testing
+        // NT_SUCCESS-style for "not an error" takes as a target it was given.
+        ret(c, kBufferTooSmall, 12);
         return;
     }
     for (uint32_t k = 0; k < n; ++k) rt::st8(mem(c), buf + k, uint8_t(h->object[k]), 0);

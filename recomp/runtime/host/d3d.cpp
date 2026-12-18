@@ -5000,6 +5000,9 @@ void set_tex_coord_index(rt::Context& c) {
 void set_bump_env(rt::Context& c) {
     const uint32_t stage = arg(c, 0), state = arg(c, 1);
     texture_stage_check("D3DDevice_SetTextureState_BumpEnv", stage);
+    // BUMPENVMAT00 to BUMPENVLOFFSET only: another number would land in
+    // another state's slot (or past the stage's row, in the next stage's).
+    if (state < 0x16 || state > 0x1B) unmodelled("D3DDevice_SetTextureState_BumpEnv", strf("texture state %#x", state));
     st(c, texture_state_slot(stage, state), arg(c, 2));
     ret(c, c.eax, 12);
 }

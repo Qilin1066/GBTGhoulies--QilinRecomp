@@ -81,9 +81,9 @@ This pass removes functions that are really data decoded as code, and repeats un
 Functions that are the entry point, or direct call/jump targets of surviving functions, are kept but listed by `qilin suspects`.
 
 **Result:**
-- 8,842 functions.
+- 8,830 functions (`qilin cfg` on the USA disc).
 - 0 decode failures and 0 overlaps.
-- 119 data-as-code functions dropped: 46 misaligned seeds and 73 that failed the checks above.
+- 111 data-as-code functions dropped: 38 misaligned seeds and 73 that failed the checks above.
 - 7 suspects remain. All are hardware code in XAPI (`int 0x2D`, far jump, `cli`/`sti`), D3D (`wbinvd`, port I/O) and XPP (`cli`/`sti`). Those libraries get replaced, so none of this is lifted.
 
 ### Complete coverage (v0.4.0)

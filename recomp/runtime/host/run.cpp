@@ -25,6 +25,8 @@
 #include <filesystem>
 #include <memory>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 #include "build.hpp"
 #include "file_store.hpp"
@@ -178,6 +180,8 @@ int main(int argc, char** argv) {
     // isn't one stops with the reason, rather than being taken for the game's
     // path or read as 0. After "--" everything is the path.
     bool options = true;
+    std::vector<std::string_view> given;  // the options seen, each allowed once
+    std::array<bool, 4> pressed{};        // the ports a --press script was given for
     const auto number = [](const char* text, auto& value) {
         const std::string_view input(text);
         const auto [end, error] = std::from_chars(input.data(), input.data() + input.size(), value);
@@ -204,10 +208,20 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "qilin_run: unknown option %s\n", argv[k]);
             return 2;
         }
-        if (std::ranges::contains(valued, a) && (k + 1 >= argc || std::string_view(argv[k + 1]).starts_with("--") ||
-                                                 (a != "--press" && std::string_view(argv[k + 1]).empty()))) {
+        // (--press "" too: an empty variable in a script would run with no presses, unsaid.)
+        if (std::ranges::contains(valued, a) &&
+            (k + 1 >= argc || std::string_view(argv[k + 1]).starts_with("--") || std::string_view(argv[k + 1]).empty())) {
             std::fprintf(stderr, "qilin_run: missing value for %s\n", argv[k]);
             return 2;
+        }
+        // An option given twice: the second used to replace the first, unsaid
+        // (--frames twice, --data-dir twice).
+        if (a != "--press" && a != "--press-port") {
+            if (std::ranges::contains(given, a)) {
+                std::fprintf(stderr, "qilin_run: %s given twice\n", argv[k]);
+                return 2;
+            }
+            given.push_back(a);
         }
         if (a == "--ram-mb") {
             if (!number(argv[++k], ram_mb) || ram_mb < host::kRetailRamMb || ram_mb > host::kMaxRamMb || ram_mb % 4) {
@@ -228,8 +242,8 @@ int main(int argc, char** argv) {
         } else if (a == "--dump-audio") {
             dump_audio = argv[++k];
         } else if (a == "--frames") {
-            if (!number(argv[++k], d3d.max_frames)) {
-                std::fprintf(stderr, "qilin_run: --frames takes a number\n");
+            if (!number(argv[++k], d3d.max_frames) || !d3d.max_frames) {  // (0 would mean never stopping)
+                std::fprintf(stderr, "qilin_run: --frames takes a positive whole number\n");
                 return 2;
             }
         } else if (a == "--press" || a == "--press-port") {
@@ -241,6 +255,14 @@ int main(int argc, char** argv) {
                     return 2;
                 }
                 port = uint32_t(value.front() - '1');
+            }
+            if (!*argv[k + 1]) {
+                std::fprintf(stderr, "qilin_run: controller presses need a script\n");
+                return 2;
+            }
+            if (std::exchange(pressed[port], true)) {
+                std::fprintf(stderr, "qilin_run: two scripts for controller port %u: give one\n", port + 1);
+                return 2;
             }
             std::string why;
             if (!host::set_input_script(argv[++k], &why, port)) {
@@ -269,6 +291,10 @@ int main(int argc, char** argv) {
                 return 2;
             }
         }
+    }
+    if (d3d.dump_every > 1 && d3d.dump_dir.empty()) {
+        std::fprintf(stderr, "qilin_run: --dump-every goes with --dump-frames DIR\n");
+        return 2;
     }
     if (!path) {
         std::fprintf(stderr,

@@ -198,6 +198,9 @@ bool read_aspect(const std::string& v, uint32_t* w, uint32_t* h) {
     if (colon == std::string::npos || !read_uint(trim(v.substr(0, colon)), 1, 10000, &a) ||
         !read_uint(trim(v.substr(colon + 1)), 1, 10000, &b))
         return false;
+    // 4:3 to 4:1, as the file's comment says: a narrower or wider shape was
+    // read without a word, then drawn at 4:3 or 4:1 while the menu showed it.
+    if (uint64_t(a) * 3 < uint64_t(b) * 4 || uint64_t(a) > uint64_t(b) * 4) return false;
     return *w = a, *h = b, true;
 }
 
@@ -532,7 +535,7 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
             else if (key == "texture_packs") ok = flag(&s.texture_packs);
             else if (key == "dump_textures") ok = flag(&s.dump_textures);
             else if (key == "aspect") {
-                expect = "auto or width:height";
+                expect = "auto or width:height from 4:3 to 4:1";
                 ok = aspect_given = read_aspect(lv, &s.aspect_w, &s.aspect_h);
             } else if (key == "hud") {
                 expect = "edges, middle or stretched";
