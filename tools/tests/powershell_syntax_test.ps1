@@ -85,4 +85,3 @@ try {
     [IO.Directory]::Delete($scratch, $true)
 }
 Write-Host "build-ghoulies.ps1's helpers pass"
-
