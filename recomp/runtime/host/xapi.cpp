@@ -40,19 +40,17 @@ void output_debug_string_a(rt::Context& c) {
     ret(c, c.eax, 4);
 }
 
-// int Bink's MMX probe at 0x162840 (in Rare's code, cdecl, one flags
-// argument): the original toggles EFLAGS.ID to see whether cpuid exists,
-// then reads cpuid's MMX bit, and caches the answer at 0x336894 (negative
-// until probed). The Xbox's Pentium III has MMX, so the answer is 1. Bink's
-// MMX switch (0x54D9E0) is then on unless the flags turn it off (0x40000).
+// Bink's probe caches the CPU's MMX support (negative until probed).
+// The Xbox's Pentium III has MMX. Bink's switch also honors flag 0x40000.
 void bink_mmx_probe(rt::Context& c) {
     const rt::Mem m{c.mem, c.mem_size};
-    uint32_t has = rt::ld32(m, 0x336894, 0);
+    const uint32_t cache = build_address("Bink MMX cache");
+    uint32_t has = rt::ld32(m, cache, 0);
     if (int32_t(has) < 0) {
         has = 1;
-        rt::st32(m, 0x336894, has, 0);
+        rt::st32(m, cache, has, 0);
     }
-    rt::st32(m, 0x54D9E0, has && !(arg(c, 0) & 0x40000u) ? 1u : 0u, 0);
+    rt::st32(m, build_address("Bink MMX switch"), has && !(arg(c, 0) & 0x40000u) ? 1u : 0u, 0);
     ret(c, has, 0);
 }
 

@@ -57,7 +57,7 @@ public final class LauncherActivity extends Activity {
         status = new TextView(this); status.setTextSize(18);
         status.setTypeface(null, android.graphics.Typeface.BOLD); view.addView(status);
         TextView instruction = new TextView(this);
-        instruction.setText("Choose the folder containing default.xbe and the files from your own USA Xbox disc. "
+        instruction.setText("Choose the folder containing default.xbe and the files from your own USA, Europe/Australia or Japan/Asia Xbox disc. "
             + "The game builds on this Android device.");
         instruction.setPadding(0, 8, 0, 12); view.addView(instruction);
         choose = new Button(this); choose.setAllCaps(false); view.addView(choose);
@@ -71,7 +71,7 @@ public final class LauncherActivity extends Activity {
         help.setText("Setup help");
         view.addView(help);
         help.setOnClickListener(v -> message(getString(R.string.app_name),
-            "Import the extracted files from your own USA Xbox disc. Connect a game controller to play."));
+            "Import the extracted files from your own USA, Europe/Australia or Japan/Asia Xbox disc. Connect a game controller to play."));
         log = new Button(this); log.setText("Save troubleshooting log"); log.setAllCaps(false); view.addView(log);
         log.setOnClickListener(v -> {
             if (!logFile().isFile()) { message("No log yet", "Start the game first."); return; }

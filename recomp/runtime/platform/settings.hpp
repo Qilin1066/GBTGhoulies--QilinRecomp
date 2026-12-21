@@ -70,6 +70,7 @@ struct Settings {
     // The frame rate counter, top left (F3 switches it): frames a second, the
     // 1% and 0.1% lows, the worst frame and a graph of the last four seconds.
     bool performance_overlay = false;
+    uint32_t draw_distance = 1;  // camera far plane and frustum
     uint32_t anisotropy = 1;           // texture filtering: 1 (the console's), 2, 4, 8 or 16
     // Texture packs (host/texture_packs.hpp): PNG files in textures/load in the
     // data folder drawn in their textures' place; every texture drawn saved to
@@ -104,7 +105,9 @@ struct Settings {
     uint32_t channels = 0;             // 0 the device's own (5.1 where it has six speakers), 2 stereo, 6 5.1
     std::string sound_device;          // the playback device by its name; empty: the system's default, followed when it changes
     // [console]: what the game reads as the Xbox's own settings
-    uint32_t language = 1;             // XC_LANGUAGE: 1 English, 3 German, 4 French, 5 Spanish, 6 Italian
+    uint32_t language = 1;             // XC_LANGUAGE, persisted in ghoulies.ini
+    uint32_t language_mask = (1u << 1) | (1u << 3) | (1u << 4) | (1u << 5) | (1u << 6);
+    bool supports_language(uint32_t value) const { return value < 32 && (language_mask & (1u << value)); }
     // Lines this version doesn't know (a setting a newer version wrote, or a
     // section of its own), by their section's name: written back as they
     // were, in their section, so saving here doesn't drop them.

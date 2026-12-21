@@ -190,6 +190,8 @@ void set_console_widescreen(bool widescreen);
 // starts (running false) it sets what the game will read; while it runs
 // (from its own thread, between frames) it switches the game over.
 constexpr float kMaxGameAspect = 4.0f;
+void camera_distance_begin(rt::Context& c, unsigned multiplier);
+void camera_distance_end(rt::Context& c);
 float game_aspect_ratio(float requested);  // what set_game_aspect makes of it: 0 → 16:9, clamped to 4:3–4
 void set_game_aspect(const rt::Mem& m, float aspect, bool running);
 // The volume of what's played (0 to 1), and pausing the sound with the game
@@ -343,7 +345,9 @@ struct BuildAddress {
     std::string name;
     uint32_t address;
 };
-void set_build_tables(std::vector<XdkSymbol> symbols, std::vector<BuildAddress> addresses);
+void set_build_tables(std::vector<XdkSymbol> symbols, std::vector<BuildAddress> addresses, bool japan_layout = false);
+uint32_t layout_address(uint32_t reference);
+uint32_t device_offset(uint32_t reference);
 // That address in this build; a name the lift didn't find stops the runtime, named.
 uint32_t build_address(std::string_view name);
 // The tests' tables, without a lifted build: every XDK name the replacements

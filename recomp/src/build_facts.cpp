@@ -6,6 +6,7 @@
 #include <optional>
 #include <set>
 
+#include "decoder.hpp"
 #include "game.hpp"
 #include "shape.hpp"
 
@@ -34,6 +35,32 @@ std::optional<std::pair<uint32_t, uint32_t>> section_range(const Xbe& xbe, const
     return std::nullopt;
 }
 
+// Decode from the anchor so the reference must begin at an instruction boundary
+// in the same code section. Data may reside in the zero-filled tail of .data.
+std::optional<uint32_t> data_reference(const Xbe& xbe, const Decoder& dec, uint32_t function, const game::RuntimeData& ref) {
+    const XbeSection* code = xbe.code_section_at(function);
+    if (!code || ref.offset >= code->file_end() - function) return std::nullopt;
+
+    const uint32_t site = function + ref.offset;
+    Insn ins{};
+    for (uint32_t pc = function;; pc = ins.end()) {
+        if (!dec.decode_uncached(pc, ins) || ins.end() > code->file_end() || pc > site) return std::nullopt;
+        if (pc == site) break;
+        if (ins.is_ret() || ins.is_jmp() || ins.end() > site) return std::nullopt;
+    }
+    if (ins.mnem != ref.mnemonic || ins.address_width != 32 || ins.nops <= ref.operand || ref.operand >= ins.op.size())
+        return std::nullopt;
+    const Operand& operand = ins.op[ref.operand];
+    if (operand.kind != Operand::Kind::Mem || operand.size != 32 || !operand.has_disp ||
+        operand.base != ZYDIS_REGISTER_NONE || operand.index != ZYDIS_REGISTER_NONE || operand.seg != ZYDIS_REGISTER_DS)
+        return std::nullopt;
+
+    const uint32_t address = uint32_t(operand.disp);
+    const XbeSection* data = xbe.section_at(address);
+    if (!data || data->name != ref.section || data->end() - address < 4) return std::nullopt;
+    return address;
+}
+
 std::string list_addresses(const std::vector<uint32_t>& a) {
     std::string out;
     for (uint32_t x : a) out += std::format("{}{:X}", out.empty() ? "" : " ", x);
@@ -44,6 +71,7 @@ std::string list_addresses(const std::vector<uint32_t>& a) {
 
 std::expected<FoundBuild, std::string> find_build_facts(const Xbe& xbe, std::span<const uint8_t> file, const game::SelectedBuild& selected) {
     const bool pinned = selected.match == game::BuildMatch::Pinned;
+    const bool reference = pinned && selected.build->reference_layout;
     FoundBuild found;
     std::vector<std::string> problems;
     found.symbols = scan_xdk_symbols(file);
@@ -60,7 +88,15 @@ std::expected<FoundBuild, std::string> find_build_facts(const Xbe& xbe, std::spa
         if (const uint16_t expected = game::xdk_build(lib.name); lib.build != expected)
             problems.push_back(std::format("its {} library is XDK build {}; the facts recorded assume {}", lib.name, lib.build, expected));
 
-    const AnchorResult anchors = resolve_anchors(xbe, found.symbols, game::kAnchors, pinned);
+    auto patterns = game::kAnchors;
+    if (selected.build && !selected.build->reference_layout) {
+        // The viewport program reads the vertex shader at device +0x794 in
+        // Japan/Asia. Keep the rest of the function's unique identification.
+        const auto viewport = std::ranges::find(patterns, 0x173900u, &Anchor::pinned);
+        viewport->pattern = "568BF18B8694070000F64004020F84????????A1????????5333DB3BC355577507BD";
+    }
+    const AnchorResult anchors = resolve_anchors(xbe, found.symbols, patterns, reference);
+    found.code_addresses = anchors.found;
     problems.insert(problems.end(), anchors.problems.begin(), anchors.problems.end());
 
     // .text's regions: its own start and end, and the anchors between.
@@ -89,7 +125,7 @@ std::expected<FoundBuild, std::string> find_build_facts(const Xbe& xbe, std::spa
         if (auto range = section_range(xbe, s)) found.libraries.push_back(*range);
         else problems.push_back(std::format("no {} section", s.first));
     }
-    if (pinned) {
+    if (reference) {
         bool same = found.text_regions.size() == game::kTextRegions.size();
         for (size_t k = 0; same && k < found.text_regions.size(); ++k)
             same = found.text_regions[k].lo == game::kTextRegions[k].lo && found.text_regions[k].hi == game::kTextRegions[k].hi;
@@ -102,6 +138,19 @@ std::expected<FoundBuild, std::string> find_build_facts(const Xbe& xbe, std::spa
 
     for (const game::RuntimeAddress& r : game::kRuntimeAddresses)
         if (auto it = anchors.found.find(r.pinned); it != anchors.found.end()) found.addresses.emplace_back(std::string(r.name), it->second);
+    const Decoder decoder(xbe);
+    for (const game::RuntimeData& ref : game::kRuntimeData) {
+        const auto function = anchors.found.find(ref.function);
+        if (function == anchors.found.end()) continue;  // the missing anchor is already reported
+        const auto address = data_reference(xbe, decoder, function->second, ref);
+        if (!address) {
+            problems.push_back(std::format("couldn't resolve {} from the instruction at {:08X}+{:X}", ref.name, function->second, ref.offset));
+        } else if (reference && *address != ref.pinned) {
+            problems.push_back(std::format("{} resolves to {:08X}, expected {:08X}", ref.name, *address, ref.pinned));
+        } else {
+            found.addresses.emplace_back(ref.name, *address);
+        }
+    }
     for (const game::ExtraSymbol& s : game::kExtraSymbols)
         if (auto it = anchors.found.find(s.pinned); it != anchors.found.end())
             found.symbols.push_back({it->second, std::string(s.library), std::string(s.name)});

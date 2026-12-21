@@ -6,7 +6,7 @@
 game=ghoulies   # the data folder (qilin/ghoulies, the runtime's own)
 REPO="Qilin1066/GBTGhoulies--QilinRecomp"
 TITLE="Grabbed by the Ghoulies"; PACKAGE="GBTGhoulies--QilinRecomp"; EXE="Ghoulies.exe"; BOOT="default.xbe"
-BUILD_TITLE="Grabbed by the Ghoulies (USA)"; RELEASE="the USA release, MS-083"; PRODUCT="MS-083"
+BUILD_TITLE="$TITLE"; RELEASE="the USA, Europe/Australia, or Japan/Asia release (MS-083)"; PRODUCT="MS-083"
 STUDIO="Rare / Microsoft Game Studios, Xbox, 2003"
 # Fills a template's @NAME@ places with the game's details.
 fill() (
@@ -45,11 +45,10 @@ fill() (
 # with Windows line ends where GAME_TXT_CRLF=1. Every key is written, the
 # launcher's defaults too, so the file says the whole story: the game's
 # names, the data it builds from (an extracted disc, a folder; `build` is
-# recomp/src/identify.hpp's supported build, which `qilin identify --build`
-# checks), how it is recompiled (one step: qilin lift of the folder's
+# the game title, which `qilin identify --build` checks), how it is recompiled (one step: qilin lift of the folder's
 # default.xbe), what a compile needs (the biggest lifted file, 2.5 MB, took
 # about 340 MB with zig's Clang at -O2), how the game starts (the disc's
-# folder and its default.xbe, as qilin_run takes them), and where releases
+# folder, as qilin_run takes it), and where releases
 # are published (tags vX.Y.Z); and what the Windows downloads before the
 # launcher (0.33 to 0.48: Play Ghoulies.bat running kit\play.ps1 and Ninja)
 # left in the folder, removed at the launcher's start, with the disc folder
@@ -59,21 +58,12 @@ write_game_txt() {
         printf 'game=%s\ntitle=%s\nexe=%s\nboot=%s\n' "$game" "$TITLE" "$2" "$BOOT"
         printf 'build=%s\nproduct=%s\nrelease=%s\n' "$BUILD_TITLE" "$PRODUCT" "$RELEASE"
         printf 'package=%s\nrepo=%s\nrelease_tag_prefix=v\nrelease_asset_prefix=%s-\n' "$PACKAGE" "$REPO" "$PACKAGE"
-        if [ "${GAME_TXT_XBOX_IMAGES:-0}" = 1 ]; then
-            # The Windows download: an Xbox .iso or .xiso too, which the launcher
-            # has the kit's qilin unpack (`qilin extract`) once, into its data
-            # folder's discs/, as The Simpsons: Road Rage's does.
-            printf 'input=either\ninput_extensions=iso,xiso\ninput_noun=disc\nextract_disc_images=1\n'
-            printf 'input_hint=Choose your Xbox disc image (.iso or .xiso), or the folder you extracted your disc into: the one holding default.xbe and the bundles, demand and xwavebank folders. A disc image is extracted on your computer the first time.\n'
-            printf 'identify={qilin} identify {input} --json --build {game:build} --allow-disc-image\n'
-        else
-            printf 'input=folder\ninput_noun=disc folder\n'
-            printf 'input_hint=Choose the folder you extracted your disc into (with extract-xiso or xdvdfs, for example): the one holding default.xbe and the bundles, demand and xwavebank folders.\n'
-            printf 'identify={qilin} identify {input} --json --build {game:build}\n'
-        fi
-        printf 'step.1={qilin} lift {input}/default.xbe --out {gen}\n'
+        printf 'input=either\ninput_extensions=iso,xiso\ninput_inside=default.xbe\ninput_noun=disc\nextract_disc_images=1\n'
+        printf 'input_hint=Choose your Xbox disc image (.iso or .xiso), the extracted default.xbe, or the folder containing default.xbe and the bundles, demand and xwavebank folders. Disc images are extracted locally on first use.\n'
+        printf 'identify={qilin} identify {input} --json --build {game:build} --allow-disc-image\n'
+        printf 'step.1={qilin} lift {input} --out {gen}\n'
         printf 'compile_memory_mb=800\nbuild_space_mb=2048\ncache_mb=2048\n'
-        printf 'run_args=--game-dir {input} {input}/default.xbe\n'
+        printf 'run_args={input}\n'
         printf 'old_files=Play Ghoulies.bat; kit/play.ps1; kit/ninja.exe; kit/kit.ninja; work/build.ninja; work/.ninja_log; work/.ninja_deps\n'
         printf 'old_input_file=work/disc-folder.txt\n'
         # Launcher 16's crash report, with the newest F9 capture from the

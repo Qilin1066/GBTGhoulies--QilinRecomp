@@ -13,13 +13,12 @@
 // names it as ("USA", "Europe", "Japan"; empty: none), and `checked` whether
 // it is the pinned build (by default.xbe's SHA-256).
 //
-// The release is chosen by game::select_build (build.hpp): the pinned USA
-// build by its SHA-256; another release by its certificate (title ID and
+// The release is chosen by game::select_build (build.hpp): pinned releases
+// by their SHA-256; other releases by their certificate (title ID and
 // game region) as unchecked, named with its SHA-256, timestamp, title ID and
 // regions, and exit 3 while it can't be built (game.hpp's kRuntimePinned
 // isn't empty: `qilin lift` stops on it), else exit 0 with "checked": false.
-// The USA certificate and timestamp with another SHA-256 is a changed or
-// damaged default.xbe, refused (3).
+// A pinned release's certificate and timestamp with another SHA-256 is refused (3).
 //
 // Here the data is an extracted Xbox disc: a folder holding default.xbe and
 // the game's own folders. The XBE's certificate names the game (its title
@@ -50,7 +49,7 @@ struct Identity {
     bool checked = false;  // the pinned build, by its SHA-256
 };
 
-// The build a download supports (build.hpp's pinned USA build).
+// The game's identity and its reference release for launcher messages.
 struct SupportedBuild {
     std::string_view title;    // "Grabbed by the Ghoulies (USA)", game.txt's `build`
     std::string_view game;     // "Grabbed by the Ghoulies": the game's name, for another release's message
@@ -59,11 +58,11 @@ struct SupportedBuild {
     uint32_t timestamp = 0;    // the XBE header's (seconds since 1970, UTC)
 };
 
-// The one this port runs: the USA release (docs/xbe-analysis.md).
+// The USA reference release. The accepted hashes live in game::kBuilds.
 inline constexpr SupportedBuild kGhoulies{"Grabbed by the Ghoulies (USA)", "Grabbed by the Ghoulies", "MS-083", 0x4D530053u, 1064426049u};
 
 // `input` is the extracted disc's folder (or its default.xbe); `want` a
-// build's title (empty: the supported one); with `allow_disc_image`, a
+// game title or legacy USA title (optional); with `allow_disc_image`, a
 // disc image is taken as the disc too. `releases` is build.hpp's kBuilds but
 // in the tests.
 Identity identify(const std::filesystem::path& input, std::string_view want = {}, const SupportedBuild& build = kGhoulies,

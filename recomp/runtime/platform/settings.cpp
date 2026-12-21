@@ -349,6 +349,8 @@ std::string settings_text(const Settings& s) {
          "performance_overlay = " << on(s.performance_overlay) << "\n"
          "# Texture filtering: 1 (the console's), 2, 4, 8 or 16.\n"
          "anisotropy = " << s.anisotropy << "\n"
+         "# draw_distance: 1 (original), 2, 4, 8 or 16.\n"
+         "draw_distance = " << s.draw_distance << "\n"
          "# texture_packs: PNG files named <width>x<height>_<hash>.png in\n"
          "# textures/load in the data folder (or in folders in it) are drawn in\n"
          "# their textures' place, at any size. dump_textures: every texture drawn\n"
@@ -415,8 +417,8 @@ std::string settings_text(const Settings& s) {
          "device = " << write_string(s.sound_device) << "\n";
     kept("sound");
     o << "\n[console]\n"
-         "# The Xbox's language, which the game uses: 1 English, 3 German, 4 French,\n"
-         "# 5 Spanish, 6 Italian. From the next start.\n"
+         "# The Xbox's language: 1 English, 2 Japanese, 3 German, 4 French,\n"
+         "# 5 Spanish, 6 Italian, 7 Korean, 8 Chinese. Options depend on the disc.\n"
          "language = " << s.language << "\n";
     kept("console");
     // Sections this version doesn't have, in the order the file had them.
@@ -532,6 +534,11 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
             } else if (key == "low_latency") ok = flag(&s.low_latency);
             else if (key == "performance_overlay") ok = flag(&s.performance_overlay);
             else if (key == "anisotropy") ok = number(1, 16, &s.anisotropy);
+            else if (key == "draw_distance") {
+                uint32_t multiplier;
+                ok = number(1, 16, &multiplier) && !(multiplier & (multiplier - 1));
+                if (ok) s.draw_distance = multiplier;
+            }
             else if (key == "texture_packs") ok = flag(&s.texture_packs);
             else if (key == "dump_textures") ok = flag(&s.dump_textures);
             else if (key == "aspect") {
@@ -610,9 +617,9 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
         } else if (section == "console") {
             if (key == "language") {
                 uint32_t lang = 0;
-                ok = read_uint(v, 1, 6, &lang) && lang != 2;  // 2 Japanese: not on this disc
+                ok = read_uint(v, 1, 8, &lang);
                 if (ok) s.language = lang;
-                expect = "1, 3, 4, 5 or 6";
+                expect = "1 to 8";
             }
             else if (key == "widescreen") ok = flag(&widescreen);
             else ok = known = false;

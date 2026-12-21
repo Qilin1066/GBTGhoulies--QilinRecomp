@@ -28,10 +28,8 @@ inline const std::string kSha256 = "a2a5bbe51ecc11392612bad30ee4238b796d4d0ed726
 // can of it by shape (shape.hpp, anchors.inc: XDK symbols and byte patterns)
 // and stops naming what it couldn't find, and what the runtime still holds
 // only the pinned build's address for (game.hpp, kRuntimePinned).
-// Europe (21 November 2003) and Japan (29 April 2004, グーリーズ) were
-// released; their discs haven't been read yet, so their title IDs are
-// assumed to be the USA's (Microsoft's titles keep one ID in every region)
-// and their timestamps are unknown (docs/xbe-analysis.md, "Other releases").
+// Europe/Australia shares the USA layout. The Japan/Asia revision needs
+// relocated code, data and runtime structure offsets.
 struct BuildDescription {
     std::string_view name;    // "USA"
     std::string_view title;   // "Grabbed by the Ghoulies (USA)"
@@ -39,12 +37,13 @@ struct BuildDescription {
     uint32_t regions = 0;     // the certificate's game regions: 1 North America, 2 Japan, 4 the rest of the world
     uint32_t timestamp = 0;   // the XBE header's; 0: not recorded
     std::string_view sha256;  // empty: not pinned
+    bool reference_layout = true;  // shares the USA executable's virtual addresses
     bool pinned() const { return !sha256.empty(); }
 };
 inline constexpr BuildDescription kBuilds[] = {
     {"USA", "Grabbed by the Ghoulies (USA)", 0x4D530053u, 1, 1064426049u, "a2a5bbe51ecc11392612bad30ee4238b796d4d0ed7262e7d23dc4120388294b1"},
-    {"Europe", "Grabbed by the Ghoulies (Europe)", 0x4D530053u, 4, 0, {}},
-    {"Japan", "Grabbed by the Ghoulies (Japan)", 0x4D530053u, 2, 0, {}},
+    {"Europe", "Grabbed by the Ghoulies (Europe, Australia)", 0x4D530053u, 4, 1064426049u, "d4dbd77b4c15560ac907493926f49ad1e6391d595b0dbc8f978a4f258fd23249"},
+    {"Japan", "Grabbed by the Ghoulies (Japan, Asia)", 0x4D530053u, 2, 1069151685u, "ca63ba526a1a41823bbabbf6bc4c3cced1f3b67ad45c70b27805632bba052d17", false},
 };
 
 enum class BuildMatch { Pinned, Unchecked, None };

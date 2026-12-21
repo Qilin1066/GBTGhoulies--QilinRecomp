@@ -1072,6 +1072,26 @@ int main(int argc, char** argv) {
             fs::remove_all(wii_disc, rm);
             fs::remove_all(top2 / "loose", rm);
         }
+        {
+            Kit xbox = kit2;
+            xbox.input = InputKind::Either;
+            xbox.input_extensions = {"iso", "xiso"};
+            xbox.extract_disc_images = true;
+            xbox.input_inside = {"default.xbe"};
+            const fs::path xbox_disc = top2 / "Xbox disc";
+            fs::create_directories(xbox_disc);
+            put(xbox_disc / "identity.txt", "right");
+            const fs::path xbe = xbox_disc / "DEFAULT.XBE";
+            put(xbe, "xbe");
+            CHECK(!is_disc_image(xbox, xbe));
+            const auto prepared = prepare_input(xbox, xbe);
+            CHECK(prepared.ok && prepared.input == xbox_disc && !prepared.unpacked);
+            CHECK(check_input(xbox, prepared.input).ok);
+            put(xbox_disc / "other.xbe", "xbe");
+            CHECK(!input_folder_for(xbox, xbox_disc / "other.xbe"));
+            std::error_code rm;
+            fs::remove_all(xbox_disc, rm);
+        }
         put(data / "identity.txt", "wrong");
         CHECK(!check_input(kit2, data).ok && check_input(kit2, data).message.starts_with("This is Other Game"));
         fs::remove(data / "identity.txt");

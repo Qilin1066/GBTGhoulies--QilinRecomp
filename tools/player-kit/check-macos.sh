@@ -62,7 +62,8 @@ plutil -lint "$contents/Info.plist" >/dev/null
 [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$contents/Info.plist")" = "Play $TITLE" ] || fail "CFBundleExecutable"
 grep -qx "game=$game" "$kit/game.txt" || fail "game.txt: game"
 grep -qx "exe=$EXE" "$kit/game.txt" || fail "game.txt: exe"
-grep -qx "input=folder" "$kit/game.txt" || fail "game.txt: input"
+grep -qx 'input=either' "$kit/game.txt" && grep -qx 'input_extensions=iso,xiso' "$kit/game.txt" &&
+    grep -qx 'extract_disc_images=1' "$kit/game.txt" || fail "game.txt doesn't enable Xbox disc images and folders"
 grep -qx "compiler=/usr/bin/clang++" "$kit/game.txt" || fail "game.txt: compiler"
 if grep -q '^compiler_args' "$kit/game.txt"; then fail "game.txt has compiler_args"; fi
 

@@ -101,6 +101,8 @@ struct Context {
 
 // Fail loudly: unknown jump-table index, divide error, int3, bad access...
 [[noreturn]] void trap(uint32_t guest_addr, const char* why);
+void before_entry(Context& c, uint32_t fn);
+void after_return(Context& c, uint32_t fn);
 
 // ---------------------------------------------------------------- calls
 // A lifted function ends with its guest `ret`, which pops the return address
@@ -611,6 +613,8 @@ inline void traced(uint32_t a, uint64_t n) {
 inline uint8_t ld8(const Mem& m, uint32_t a, uint32_t at) { check(m, a, 1, at); return m.base[a]; }
 inline uint16_t ld16(const Mem& m, uint32_t a, uint32_t at) { check(m, a, 2, at); uint16_t v; std::memcpy(&v, m.base + a, 2); return v; }
 inline uint32_t ld32(const Mem& m, uint32_t a, uint32_t at) { check(m, a, 4, at); uint32_t v; std::memcpy(&v, m.base + a, 4); return v; }
+
+uint32_t camera_far_limit(const Mem& m, uint32_t address, uint32_t pc);
 
 inline void st8(const Mem& m, uint32_t a, uint8_t v, uint32_t at) { check(m, a, 1, at); traced(a, 1); m.base[a] = v; }
 inline uint64_t ld64(const Mem& m, uint32_t a, uint32_t at) { check(m, a, 8, at); uint64_t v; std::memcpy(&v, m.base + a, 8); return v; }

@@ -15,7 +15,7 @@ final class DeviceRecipe {
 
     static void checkDisc(Context context, Path work, File disc) throws IOException, InterruptedException {
         DeviceBuild.run(context, work, "Disc check", List.of(DeviceBuild.tool(context, "qilin_lift").getPath(),
-            "identify", disc.getPath(), "--json", "--build", "Grabbed by the Ghoulies (USA)"));
+            "identify", disc.getPath(), "--json", "--build", "Grabbed by the Ghoulies"));
     }
 
     static void generate(Context context, File disc, Path kit, Path stage, Path output)

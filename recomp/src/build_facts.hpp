@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <expected>
+#include <map>
 #include <span>
 #include <string>
 #include <string_view>
@@ -20,6 +21,7 @@
 namespace qilin {
 
 struct FoundBuild {
+    std::map<uint32_t, uint32_t> code_addresses;  // reference anchor to address in this build
     std::vector<XdkSymbolRow> symbols;                         // the scan's, then game.hpp's extra ones
     std::vector<std::pair<std::string, uint32_t>> addresses;   // game.hpp's kRuntimeAddresses in this build
     std::vector<TextRegion> text_regions;                      // .text's regions, derived

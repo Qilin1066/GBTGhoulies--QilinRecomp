@@ -61,16 +61,13 @@ struct Conventions {
     // the stack-balance check is skipped. The generated code follows esp at
     // run time either way; callers still check where they're returned to.
     std::set<uint32_t> stack_glue;
-    // The lifter, as The Simpsons: Road Rage's and Barbie Horse Adventures',
-    // also knows three kinds this game has none of (each set stays empty):
-    // helpers that can return past their caller (a call to one accepts that
-    // return), and functions the runtime runs native code after or before
-    // (rt::after_return, rt::before_entry, which this runtime doesn't have).
-    // The register summaries, inlining and stack walk treat all three as
-    // exceptions, so they are kept here.
+    // Helpers that return past their caller and functions with native entry
+    // or return hooks. These affect register summaries, inlining and the
+    // stack walk.
     std::set<uint32_t> returns_past_caller;
     std::set<uint32_t> after_return;
     std::set<uint32_t> before_entry;
+    uint32_t camera_far_limit = 0;  // read by the hooked projection builder
 };
 
 class Lifter {

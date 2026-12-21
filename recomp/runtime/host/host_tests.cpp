@@ -143,6 +143,31 @@ void fake_create_file(rt::Context& c) {  // stdcall, two arguments: returns thei
 
 int main() {
     // No lifted build here: the replacements find made-up addresses for what they look up.
+    host::set_build_tables({}, {}, true);
+    CHECK(host::layout_address(0x5096C0) == 0x509370);
+    CHECK(host::device_offset(0x790) == 0x794 && host::device_offset(0xED0) == 0xEE0);
+    host::use_test_build_tables();
+    CHECK(host::layout_address(0x5096C0) == 0x5096C0 && host::device_offset(0x790) == 0x790);
+    {
+        constexpr uint32_t camera = 0x1000, active = 0x2000, cap = 0x3000;
+        host::set_build_tables({}, {{"active camera", active}, {"projection depth cap", cap}});
+        auto ram = std::make_unique<uint8_t[]>(0x4000);
+        rt::Context c{};
+        c.mem = ram.get();
+        c.mem_size = 0x4000;
+        const rt::Mem m{c.mem, c.mem_size};
+        rt::st32(m, active, camera, 0);
+        rt::st32(m, cap, std::bit_cast<uint32_t>(5000.0f), 0);
+        rt::st32(m, camera + 0x2C, std::bit_cast<uint32_t>(15.0f), 0);
+        rt::st32(m, camera + 0x30, std::bit_cast<uint32_t>(8000.0f), 0);
+        host::camera_distance_begin(c, 16);
+        CHECK(std::bit_cast<float>(rt::ld32(m, camera + 0x30, 0)) == 80000.0f);
+        CHECK(std::bit_cast<float>(rt::camera_far_limit(m, cap, 0)) == 80000.0f);
+        CHECK(std::bit_cast<float>(rt::ld32(m, cap, 0)) == 5000.0f);
+        host::camera_distance_end(c);
+        CHECK(std::bit_cast<float>(rt::ld32(m, camera + 0x30, 0)) == 5000.0f);
+        CHECK(std::bit_cast<float>(rt::ld32(m, cap, 0)) == 5000.0f);
+    }
     host::use_test_build_tables();
     // The build's line (build_line.hpp), the log's first: the game, the
     // project's version, the system and processor; made by the first call.
@@ -242,6 +267,25 @@ int main() {
     CHECK(host::hle_count() == 1);
     rt::call_unlifted(c, host::kernel_addr(190));
     CHECK(g_seen == 42 && c.eax == 42 && c.ret_to == 0x1234u && c.esp == 0x8000);
+
+    // Bink caches the probe and applies its disable flag at the lifted build's addresses.
+    {
+        constexpr uint32_t probe = 0x2000, cache = 0x4000, enabled = 0x5000;
+        host::set_build_tables({}, {{"Bink MMX probe", probe}, {"Bink MMX cache", cache}, {"Bink MMX switch", enabled},
+                                    {"QueryPerformanceCounter", 0x2100}, {"OutputDebugStringA", 0x2200}});
+        host::register_xapi();
+        const rt::Mem m{c.mem, c.mem_size};
+        rt::st32(m, cache, 0xFFFFFFFFu, 0);
+        for (const uint32_t flags : {0u, 0x40000u}) {
+            c.esp = 0x8000;
+            rt::st32(m, c.esp, 0x1234, 0);
+            rt::st32(m, c.esp + 4, flags, 0);
+            rt::call_unlifted(c, probe);
+            CHECK(c.eax == 1 && c.ret_to == 0x1234u && c.esp == 0x8004);
+            CHECK(rt::ld32(m, cache, 0) == 1 && rt::ld32(m, enabled, 0) == (flags == 0 ? 1u : 0u));
+        }
+        host::use_test_build_tables();
+    }
 
     // Virtual memory: 64 KB reservations, committed pages zeroed, queries.
     host::VirtualMemory v;

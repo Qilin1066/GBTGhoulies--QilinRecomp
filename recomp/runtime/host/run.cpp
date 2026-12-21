@@ -121,7 +121,7 @@ void entry_prologue(rt::Context& c) {
     const uint32_t need = ld(0x10108) - cert + 0x10000;
     if (need < ld(cert)) rt::st32(m, cert, need, 0);
     const uint32_t tls = tls_size(m);
-    rt::st32(m, 0x549528, tls, 0);
+    rt::st32(m, host::layout_address(0x549528), tls, 0);
     rt::st32(m, ld(tls_directory(m) + 8), uint32_t(int32_t(tls) / -4), 0);
 }
 
@@ -145,11 +145,11 @@ void crt_startup(rt::Context& c) {
     const rt::Mem m{c.mem, c.mem_size};
     entry_prologue(c);
     call_guest(c, host::build_address("XapiInitProcess"), {});
-    run_table(c, 0x32C800, 0x32C80C);                            // _mtinit, _ioinit
-    if (const uint32_t fpinit = rt::ld32(m, 0x337A88, 0))        // _FPinit: float formatting, x87 set-up
+    run_table(c, host::layout_address(0x32C800), host::layout_address(0x32C80C));                            // _mtinit, _ioinit
+    if (const uint32_t fpinit = rt::ld32(m, host::layout_address(0x337A88), 0))        // _FPinit: float formatting, x87 set-up
         call_guest(c, fpinit, {1});                                // XAPI's `call eax` leaves a non-zero word there
-    run_table(c, 0x32C838, 0x32C84C);
-    run_table(c, 0x32C810, 0x32C834);
+    run_table(c, host::layout_address(0x32C838), host::layout_address(0x32C84C));
+    run_table(c, host::layout_address(0x32C810), host::layout_address(0x32C834));
 }
 
 }  // namespace
@@ -417,7 +417,7 @@ int main(int argc, char** argv) {
             symbols.push_back({gen::kXdkSymbols[k].address, gen::kXdkSymbols[k].library, gen::kXdkSymbols[k].name});
         std::vector<host::BuildAddress> addresses;
         for (size_t k = 0; k < gen::kBuildAddressCount; ++k) addresses.push_back({gen::kBuildAddresses[k].name, gen::kBuildAddresses[k].address});
-        host::set_build_tables(std::move(symbols), std::move(addresses));
+        host::set_build_tables(std::move(symbols), std::move(addresses), std::string_view(gen::kBuildName) == "Japan");
     }
     if (xbe.image_end() > mm.stack_bottom()) {
         std::fprintf(stderr, "qilin_run: the image ends at %08X, inside the stack\n", xbe.image_end());
@@ -527,6 +527,9 @@ int main(int argc, char** argv) {
                     stale == 1 ? "" : "s");
     fullscreen = fullscreen || settings.fullscreen;
     if (!audio_channels) audio_channels = settings.channels;
+    if (std::string_view(gen::kBuildName) == "Japan")
+        settings.language_mask = (1u << 1) | (1u << 2) | (1u << 7) | (1u << 8);
+    if (!settings.supports_language(settings.language)) settings.language = 1;
     host::set_console_language(settings.language);
     // The picture's shape (auto: the main screen's; headless, 16:9), which
     // the game reads as it starts: the window opens at it too.

@@ -121,6 +121,7 @@ int main() {
         s.low_latency = false;
         s.performance_overlay = true;
         s.anisotropy = 16;
+        s.draw_distance = 16;
         s.texture_packs = false, s.dump_textures = true;
         s.aspect_w = 21, s.aspect_h = 9;
         s.resolution = 3;
@@ -152,7 +153,7 @@ int main() {
         CHECK(parse_settings("[display]\nfsr3_frame_generation = on\n", warnings).fsr3_fg);
         CHECK(parse_settings("[display]\nfsr3_mode = performance\n", warnings).fsr3 == Settings::Fsr3::Off);
         CHECK(warnings.empty());
-        CHECK(b.frame_rate == Settings::FrameRate::Unlimited && !b.low_latency && b.performance_overlay && b.anisotropy == 16);
+        CHECK(b.frame_rate == Settings::FrameRate::Unlimited && !b.low_latency && b.performance_overlay && b.anisotropy == 16 && b.draw_distance == 16);
         CHECK(!b.texture_packs && b.dump_textures);
         CHECK(b.aspect_w == 21 && b.aspect_h == 9 && b.resolution == 3 && b.hud == Settings::Hud::Middle);
         CHECK(b.hud_placement == Settings::HudPlacement::Custom && b.hud_inset_x == 5 && b.hud_inset_y == 25);

@@ -15,7 +15,10 @@
 // lengths, and the cut scenes' 2.35:1 framing, stay as they are. 4:3 is the
 // console's own 4:3 setting.
 #include <algorithm>
+#include <bit>
 #include <cmath>
+#include "settings.hpp"
+#include <vector>
 #include <cstring>
 
 #include "host.hpp"
@@ -59,7 +62,7 @@ void set_game_aspect(const rt::Mem& m, float aspect, bool running) {
     }
     const bool wide = std::fabs(aspect - k43) > 1e-3f;
     if (running && g_applied == aspect) return;
-    const bool was_wide = running && rt::ld8(m, kWidescreenFlag, 0) != 0;
+    const bool was_wide = running && rt::ld8(m, host::layout_address(kWidescreenFlag), 0) != 0;
     stf(m, kWide, wide ? aspect : g_wide_aspect);
     stf(m, kWide + 4, wide ? g_wide_film * aspect / g_wide_aspect : g_wide_film);
     set_console_widescreen(wide);
@@ -67,10 +70,80 @@ void set_game_aspect(const rt::Mem& m, float aspect, bool running) {
         // The game read the flag at start; tell it again, and switch the
         // format in use unless the comic pages hold it at 4:3 this moment
         // (they set it back from the flag when they're done).
-        rt::st8(m, kWidescreenFlag, wide ? 1 : 0, 0);
-        if (rt::ld32(m, kFormatInUse, 0) == (was_wide ? 1u : 0u)) rt::st32(m, kFormatInUse, wide ? 1 : 0, 0);
+        rt::st8(m, host::layout_address(kWidescreenFlag), wide ? 1 : 0, 0);
+        if (rt::ld32(m, host::layout_address(kFormatInUse), 0) == (was_wide ? 1u : 0u)) rt::st32(m, host::layout_address(kFormatInUse), wide ? 1 : 0, 0);
     }
     g_applied = aspect;
 }
 
+namespace {
+struct CameraDistance {
+    uint32_t camera = 0, original = 0, scaled = 0;
+};
+thread_local std::vector<CameraDistance> g_draw_distance;
+}
+
+void camera_distance_begin(rt::Context& c, unsigned multiplier) {
+    if (multiplier <= 1) {
+        if (!g_draw_distance.empty()) g_draw_distance.emplace_back();
+        return;
+    }
+
+    const rt::Mem m{c.mem, c.mem_size};
+    const uint32_t camera = rt::ld32(m, build_address("active camera"), 0);
+    if (!camera || !g_draw_distance.empty()) {
+        g_draw_distance.emplace_back();
+        return;
+    }
+    const uint32_t original = rt::ld32(m, camera + 0x30, 0);
+    const uint32_t limit = rt::ld32(m, build_address("projection depth cap"), 0);
+    const float stock = std::min(std::bit_cast<float>(original), std::bit_cast<float>(limit));
+    const float extended = stock * float(multiplier);
+    const float near_clip = std::bit_cast<float>(rt::ld32(m, camera + 0x2C, 0));
+    if (!(stock > near_clip && near_clip > 0 && std::isfinite(extended))) {
+        g_draw_distance.emplace_back();
+        return;
+    }
+    const uint32_t scaled = std::bit_cast<uint32_t>(extended);
+    g_draw_distance.push_back({camera, std::bit_cast<uint32_t>(stock), scaled});
+    // The stock builder clamps the camera's far plane before making both
+    // its projection and its frustum. Lift the clamp only for this rebuild.
+    rt::st32(m, camera + 0x30, scaled, 0);
+}
+
+void camera_distance_end(rt::Context& c) {
+    if (g_draw_distance.empty()) return;
+    const CameraDistance saved = g_draw_distance.back();
+    g_draw_distance.pop_back();
+    if (!saved.camera) return;
+    const rt::Mem m{c.mem, c.mem_size};
+    if (rt::ld32(m, saved.camera + 0x30, 0) == saved.scaled)
+        rt::st32(m, saved.camera + 0x30, saved.original, 0);
+}
+
 }  // namespace qilin::host
+
+namespace qilin::rt {
+
+uint32_t camera_far_limit(const Mem& m, uint32_t address, uint32_t pc) {
+    if (!host::g_draw_distance.empty()) {
+        const auto& camera = host::g_draw_distance.back();
+        if (camera.camera) return camera.scaled;
+    }
+    return ld32(m, address, pc);
+}
+
+void before_entry(Context& c, uint32_t fn) {
+    if (fn == host::build_address("camera projection and frustum")) {
+        const auto* settings = host::d3d_config().settings;
+        return host::camera_distance_begin(c, settings ? settings->draw_distance : 1);
+    }
+    trap(fn, "unknown game entry hook");
+}
+
+void after_return(Context& c, uint32_t fn) {
+    if (fn == host::build_address("camera projection and frustum")) return host::camera_distance_end(c);
+    trap(fn, "unknown game return hook");
+}
+
+}  // namespace qilin::rt
