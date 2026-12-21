@@ -11,6 +11,12 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+## [0.53.2] - 2026-12-21
+
+- Add support for the Europe/Australia and Japan/Asia retail releases alongside the USA release.
+- Use the language menu and runtime layout shipped on the selected disc.
+- Redact local profile paths in crash reports and GPU captures.
+
 ## [0.53.1] - 2026-12-18
 
 - Tests: `qilin_menu_preview`'s ctest run draws and presents in a hidden window (`--hidden`), so running the tests never puts a window on the desktop or takes the focus
