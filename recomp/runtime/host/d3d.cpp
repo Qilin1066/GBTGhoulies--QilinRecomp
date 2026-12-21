@@ -1,5 +1,6 @@
 #include "path.hpp"
 #include "../gfx/capture_archive.hpp"
+#include "../../../tools/player-kit/launcher/profile_redaction.hpp"
 #include "fatal.hpp"
 // Direct3D 8 (the XDK's D3D8 library), replaced natively over the Vulkan
 // renderer (recomp/runtime/gfx). docs/graphics.md describes the design.
@@ -1246,7 +1247,10 @@ bool trace_wanted(const std::string& line) {
 }
 void trace_line(const std::string& line) {
     if (g_capture.log) {
-        std::fputs(line.c_str(), g_capture.log);
+        static const qilin::ProfileRedaction privacy;
+        std::string safe_line = line;
+        privacy.redact(safe_line);
+        std::fputs(safe_line.c_str(), g_capture.log);
         g_trace_matched = true;
         // What a render target holds changes with each draw and clear into it.
         if (line.starts_with("draw ") || line.starts_with("clear "))
