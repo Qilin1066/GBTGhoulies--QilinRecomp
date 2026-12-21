@@ -59,9 +59,9 @@ void bink_mmx_probe(rt::Context& c) {
 }  // namespace
 
 void register_xapi() {
-    register_hle(0x162840, "Bink's MMX probe", bink_mmx_probe);
-    register_hle(0x14C29C, "QueryPerformanceCounter", query_performance_counter);
-    register_hle(0x14B924, "OutputDebugStringA", output_debug_string_a);
+    register_hle(build_address("Bink MMX probe"), "Bink's MMX probe", bink_mmx_probe);
+    register_hle(build_address("QueryPerformanceCounter"), "QueryPerformanceCounter", query_performance_counter);
+    register_hle(build_address("OutputDebugStringA"), "OutputDebugStringA", output_debug_string_a);
 }
 
 }  // namespace qilin::host

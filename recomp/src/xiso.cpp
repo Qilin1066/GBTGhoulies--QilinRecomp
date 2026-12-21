@@ -4,6 +4,7 @@
 #include <cstring>
 #include <fstream>
 #include <memory>
+#include <mutex>
 #include <map>
 #include <set>
 #include <system_error>
@@ -143,41 +144,83 @@ std::expected<fs::path, std::string> extraction_stage(const fs::path& dest) {
 
 }  // namespace
 
+namespace {
+
+bool read_image(std::ifstream& file, uint64_t offset, std::span<uint8_t> out) {
+    file.clear();
+    file.seekg(std::streamoff(offset));
+    return bool(file.read(reinterpret_cast<char*>(out.data()), std::streamsize(out.size())));
+}
+
+std::streamoff image_size(std::ifstream& file) {
+    file.seekg(0, std::ios::end);
+    return file.tellg();
+}
+
+std::expected<uint64_t, std::string> find_volume_descriptor(
+    const Xiso::ReadFn& read, uint64_t size, std::span<uint8_t, Xiso::kSector> vd) {
+    constexpr uint32_t kSector = Xiso::kSector;
+    std::string problem;
+    for (uint64_t part : kPartitionOffsets) {
+        const uint64_t at = part + uint64_t(kVolumeSector) * kSector;
+        if (at + kSector > size) continue;
+        if (!read(at, vd)) {
+            if (problem.empty()) problem = strf("cannot read the volume descriptor at %#llx", static_cast<unsigned long long>(at));
+            continue;
+        }
+        if (std::memcmp(vd.data(), kMagic, kMagicLen) != 0) continue;
+        if (std::memcmp(vd.data() + kSector - kMagicLen, kMagic, kMagicLen) != 0) {
+            problem = strf("the volume descriptor at %#llx has no closing signature", static_cast<unsigned long long>(at));
+            continue;
+        }
+        return part;
+    }
+    if (!problem.empty()) return std::unexpected(std::move(problem));
+    return std::unexpected(std::string("not an Xbox disc image: no volume descriptor (\"") + kMagic + "\") where one should be");
+}
+
+}  // namespace
+
+bool Xiso::has_volume_descriptor(const fs::path& path) {
+    std::error_code ec;
+    if (!fs::is_regular_file(path, ec)) return false;
+    std::ifstream file(path, std::ios::binary);
+    const std::streamoff size = image_size(file);
+    if (size < 0) return false;
+    uint8_t vd[kSector];
+    return find_volume_descriptor([&file](uint64_t offset, std::span<uint8_t> out) {
+        return read_image(file, offset, out);
+    }, uint64_t(size), vd).has_value();
+}
+
 std::expected<Xiso, std::string> Xiso::open(const std::string& path) {
-    auto f = std::make_shared<std::ifstream>(native_path(path), std::ios::binary);
-    if (!*f) return std::unexpected("cannot open " + path);
-    f->seekg(0, std::ios::end);
-    const std::streamoff end = f->tellg();
-    if (end < 0) return std::unexpected("cannot read the size of " + path);
-    return open(
-        [f](uint64_t offset, std::span<uint8_t> out) {
-            f->clear();
-            f->seekg(std::streamoff(offset));
-            f->read(reinterpret_cast<char*>(out.data()), std::streamsize(out.size()));
-            return bool(*f) && size_t(f->gcount()) == out.size();
-        },
-        uint64_t(end));
+    struct FileReader {
+        explicit FileReader(const fs::path& name) : file(name, std::ios::binary) {}
+        std::ifstream file;
+        std::mutex mutex;
+    };
+    const fs::path name = native_path(path);
+    std::error_code ec;
+    if (!fs::is_regular_file(name, ec)) return std::unexpected("not a readable regular file: " + path);
+    auto reader = std::make_shared<FileReader>(name);
+    if (!reader->file) return std::unexpected("cannot open " + path);
+    const std::streamoff size = image_size(reader->file);
+    if (size < 0) return std::unexpected("cannot read the size of " + path);
+    return open([reader](uint64_t offset, std::span<uint8_t> out) {
+        std::lock_guard lock(reader->mutex);
+        return read_image(reader->file, offset, out);
+    }, uint64_t(size));
 }
 
 std::expected<Xiso, std::string> Xiso::open(ReadFn read, uint64_t size) {
     if (!read) return std::unexpected("no disc reader supplied");
-    Xiso x;
-    x.read_ = std::move(read);
-    x.size_ = size;
     uint8_t vd[kSector];
-    bool found = false;
-    for (uint64_t part : kPartitionOffsets) {
-        const uint64_t at = part + uint64_t(kVolumeSector) * kSector;
-        if (at + kSector > size) continue;
-        if (!x.read_(at, vd)) return std::unexpected(strf("cannot read the volume descriptor at %#llx", static_cast<unsigned long long>(at)));
-        if (std::memcmp(vd, kMagic, kMagicLen) != 0) continue;
-        if (std::memcmp(vd + kSector - kMagicLen, kMagic, kMagicLen) != 0)
-            return std::unexpected(strf("the volume descriptor at %#llx has no closing signature", static_cast<unsigned long long>(at)));
-        x.partition_ = part;
-        found = true;
-        break;
-    }
-    if (!found) return std::unexpected(std::string("not an Xbox disc image: no volume descriptor (\"") + kMagic + "\") where one should be");
+    auto partition = find_volume_descriptor(read, size, vd);
+    if (!partition) return std::unexpected(std::move(partition.error()));
+    Xiso x;
+    x.partition_ = *partition;
+    x.size_ = size;
+    x.read_ = std::move(read);
     const uint32_t root_sector = rd32(vd + 20), root_size = rd32(vd + 24);
     if (root_size != 0) {  // an empty disc has no root directory table
         if (auto r = x.walk(root_sector, root_size, "", 0); !r) return std::unexpected(r.error());
@@ -218,7 +261,8 @@ std::expected<void, std::string> Xiso::walk(uint32_t sector, uint32_t size, cons
         return {};
     };
     // A directory table that is empty, or whose first entry is padding, has no entries.
-    if (size < 14 || rd16(dir.data()) == 0xFFFF) return {};
+    if (size >= 2 && rd16(dir.data()) == 0xFFFF) return {};
+    if (size < 14) return std::unexpected(where + ": truncated directory table");
     while (true) {
         if (descend) {
             if (auto c = check(cur); !c) return c;
@@ -263,7 +307,8 @@ std::expected<void, std::string> Xiso::walk(uint32_t sector, uint32_t size, cons
         const std::string path = prefix.empty() ? e.name : prefix + "/" + e.name;
         const uint64_t off = partition_ + uint64_t(e.sector) * kSector;
         if (e.size != 0 && off + e.size > size_) return std::unexpected(path + strf(" (sector %u, %u bytes) is outside the image", e.sector, e.size));
-        files_.push_back({path, off, e.size, e.directory});
+        // Empty entries occupy no sectors and can carry an unused sector pointer.
+        files_.push_back({path, e.size ? off : std::min(off, size_), e.size, e.directory});
         if (e.directory && e.size != 0)
             if (auto r = walk(e.sector, e.size, path, depth + 1); !r) return r;
     }
@@ -306,6 +351,8 @@ std::expected<XisoExtraction, std::string> extract_xiso(const Xiso& disc, const 
     std::string want(only);
     std::ranges::replace(want, '\\', '/');
     while (want.ends_with('/')) want.pop_back();
+    // From the disc's root, as `qilin disc` lists it: "/bundles" is "bundles".
+    while (want.starts_with('/')) want.erase(0, 1);
     const bool all = want.empty();
 
     struct Entry {

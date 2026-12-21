@@ -53,7 +53,8 @@ open it. Nothing in it changes that check or works around it.
 Needs: macOS 14.5 (Sonoma) or newer, on an Apple silicon or Intel Mac, and
 Apple's command line tools from Xcode 16 or newer, which need that macOS
 (the app checks; older tools are updated with System Settings, General,
-Software Update). Graphics go through MoltenVK, Vulkan over Apple's Metal.
+Software Update), and 2 GB of memory or more. Graphics go through
+MoltenVK, Vulkan over Apple's Metal.
 
 
 Controls
@@ -74,7 +75,7 @@ Xbox controller, or the keyboard as controller 1:
 F1 or Esc, or Back and Start together on a controller: the settings menu
 (the game pauses): the display, the controls and the game's sound and
 language. On a Mac keyboard F1 may need the fn key. Option+Return, F11, or
-the window's green button: full screen.
+the window's green button: full screen. F3: the frame times.
 
 Saves and settings are kept in ~/Library/Application
 Support/qilin/@GAME@ (the settings in ghoulies.ini), with the disc folder

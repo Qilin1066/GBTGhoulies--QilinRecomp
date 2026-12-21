@@ -7,9 +7,14 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <string>
 #include <vector>
+#include <utility>
 
+#include <thread>
+
+#include "file_store.hpp"
 #include "path.hpp"
 #include "settings.hpp"
 
@@ -31,6 +36,53 @@ bool has(const std::string& text, const char* what) { return text.find(what) != 
 }  // namespace
 
 int main() {
+    {
+        std::vector<std::string> warnings;
+        Settings s = parse_settings("[ sound ]\nvolume = +20\nvolume = -4294967276\n[display]\naspect = 16 : 9\n", warnings);
+        CHECK(s.volume == 20 && s.aspect_w == 16 && s.aspect_h == 9);
+        CHECK(warnings.size() == 1 && warnings[0].ends_with("(ignored)"));
+        std::string numeric = "[sound]\nvolume=25";
+        numeric.push_back('\0');
+        numeric += "trailing\n";
+        warnings.clear();
+        CHECK(parse_settings(numeric, warnings).volume == default_settings().volume && warnings.size() == 1);
+        warnings.clear();
+        // Sections, names and words in any case, as a hand edit may write
+        // them; the sound device's name and the keys keep theirs.
+        {
+            const Settings c = parse_settings("[Display]\nVSync = Off\nFrame_Rate = Unlimited\nAntialiasing = FSR3\nFSR3_Mode = Quality\n"
+                                              "Aspect = Auto\nResolution = AUTO\n[SOUND]\nMute_Unfocused = TRUE\nDevice = USB Headset\n"
+                                              "[Controls]\nRumble = No\nA = Space, K\n[Controller]\nB = A\nX = None\n",
+                                              warnings);
+            CHECK(warnings.empty());
+            CHECK(!c.vsync && c.frame_rate == Settings::FrameRate::Unlimited && c.fsr3 == Settings::Fsr3::Quality);
+            CHECK(!c.aspect_w && !c.aspect_h && c.resolution == 0 && c.mute_unfocused && !c.rumble);
+            CHECK(c.sound_device == "USB Headset" && c.keys[kCtlA] == std::vector<std::string>({"Space", "K"}));
+            CHECK(c.pad[kCtlB] == kCtlA && c.pad[kCtlX] == kControlCount);
+            CHECK(parse_settings("[display]\nvsync = maybe\n", warnings).vsync == default_settings().vsync && warnings.size() == 1);
+            warnings.clear();
+        }
+
+        s.sound_device = "  USB #2 \"studio\" \\ path\nmodel\t";
+        s.keys[kCtlA] = {",", "#", "Right Shift"};
+        warnings.clear();
+        Settings back = parse_settings(settings_text(s), warnings);
+        CHECK(warnings.empty() && back.sound_device == s.sound_device && back.keys[kCtlA] == s.keys[kCtlA]);
+
+        back = parse_settings("[controls]\na = f9, escape, F1, f11, Space, space, Z\nb = I\nb = \"incomplete\n", warnings);
+        CHECK(back.keys[kCtlA] == std::vector<std::string>({"Space", "Z"}));
+        CHECK(back.keys[kCtlB] == std::vector<std::string>({"I"}));
+        CHECK(warnings.size() == 1);
+
+        uint32_t x = 0, y = 0;
+        s.resolution = 0;
+        resolution_scale(s, std::numeric_limits<float>::quiet_NaN(), UINT32_MAX, &x, &y);
+        CHECK(x == 4 && y == 4);
+        resolution_scale(s, std::numeric_limits<float>::max(), 960, &x, &y);
+        CHECK(x == 8 && y == 2);
+    }
+
+
     // The defaults: written, read back, written again: the same text, no warnings.
     {
         const Settings d = default_settings();
@@ -124,6 +176,16 @@ int main() {
     // The picture's shape and the render resolution.
     {
         Settings s = default_settings();
+        {
+            // Shapes outside 4:3 to 4:1 are named and left at the default.
+            std::vector<std::string> aspect_warnings;
+            const Settings narrow = parse_settings("[display]\naspect = 1:1\n", aspect_warnings);
+            const Settings wide = parse_settings("[display]\naspect = 5:1\n", aspect_warnings);
+            CHECK(aspect_warnings.size() == 2 && narrow.aspect_w == default_settings().aspect_w && wide.aspect_h == default_settings().aspect_h);
+            const Settings edge = parse_settings("[display]\naspect = 4:1\n", aspect_warnings);
+            const Settings original = parse_settings("[display]\naspect = 4:3\n", aspect_warnings);
+            CHECK(aspect_warnings.size() == 2 && edge.aspect_w == 4 && edge.aspect_h == 1 && original.aspect_h == 3);
+        }
         CHECK(aspect_ratio(s, 2.0f) == 2.0f);  // auto: the screen's own
         s.aspect_w = 4, s.aspect_h = 3;
         CHECK(aspect_ratio(s, 2.0f) > 1.33f && aspect_ratio(s, 2.0f) < 1.34f);
@@ -135,12 +197,142 @@ int main() {
         resolution_scale(s, 4.0f / 3.0f, 1440, &x, &y);
         CHECK(y == 3 && x >= 3);
     }
-    // The keys the program keeps for itself can't be given to the game, even from the file.
-    CHECK(key_reserved("Escape") && key_reserved("F1") && key_reserved("F9") && key_reserved("F11") && !key_reserved("Space"));
+    // The controller's layout: the defaults are its own, a changed one reads
+    // back, a file from before [controller] keeps the defaults, and a line
+    // naming no input is named and left alone.
     {
         std::vector<std::string> warnings;
-        const Settings s = parse_settings("[controls]\na = F9, Z\n", warnings);
+        Settings s = default_settings();
+        CHECK(s.pad == default_pad_map() && s.pad[kCtlBlack] == kCtlBlack);
+        CHECK(has(settings_text(s), "[controller]") && has(settings_text(s), "black = black"));
+        std::swap(s.pad[kCtlA], s.pad[kCtlB]);
+        s.pad[kCtlStart] = kCtlRightTrigger;
+        s.pad[kCtlBack] = kControlCount;
+        Settings back = parse_settings(settings_text(s), warnings);
+        CHECK(warnings.empty() && back.pad == s.pad);
+        back = parse_settings("[controls]\na = Space\n", warnings);
+        CHECK(warnings.empty() && back.pad == default_pad_map());
+        back = parse_settings("[controller]\na = b\nb = jump\nnot_a_control = a\nx = none\n", warnings);
+        CHECK(warnings.size() == 2 && back.pad[kCtlA] == kCtlB && back.pad[kCtlB] == kCtlB && back.pad[kCtlX] == kControlCount);
+        default_pad(back);
+        CHECK(back.pad == default_pad_map());
+        CHECK(std::string(pad_input_label(kCtlBlack)) == "Right shoulder" && std::string(pad_input_label(kControlCount)) == "None");
+    }
+    // The keys the program keeps for itself can't be given to the game, even from the file.
+    CHECK(key_reserved("Escape") && key_reserved("F1") && key_reserved("F3") && key_reserved("F9") && key_reserved("F11") && !key_reserved("Space"));
+    {
+        std::vector<std::string> warnings;
+        const Settings s = parse_settings("[controls]\na = F9, Z, F3\n", warnings);
         CHECK(warnings.empty() && s.keys[kCtlA] == std::vector<std::string>({"Z"}));
+    }
+
+    // A file saved as UTF-16 (Notepad's "Unicode", either byte order, with
+    // its byte-order mark) reads as the same text in UTF-8, characters
+    // outside the basic plane too; and lines ended by a lone CR (an old Mac
+    // editor's) are lines.
+    {
+        const std::u16string text = u"[sound]\r\nvolume = 33\r\ndevice = Kopfhörer \U0001F3A7\r\n[display]\r\nvsync = off\r\n";
+        for (const bool big : {false, true}) {
+            std::string bytes = big ? "\xfe\xff" : "\xff\xfe";
+            for (const char16_t unit : text) {
+                const char high = char(unit >> 8), low = char(unit & 0xFF);
+                bytes.push_back(big ? high : low);
+                bytes.push_back(big ? low : high);
+            }
+            std::vector<std::string> warnings;
+            const Settings s = parse_settings(bytes, warnings);
+            CHECK(warnings.empty() && s.volume == 33 && !s.vsync);
+            CHECK(s.sound_device == "Kopfh\xc3\xb6rer \xf0\x9f\x8e\xa7");
+        }
+        std::vector<std::string> warnings;
+        const Settings mac = parse_settings("[sound]\rvolume = 44\r[display]\rvsync = off\r", warnings);
+        CHECK(warnings.empty() && mac.volume == 44 && !mac.vsync);
+    }
+    // Comments in either INI convention, '#' after a value or ';' starting a
+    // line, are skipped, not warned about.
+    {
+        std::vector<std::string> warnings;
+        const Settings s = parse_settings("; written by hand\n[sound]\n; volume = 3\nvolume = 7 # quieter\n[controls]\na = ;, Z\n", warnings);
+        CHECK(warnings.empty() && s.volume == 7 && s.keys[kCtlA] == std::vector<std::string>({";", "Z"}));
+    }
+    // A warning says what was wrong, so a hand edit can be put right: the
+    // values a setting takes, a name no section has, a section no file has,
+    // a setting before any section.
+    {
+        std::vector<std::string> warnings;
+        (void)parse_settings("volume = 3\n[sound]\nvolume = 150\nchannels = 4\n[display]\nvsink = on\nvsync = maybe\n[audio]\nvolume = 5\n",
+                             warnings);
+        CHECK(warnings.size() == 6);
+        if (warnings.size() == 6) {
+            CHECK(has(warnings[0], "line 1: ") && has(warnings[0], "before any [section]"));
+            CHECK(has(warnings[1], "line 3: ") && has(warnings[1], "0-100 expected"));
+            CHECK(has(warnings[2], "0, 2 or 6 expected"));
+            CHECK(has(warnings[3], "\"vsink\" isn't a setting in [display]"));
+            CHECK(has(warnings[4], "on or off expected"));
+            CHECK(has(warnings[5], "[audio] isn't a section"));
+        }
+        for (const std::string& w : warnings) CHECK(w.ends_with("(ignored)"));
+    }
+    // Lines this version doesn't know (a newer version's setting, a section of
+    // its own) are written back as they were, each in its section, so a save
+    // here doesn't drop them; a known setting's value that can't be read
+    // isn't (the setting's value in effect is written in its place).
+    {
+        std::vector<std::string> warnings;
+        const Settings s = parse_settings("[display]\nvsync = off\nfuture_mode = Bright # a comment\n[controls]\nturbo = on\n"
+                                          "[controller]\nturbo = a\n[Network]\nPort = 1234\n[sound]\nvolume = loud\n",
+                                          warnings);
+        CHECK(warnings.size() == 5 && !s.vsync);
+        const std::string text = settings_text(s);
+        CHECK(has(text, "\nfuture_mode = Bright\n") && has(text, "\nturbo = on\n") && has(text, "\nturbo = a\n"));
+        CHECK(has(text, "\n[network]\nPort = 1234\n") && !has(text, "loud"));
+        CHECK(text.find("future_mode") < text.find("[controls]") && text.find("turbo = on") < text.find("[controller]"));
+        CHECK(text.find("turbo = a") > text.find("[controller]") && text.find("turbo = a") < text.find("[sound]"));
+        // Read again and written again: the same text, nothing doubled.
+        warnings.clear();
+        const Settings again = parse_settings(text, warnings);
+        CHECK(warnings.size() == 4 && settings_text(again) == text);
+        // The defaults keep nothing extra.
+        CHECK(default_settings().unknown.empty());
+    }
+    // A key on more than one control (a hand edit) is named, once, with the
+    // controls it presses; the defaults have none.
+    {
+        Settings s = default_settings();
+        CHECK(shared_keys(s).empty());
+        s.keys[kCtlA] = {"Return", "Space"};
+        s.keys[kCtlX] = {"return"};
+        const std::vector<std::string> notes = shared_keys(s);
+        CHECK(notes.size() == 1);
+        if (notes.size() == 1) CHECK(notes[0] == "Return presses all of A, X and Start");
+        s.keys[kCtlX] = {"J"};
+        const std::vector<std::string> two = shared_keys(s);
+        CHECK(two.size() == 1 && two[0] == "Return presses both A and Start");
+    }
+    // A settings file that is a link to a copy elsewhere (a synced folder):
+    // saved through the link, which stays a link. (Where links can't be made
+    // without rights, as on Windows outside developer mode, not checked.)
+    {
+        namespace fs = std::filesystem;
+        const fs::path base = fs::temp_directory_path() / "qilin-ghoulies-settings-link";
+        std::error_code ec;
+        fs::remove_all(base, ec);
+        fs::create_directories(base / "synced", ec);
+        fs::create_directories(base / "data", ec);
+        const fs::path copy = base / "synced" / "ghoulies.ini";
+        Settings s = default_settings();
+        CHECK(atomic_write(copy, settings_text(s)));
+        fs::create_symlink(copy, settings_file(base / "data"), ec);
+        if (!ec) {
+            s.volume = 12;
+            CHECK(save_settings(base / "data", s));
+            CHECK(fs::is_symlink(fs::symlink_status(settings_file(base / "data"))));
+            std::string text;
+            CHECK(read_file(copy, text));
+            std::vector<std::string> warnings;
+            CHECK(parse_settings(text, warnings).volume == 12 && load_settings(base / "data").volume == 12);
+        }
+        fs::remove_all(base, ec);
     }
 
     // A data folder outside the code page (on Windows, a Japanese or accented
@@ -159,6 +351,31 @@ int main() {
         s.hud_placement = Settings::HudPlacement::Custom;
         s.hud_inset_x = 7;
         s.hud_inset_y = 9;
+        fs::create_directories(folder, ec);
+        const auto entry = settings_file(folder);
+        const auto first_contents = settings_text(s);
+        Settings other = s;
+        other.volume = 8;
+        const auto second_contents = settings_text(other);
+        bool first = false, second = false;
+        std::thread first_writer([&] { first = atomic_create(entry, first_contents); });
+        std::thread second_writer([&] { second = atomic_create(entry, second_contents); });
+        first_writer.join();
+        second_writer.join();
+        CHECK(first != second);
+        CHECK(load_settings(folder).volume == (first ? s.volume : other.volume));
+        CHECK(!atomic_create(entry, "[sound]\nvolume = 99\n"));
+        CHECK(fs::directory_iterator(folder) != fs::directory_iterator());
+        CHECK(std::distance(fs::directory_iterator(folder), fs::directory_iterator()) == 1);
+        const auto missing_target = folder / "missing_target";
+        const auto linked_folder = folder / "linked";
+        fs::create_directories(linked_folder, ec);
+        fs::create_symlink(missing_target, settings_file(linked_folder), ec);
+        if (!ec) {
+            CHECK(load_settings(linked_folder).volume == default_settings().volume);
+            CHECK(fs::is_symlink(fs::symlink_status(settings_file(linked_folder))));
+            CHECK(!fs::exists(missing_target));
+        }
         CHECK(save_settings(folder, s));  // the folders made on the way
         CHECK(fs::is_regular_file(settings_file(folder), ec));
         const Settings b = load_settings(folder);
@@ -176,6 +393,20 @@ int main() {
         // A missing settings file is written with the defaults at the first start.
         const fs::path fresh = base / "fresh";
         CHECK(load_settings(fresh).volume == default_settings().volume && fs::is_regular_file(settings_file(fresh), ec));
+        CHECK(!load_settings(fresh).unread);
+        // A settings file that's there but can't be read (here a folder in
+        // its place; for a player, a cloud copy not downloaded): the defaults,
+        // which are never saved over it, by the menu or anything else.
+        const fs::path blocked = base / "blocked";
+        fs::create_directories(settings_file(blocked), ec);
+        Settings unread = load_settings(blocked);
+        CHECK(unread.unread && unread.volume == default_settings().volume);
+        unread.volume = 9;
+        CHECK(!save_settings(blocked, unread) && fs::is_directory(settings_file(blocked)));
+        Settings kept = load_settings(fresh);
+        kept.unread = true;  // (as if this one, readable now, hadn't been at the start)
+        kept.volume = 9;
+        CHECK(!save_settings(fresh, kept) && load_settings(fresh).volume == default_settings().volume);
         CHECK(fs::exists(base, ec));
         fs::remove_all(base, ec);
     }

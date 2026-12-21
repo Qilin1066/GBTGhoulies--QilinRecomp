@@ -6,9 +6,12 @@
 // line that can't be read is named in the log and left at its default.
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace qilin::platform {
@@ -23,10 +26,23 @@ enum Control : uint32_t {
 };
 const char* control_name(Control c);   // as the file names it: "left_stick_up"
 const char* control_label(Control c);  // as the menu shows it: "Left stick up"
-// Keys kept for the program: Escape and F1 (the menu), F9 (a capture), F11 (full screen).
+// Keys kept for the program: Escape and F1 (the menu), F3 (the frame times), F9 (a capture), F11 (full screen).
 bool key_reserved(const std::string& sdl_key_name);
 
+// A controller's own buttons, triggers and stick directions, named by the
+// control each is by default (kCtlBlack: the right shoulder button, kCtlWhite
+// the left; on any controller the face buttons by position, as the Xbox
+// pad's); kControlCount is none.
+using PadMap = std::array<Control, kControlCount>;
+constexpr PadMap default_pad_map() {
+    PadMap m{};
+    for (uint32_t c = 0; c < kControlCount; ++c) m[c] = Control(c);
+    return m;
+}
+const char* pad_input_label(Control input);  // as the menu shows it: "Right shoulder", "None"
+
 struct Settings {
+    std::shared_ptr<const Settings> enhanced_display;  // set only during Original comparison
     // [display]
     bool fullscreen = false;           // borderless, at the desktop's mode (F11 or Alt+Enter switch it)
     enum class Scaling : uint8_t { Integer, Fit, Stretch } scaling = Scaling::Fit;
@@ -80,6 +96,8 @@ struct Settings {
     // 0-50 percent, the rest stretched over the whole range; 0: the game's own only.
     uint32_t stick_deadzone = 0;
     std::vector<std::string> keys[kControlCount];  // SDL's key names ("Space", "W")
+    // [controller]: the controller's input each control reads (by default its own).
+    PadMap pad = default_pad_map();
     // [sound]
     uint32_t volume = 100;             // 0-100
     bool mute_unfocused = false;       // silent while another window has the focus
@@ -87,6 +105,14 @@ struct Settings {
     std::string sound_device;          // the playback device by its name; empty: the system's default, followed when it changes
     // [console]: what the game reads as the Xbox's own settings
     uint32_t language = 1;             // XC_LANGUAGE: 1 English, 3 German, 4 French, 5 Spanish, 6 Italian
+    // Lines this version doesn't know (a setting a newer version wrote, or a
+    // section of its own), by their section's name: written back as they
+    // were, in their section, so saving here doesn't drop them.
+    std::vector<std::pair<std::string, std::string>> unknown;
+    // The file is there but couldn't be read (a cloud copy not downloaded,
+    // held by another program, no permission): these are the defaults, and
+    // save_settings won't write them over the player's own.
+    bool unread = false;
 };
 
 // How many times smaller FSR 3 draws the scene in each mode (1 off and native).
@@ -101,16 +127,22 @@ void resolution_scale(const Settings& s, float aspect, uint32_t shown_lines, uin
 
 Settings default_settings();
 void default_keys(Settings& s);  // the keyboard's controls back to the defaults (docs/input.md)
+void default_pad(Settings& s);   // the controller's back to its own layout
 
 // ghoulies.ini in `folder`: read it, or write the defaults there if it's missing.
 Settings load_settings(const std::filesystem::path& folder);
 // Write it back (through a temporary file, so a failure leaves the old one);
-// false if it can't be written.
+// false if it can't be written, or wasn't read (Settings::unread).
 bool save_settings(const std::filesystem::path& folder, const Settings& s);
 std::filesystem::path settings_file(const std::filesystem::path& folder);
 
 // The text, and reading it (problems into `warnings`, one per line).
+void set_original_display(Settings& s, bool original);
 std::string settings_text(const Settings& s);
 Settings parse_settings(const std::string& text, std::vector<std::string>& warnings);
+// A key given to more than one control (a hand edit: the menu moves a key
+// it's given), which presses them all: one line for each, for the log and
+// the menu ("Return presses both A and Start"). Empty when there's none.
+std::vector<std::string> shared_keys(const Settings& s);
 
 }  // namespace qilin::platform

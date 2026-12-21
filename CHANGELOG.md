@@ -11,6 +11,158 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+## [0.53.1] - 2026-12-18
+
+- Tests: `qilin_menu_preview`'s ctest run draws and presents in a hidden window (`--hidden`), so running the tests never puts a window on the desktop or takes the focus
+- Scripts: the packaging, check and shader scripts clear `CDPATH`, so with it set a relative `cd` no longer goes to a folder of that name elsewhere or prints the folder into a path (`$(cd ... && pwd)` held it twice); a new test, `qilin_shell_syntax_test`, parses every shell script with sh and bash (bash alone for bash scripts)
+- FSR 3: a start of its upscaler that failed for lack of memory is taken up again next time without writing through an unmapped buffer (a crash) or leaking a sampler each try
+- `qilin identify --allow-disc-image` on a folder holding the right disc image says to choose that image (the Windows launcher takes it), instead of sending the player off to extract it with another tool
+- `qilin_run --mute` and `--headless` say "no sound device (muted)" at the start, not "to stereo", and name `--dump-audio`'s file as stereo (it is, whatever the speakers)
+- Linux and macOS player READMEs name F3's frame times, as the Windows one does
+- Host tests: XcSHAInit/Update/Final and XcHMAC against FIPS 180 and RFC 2202 vectors, fed in pieces from guest memory; RtlCompareMemoryUlong counts whole ULONGs
+- Controllers: a stick direction or trigger given to a button (the D-pad on the stick, Start on a trigger) presses it from halfway and lets go a little below, instead of at one line, so one resting near halfway no longer presses it over and over
+- Settings menu: keys on the Controls page are shown as your keyboard's layout names them (AZERTY's Z for the key saved by its US place, W); a full-screen switch the system refuses isn't saved as full screen for the next start; two sound devices with the same name are listed apart ("Name", "Name (2)") and either can be chosen
+- A settings file with a line that can't be read (a hand edit such as `vsync = of`) is kept as `ghoulies.ini.bak` before the menu writes it again
+- Temporary files a crash or power cut left in the data folder mid-write are removed at the next start
+- Graphics: LoadVertexShader at an address other than 0 loads the program at that slot (it took the address as a word); the CPU's frame-buffer copies are checked against guest memory; a pixel shader with an output mapping or alpha test the GPU can't do is named as such instead of an exception
+- Kernel: NtOpenSymbolicLinkObject finds a drive letter named under ObDosDevicesDirectory() ("D:"); asking for 0 bytes of contiguous memory no longer prints an out-of-memory line
+- `qilin`: a generated file cut short by a full disk is an error, not a later compiler failure; `--help` lists the exit codes; tools/difftest shows qilin's error when the lift fails
+- "Play Ghoulies.bat" from a clone remembers the disc folder as soon as it checks out (a failed build asked for it again) and stops when a game function didn't recompile, instead of building a game that stops when it's reached
+- `qilin_menu_preview --data-dir` takes a folder named outside the Windows code page
+- macOS: the app asks for macOS 14.5 or later, which its compiler needs (it opened on 13.3 and failed at the build); the README says so
+- macOS, Linux and Android: the game's threads get a 16 MB stack, as on Windows (they had the system's default: 512 KB on macOS, about 1 MB on Android); Linux and macOS: a crash from a stack overflow is now said in run-errors.log (the crash handler runs on a stack of its own)
+- A stop the port reports (a part of the game it doesn't do yet) first finishes writing the files the game wrote and the save history's copies, so a save the game had just begun rewriting isn't lost with its backup
+- A save that can't be written because the disk is full is reported to the game as a full disk, not as "access denied"
+- XcSHAUpdate and XcHMAC (the save signatures) hash the game's memory where it is, and a length past the end of the address space stops with a message naming it instead of an out-of-memory exception
+- Kernel: NtYieldExecution gives way to a ready thread of lower priority too, as the console's does; an alertable wait on an object that is already signalled returns it, leaving a queued APC for the next alertable wait; a thread suspended while waiting takes nothing it waits on until it's resumed
+- Kernel: NtQueryDirectoryFile refuses a buffer too small for an entry before resetting its event, and on a short buffer gives the name's length as written; RtlTimeToTimeFields reads a time before 1601 (an unset FILETIME) as 1601-01-01 instead of stopping the game; NtQuerySymbolicLinkObject's buffer too small is STATUS_BUFFER_TOO_SMALL, an error, as the kernel's
+- Sound: play-cursor notifications follow Stop, Play and SetCurrentPosition made between mix blocks (a Stop signalled every position past the cursor, a jump every position between, and the first block after a Play none); the 60 ms cushion ahead of the sound device is put back when the game's sound starts and after the settings menu closes; SetNotificationPositions on a playing buffer gets DSERR_INVALIDCALL instead of stopping the game; GetVoiceProperties reads a pitch past the mixer's range at its end, not wrapped
+- `qilin_run` refuses options that would be ignored or replaced without a word: `--press ""`, an option given twice, two scripts for one controller port, `--frames 0` and `--dump-every` without `--dump-frames`
+- `aspect` in ghoulies.ini outside 4:3 to 4:1 is named in the log and left at its default, as the file's comment says
+- `qilin identify` finds the disc's folders where a file of the same name in other capitals is beside them (a case-sensitive folder: `Bundles` the file, `bundles` the folder)
+- `qilin anchors`: a pattern whose address is past its last byte keeps its `|`
+- SetTextureState_BumpEnv with a state number that isn't a bump-environment one stops with its name instead of writing another state's slot
+- docs: recompiler-core.md and the roadmap give `qilin cfg`'s 8,830 functions (111 data-as-code functions dropped)
+- Launcher settings: the full-screen choice says `on`/`off`, as the game writes `fullscreen` in ghoulies.ini (it said `true`/`false`, so once the game had saved its settings neither of the launcher's choices showed as the one set)
+- Settings: lines from a newer version, or sections this version doesn't know, are kept when the settings are saved; a key given to two controls by hand is named in the log and on the Controls page; a settings file that exists but can't be read (a cloud copy not downloaded, no permission) is no longer replaced with the defaults when the menu closes or F3/F11 is pressed
+- Rumble: a long rumble no longer stops after about 65 seconds, and the game's rumble resumes after the window gets the focus back or the settings menu closes
+- Settings menu: a controller Windows reads through XInput, which SDL doesn't list, opens the menu with Back and Start, works it, is listed on the Controls page and can have its buttons set; the button that closes the menu (Start, A on Close, Enter) no longer also pauses the game or picks an item in its menus; a key with no name says so while binding
+- Sound: a stream held to start in step with others keeps its fade-in
+- `qilin identify`: a folder holding several disc images reports the right disc (or this game's other release) whichever order the folder lists them in, and says how many other images there are; several extracted discs one folder down are all named
+- The game and `qilin`, given a folder that holds only a disc image, name the image and say to extract it first
+- `qilin lift` removes stale `lifted_NNNN.cpp` chunks past 999 too, and stops with an error if one can't be removed; `qilin cfg`'s coverage percentages no longer exceed 100%, and its switch-table analysis knows the registers `cbw`, `cwd`, `xlat`, `cmpxchg`, `rdtsc`, `cpuid`, `leave`, `push` and `pop` write
+- The disc warm-up at start reads only the game's own folders, not the bonus trailers' (`Videos`, `cdxmedia`, `Other PNGs`: about 390 MB on the USA disc) or other files kept in the disc folder
+- A save-history copy left half-finished by a stop is completed the next time that save changes, instead of staying in a hidden staging folder
+- Kernel events, mutants and semaphores the game creates are freed when their last handle closes, as timers already were, and their handle is made under the same lock that made them (a close on another thread could free it first)
+- A window larger than the display allows (or on some HiDPI and Wayland setups) no longer rebuilds the swapchain every frame, which cost a GPU wait each frame
+- A texture-pack image larger than the GPU allows is drawn shrunk to fit instead of ending the game, and a render scale too large for the GPU (8x on many phones) is lowered to the largest that fits
+- Screenshots of a window in an RGBA-order format no longer swap red and blue; a PNG whose write fails leaves no truncated file (nor spoils one already there); frame-capture archives keep their date when extracted (they showed 1970)
+- From the source on Windows (`Play Ghoulies.bat`, `Update Ghoulies.bat`): Visual Studio 2026 works, and a Visual Studio without the C++ tools or older than 17.10 is named with what to add; the disc is checked with `qilin identify` before the long build (another game, release or a changed `default.xbe` is named and the folder asked for again; a disc image is told to be extracted); a remembered disc folder that has moved is asked for again instead of stopping; a game already running is said, and an update while it runs stops with "close it" instead of a link error; a disc folder with accented letters is remembered correctly by Windows PowerShell; `Update` explains a folder that isn't a git clone and builds with the freshly pulled script; both work from a network-share folder
+- README: the save folder is `partition1/UDATA/4d530053/` in the data folder (it said `hdd/partition1/...`); the function counts are today's; `docs/platforms.md` gives the launcher's version (21), the USA disc's certificate version (1) and the lift's 42 files
+- Tools: the shader `.inc` generators no longer truncate the committed file and hide the compiler's error when a shader fails; `kernel_exports.py` and `xdk_ret_bytes.py` write LF on Windows; the packaging scripts give their usage when arguments are missing; the analysis and x87 check scripts print usage instead of tracebacks and clean up their temporary folders
+- Texture packs: a PNG that can't be used says why in the log (too short, not a PNG, the picture's size, damaged), and the game's own texture is drawn
+- Direct3D: a frame or depth buffer whose row isn't a whole number of 64 bytes is padded as on the console, so a CPU write to the frame stays inside it; a back buffer of 0 or more than 4096 pixels a side is refused by name
+- Direct3D: CopyRects, pixel-shader constants, vertex-program loads, BeginStateBig and vertex counts no longer wrap on out-of-range values and write outside their buffers (or crash out of memory); the run stops naming the call instead
+- A data folder that can't be used (a file in its place or on its path, no permission) is named at start with the reason; with `--data-dir` the game stops instead of running without saves. A `--game-dir` with no `default.xbe` at its top is warned about (it showed only the game's disc-error screen), and a hard-disk partition folder that can't be made is named in the log once
+- Waits and sleeps that should run queued I/O completion routines always do now, whatever the caller left above the wait-mode byte
+- Kernel: asking for a file's attributes under a missing folder answers "path not found", as `NtCreateFile` does and as the game asks at start; an I/O request given a semaphore or timer as its event is refused instead of changing it
+- Crash and stop reports name the exception or signal (division by zero, illegal instruction, SIGSEGV/SIGBUS...) and the guest thread that was running
+- `qilin identify`'s answer, and `qilin info`/`cfg --json`, are always valid JSON, even for a file or folder name (Linux) or an XBE's section, library or debug path that isn't UTF-8; `info`'s `title_id_str` gives the number when the title ID's top bytes aren't letters (it printed a NUL)
+- A disc image whose `default.xbe` is damaged is said to be damaged, with a new copy of the disc to make, instead of being told to extract the disc again
+- `qilin` refuses to write an output (`--json`, `image`, `insns -o`) over the game's own `default.xbe` or disc image
+- Clearer `qilin` command-line errors: a missing game, an unknown command, an option before the game, `lift --out` naming a file (said before the analysis, not as an internal error after it), `lift --only` where no function starts (it lifted nothing and succeeded), `identify --build` without a title, and an output pipe closed early
+- `qilin extract --only` takes a path starting with `/`, as `qilin disc` lists it
+- Settings file: one saved as UTF-16 (Notepad's "Unicode") or with old Mac line endings now reads correctly (every setting fell back to its default, with a warning a line); `;` comment lines are allowed; each warning says what the setting takes (`0-100 expected`, `"vsink" isn't a setting in [display]`)
+- A `ghoulies.ini` that is a link to a copy elsewhere (a synced folder) is saved through the link instead of being replaced by a file
+- Settings menu: F11 and Alt+Enter switch full screen while the menu is open; a key can be removed with the keyboard or a controller (choose it), not only by right-clicking; pressing a reserved key while binding says why nothing happened; binding a controller button with no controller connected says so instead of waiting; an unplugged sound device is marked "not connected"; an anisotropy level above the GPU's maximum is labelled
+- The log names an unknown key name, and a fifth controller, once instead of on every settings change or reconnect
+- Sound: a voice routed at above full volume no longer reports itself silent to the game, and releasing a submix buffer that a finished, released stream still pointed at no longer stops the game
+
+## [0.53.0] - 2026-12-17
+
+- `qilin identify` names the release with `build.hpp`'s `select_build`: the USA build by its `default.xbe`'s SHA-256 (it went by the title ID and timestamp, leaving a changed `default.xbe` to `qilin_run`); a Europe and Japan disc as an unchecked release, with its SHA-256, timestamp, title ID and regions, and that it can't be built yet (exit 3); the USA certificate on another SHA-256 as changed or damaged. Its JSON adds `"build"` and `"checked"`. `qilin_run` runs the `default.xbe` the game was lifted from (the lift records its SHA-256 in `gen/build.cpp`, `kBuildSha256`), not only the USA one.
+- Licences: XbSymbolDatabase is compiled into the download's `qilin` now. Its library is MIT, but its signature database files are marked ODbL-1.0, whose text upstream doesn't ship: `third_party/xbsymboldatabase/ODbL-1.0.txt` is added, and every download carries `LICENSES/XbSymbolDatabase` with `LICENSE.txt`, `ODbL-1.0.txt` and a README saying what is included (it said "None of its code is included"). The Windows, Linux and macOS checks and the Android packager look for them.
+- README, "Your disc": the releases (USA supported, Europe and Japan unchecked), what identify says about each, what to report, and the shared save folder (same title ID; whether another release takes USA saves depends on its signature key, untested).
+- Groundwork for the European and Japanese releases: `build.hpp` describes each release (the USA build pinned by its SHA-256, Europe and Japan unchecked, known by their certificate), picked by hash, then title ID, region and timestamp. `qilin lift` runs XbSymbolDatabase's scan itself (now vendored in `third_party/xbsymboldatabase`) instead of reading the committed `xdk_symbols.inc`, finds every code address `game.hpp` records by its XDK symbol or a byte pattern (`recomp/src/anchors.inc`, made by the new `qilin anchors`), derives `.text`'s regions and the libraries' ranges from them, and writes what it found into `gen/build.cpp`, from which the runtime takes its XDK symbols, D3D's globals (the device pointer, render-state, texture-stage and stream tables) and the addresses it hooks. On the USA build every finding is checked against the recorded value (the lift output is byte-identical); an unchecked build stops with what wasn't found and what the runtime still knows only by the USA addresses. `qilin xdk-symbols <game>` prints the scan.
+- The window opens at three quarters of the screen's usable area each way (it opened at 90%: about 2985x1289 on a 3440x1440 screen, nearly all of it).
+- The Windows download takes the Xbox disc image (.iso or .xiso) as well as the extracted folder: the launcher has the download's `qilin extract` unpack it once, into its data folder (`qilin identify --allow-disc-image`, as The Simpsons: Road Rage's)
+- `qilin identify` names what a wrong choice is: an Xbox disc image, chosen or lying in the folder chosen, is read for its default.xbe (another game or release named, the right one told to be extracted), and another game's message says whether it is an extracted disc or an image, with its version; another release's gives its ID. The README's new "Your disc" section says which disc works, what to choose and what the check says; the players' READMEs give the memory needed (2 GB)
+- A settings file that can't be written (a full disk, the file held by a sync client or a virus scanner) is said on screen when the menu closes, not only on a console the launcher doesn't show, so the player knows the changes last only until the game closes
+- Settings menu: "Quit the game" asks first ("Keep playing" is focused; Esc or the controller's cancel button keeps playing). It sits beside Close, where a controller press or a slip of the mouse lands, and used to quit at once, losing what the game hadn't saved
+- A texture drawn from a picture the game rendered earlier (a render or depth target) can no longer be drawn from freed GPU memory: the renderer kept its texture bindings for a target after the target was given back and destroyed, and a new one that happened to get the same handle used them (wrong textures, or a crash with VK_ERROR_DEVICE_LOST)
+- The settings menu and the frame-time overlay are no longer rewritten while the GPU still draws them: their buffers were a ring as long as the window's images (two with vsync on), not the three frames the renderer keeps in flight, which with vsync turned off and the GPU behind could garble the menu or crash
+- A Vulkan failure that stops the game names the error (`VK_ERROR_DEVICE_LOST`, `VK_ERROR_OUT_OF_DEVICE_MEMORY`, ...) and says what to try (update the driver, lower the render resolution), not only a bare number such as -4
+- With FSR 3 upscaling (Quality, Balanced, Performance), depth-offset decals such as projected shadows sit on their surfaces as at native resolution: the offset no longer grows by the upscale factor (up to twice in Performance mode)
+- The log lists every Vulkan device (its index for `--gpu`, kind and Vulkan version) and which one draws; when none can, a driver older than Vulkan 1.3 is named with a hint to update it, and a wrong `--gpu` number lists the ones there are
+- Read `ghoulies.ini` whatever the case of its sections, names and words (`VSync = On`, `[Display]`), as a hand edit may write them; they were ignored with a warning before
+- `run-errors.log` no longer fills with disc reads that ran at an ordinary disk's speed: a read is logged as slow only past 3 ms plus its bytes' time at 50 MB/s
+- `--game-dir` naming something that isn't a folder is refused at start with a clear message, rather than the game showing its disc-error screen
+- Alt+Enter switches full screen without also pressing Start (Return's default control)
+- Closing the window while the settings menu is open keeps that visit's changes
+- Starting once with `--fullscreen` no longer makes full screen the saved setting for every later start
+- Choosing a controller input on the Controls page waits until the controller is let go, so a stick still pushed isn't taken as the choice
+- With no sound device the log says so once instead of every second
+- If the game's window can't be opened (no Vulkan 1.3 driver, a broken display) it says so and stops, instead of running on unseen with no way to close it
+- A disc or data folder given as a relative path (or default.xbe started from its own folder) works: the game's open of the disc's root no longer fails
+- A second copy of the game on the same data folder says the game is already running and stops, instead of the two writing over each other's saves and settings
+- Binding a key on the Controls page takes it off a control it was written on by hand in another case ("space" and "Space")
+- Controller rumble through SDL (every pad on Linux and macOS, non-XInput pads on Windows) lasts as long as the game asks, instead of stopping after 250 ms
+- The launcher: a build that fails because the drive filled up says so, naming the drive and its free space (it said only "failed (exit code 1)", with "No space left on device" in build.log), and its text wraps only between words (a file type such as `.wbfs` was split as "(." and "wbfs").
+- Windows: the data folder's `.lock` file is no longer left behind after the game closes. It is deleted when it is let go, by the game or by Windows however the game ends, as in Billy Hatcher; a player took the one left there for a sign the game hadn't closed properly.
+- Android: every release now has an APK (`-android.apk`) that builds the game on the phone from your own disc, with no PC needed. It's signed with the same key every release, so updates install over it; the earlier preview APK must be uninstalled first. The game is now linked without OpenGL ES (it draws with Vulkan), which the phone's build was missing and couldn't finish without. CI builds the APK and runs its on-device toolchain (the recompiler, zig's compiler and the link with the runtime) in an Android emulator before each release.
+
+## [0.52.6] - 2026-12-16
+
+- Choose which controller button, trigger or stick direction presses each control in the settings menu's Controls page (saved in `[controller]` in `ghoulies.ini`; Back to the defaults resets keys and buttons)
+- The build's version and platform are now the first line of every log and crash report
+- Take controller and keyboard input in the settings menu every time it is opened, not only the first time
+- Stop F3 from being bound to a game control, since it always toggles the frame-time overlay
+- Fix the build script not saving the chosen disc folder, and `-Run` / `-Play` not starting the game, when the project path contains [ or ]
+- Say what to do when the game path is wrong, the disc is not the supported release, or a disc file is missing
+- Start Play sooner: the launcher remembers fingerprints of the game's files instead of reading them all again on every start
+- Keep Windows builds going when an antivirus or the search indexer briefly holds a file, and start correctly from frontends that pass `\\?\` paths or extra arguments of their own
+- Clear away folders left by an interrupted update at the next start, and replace the unpacked copy of a changed disc image instead of keeping both
+
+## [0.52.5] - 2026-12-15
+
+- Include the runtime and player-kit fixes integrated on main since the last release candidate.
+
+## [0.52.3] - 2026-12-14
+
+- Fix Windows launchers reporting a complete player kit as incomplete
+- Handle long Windows launcher input and tool paths
+- Fix Windows launcher reopening player kit files
+- Keep the active Android game intact until its replacement is ready
+- Recover Android on-device builds and serialize game imports
+- Keep settings navigation in focus and consume picture preview presses
+- Route Escape to active settings widgets and reset menu state between visits
+- Track settings shortcuts in event order and honor binding deadlines
+- Keep settings menus usable after resizing, reopening and controller changes
+- Allocate enough sampled-image descriptors for the Vulkan settings menu
+- Cancel queued texture dumps when their destination changes
+- Preserve PNGs through failed replacement and report blocked texture dumps
+- Bound texture dump memory while PNG writes are pending
+- Keep texture-pack workers running after load or mip allocation failures
+- Avoid a duplicate surface when loading RGBA textures
+- Protect existing texture dumps and validate replacement PNGs
+- Read saved disc paths consistently across launcher modes
+- Validate RecompLauncher options and route disc inputs
+- Preserve current launcher files during legacy cleanup
+- Verify object cache files and compiler inputs
+- Validate and preserve shared disc extraction caches
+- Validate installed games against the actual input bytes
+- Preserve installed games when launcher publication fails
+- Handle long save names, invalid paths and temporary Windows locks
+- Harden controller input and reduce frame timing overhead
+
+## [0.52.2] - 2026-12-14
+
+### Fixed
+
+- Fixed Windows launchers reporting a complete player kit as incomplete when opening the icon object or another file with an extended-length path.
+
+## [0.52.1] - 2026-12-13
+
 ### Added
 
 - **AMD FSR 3** (FidelityFX Super Resolution 3.1.6, from AMD's FidelityFX SDK v2.4.0, MIT): temporal anti-aliasing and upscaling of the 3D scene, the HUD drawn whole after it (`antialiasing = fsr3`, `fsr3_mode = native | quality | balanced | performance`, and the settings menu's Anti-aliasing list; off by default), and frame generation (`fsr3_frame_generation = on`, in a window: a frame made between each two). The scene is drawn with AMD's sub-pixel jitter, and smaller in the upscaling modes (1.5, 1.7 or 2 times). Motion vectors come from the game's own vertex constants: its 3D programs place each object by rows that hold the camera's view too, so each 3D draw whose position constants differ from last frame's at the same draw is drawn again into the motion image with its program run on both frames' (the imps' walking and the camera's turns alike), over a reprojection of the depth buffer by the shared projection, which also gives the lens (`host/scene_motion.hpp`, `nv2a::motion_vertex_program`, `gfx/fsr3/`). In the Grand Hallway at 3× (1920×1440) on a GeForce GTX 1080 Ti, under `--virtual-time` with vsync off: the GPU's time per frame is 0.95 ms without it, 3.2 ms with FSR 3 at quality and 2.9 at performance, and about 7.5 ms with frame generation; the game thread's work rises from about 5.8 to 7.8 ms a frame (keeping and comparing each draw's constants), so 2,900 frames take 18.8 s against 14.1 s headless, and in a window a frame takes 7.5 to 8.2 ms against 5.6 to 6.1. The shaders are AMD's HLSL compiled once with DXC by `tools/fsr3_sdk.py` (pinned files and SHA-256s; the `.inc` files are committed). See `docs/graphics.md`, "FSR 3".
@@ -21,6 +173,11 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 - Less copying per draw (#2): a draw's vertex constants are copied from the device's registers only where the game wrote them since the draw before (and c0-c9, c-38 and c-37, which a draw changes for itself), not all 192 (3 KB) at every draw. In the Grand Hallway with the imps out (about 2,900 draws a frame), under `--virtual-time` with the story skipped, the game thread's work fell from 6.14 to 6.03 ms a frame (the means of four runs each, less one run of the build before that other work on the machine slowed); the frames and the sound are the same, byte for byte. The self test uncapped: 727 fps, the 1% low 169 fps, the worst frame 69 ms (686, 147 and 72 for the build before, in a run with other work on the machine).
 - `QILIN_DRAW_STATS=1` also prints the game thread's CPU time per frame (its work, not its waits) every 300 frames.
+
+### Fixed
+
+- A run in a window that ends itself (`--frames`, a test run's `quit`) no longer hangs, not responding, with vsync on: it was torn down from the game's thread, and destroying the swapchain and the window waited on the host's first thread, which owns the window and was parked for the guest's processor. It now ends there (`d3d.cpp`, `stop_run`).
+- A lost Vulkan device now ends the run at once, instead of hanging in exit's destructors, which waited on the render thread and the GPU.
 
 ## [0.52.0] - 2026-12-10
 
@@ -300,7 +457,6 @@ The first seven from a review of the graphics code against the NV2A and the game
 ### Fixed
 - **The scheduler's first clock read** initialises its state before sampling `now`. The subtraction's operands could previously be evaluated in the other order, making the first sample earlier than the clock's start and wrapping the unsigned elapsed time. The new timer integration regression caught it on Clang/Linux ARM64/macOS; the exact bounds check is retained.
 - **MSVC warnings-as-errors**: MMX scalar lane masks use a right shift from `UINT64_MAX`, which works for 64-bit lanes without a syntactically out-of-range left shift in a conditional's unused branch. MSVC rejected that branch while instantiating the existing MMX regression checks. Lane-mask values are unchanged.
-
 
 ## [0.45.0] - 2026-11-22
 
@@ -776,7 +932,6 @@ D3D state stays at API level (decided): the setters are rewritten natively. The 
 - **The 30 `D3DDevice_SetRenderState_X` functions:** each value into its slot of D3D's render-state table, with the dirty bits the original sets, from a table read off the originals.
 - **`D3DDevice_GetProjectionViewportMatrix`** stops the runtime, named, until the derived matrix is reproduced (it was lifted, and would have read a matrix nothing computes).
 
-
 ## [0.18.0] - 2026-11-18
 D3DX is lifted, and the first state setters are in. The game sets its transforms and stops at its first viewport.
 
@@ -784,7 +939,6 @@ D3DX is lifted, and the first state setters are in. The game sets its transforms
 - **D3DX lifted** (the `D3DX` section, 24 functions of matrix and vector maths): 2,376 difftest trials, 0 mismatches.
 - **`D3DDevice_SetTransform`** (the matrix into the device and its dirty bits, as the original) and **`D3DDevice_SetRenderState_Simple`** (the GPU method and value kept; the D3D value is already in `D3D__RenderState`). **`D3DDevice_GetTransform`** lifted.
 - **`graphics.md`: the open design question** for D3D state: native setters at API level, or lifting D3D's setters and reading the GPU commands they write.
-
 
 ## [0.17.0] - 2026-11-18
 Vertex programs are decoded, and the game creates all its shaders. It stops at its first transform.
@@ -796,7 +950,6 @@ Vertex programs are decoded, and the game creates all its shaders. It stops at i
 
 ### Fixed
 - **`qilin_gfx_tests`** reports failures of its GPU-free checks even where there's no Vulkan device to run the rest.
-
 
 ## [0.16.0] - 2026-11-18
 Guest RAM is mapped at the Xbox kernel's windows, D3D's resource code is lifted, and the game creates its textures. It stops at its first vertex shader.
@@ -810,7 +963,6 @@ Guest RAM is mapped at the Xbox kernel's windows, D3D's resource code is lifted,
 ### Fixed
 - **Multisampling:** `0x11` is `D3DMULTISAMPLE_NONE` on the Xbox; the game asks for none, and the runtime no longer says it's unmodelled. Other types now stop the runtime.
 - **Frame buffers have guest memory** behind them, as the original's do, so a CPU lock (the disc-error screen) writes RAM and not address 0.
-
 
 ## [0.15.0] - 2026-11-18
 Audio starts. XACT, the audio engine, is lifted; DirectSound beneath it is replaced over a software mixer. XGraphics is lifted too. The game gets through its audio start-up and first asset loads, and stops at its first texture.
@@ -829,7 +981,6 @@ Audio starts. XACT, the audio engine, is lifted; DirectSound beneath it is repla
 - **Preloaded XBE sections** start with a reference count of 1, as the kernel's loader counts them; a title's `XeLoadSection` on one stopped the runtime.
 - **Difftest:** the guest context gained the MMX registers.
 
-
 ## [0.14.0] - 2026-11-18
 The renderer, on Vulkan 1.3, and the first Direct3D replacements over it. The game creates its graphics device on Vulkan and runs as far as its audio engine.
 
@@ -847,7 +998,6 @@ The renderer, on Vulkan 1.3, and the first Direct3D replacements over it. The ga
 ### Changed
 - **Contiguous memory stays below 256 MB** whatever the RAM size, as the Xbox's 28-bit physical addresses do: D3D masks resource addresses to them.
 
-
 ## [0.13.0] - 2026-11-18
 The file system. XAPI's and the C runtime's start-up now complete, and the game's `main` runs until its first Direct3D call.
 
@@ -862,7 +1012,6 @@ The file system. XAPI's and the C runtime's start-up now complete, and the game'
 
 ### Fixed
 - **The main thread's TLS block** is at the top of its stack, as the kernel places it, with its pointer word and template copied as XAPI's thread start routine does. Before, the stack started over it and `SetLastError` wrote through a stray pointer, so the first failed call returned to the wrong place.
-
 
 ## [0.12.0] - 2026-11-18
 XAPI is lifted too, and the runtime implements the Xbox kernel beneath it. Start-up runs XAPI's own process initialisation and gets as far as its first file.
@@ -1145,7 +1294,11 @@ Recompiler core foundations.
 ### Fixed
 - **CI:** use `macos-latest` (the `macos-14` image was retired).
 
-[Unreleased]: https://github.com/Qilin1066/GBTGhoulies-QilinRecomp/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/Qilin1066/GBTGhoulies--QilinRecomp/compare/v0.52.6...HEAD
+[0.52.6]: https://github.com/Qilin1066/GBTGhoulies--QilinRecomp/compare/v0.52.5...v0.52.6
+[0.52.3]: https://github.com/Qilin1066/GBTGhoulies--QilinRecomp/compare/v0.52.1...v0.52.3
+[0.52.2]: https://github.com/Qilin1066/GBTGhoulies--QilinRecomp/compare/v0.52.1...v0.52.2
+[0.52.1]: https://github.com/Qilin1066/GBTGhoulies--QilinRecomp/compare/v0.52.0...v0.52.1
 [0.5.0]: https://github.com/Qilin1066/GBTGhoulies-QilinRecomp/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/Qilin1066/GBTGhoulies-QilinRecomp/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/Qilin1066/GBTGhoulies-QilinRecomp/compare/v0.2.0...v0.3.0

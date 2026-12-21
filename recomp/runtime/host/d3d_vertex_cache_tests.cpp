@@ -3,6 +3,10 @@
 // supplies d3d.cpp's symbols in place of the library's copy.
 #include "d3d.cpp"
 
+#include <chrono>
+#include <fstream>
+#include <iterator>
+
 #define REQUIRE(condition)                                                                        \
     do {                                                                                          \
         if (!(condition)) {                                                                       \
@@ -13,6 +17,51 @@
 
 int main() {
     using namespace qilin;
+    // Texture packs (no GPU needed): damaged and refused PNG files in the
+    // load folder are said in the log and leave the game's texture, without
+    // stopping the worker; a good one beside them is still read, its
+    // pixels as written.
+    {
+        namespace fs = std::filesystem;
+        const fs::path dir = fs::temp_directory_path() /
+                             ("qilin-pack-robustness-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        fs::create_directories(dir);
+        gfx::Image good{4, 2, {}};
+        for (uint8_t i = 0; i < 32; ++i) good.rgba.push_back(uint8_t(i * 7 + 1));
+        const std::string name_good = host::pack_name(4, 2, 1), name_cut = host::pack_name(4, 2, 2), name_empty = host::pack_name(4, 2, 3),
+                          name_huge = host::pack_name(4, 2, 4), name_zero = host::pack_name(4, 2, 5);
+        REQUIRE(gfx::write_png(utf8_path(dir / name_good), good));
+        std::string bytes;
+        {
+            std::ifstream in(dir / name_good, std::ios::binary);
+            bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        }
+        REQUIRE(bytes.size() > 40);
+        std::ofstream(dir / name_cut, std::ios::binary) << bytes.substr(0, bytes.size() - 20);  // its pixels cut short
+        std::ofstream(dir / name_empty, std::ios::binary).flush();
+        std::string huge = bytes, zero = bytes;  // the header's width: 16385, then 0
+        huge[16] = 0, huge[17] = 0, huge[18] = 0x40, huge[19] = 0x01;
+        zero[16] = zero[17] = zero[18] = zero[19] = 0;
+        std::ofstream(dir / name_huge, std::ios::binary) << huge;
+        std::ofstream(dir / name_zero, std::ios::binary) << zero;
+        {
+            host::TexturePacks packs;
+            packs.configure(dir, {});
+            REQUIRE(packs.update());
+            for (const std::string* name : {&name_cut, &name_empty, &name_huge, &name_zero, &name_good}) {
+                REQUIRE(packs.has(*name));
+                REQUIRE(packs.replacement(*name, false) == nullptr);  // asked for
+            }
+            packs.wait_idle();
+            REQUIRE(!packs.update());
+            for (const std::string* name : {&name_cut, &name_empty, &name_huge, &name_zero}) REQUIRE(!packs.ready(*name));
+            const host::PackImage* p = packs.replacement(name_good, false);
+            REQUIRE(p && p->width == 4 && p->height == 2 && p->levels == 1 && p->pixels.size() == 8);
+            REQUIRE(std::memcmp(p->pixels.data(), good.rgba.data(), good.rgba.size()) == 0);
+        }
+        std::error_code ec;
+        fs::remove_all(dir, ec);
+    }
     // A run converted at once is bit for bit each vertex converted alone:
     // floats of every size, both colour orders, the signed and packed kinds.
     {

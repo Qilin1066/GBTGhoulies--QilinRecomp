@@ -1,4 +1,5 @@
 #include "host.hpp"
+#include "build_line.hpp"
 #include "clock.hpp"
 #include "fatal.hpp"
 #include "strf.hpp"
@@ -10,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <map>
 #include <vector>
 #include <span>
@@ -79,7 +81,7 @@ uint32_t contiguous(uint32_t bytes, uint32_t lowest, uint32_t highest, uint32_t 
                                   std::min<uint32_t>(highest, kPhysicalLimit - 1))
                       : 0;
     if (at) v.commit(at, v.region_size(at), protect);
-    else if (report_failure) out_of_memory("contiguous memory", bytes);
+    else if (report_failure && bytes) out_of_memory("contiguous memory", bytes);  // (0 bytes gets 0, as from the kernel: not a lack of memory)
     return at;
 }
 
@@ -262,26 +264,71 @@ void set_current(rt::Context* c) { g_current = c; }
 rt::Context* current_context() { return g_current; }
 
 namespace {
-// XDK library symbols found by signature (tools/gen/xdk_symbols.py), then the
-// ones identified by reading them, which the signature database lacks.
-constexpr XdkSymbol kXdkSymbols[] = {
-#include "xdk_symbols.inc"
-    {0x00173F30, "D3D8", "D3DDevice_BlockUntilIdle"},
-    {0x00175C90, "D3D8", "D3DDevice_CreateSurface2"},
-    {0x001778F0, "D3D8", "D3DTexture_GetLevelDesc"},
-    {0x00177980, "D3D8", "D3D_AllocContiguousMemory"},
-    {0x0017F890, "D3D8", "Direct3D_SetPushBufferSize"},
+// The XDK library symbols XbSymbolDatabase found in this build when it was
+// lifted, then those game.hpp identifies by reading them (which the
+// database lacks), found by their byte patterns: gen::kXdkSymbols. A deque:
+// the tests' tables grow while pointers into them are held.
+struct BuildTables {
+    std::deque<XdkSymbol> symbols;
+    std::deque<std::string> names;  // the tests' made-up symbols' names
+    std::vector<BuildAddress> addresses;
+    bool test = false;
 };
+BuildTables& build_tables() {
+    static BuildTables t;
+    return t;
+}
 }  // namespace
 
+void set_build_tables(std::vector<XdkSymbol> symbols, std::vector<BuildAddress> addresses) {
+    BuildTables& t = build_tables();
+    t.symbols.assign(symbols.begin(), symbols.end());
+    t.addresses = std::move(addresses);
+    t.test = false;
+}
+
+void use_test_build_tables() {
+    BuildTables& t = build_tables();
+    // D3D's variables, which the replacements read and write: where the
+    // pinned build has them, inside the tests' guest memory.
+    t.symbols = {
+        {0x00181970, "D3D8", "D3D_g_DeferredTextureState"}, {0x00181B70, "D3D8", "D3D_g_RenderState"},
+        {0x00181D90, "D3D8", "D3D_g_ComplexRenderState"},   {0x00181E08, "D3D8", "D3D_g_pDevice"},
+        {0x001842A0, "D3D8", "D3D_g_Stream"},               {0x001FCDC8, "XAPILIB", "g_DeviceType_Gamepad"},
+    };
+    t.names.clear();
+    t.addresses.clear();
+    t.test = true;
+}
+
+uint32_t build_address(std::string_view name) {
+    BuildTables& t = build_tables();
+    for (const BuildAddress& a : t.addresses)
+        if (a.name == name) return a.address;
+    if (t.test) {
+        t.addresses.push_back({std::string(name), 0x00F80000u + 16u * uint32_t(t.addresses.size())});
+        return t.addresses.back().address;
+    }
+    static std::string why;
+    why = strf("the lift didn't record where this build has %.*s (gen/build.cpp): lift the game again with this qilin",
+               int(name.size()), name.data());
+    rt::trap(0, why.c_str());
+}
+
 const XdkSymbol* xdk_symbol(uint32_t a) {
-    for (const XdkSymbol& s : kXdkSymbols)
+    for (const XdkSymbol& s : build_tables().symbols)
         if (s.address == a) return &s;
     return nullptr;
 }
-const XdkSymbol* xdk_symbol(std::string_view name) {
-    for (const XdkSymbol& s : kXdkSymbols)
+const XdkSymbol* xdk_symbol(std::string_view name, bool made_up) {
+    BuildTables& t = build_tables();
+    for (const XdkSymbol& s : t.symbols)
         if (name == s.name) return &s;
+    if (t.test && made_up) {
+        const std::string& kept = t.names.emplace_back(name);
+        t.symbols.push_back({0x00F00000u + 16u * uint32_t(t.names.size() - 1), "TEST", kept.c_str()});
+        return &t.symbols.back();
+    }
     return nullptr;
 }
 
@@ -384,12 +431,29 @@ void mmio_write32(uint32_t addr, uint32_t value, uint32_t at) {
 
 [[noreturn]] void trap(uint32_t guest_addr, const char* why) {
     std::fflush(stdout);
+    say_build_line(stderr);
     std::fprintf(stderr, "qilin: stopped at %08X: %s\n", guest_addr, why);
-    if (const Context* c = host::g_current)
+    if (const Context* c = host::g_current) {
         std::fprintf(stderr, "  eax %08X ecx %08X edx %08X ebx %08X esp %08X ebp %08X esi %08X edi %08X\n", c->eax,
                      c->ecx, c->edx, c->ebx, c->esp, c->ebp, c->esi, c->edi);
+        // Which guest thread was running (the KPCR's CurrentThread, its
+        // ETHREAD's UniqueThread): the number the log's "thread N started"
+        // lines give it. Read by hand, as a checked access could stop again.
+        const auto word = [c](uint32_t a, uint32_t& v) {
+            if (!c->mem || uint64_t(a) + 4 > c->mem_size) return false;
+            std::memcpy(&v, c->mem + a, 4);
+            return true;
+        };
+        uint32_t thread = 0, id = 0;
+        if (c->fs_base && word(c->fs_base + 0x28, thread) && thread && word(thread + 0x12C, id) && id)
+            std::fprintf(stderr, "  on guest thread %u\n", id);
+    }
     std::fflush(stderr);
     qilin::report_fatal(strf("Stopped at %08X: %s", guest_addr, why).c_str());  // shown on iPadOS (fatal.hpp)
+    // The files the game wrote, closed, and the save history's copies still
+    // queued, written: a save the game has just begun rewriting is otherwise
+    // lost with its copy (kernel_io.cpp's Closer).
+    host::finish_file_work();
     std::_Exit(3);  // other guest threads may be blocked: no static destructors
 }
 

@@ -18,6 +18,7 @@ void defaults(qilin::rt::Context& c) { qilin::host::ret(c, 0, 0); }
 }
 int main() {
     using namespace qilin;
+    host::use_test_build_tables();  // no lifted build: made-up addresses for what the replacements look up
     gfx::Config probe;
     probe.width = 64; probe.height = 48; probe.validation = true;
     std::string error;
@@ -50,9 +51,27 @@ int main() {
     presentation[2] = 0x12; presentation[3] = 1; // linear A8R8G8B8
     presentation[12] = 1;
     for (int attempt = 0; attempt < 2; ++attempt) {
+        // The second device 70 wide: 280 bytes a row, not a whole number of
+        // the Size word's 64-byte pitch units.
+        presentation[0] = attempt ? 70 : 64;
         std::memcpy(ram.get() + 0x2000, presentation.data(), sizeof(presentation));
         host::call_guest(context, create->address, {0, 0, 0, 0, 0x2000, 0x3000});
         if (context.eax) return 1;
+        {
+            // Each frame buffer's Size word: its sides, and a pitch that
+            // holds a row (rounded up to 64 bytes, as D3D lays them out).
+            uint32_t buffer = 0, size = 0;
+            for (uint32_t i = 0; i < 2; ++i) {
+                std::memcpy(&buffer, ram.get() + 0x181E10 + 0x1A04 + 4 * i, 4);
+                if (!buffer || buffer + 20 > 16u * 1024 * 1024) return 1;
+                std::memcpy(&size, ram.get() + buffer + 16, 4);
+                const uint32_t width = (size & 0xFFF) + 1, height = (size >> 12 & 0xFFF) + 1, pitch = ((size >> 24) + 1) * 64;
+                if (width != presentation[0] || height != presentation[1] || pitch < width * 4 || pitch % 64 || pitch >= width * 4 + 64) {
+                    std::printf("frame buffer %u: %ux%u, pitch %u, for a %ux%u device\n", i, width, height, pitch, presentation[0], presentation[1]);
+                    return 1;
+                }
+            }
+        }
         // Exercise the native viewport setter against a synthetic surface.
         // Origins outside a temporary target and overflowing extents must
         // yield an empty/clipped viewport, never enormous unsigned sizes.
@@ -78,6 +97,40 @@ int main() {
             if (read32(dev + 0xED0) != v.cx || read32(dev + 0xED4) != v.cy ||
                 read32(dev + 0xED8) != v.cw || read32(dev + 0xEDC) != v.ch ||
                 read32(dev + 0xEE0) != 0 || read32(dev + 0xEE4) != 0x3F800000) return 1;
+        }
+        // CopyRects through guest memory: a rectangle of a swizzled 4x4
+        // A8R8G8B8 surface to a point in a linear 8x4 one (pitch 64), nothing
+        // else written; then that linear surface whole into another linear
+        // one (the row-by-row way).
+        {
+            const auto* copy = host::xdk_symbol("D3DDevice_CopyRects");
+            if (!copy) return 1;
+            constexpr uint32_t from = 0x5400, to = 0x5420, whole = 0x5440, rect = 0x5480, point = 0x5490;
+            constexpr uint32_t from_data = 0x6000, to_data = 0x7000, whole_data = 0x7800;
+            std::memset(ram.get() + 0x5400, 0, 0x100);
+            std::memset(ram.get() + 0x6000, 0, 0x2000);
+            const auto swizzled = [](uint32_t x, uint32_t y) { return (x & 1) | (y & 1) << 1 | (x & 2) << 1 | (y & 2) << 2; };
+            write32(from + 4, from_data), write32(from + 12, 0x06u << 8 | 2u << 4 | 2u << 20 | 2u << 24);
+            for (uint32_t y = 0; y < 4; ++y)
+                for (uint32_t x = 0; x < 4; ++x) write32(from_data + 4 * swizzled(x, y), 0xA0000000u | y << 8 | x);
+            for (const uint32_t s : {to, whole}) {
+                write32(s + 4, s == to ? to_data : whole_data), write32(s + 12, 0x12u << 8 | 2u << 4), write32(s + 16, 7u | 3u << 12);
+            }
+            write32(rect, 1), write32(rect + 4, 1), write32(rect + 8, 3), write32(rect + 12, 3);
+            write32(point, 4), write32(point + 4, 1);
+            host::call_guest(context, copy->address, {from, rect, 1, to, point});
+            if (context.eax) return 1;
+            for (uint32_t y = 0; y < 4; ++y)
+                for (uint32_t x = 0; x < 8; ++x) {
+                    const bool inside = x >= 4 && x < 6 && y >= 1 && y < 3;
+                    const uint32_t want = inside ? 0xA0000000u | y << 8 | (x - 3) : 0;
+                    if (read32(to_data + 64 * y + 4 * x) != want) {
+                        std::printf("CopyRects: (%u, %u) is %08X, not %08X\n", x, y, read32(to_data + 64 * y + 4 * x), want);
+                        return 1;
+                    }
+                }
+            host::call_guest(context, copy->address, {to, 0, 0, whole, 0});
+            if (context.eax || std::memcmp(ram.get() + to_data, ram.get() + whole_data, 256) != 0) return 1;
         }
         // Projection × Viewport uses the clipped viewport size, D3D's
         // supersampling scale and depth range, with translation in row four.

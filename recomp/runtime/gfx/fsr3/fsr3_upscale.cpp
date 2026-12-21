@@ -454,23 +454,36 @@ VkSampler make_sampler(VkFilter filter) {
 
 // The samplers, the host buffer (constants and the Lanczos table), made once.
 bool make_shared() {
-    if (g.host) return true;
-    g.point = make_sampler(VK_FILTER_NEAREST);
-    g.linear = make_sampler(VK_FILTER_LINEAR);
+    // Ready only once the buffer is mapped: a try that failed part-way (out
+    // of memory) is taken up where it stopped next time, nothing made twice
+    // (a sampler a try) and nothing written through an unmapped buffer.
+    if (g.host_data) return true;
+    if (!g.point) g.point = make_sampler(VK_FILTER_NEAREST);
+    if (!g.linear) g.linear = make_sampler(VK_FILTER_LINEAR);
     if (!g.point || !g.linear) return false;
     VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     bi.size = kLutOffset + kLutWidth * sizeof(int16_t);
     bi.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
-    VkResult r = vkCreateBuffer(g.dev.device, &bi, nullptr, &g.host);
-    if (r != VK_SUCCESS) return say("vkCreateBuffer", r), false;
-    VkMemoryRequirements req{};
-    vkGetBufferMemoryRequirements(g.dev.device, g.host, &req);
-    VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-    alloc.allocationSize = req.size;
-    alloc.memoryTypeIndex = memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-    r = vkAllocateMemory(g.dev.device, &alloc, nullptr, &g.host_memory);
-    if (r != VK_SUCCESS) return say("vkAllocateMemory", r), false;
-    vkBindBufferMemory(g.dev.device, g.host, g.host_memory, 0);
+    VkResult r = VK_SUCCESS;
+    if (!g.host) {
+        r = vkCreateBuffer(g.dev.device, &bi, nullptr, &g.host);
+        if (r != VK_SUCCESS) return g.host = VK_NULL_HANDLE, say("vkCreateBuffer", r), false;
+    }
+    if (!g.host_memory) {
+        VkMemoryRequirements req{};
+        vkGetBufferMemoryRequirements(g.dev.device, g.host, &req);
+        VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        alloc.allocationSize = req.size;
+        alloc.memoryTypeIndex = memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        r = vkAllocateMemory(g.dev.device, &alloc, nullptr, &g.host_memory);
+        if (r != VK_SUCCESS) return g.host_memory = VK_NULL_HANDLE, say("vkAllocateMemory", r), false;
+        r = vkBindBufferMemory(g.dev.device, g.host, g.host_memory, 0);
+        if (r != VK_SUCCESS) {
+            vkFreeMemory(g.dev.device, g.host_memory, nullptr);
+            g.host_memory = VK_NULL_HANDLE;
+            return say("vkBindBufferMemory", r), false;
+        }
+    }
     void* p = nullptr;
     r = vkMapMemory(g.dev.device, g.host_memory, 0, VK_WHOLE_SIZE, 0, &p);
     if (r != VK_SUCCESS) return say("vkMapMemory", r), false;

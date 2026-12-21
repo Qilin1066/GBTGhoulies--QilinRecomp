@@ -4,10 +4,84 @@ $root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 foreach ($relative in @("tools/build-ghoulies.ps1")) {
     $tokens = $null
     $parseErrors = $null
-    $null = [System.Management.Automation.Language.Parser]::ParseFile(
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile(
         (Join-Path $root $relative), [ref]$tokens, [ref]$parseErrors)
     if ($parseErrors.Count) {
         throw "${relative}: $($parseErrors | Out-String)"
     }
+    # A project folder may have [ or ] in its name, which -Path and
+    # Start-Process's folder and redirect paths read as wildcards: files are
+    # named with -LiteralPath, and Start-Process is given escaped paths, never
+    # both redirects at once (Windows PowerShell reads the output's path
+    # unescaped then).
+    $commands = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true)
+    foreach ($command in $commands) {
+        $name = $command.GetCommandName()
+        $line = $command.Extent.StartLineNumber
+        $elements = $command.CommandElements
+        if ($name -in @("Set-Content", "Get-Content", "Test-Path", "Add-Content", "Out-File")) {
+            $literal = $elements | Where-Object {
+                $_ -is [System.Management.Automation.Language.CommandParameterAst] -and $_.ParameterName -eq "LiteralPath" }
+            if (-not $literal) { throw "${relative}:${line}: $name without -LiteralPath" }
+        }
+        if ($name -eq "Start-Process") {
+            $redirects = $elements | Where-Object {
+                $_ -is [System.Management.Automation.Language.CommandParameterAst] -and
+                $_.ParameterName -in @("RedirectStandardOutput", "RedirectStandardError") }
+            if (@($redirects).Count -gt 1) { throw "${relative}:${line}: Start-Process with both redirects" }
+            for ($k = 0; $k -lt $elements.Count; ++$k) {
+                $p = $elements[$k]
+                if ($p -isnot [System.Management.Automation.Language.CommandParameterAst]) { continue }
+                if ($p.ParameterName -notin @("RedirectStandardOutput", "RedirectStandardError", "RedirectStandardInput", "WorkingDirectory")) { continue }
+                $value = if ($p.Argument) { $p.Argument } else { $elements[$k + 1] }
+                if ($value.Extent.Text -notmatch '^\(Get-LiteralPattern ') {
+                    throw "${relative}:${line}: Start-Process -$($p.ParameterName) $($value.Extent.Text) isn't escaped (Get-LiteralPattern)"
+                }
+            }
+        }
+    }
     Write-Host "Parsed $relative"
 }
+
+# build-ghoulies.ps1's helpers that need no Visual Studio, game or window,
+# taken from the script and run here.
+$tokens = $null
+$parseErrors = $null
+$script = [System.Management.Automation.Language.Parser]::ParseFile(
+    (Join-Path $root "tools/build-ghoulies.ps1"), [ref]$tokens, [ref]$parseErrors)
+$helpers = @("Quote-GamePath", "Get-VsGenerator", "Test-DiscImage", "Read-GameSelection")
+foreach ($name in $helpers) {
+    $definition = $script.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name }, $true)
+    if (-not $definition) { throw "build-ghoulies.ps1 has no function $name" }
+    . ([scriptblock]::Create($definition.Extent.Text))
+}
+function Assert-Same($what, $got, $want) {
+    if ($got -cne $want) { throw "${what}: got [$got], want [$want]" }
+}
+# A drive's root keeps its backslash, doubled so the closing quote isn't escaped.
+Assert-Same "Quote-GamePath root" (Quote-GamePath 'E:\') '"E:\\"'
+Assert-Same "Quote-GamePath folder" (Quote-GamePath 'D:\My Games\Ghoulies [USA]') '"D:\My Games\Ghoulies [USA]"'
+# Visual Studio 2026 is built with its own generator, not 2022's.
+Assert-Same "Get-VsGenerator 2022" (Get-VsGenerator "2022") "Visual Studio 17 2022"
+Assert-Same "Get-VsGenerator 2026" (Get-VsGenerator "2026") "Visual Studio 18 2026"
+Assert-Same "Get-VsGenerator unknown" (Get-VsGenerator "2019") ""
+$scratch = Join-Path ([IO.Path]::GetTempPath()) ("qilin-ps-test-" + [guid]::NewGuid().ToString("N") + " [1]")
+[IO.Directory]::CreateDirectory($scratch) | Out-Null
+try {
+    # The remembered disc folder, written as UTF-8 without a byte order mark
+    # (PowerShell 7's Set-Content), read back whole by Windows PowerShell too.
+    $remembered = "C:\Spiele\Gr" + [char]0xFC + "ne Geister [" + [char]0x30B0 + "]"
+    $file = Join-Path $scratch "disc-folder.txt"
+    [IO.File]::WriteAllText($file, $remembered + "`r`n", (New-Object System.Text.UTF8Encoding($false)))
+    Assert-Same "Read-GameSelection" (Read-GameSelection $file) $remembered
+    Assert-Same "Read-GameSelection missing" (Read-GameSelection (Join-Path $scratch "none.txt")) ""
+    # A disc image is told apart from the extracted folder (any case).
+    $image = Join-Path $scratch "Ghoulies [USA].XISO"
+    [IO.File]::WriteAllBytes($image, [byte[]]@(0))
+    Assert-Same "Test-DiscImage image" (Test-DiscImage $image) $true
+    Assert-Same "Test-DiscImage folder" (Test-DiscImage $scratch) $false
+    Assert-Same "Test-DiscImage other file" (Test-DiscImage $file) $false
+} finally {
+    [IO.Directory]::Delete($scratch, $true)
+}
+Write-Host "build-ghoulies.ps1's helpers pass"

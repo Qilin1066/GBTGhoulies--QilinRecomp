@@ -3,6 +3,7 @@
 #include "input.hpp"
 
 #include <algorithm>
+#include <limits>
 #include <SDL3/SDL.h>
 
 #include <cstdio>
@@ -24,6 +25,38 @@
 namespace qilin::platform {
 namespace {
 
+#if !defined(QILIN_IOS)
+bool valid_window_size(uint32_t width, uint32_t height) {
+    constexpr auto limit = uint32_t(std::numeric_limits<int>::max());
+    return width > 0 && width <= limit && height > 0 && height <= limit;
+}
+
+// Scale to three quarters of the usable area each way, keeping the game's
+// aspect ratio: a window, not nearly the whole screen (at 90% a 21:9 picture
+// on a 3440x1440 screen opened at 2985x1289). F11 or the settings give full screen.
+void fit_window_size(int& width, int& height, const SDL_Rect& usable) {
+    if (usable.w <= 0 || usable.h <= 0) return;
+    const double fit = std::min(double(usable.w) * 0.75 / width, double(usable.h) * 0.75 / height);
+    width = std::max(1, int(width * fit));
+    height = std::max(1, int(height * fit));
+}
+#endif
+
+bool for_window(const SDL_Event& event, SDL_WindowID window) {
+    if (event.type >= SDL_EVENT_WINDOW_FIRST && event.type <= SDL_EVENT_WINDOW_LAST) return event.window.windowID == window;
+    switch (event.type) {
+    case SDL_EVENT_KEY_DOWN:
+    case SDL_EVENT_KEY_UP: return event.key.windowID == window;
+    case SDL_EVENT_TEXT_INPUT: return event.text.windowID == window;
+    case SDL_EVENT_TEXT_EDITING: return event.edit.windowID == window;
+    case SDL_EVENT_MOUSE_MOTION: return event.motion.windowID == window;
+    case SDL_EVENT_MOUSE_BUTTON_DOWN:
+    case SDL_EVENT_MOUSE_BUTTON_UP: return event.button.windowID == window;
+    case SDL_EVENT_MOUSE_WHEEL: return event.wheel.windowID == window;
+    default: return true;
+    }
+}
+
 bool g_sdl_video = false;
 
 // SDL keeps display modes and the like until SDL_Quit, so it runs at exit
@@ -33,7 +66,7 @@ bool start_video(std::string* error) {
     SDL_SetMainReady();
     SDL_SetHint(SDL_HINT_APP_NAME, "Grabbed by the Ghoulies");
     if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) {
-        *error = std::string("can't start SDL's video: ") + SDL_GetError();
+        if (error) *error = std::string("can't start SDL's video: ") + SDL_GetError();
         return false;
     }
     g_sdl_video = true;
@@ -81,25 +114,31 @@ bool SDLCALL on_app_event(void*, SDL_Event* e) {
 }  // namespace
 
 std::unique_ptr<Window> Window::create(const std::string& title, uint32_t width, uint32_t height, bool fullscreen,
-                                       std::string* error) {
+                                       std::string* error, bool hidden) {
+#if !defined(QILIN_IOS)
+    if (!valid_window_size(width, height)) {
+        if (error) *error = "invalid window dimensions";
+        return nullptr;
+    }
+#endif
     if (!start_video(error)) return nullptr;
 #if defined(QILIN_IOS)
     // The whole screen, always: a Metal window, whose layer the Vulkan
     // surface is made from (ios.cpp), so SDL never looks for a Vulkan library.
     // The view is made here, on the main thread, as UIKit wants (the
     // renderer may make the surface on another).
-    (void)width, (void)height, (void)fullscreen;
+    (void)width, (void)height, (void)fullscreen, (void)hidden;
     SDL_Rect screen{0, 0, 1024, 768};
     SDL_GetDisplayBounds(SDL_GetPrimaryDisplay(), &screen);
     std::unique_ptr<Window> w(new Window);
     w->window_ = SDL_CreateWindow(title.c_str(), screen.w, screen.h, SDL_WINDOW_METAL | SDL_WINDOW_FULLSCREEN | SDL_WINDOW_BORDERLESS | SDL_WINDOW_HIGH_PIXEL_DENSITY);
     if (!w->window_) {
-        *error = std::string("can't open a window: ") + SDL_GetError();
+        if (error) *error = std::string("can't open a window: ") + SDL_GetError();
         return nullptr;
     }
     w->metal_view_ = SDL_Metal_CreateView(w->window_);
     if (!w->metal_view_) {
-        *error = std::string("can't make a Metal view for the window: ") + SDL_GetError();
+        if (error) *error = std::string("can't make a Metal view for the window: ") + SDL_GetError();
         return nullptr;
     }
     SDL_AddEventWatch(on_app_event, nullptr);
@@ -107,19 +146,14 @@ std::unique_ptr<Window> Window::create(const std::string& title, uint32_t width,
 #else
     SDL_WindowFlags flags = SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY;
     if (fullscreen) flags |= SDL_WINDOW_FULLSCREEN;  // borderless, at the desktop's mode
-    // As large as fits nine tenths of the main display's usable area, at the
-    // size's shape (the picture's): a whole multiple of the game's 480 lines
-    // would leave a 16:9 picture at 854×480 on a 1080p screen.
-    uint32_t w0 = width, h0 = height;
+    if (hidden) flags = (flags & ~SDL_WINDOW_FULLSCREEN) | SDL_WINDOW_HIDDEN;
+    int w0 = int(width), h0 = int(height);
     SDL_Rect usable{};
-    if (SDL_GetDisplayUsableBounds(SDL_GetPrimaryDisplay(), &usable) && width && height) {
-        const double fit = std::min(double(usable.w) * 0.9 / width, double(usable.h) * 0.9 / height);
-        if (fit > 1.0) w0 = uint32_t(width * fit), h0 = uint32_t(height * fit);
-    }
+    if (SDL_GetDisplayUsableBounds(SDL_GetPrimaryDisplay(), &usable)) fit_window_size(w0, h0, usable);
     std::unique_ptr<Window> w(new Window);
-    w->window_ = SDL_CreateWindow(title.c_str(), int(w0), int(h0), flags);
+    w->window_ = SDL_CreateWindow(title.c_str(), w0, h0, flags);
     if (!w->window_) {
-        *error = std::string("can't open a window: ") + SDL_GetError();
+        if (error) *error = std::string("can't open a window: ") + SDL_GetError();
         return nullptr;
     }
     SDL_SetWindowMinimumSize(w->window_, 160, 120);
@@ -161,7 +195,7 @@ uint64_t Window::create_surface(void* instance, std::string* error) const {
 #else
     VkSurfaceKHR surface{};
     if (!SDL_Vulkan_CreateSurface(window_, static_cast<VkInstance>(instance), nullptr, &surface)) {
-        *error = std::string("can't make a Vulkan surface for the window: ") + SDL_GetError();
+        if (error) *error = std::string("can't make a Vulkan surface for the window: ") + SDL_GetError();
         return 0;
     }
     return uint64_t(surface);
@@ -189,9 +223,9 @@ float Window::main_screen_aspect() {
 
 void Window::pixel_size(uint32_t* width, uint32_t* height) const {
     int w = 0, h = 0;
-    SDL_GetWindowSizeInPixels(window_, &w, &h);
-    *width = uint32_t(w > 0 ? w : 0);
-    *height = uint32_t(h > 0 ? h : 0);
+    if (!SDL_GetWindowSizeInPixels(window_, &w, &h)) w = h = 0;
+    if (width) *width = uint32_t(std::max(w, 0));
+    if (height) *height = uint32_t(std::max(h, 0));
 }
 
 #if defined(QILIN_IOS)
@@ -201,12 +235,16 @@ bool Window::background() const { return g_background.load(); }
 void Window::set_parked(bool parked) { g_parked.store(parked); }
 void Window::set_park_pause(void (*pause)()) { g_park_pause.store(pause); }
 bool Window::fullscreen() const { return true; }  // always, on iPadOS
-void Window::set_fullscreen(bool) {}
+bool Window::set_fullscreen(bool) { return true; }
 #else
 bool Window::minimized() const { return (SDL_GetWindowFlags(window_) & SDL_WINDOW_MINIMIZED) != 0; }
 bool Window::fullscreen() const { return (SDL_GetWindowFlags(window_) & SDL_WINDOW_FULLSCREEN) != 0; }
-void Window::set_fullscreen(bool on) {
-    if (on != fullscreen()) SDL_SetWindowFullscreen(window_, on);
+bool Window::set_fullscreen(bool on) {
+    if (on == fullscreen()) return true;
+    if (SDL_SetWindowFullscreen(window_, on)) return true;
+    std::printf("qilin_run: can't switch full screen %s (SDL: %s)\n", on ? "on" : "off", SDL_GetError());
+    std::fflush(stdout);
+    return false;
 }
 #endif
 bool Window::take_fullscreen_switch(bool* on) {
@@ -217,10 +255,17 @@ bool Window::take_fullscreen_switch(bool* on) {
 }
 
 void Window::pump(Input* input, const std::function<bool(const SDL_Event&)>& hook) {
+    const SDL_WindowID window_id = SDL_GetWindowID(window_);
     SDL_Event e;
     while (SDL_PollEvent(&e)) {
-        if (input) input->on_event(e);  // controllers coming and going, whatever else sees it
-        if (hook && hook(e)) continue;
+        if (!for_window(e, window_id)) continue;
+        if (input) input->on_event(e);  // controller changes and our window's focus
+        const bool handled = hook && hook(e);
+        if (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
+            quit_ = true;
+            continue;
+        }
+        if (handled) continue;
         switch (e.type) {
         // Sound devices coming and going, for the log (a stop in the sound
         // with one of these near it is the device's doing).
@@ -237,14 +282,14 @@ void Window::pump(Input* input, const std::function<bool(const SDL_Event&)>& hoo
                 std::fflush(stdout);
             }
             break;
-        case SDL_EVENT_QUIT:
-        case SDL_EVENT_WINDOW_CLOSE_REQUESTED: quit_ = true; break;
 #if !defined(QILIN_IOS)  // (iPadOS: always the whole screen; the background is on_app_event's)
         case SDL_EVENT_KEY_DOWN:
             if (!e.key.repeat && (e.key.key == SDLK_F11 || (e.key.key == SDLK_RETURN && (e.key.mod & SDL_KMOD_ALT)))) {
-                fullscreen_asked_ = !(SDL_GetWindowFlags(window_) & SDL_WINDOW_FULLSCREEN);
-                fullscreen_switched_ = true;
-                SDL_SetWindowFullscreen(window_, fullscreen_asked_);
+                const bool requested = !fullscreen();
+                if (SDL_SetWindowFullscreen(window_, requested)) {
+                    fullscreen_asked_ = requested;
+                    fullscreen_switched_ = true;
+                }
             }
             break;
 #endif

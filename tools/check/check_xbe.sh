@@ -11,6 +11,7 @@
 # 4. differential test of the lifted C++ against the original x86 under
 #    Unicorn (skipped if the unicorn Python package is missing)
 set -euo pipefail
+unset CDPATH  # (set, a relative cd can go to a folder of that name elsewhere and prints it: $(cd ... && pwd) would hold it twice)
 XBE=${1:?usage: check_xbe.sh /path/to/default.xbe [build-dir]}
 BUILD=${2:-build}
 HERE=$(cd "$(dirname "$0")" && pwd)

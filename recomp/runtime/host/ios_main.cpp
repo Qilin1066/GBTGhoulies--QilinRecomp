@@ -172,6 +172,7 @@ int play(void*) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    qilin::host::announce_build(kTitle);  // log.txt's first line once start has made it the output
     ios::start(kGame, kTitle);
     std::printf("qilin_run: %s on iPadOS: Documents %s\n", kTitle, qilin::utf8_path(ios::documents()).c_str());
     if (ios::self_test()) ios::log_endings();

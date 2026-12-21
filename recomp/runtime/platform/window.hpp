@@ -22,12 +22,12 @@ class Input;
 
 class Window {
 public:
-    // A window for a picture of width × height, at the largest whole
-    // multiple of that size (in points, so scaled on high-DPI displays) that
-    // fits the main display, titled `title`, ready for a Vulkan surface. Null with *error
-    // set where there's no display, or no Vulkan library SDL can load.
+    // A window for a picture of the given dimensions, scaled to fit the
+    // main display, ready for a Vulkan surface. Returns null on failure.
+    // `hidden`: never shown (nor focused), for checks run without a person:
+    // it is drawn and presented to all the same.
     static std::unique_ptr<Window> create(const std::string& title, uint32_t width, uint32_t height, bool fullscreen,
-                                          std::string* error);
+                                          std::string* error, bool hidden = false);
     ~Window();
     Window(const Window&) = delete;
     Window& operator=(const Window&) = delete;
@@ -36,7 +36,7 @@ public:
     void* vulkan_loader() const;                                   // PFN_vkGetInstanceProcAddr, as SDL loaded it
     uint64_t create_surface(void* instance, std::string* error) const;  // a VkSurfaceKHR, 0 on failure
 
-    // The drawable area in pixels, which on high-DPI displays is more than the size in points.
+    // The drawable area in pixels. Either output may be null.
     void pixel_size(uint32_t* width, uint32_t* height) const;
     bool minimized() const;
     // The shape (width / height) of the desktop on the display the window is
@@ -46,14 +46,13 @@ public:
     float refresh_rate() const;
     static float main_screen_aspect();
 
-    // Handles what happened since the last call: closing the window asks the
-    // runtime to stop (`quit_requested`), F11 and Alt+Enter switch fullscreen;
-    // every event goes on to `input` too, if given (controllers coming and going).
-    // `hook`, if given, sees each event first (the settings menu) and takes
-    // it with true: keys and buttons it takes go no further.
+    // Dispatches this window's events and process-wide events to input
+    // and then the hook. The hook can consume keys and buttons. Closing
+    // this window or quitting the process always requests runtime shutdown.
+    // On desktop, F11 and Alt+Enter toggle fullscreen.
     void pump(Input* input = nullptr, const std::function<bool(const SDL_Event&)>& hook = {});
     bool fullscreen() const;
-    void set_fullscreen(bool on);
+    bool set_fullscreen(bool on);  // false if the system refused (logged)
     // F11 or Alt+Enter switched full screen since the last call: true once,
     // with *on what was asked for (the window may still be on its way), so
     // the setting can follow it.

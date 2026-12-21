@@ -779,6 +779,19 @@ inline void rep_stos16(const Mem& m, uint32_t& edi, uint32_t& ecx, uint32_t eax,
     ecx = 0;
 }
 
+// A backwards fill covers the same contiguous range, but leaves EDI below it.
+inline void rep_stos_back(const Mem& m, uint32_t& edi, uint32_t& ecx, uint32_t eax, uint32_t size, uint32_t at) {
+    if (!ecx) return;
+    const uint64_t bytes = uint64_t(ecx) * size;
+    const uint64_t span = bytes - size;
+    if (edi < span) trap(at, "rep string operation wraps the 4 GB address space");
+    uint32_t first = uint32_t(edi - span);
+    if (size == 1) rep_stos8(m, first, ecx, eax, at);
+    else if (size == 2) rep_stos16(m, first, ecx, eax, at);
+    else rep_stos32(m, first, ecx, eax, at);
+    edi -= uint32_t(bytes);
+}
+
 // Element-wise forward copy. When the destination starts inside the source
 // run (dst > src, overlapping) this replicates the pattern exactly as the CPU
 // does; otherwise it is an ordinary memmove.
@@ -796,7 +809,7 @@ inline void rep_movs(const Mem& m, uint32_t& esi, uint32_t& edi, uint32_t& ecx, 
     if (edi <= esi || uint64_t(edi) >= uint64_t(esi) + bytes) {
         std::memmove(d, s, size_t(bytes));
     } else {
-        for (uint64_t k = 0; k < bytes; k += size) std::memcpy(d + k, s + k, size);  // overlapping forward copy
+        for (uint64_t k = 0; k < bytes; k += size) std::memmove(d + k, s + k, size);  // one element may overlap itself
     }
     esi += uint32_t(bytes);
     edi += uint32_t(bytes);
@@ -823,7 +836,7 @@ inline void rep_movs_back(const Mem& m, uint32_t& esi, uint32_t& edi, uint32_t& 
         std::memmove(m.base + d0, m.base + s0, size_t(bytes));
     } else {
         for (uint64_t k = 0; k < n; ++k)  // overlapping, destination below: highest element first
-            std::memcpy(m.base + edi - k * size, m.base + esi - k * size, size);
+            std::memmove(m.base + edi - k * size, m.base + esi - k * size, size);  // one element may overlap itself
     }
     esi -= uint32_t(bytes);
     edi -= uint32_t(bytes);
@@ -970,6 +983,17 @@ QILIN_HOT uint32_t fst32(double d) {
 #if defined(_MSC_VER)
 #pragma warning(pop)
 #endif
+
+inline uint32_t fst32(uint32_t cw, double d) {
+    const uint32_t bits = fst32(d);
+    const float rounded = f32(bits);
+    const unsigned mode = (cw >> 10) & 3u;
+    if ((mode == 1u || (mode == 3u && d > 0)) && double(rounded) > d)
+        return u32(std::nextafter(rounded, -std::numeric_limits<float>::infinity()));
+    if ((mode == 2u || (mode == 3u && d < 0)) && double(rounded) < d)
+        return u32(std::nextafter(rounded, std::numeric_limits<float>::infinity()));
+    return bits;
+}
 
 // Round to a 24-bit significand, ties to even, keeping double's exponent range.
 QILIN_HOT double round24(double x) {
@@ -1233,6 +1257,11 @@ inline double x87_round(uint32_t cw, double a) {
 }
 // fist/fistp: round by the control word's rounding mode; out of range (or
 // NaN) gives the integer indefinite.
+inline uint16_t fist16(uint32_t cw, double a) {
+    const double r = x87_round(cw, a);
+    if (!(r >= -32768.0 && r <= 32767.0)) return 0x8000u;
+    return uint16_t(int16_t(r));
+}
 inline uint32_t fist32(uint32_t cw, double a) {
     const double r = x87_round(cw, a);
     if (!(r >= -2147483648.0 && r <= 2147483647.0)) return 0x80000000u;
@@ -1288,13 +1317,28 @@ inline double fld80(uint64_t mant, uint16_t se) {
         if ((mant << 1) == 0) return neg ? -dfrom(0x7FF0000000000000ull) : dfrom(0x7FF0000000000000ull);
         return dfrom(uint64_t(neg) << 63 | 0x7FF8000000000000ull | ((mant >> 11) & 0x0007FFFFFFFFFFFFull));  // quietened
     }
-    if (mant == 0) return neg ? -0.0 : 0.0;
-    // value = mant * 2^(e - 16383 - 63); ldexp of the 64-bit integer rounds once only if it's exact in double:
-    // split into two exact halves and let one addition round.
-    const double hi = double(mant >> 11) * 2048.0, lo = double(mant & 0x7FF);  // both exact
-    const int sh = (e == 0 ? 1 : e) - 16383 - 63;
-    const double r = std::ldexp(hi + lo, sh);  // hi + lo rounds to 53 bits once; ldexp is exact in range
-    return neg ? -r : r;
+    const uint64_t sign = uint64_t(neg) << 63;
+    constexpr int bias_delta = 16383 - 1023;
+    if (mant == 0) return dfrom(sign);
+    if (e != 0 && mant < (1ull << 63)) {
+        const double hi = double(mant >> 11) * 2048.0, lo = double(mant & 0x7FF);
+        const double value = std::ldexp(hi + lo, e - 16383 - 63);
+        return neg ? -value : value;
+    }
+    if (e > bias_delta + 2046) return dfrom(sign | 0x7FF0000000000000ull);
+    // Round the complete significand once. Double subnormals need more
+    // discarded bits than normals because their spacing is fixed.
+    const int exponent = e - bias_delta;
+    const int shift = 11 + (exponent < 1 ? 1 - exponent : 0);
+    if (shift > 64) return dfrom(sign);
+    if (shift == 64) return dfrom(sign | uint64_t(mant > (1ull << 63)));
+    const uint64_t half = 1ull << (shift - 1);
+    const uint64_t remainder = mant & ((half << 1) - 1);
+    uint64_t significand = mant >> shift;
+    if (remainder > half || (remainder == half && (significand & 1u))) ++significand;
+    // The explicit integer bit supplies one exponent step on normal outputs.
+    const uint64_t base = exponent > 0 ? uint64_t(exponent - 1) << 52 : 0;
+    return dfrom(sign | (base + significand));
 }
 // A register value as an 80-bit extended real (exact: every double is one).
 inline void st80(const Mem& m, uint32_t a, double v, uint32_t at) {
@@ -1322,39 +1366,64 @@ QILIN_HOT uint32_t tag_rotl(uint32_t t, uint32_t n) { return ((t << n) | (t >> (
 QILIN_HOT uint32_t tag_rotr(uint32_t t, uint32_t n) { return ((t >> n) | (t << (8u - n))) & 0xFFu; }
 QILIN_HOT uint32_t ftag_phys(uint32_t rel, uint32_t top) { return tag_rotl(rel, top & 7u); }
 QILIN_HOT uint32_t ftag_rel(uint32_t phys, uint32_t top) { return tag_rotr(phys, top & 7u); }
-// fnsave / frstor, 32-bit protected-mode layout (108 bytes): control,
-// status (with TOP) and tag words as dwords, the instruction and operand
-// pointers (stored as 0, as the difftest's emulator does; nothing reads
-// them back but frstor), then ST(0)..ST(7) as 80-bit reals. fnsave then
-// reinitialises the unit like fninit.
+// Protected-mode environments have 14 or 28 bytes. The instruction and
+// operand pointers are zero because the context does not track them.
 inline uint32_t x87_tag2(bool full, double v) {
     if (!full) return 3;
     if (v == 0) return 1;
     return finite64(v) ? 0 : 2;
 }
-inline void fnsave(const Mem& m, uint32_t a, double* st, uint32_t& top, uint32_t& tag, uint32_t& cw, uint32_t& sw, uint32_t at) {
-    uint32_t tw = 0;
-    for (uint32_t p = 0; p < 8; ++p) tw |= x87_tag2((tag >> p) & 1u, st[p]) << (2 * p);
-    st32(m, a, cw & 0xFFFFu, at);
-    st32(m, a + 4, ((sw & ~0x3800u) | (top << 11)) & 0xFFFFu, at);
-    st32(m, a + 8, tw, at);
-    for (uint32_t k = 12; k < 28; k += 4) st32(m, a + k, 0u, at);
-    for (uint32_t i = 0; i < 8; ++i) st80(m, a + 28 + 10 * i, st[(top + i) & 7u], at);
+inline void fninit(uint32_t& top, uint32_t& tag, uint32_t& cw, uint32_t& sw) {
     cw = 0x037F;
     sw = 0;
     tag = 0;
     top = 0;
 }
-inline void frstor(const Mem& m, uint32_t a, double* st, uint32_t& top, uint32_t& tag, uint32_t& cw, uint32_t& sw, uint32_t at) {
+template <bool Short = false>
+inline void store_x87_env(const Mem& m, uint32_t a, const double* st, uint32_t top, uint32_t tag, uint32_t cw, uint32_t sw, uint32_t at) {
+    uint32_t tw = 0;
+    for (uint32_t p = 0; p < 8; ++p) tw |= x87_tag2((tag >> p) & 1u, st[p]) << (2 * p);
+    const uint16_t status = uint16_t((sw & ~0x3800u) | (top << 11));
+    if constexpr (Short) {
+        st16(m, a, uint16_t(cw), at);
+        st16(m, a + 2, status, at);
+        st16(m, a + 4, uint16_t(tw), at);
+        for (uint32_t k = 6; k < 14; k += 2) st16(m, a + k, 0u, at);
+    } else {
+        st32(m, a, cw & 0xFFFFu, at);
+        st32(m, a + 4, status, at);
+        st32(m, a + 8, tw, at);
+        for (uint32_t k = 12; k < 28; k += 4) st32(m, a + k, 0u, at);
+    }
+}
+template <bool Short = false>
+inline void fldenv(const Mem& m, uint32_t a, uint32_t& top, uint32_t& tag, uint32_t& cw, uint32_t& sw, uint32_t at) {
     cw = ld16(m, a, at);
-    const uint32_t w = ld16(m, a + 4, at);
+    const uint32_t w = ld16(m, a + (Short ? 2 : 4), at);
     top = (w >> 11) & 7u;
     sw = w & ~0x3800u;
-    const uint32_t tw = ld16(m, a + 8, at);
+    const uint32_t tw = ld16(m, a + (Short ? 4 : 8), at);
     tag = 0;
     for (uint32_t p = 0; p < 8; ++p)
         if (((tw >> (2 * p)) & 3u) != 3u) tag |= 1u << p;
-    for (uint32_t i = 0; i < 8; ++i) st[(top + i) & 7u] = fld80(ld64(m, a + 28 + 10 * i, at), ld16(m, a + 36 + 10 * i, at));
+}
+template <bool Short = false>
+inline void fnstenv(const Mem& m, uint32_t a, const double* st, uint32_t top, uint32_t tag, uint32_t& cw, uint32_t sw, uint32_t at) {
+    store_x87_env<Short>(m, a, st, top, tag, cw, sw, at);
+    cw |= 0x003Fu;
+}
+template <bool Short = false>
+inline void fnsave(const Mem& m, uint32_t a, double* st, uint32_t& top, uint32_t& tag, uint32_t& cw, uint32_t& sw, uint32_t at) {
+    store_x87_env<Short>(m, a, st, top, tag, cw, sw, at);
+    constexpr uint32_t env_size = Short ? 14 : 28;
+    for (uint32_t i = 0; i < 8; ++i) st80(m, a + env_size + 10 * i, st[(top + i) & 7u], at);
+    fninit(top, tag, cw, sw);
+}
+template <bool Short = false>
+inline void frstor(const Mem& m, uint32_t a, double* st, uint32_t& top, uint32_t& tag, uint32_t& cw, uint32_t& sw, uint32_t at) {
+    fldenv<Short>(m, a, top, tag, cw, sw, at);
+    constexpr uint32_t env_size = Short ? 14 : 28;
+    for (uint32_t i = 0; i < 8; ++i) st[(top + i) & 7u] = fld80(ld64(m, a + env_size + 10 * i, at), ld16(m, a + env_size + 8 + 10 * i, at));
 }
 // fcom/fucom/ftst condition codes in the status word: C3 C2 C0 = 111
 // unordered, 000 greater, 001 less, 100 equal; C1 cleared.
@@ -1378,6 +1447,33 @@ inline double fprem(double a, double b, uint32_t& sw) {
     const double r8 = std::fabs(std::fmod(a, 8.0 * b));
     const uint32_t q = uint32_t(std::llround((r8 - std::fabs(r)) / std::fabs(b))) & 7u;
     return sw |= ((q & 4u) ? 0x0100u : 0u) | ((q & 2u) ? 0x4000u : 0u) | ((q & 1u) ? 0x0200u : 0u), r;
+}
+
+// SSE comparison masks use ordered relations for predicates 0-2 and
+// include unordered inputs in their negations, predicates 4-6.
+template <unsigned Predicate>
+inline uint32_t cmpss(uint32_t a, uint32_t b) {
+    static_assert(Predicate < 8);
+    if constexpr (Predicate == 3 || Predicate == 7) {
+        const bool unordered = is_nan32(a) || is_nan32(b);
+        return (Predicate == 3 ? unordered : !unordered) ? UINT32_MAX : 0u;
+    } else {
+        const float x = f32(a), y = f32(b);
+        bool match;
+        if constexpr ((Predicate & 3u) == 0) match = x == y;
+        else if constexpr ((Predicate & 3u) == 1) match = x < y;
+        else match = x <= y;
+        if constexpr (Predicate >= 4) match = !match;
+        return match ? UINT32_MAX : 0u;
+    }
+}
+template <unsigned Predicate>
+inline Xmm cmpps(Xmm a, Xmm b) {
+    for (int i = 0; i < 4; ++i) a.u[i] = cmpss<Predicate>(a.u[i], b.u[i]);
+    return a;
+}
+inline uint32_t movmskps(Xmm x) {
+    return (x.u[0] >> 31) | ((x.u[1] >> 31) << 1) | ((x.u[2] >> 31) << 2) | ((x.u[3] >> 31) << 3);
 }
 
 // minss/maxss: return the second operand if either is NaN or both are zero.
@@ -1450,4 +1546,30 @@ QILIN_HOT void dispatch(qilin::rt::Context& c, uint32_t target, DispatchCache& c
     if (e && e->addr == target) [[likely]] e->fn(c);
     else dispatch_miss(c, target, cache);
 }
+
+// What `qilin lift` found in the build it lifted (build.cpp): the XDK
+// library symbols XbSymbolDatabase names there, the addresses the runtime
+// hooks or calls by name (found by symbol or byte pattern, checked against
+// the pinned build's), and .text's regions, for naming code in reports.
+struct XdkSymbolEntry {
+    uint32_t address;
+    const char* library;
+    const char* name;
+};
+extern const XdkSymbolEntry kXdkSymbols[];
+extern const size_t kXdkSymbolCount;
+struct BuildAddress {
+    const char* name;
+    uint32_t address;
+};
+extern const BuildAddress kBuildAddresses[];
+extern const size_t kBuildAddressCount;
+struct BuildRegion {
+    const char* name;
+    uint32_t lo, hi;
+};
+extern const BuildRegion kBuildRegions[];
+extern const size_t kBuildRegionCount;
+extern const char kBuildName[];  // the build description's name ("USA"), empty for --any-build
+extern const char kBuildSha256[];  // the SHA-256 of the default.xbe lifted (lower-case hex): qilin_run runs that one
 }  // namespace qilin::gen

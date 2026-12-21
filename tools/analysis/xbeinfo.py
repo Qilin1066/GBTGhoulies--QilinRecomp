@@ -124,6 +124,9 @@ class Xbe:
 
 
 def main():
+    json_at = sys.argv.index("--json") if "--json" in sys.argv else None
+    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help") or (json_at is not None and json_at + 1 >= len(sys.argv)):
+        sys.exit(__doc__)
     path = sys.argv[1]
     x = Xbe(open(path, "rb").read())
     info = dict(

@@ -9,11 +9,37 @@ TITLE="Grabbed by the Ghoulies"; PACKAGE="GBTGhoulies--QilinRecomp"; EXE="Ghouli
 BUILD_TITLE="Grabbed by the Ghoulies (USA)"; RELEASE="the USA release, MS-083"; PRODUCT="MS-083"
 STUDIO="Rare / Microsoft Game Studios, Xbox, 2003"
 # Fills a template's @NAME@ places with the game's details.
-fill() {
-    sed -e "s|@GAME@|$game|g" -e "s|@TITLE@|$TITLE|g" -e "s|@PACKAGE@|$PACKAGE|g" -e "s|@EXE@|$EXE|g" \
-        -e "s|@BOOT@|$BOOT|g" -e "s|@BUILD_TITLE@|$BUILD_TITLE|g" -e "s|@RELEASE@|$RELEASE|g" -e "s|@STUDIO@|$STUDIO|g" \
-        -e "s|@REPO@|$REPO|g" "$1"
-}
+fill() (
+    export FILL_GAME="$game"
+    export FILL_TITLE="$TITLE"
+    export FILL_PACKAGE="$PACKAGE"
+    export FILL_EXE="$EXE"
+    export FILL_BOOT="$BOOT"
+    export FILL_BUILD_TITLE="$BUILD_TITLE"
+    export FILL_RELEASE="$RELEASE"
+    export FILL_STUDIO="$STUDIO"
+    export FILL_REPO="$REPO"
+    awk '
+        function subst(line,   out, i, rest, j, name) {
+            out = ""
+            while ((i = index(line, "@")) > 0) {
+                rest = substr(line, i + 1)
+                j = index(rest, "@")
+                if (j == 0) break
+                name = substr(rest, 1, j - 1)
+                if (name ~ /^[A-Z][A-Z0-9_]*$/ && ("FILL_" name) in ENVIRON) {
+                    out = out substr(line, 1, i - 1) ENVIRON["FILL_" name]
+                    line = substr(rest, j + 1)
+                } else {
+                    out = out substr(line, 1, i)
+                    line = rest
+                }
+            }
+            return out line
+        }
+        { print subst($0) }
+    ' "$1"
+)
 # Writes kit/game.txt, one name=value a line:
 #   write_game_txt <file> <exe> <compiler> [<compiler_args>]
 # with Windows line ends where GAME_TXT_CRLF=1. Every key is written, the
@@ -33,9 +59,18 @@ write_game_txt() {
         printf 'game=%s\ntitle=%s\nexe=%s\nboot=%s\n' "$game" "$TITLE" "$2" "$BOOT"
         printf 'build=%s\nproduct=%s\nrelease=%s\n' "$BUILD_TITLE" "$PRODUCT" "$RELEASE"
         printf 'package=%s\nrepo=%s\nrelease_tag_prefix=v\nrelease_asset_prefix=%s-\n' "$PACKAGE" "$REPO" "$PACKAGE"
-        printf 'input=folder\ninput_noun=disc folder\n'
-        printf 'input_hint=Choose the folder you extracted your disc into (with extract-xiso or xdvdfs, for example): the one holding default.xbe and the bundles, demand and xwavebank folders.\n'
-        printf 'identify={qilin} identify {input} --json --build {game:build}\n'
+        if [ "${GAME_TXT_XBOX_IMAGES:-0}" = 1 ]; then
+            # The Windows download: an Xbox .iso or .xiso too, which the launcher
+            # has the kit's qilin unpack (`qilin extract`) once, into its data
+            # folder's discs/, as The Simpsons: Road Rage's does.
+            printf 'input=either\ninput_extensions=iso,xiso\ninput_noun=disc\nextract_disc_images=1\n'
+            printf 'input_hint=Choose your Xbox disc image (.iso or .xiso), or the folder you extracted your disc into: the one holding default.xbe and the bundles, demand and xwavebank folders. A disc image is extracted on your computer the first time.\n'
+            printf 'identify={qilin} identify {input} --json --build {game:build} --allow-disc-image\n'
+        else
+            printf 'input=folder\ninput_noun=disc folder\n'
+            printf 'input_hint=Choose the folder you extracted your disc into (with extract-xiso or xdvdfs, for example): the one holding default.xbe and the bundles, demand and xwavebank folders.\n'
+            printf 'identify={qilin} identify {input} --json --build {game:build}\n'
+        fi
         printf 'step.1={qilin} lift {input}/default.xbe --out {gen}\n'
         printf 'compile_memory_mb=800\nbuild_space_mb=2048\ncache_mb=2048\n'
         printf 'run_args=--game-dir {input} {input}/default.xbe\n'
@@ -53,8 +88,8 @@ write_game_txt() {
 # and the vendored third_party/ code the kit's library and the launcher are
 # built from (third_party/README.md): Dear ImGui, Vulkan-Headers, volk,
 # Zydis with Zycore (qilin), FidelityFX FSR 1, FidelityFX FSR 3 and SMAA
-# (the renderer's passes), nxdk's kernel export list (CC0-1.0) and XbSymbolDatabase (the
-# XDK function names the runtime carries).
+# (the renderer's passes), nxdk's kernel export list (CC0-1.0) and XbSymbolDatabase
+# (compiled into qilin: its library MIT, its signature database ODbL-1.0).
 #   common_licenses <LICENSES folder> <build folder> <repository root>
 common_licenses() {
     lic=$1 build=$2 root=$3
@@ -73,6 +108,7 @@ common_licenses() {
     cp "$root/third_party/fsr3/LICENSE.txt" "$lic/FidelityFX FSR 3/"
     cp "$root/third_party/smaa/LICENSE.txt" "$lic/SMAA/"
     cp "$root/third_party/xbsymboldatabase/LICENSE" "$lic/XbSymbolDatabase/LICENSE.txt"
+    cp "$root/third_party/xbsymboldatabase/ODbL-1.0.txt" "$lic/XbSymbolDatabase/ODbL-1.0.txt"
     cat > "$lic/nxdk/README.txt" <<'NXDK'
 The runtime's Xbox kernel export list (names, ordinals and argument sizes)
 was made from nxdk's lib/xboxkrnl/xboxkrnl.exe.def
@@ -84,11 +120,19 @@ fafbe41b48fa00a31b79dd49ad1f86a30adcdd9e), whose header says:
 
 CC0 1.0 Universal: https://creativecommons.org/publicdomain/zero/1.0/
 NXDK
-    cat > "$lic/XbSymbolDatabase/README.txt" <<'XBSDB'
-The runtime carries the addresses and names of the XDK library functions in
-the game's default.xbe (recomp/runtime/host/xdk_symbols.inc), found once
-with XbSymbolDatabase (https://github.com/Cxbx-Reloaded/XbSymbolDatabase,
-commit 20eced544726f5558c5a408458f38a086cc4e543), under the MIT licence:
-LICENSE.txt. None of its code is included.
+    cat > "$lic/XbSymbolDatabase/README.txt" <<XBSDB
+qilin, the recompiler in this download, includes XbSymbolDatabase
+(https://github.com/Cxbx-Reloaded/XbSymbolDatabase, commit
+20eced544726f5558c5a408458f38a086cc4e543), compiled in. When the game is
+built, it names the XDK library functions in your copy's default.xbe.
+
+Its library code is under the MIT licence: LICENSE.txt.
+
+Contains information from XbSymbolDatabase's signature database (its
+src/OOVPADatabase and include/xref files), which is made available here
+under the Open Database License (ODbL) 1.0: ODbL-1.0.txt. The database is
+included unchanged, compiled into qilin; in its original form it is at the
+address above, and in this project's source as third_party/xbsymboldatabase
+(https://github.com/$REPO).
 XBSDB
 }

@@ -1,12 +1,22 @@
 #include "spirv.hpp"
 
 #include <bit>
+#include <limits>
 #include <stdexcept>
 
 namespace qilin::gfx::spv {
 
 namespace {
 constexpr uint32_t kMagic = 0x07230203, kVersion = 0x00010000;  // SPIR-V 1.0
+
+uint32_t instruction_word(uint16_t opcode, size_t operands) {
+    if (operands >= std::numeric_limits<uint16_t>::max()) throw std::length_error("SPIR-V instruction exceeds its word count");
+    return (uint32_t(operands + 1) << 16) | opcode;
+}
+
+void check_vector_size(uint32_t components) {
+    if (components < 2 || components > 4) throw std::invalid_argument("SPIR-V shader vectors have two to four components");
+}
 }
 
 Builder::Builder(Stage stage) : stage_(stage) {
@@ -15,12 +25,12 @@ Builder::Builder(Stage stage) : stage_(stage) {
 }
 
 void Builder::emit(Words& w, uint16_t opcode, std::initializer_list<uint32_t> operands) {
-    w.push_back(uint32_t(operands.size() + 1) << 16 | opcode);
+    w.push_back(instruction_word(opcode, operands.size()));
     w.insert(w.end(), operands.begin(), operands.end());
 }
 
 void Builder::emit(Words& w, uint16_t opcode, const std::vector<uint32_t>& operands) {
-    w.push_back(uint32_t(operands.size() + 1) << 16 | opcode);
+    w.push_back(instruction_word(opcode, operands.size()));
     w.insert(w.end(), operands.begin(), operands.end());
 }
 
@@ -46,9 +56,18 @@ Id Builder::t_bool() { return type_or_const(op::TypeBool, {0}); }
 Id Builder::t_float() { return type_or_const(op::TypeFloat, {0, 32}); }
 Id Builder::t_int() { return type_or_const(op::TypeInt, {0, 32, 1}); }
 Id Builder::t_uint() { return type_or_const(op::TypeInt, {0, 32, 0}); }
-Id Builder::t_vec(uint32_t n) { return type_or_const(op::TypeVector, {0, t_float(), n}); }
-Id Builder::t_bvec(uint32_t n) { return type_or_const(op::TypeVector, {0, t_bool(), n}); }
-Id Builder::t_array(Id element, uint32_t count) { return type_or_const(op::TypeArray, {0, element, c_uint(count)}); }
+Id Builder::t_vec(uint32_t n) {
+    check_vector_size(n);
+    return type_or_const(op::TypeVector, {0, t_float(), n});
+}
+Id Builder::t_bvec(uint32_t n) {
+    check_vector_size(n);
+    return type_or_const(op::TypeVector, {0, t_bool(), n});
+}
+Id Builder::t_array(Id element, uint32_t count) {
+    if (count == 0) throw std::invalid_argument("SPIR-V array length must be positive");
+    return type_or_const(op::TypeArray, {0, element, c_uint(count)});
+}
 Id Builder::t_struct(std::initializer_list<Id> members) {
     std::vector<uint32_t> ops{0};
     ops.insert(ops.end(), members.begin(), members.end());
@@ -168,8 +187,8 @@ Id Builder::ext(uint32_t instruction, Id result_type, std::initializer_list<Id> 
 
 Id Builder::vec4(Id x, Id y, Id z, Id w) { return op(op::CompositeConstruct, t_vec(4), {x, y, z, w}); }
 Id Builder::splat(Id scalar, uint32_t n) {
-    std::vector<Id> v(n, scalar);
-    return op(op::CompositeConstruct, t_vec(n), v);
+    const Id type = t_vec(n);
+    return op(op::CompositeConstruct, type, std::vector<Id>(n, scalar));
 }
 Id Builder::extract(Id result_type, Id composite, uint32_t index) {
     const Id r = id();
@@ -196,12 +215,19 @@ void Builder::begin_if(Id cond) {
     merges_.push_back(merge);
 }
 void Builder::end_if() {
+    if (merges_.empty()) throw std::logic_error("SPIR-V end_if without begin_if");
     const Id merge = merges_.back();
     merges_.pop_back();
     emit(code_, op::Branch, {merge});
     emit(code_, op::Label, {merge});
 }
+void Builder::depth_replacing() {
+    if (stage_ != Stage::Fragment) throw std::logic_error("SPIR-V DepthReplacing requires a fragment shader");
+    depth_replacing_ = true;
+}
+
 void Builder::kill_if(Id cond) {
+    if (stage_ != Stage::Fragment) throw std::logic_error("SPIR-V discard requires a fragment shader");
     const Id then_label = id(), merge = id();
     emit(code_, op::SelectionMerge, {merge, 0});
     emit(code_, op::BranchConditional, {cond, then_label, merge});
@@ -237,11 +263,12 @@ std::vector<uint32_t> Builder::finish(const std::vector<Id>& interface) {
     out.insert(out.end(), annotations_.begin(), annotations_.end());
     out.insert(out.end(), globals_.begin(), globals_.end());
     emit(out, op::Function, {t_void(), main_, 0, fn_type});
-    emit(out, op::Label, {id()});
+    // Reserve the entry label within the serialized module only.
+    emit(out, op::Label, {next_});
     out.insert(out.end(), code_.begin(), code_.end());
     emit(out, op::Return, {});
     emit(out, op::FunctionEnd, {});
-    out[3] = next_;  // the bound
+    out[3] = next_ + 1;  // the bound, including the entry label
     return out;
 }
 

@@ -27,6 +27,7 @@ libLLVM-*.dll or LLVM-C.dll; the DLLs beside it are found too).
 import ctypes as C
 import glob
 import os
+import re
 import sys
 from collections import Counter, defaultdict
 
@@ -46,8 +47,14 @@ PREFIXES = {"rep", "repe", "repne", "lock", "data16", "data32", "addr16", "addr3
             "gs", "ss", "notrack", "bnd", "xacquire", "xrelease"}
 
 
+def llvm_version(path):
+    """The N of /usr/lib/llvm-N/..., as a number: llvm-9 sorts before llvm-18."""
+    m = re.search(r"/llvm-(\d+)/", path)
+    return int(m.group(1)) if m else -1
+
+
 def llvm():
-    path = os.environ.get("LIBLLVM") or (sorted(glob.glob("/usr/lib/llvm-*/lib/libLLVM*.so*")) or [None])[-1]
+    path = os.environ.get("LIBLLVM") or max(glob.glob("/usr/lib/llvm-*/lib/libLLVM*.so*"), key=llvm_version, default=None)
     if not path:
         sys.exit("libLLVM not found; set LIBLLVM")
     if os.name == "nt":  # the DLLs it links against (libc++, libunwind) sit beside it

@@ -23,13 +23,22 @@ struct TextureData {
     // RGBA8 (or the blocks), face by face, each face its levels from the
     // largest, each level rows top to bottom (block rows, for blocks).
     std::vector<uint8_t> rgba;
+    bool has_complete_data() const;
     size_t level_bytes(uint32_t level) const;
     size_t level_offset(uint32_t face, uint32_t level) const;
-    uint32_t level_width(uint32_t l) const { return width >> l ? width >> l : 1; }
-    uint32_t level_height(uint32_t l) const { return height >> l ? height >> l : 1; }
-    uint32_t level_depth(uint32_t l) const { return depth >> l ? depth >> l : 1; }
+    uint32_t level_width(uint32_t l) const { return l < 32 && (width >> l) ? width >> l : 1; }
+    uint32_t level_height(uint32_t l) const { return l < 32 && (height >> l) ? height >> l : 1; }
+    uint32_t level_depth(uint32_t l) const { return l < 32 && (depth >> l) ? depth >> l : 1; }
     uint32_t dims() const { return faces == 6 ? 6 : depth > 1 ? 3 : 2; }
 };
+
+// Makes a 2D RGBA texture (one face, no blocks, complete data) no wider or
+// taller than max_size, for a GPU whose images can't be as large (a texture
+// pack's replacement past maxImageDimension2D, as 8192 on a 4096 phone):
+// its largest levels are dropped while smaller ones remain, then the last
+// one is halved, each texel the average of the 2 x 2 it covers. False (and
+// unchanged) when it fits already or isn't such a texture.
+bool shrink_to_fit(TextureData& t, uint32_t max_size);
 
 // What a texture's Format and Size words describe, without the texels.
 struct TextureShape {

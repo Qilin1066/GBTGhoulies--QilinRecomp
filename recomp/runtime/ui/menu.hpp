@@ -5,7 +5,11 @@
 // A hint names the keys for the first seconds of a run.
 #pragma once
 
+#include "menu_shortcut.hpp"
+#include "menu_preview_input.hpp"
+
 #include "frame_times.hpp"
+#include <array>
 #include <string>
 #include <utility>
 #include <vector>
@@ -14,6 +18,7 @@
 #include <functional>
 #include <string>
 
+#include "input.hpp"
 #include "settings.hpp"
 
 union SDL_Event;
@@ -31,15 +36,19 @@ namespace qilin::ui {
 class Menu {
 public:
     // `apply` puts settings into effect (the renderer's picture, the sound's
-    // volume, the controls); it's called whenever one changes.
+    // volume, the controls); it's called whenever one changes. `input`, if
+    // given, is where a controller SDL doesn't list (Windows' XInput, read
+    // directly) is seen, so it opens and works the menu too.
     Menu(platform::Window& window, gfx::Renderer& renderer, platform::Settings& settings, std::filesystem::path folder,
-         std::function<void(const platform::Settings&)> apply);
+         std::function<void(const platform::Settings&)> apply, platform::Input* input = nullptr);
     ~Menu();
     Menu(const Menu&) = delete;
     Menu& operator=(const Menu&) = delete;
 
     bool ok() const { return ok_; }  // the menu can draw (a window that takes a UI)
     bool open() const { return open_; }
+    // Closes the menu, saving its settings, as leaving it does (for the window closing while it's open).
+    void close_and_save() { close(); }
     bool quit_requested() const { return quit_; }
 
     // An event from the window, first: true if the menu takes it (the game
@@ -59,11 +68,14 @@ public:
     bool take_reload_textures() { return std::exchange(reload_textures_, false); }
     // A line shown bottom left for a few seconds (where the hint goes).
     void banner(std::string text);
+    void settings_not_saved();  // said in the log and on screen
     // The storybook's skip prompt (the game's A button and its bat, bottom
     // right) is drawn over the frames while this is true.
     void skip_prompt(bool shown) { skip_prompt_ = shown; }
 
 private:
+    qilin::MenuShortcut menu_shortcut_;
+    qilin::MenuPreviewInput preview_input_;
     void toggle();
     void close();
     void draw_menu();
@@ -75,6 +87,19 @@ private:
     void aspect_combo();
     void game_page();
     void changed();
+    void bind_pad(platform::Control input);
+    // Controllers read through Windows' XInput directly (Input::direct_pad):
+    // Back and Start, a press while the picture is looked at, or the input
+    // being set, from what changed since the last call; direct_nav gives
+    // ImGui their buttons and sticks, as SDL's backend does SDL's.
+    void direct_pads();
+    void direct_nav();
+    bool pad_held() const;  // any controller (SDL's or a direct one) has an input held
+    uint32_t direct_count() const;
+
+    platform::Input* input_ = nullptr;
+    std::array<platform::PadInputs, 4> direct_{};  // each port's direct controller as last seen (all released: none)
+    std::array<bool, 4> direct_there_{};
 
     platform::Window& window_;
     gfx::Renderer& renderer_;
@@ -83,6 +108,10 @@ private:
     std::function<void(const platform::Settings&)> apply_;
     bool ok_ = false, sdl_backend_ = false, vulkan_backend_ = false;
     bool open_ = false, quit_ = false, close_asked_ = false, peek_ = false, drawing_ = false;
+    // The window's full screen as last seen: what the player changes (F11,
+    // Alt+Enter, the menu) is kept, a --fullscreen start alone isn't.
+    bool window_full_ = false;
+    bool focus_next_ = false;  // focus the settings window at the next draw (each visit's first)
     bool textures_waiting_ = false;  // the last frame's overlay uploads ImGui's textures: the next waits for it
     uint64_t hint_until_ = 0;
     bool capture_frames_ = false;
@@ -93,8 +122,12 @@ private:
     FrameTimes frame_times_;
     std::vector<std::string> frame_details_;
     int capture_ = -1;            // the control waiting for a key, or -1
+    int capture_pad_ = -1;        // the control waiting for a controller's button, trigger or stick, or -1
+    bool pad_settling_ = false;   // a controller's input was just taken: the menu ignores controllers until it's let go
+    bool pad_armed_ = false;      // capture_pad_ waits: what was held when it began (a stick still pushed) has been let go
     uint64_t capture_until_ = 0;  // when waiting gives up
     std::string note_;
+    std::vector<std::string> sound_devices_;  // the playback devices, listed when the menu opens and its list does
 };
 
 }  // namespace qilin::ui

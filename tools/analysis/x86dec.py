@@ -6,6 +6,7 @@ a structured decoder.
 """
 import ctypes as C
 import glob
+import os
 import re
 
 _LIB = None
@@ -14,8 +15,14 @@ _LIB = None
 def _lib():
     global _LIB
     if _LIB is None:
-        cands = sorted(glob.glob("/usr/lib/llvm-*/lib/libLLVM.so.*"))
-        L = C.CDLL(cands[-1])
+        # The newest by number (llvm-9 sorts after llvm-18 as text), or LIBLLVM.
+        def version(path):
+            m = re.search(r"/llvm-(\d+)/", path)
+            return int(m.group(1)) if m else -1
+        path = os.environ.get("LIBLLVM") or max(glob.glob("/usr/lib/llvm-*/lib/libLLVM.so.*"), key=version, default=None)
+        if not path:
+            raise SystemExit("libLLVM not found: install it (Debian/Ubuntu: apt install libllvm18) or set LIBLLVM=/path/to/libLLVM.so")
+        L = C.CDLL(path)
         for f in ("LLVMInitializeX86TargetInfo", "LLVMInitializeX86TargetMC", "LLVMInitializeX86Disassembler"):
             getattr(L, f)()
         L.LLVMCreateDisasm.restype = C.c_void_p

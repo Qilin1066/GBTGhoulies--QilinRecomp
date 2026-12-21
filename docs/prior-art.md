@@ -45,7 +45,7 @@ What exists, what each project chose, and what it means for our project (Vulkan,
 - Revision taken from the fourcc's top byte; `swap_planes` for version ≥ 'h'; for ≥ 'i' 32 bits are skipped before the planes; alpha via `BINK_FLAG_ALPHA`. Our movies are **`BIKi`** → handled. LGPL-2.1+ → link dynamically.
 
 ## 6. Other resources found
-- **XbSymbolDatabase** (Cxbx-Reloaded, **MIT**): OOVPA signatures that detect XDK symbols across builds from reverse-engineered retail titles; used by ghidra-xbe for library symbol recovery. Best candidate for naming the D3D8/DSOUND/XAPI functions Ghoulies calls (5659 coverage to verify).
+- **XbSymbolDatabase** (Cxbx-Reloaded, **MIT**; its signature database files are marked ODbL-1.0): OOVPA signatures that detect XDK symbols across builds from reverse-engineered retail titles; used by ghidra-xbe for library symbol recovery. Best candidate for naming the D3D8/DSOUND/XAPI functions Ghoulies calls (5659 coverage to verify).
 - **Anybox**: an original-Xbox static recompiler that produces native **arm64 macOS** apps (lifted C compiled by clang, runtime in Rust). ARM targets are proven viable.
 
 ## Decisions changed or added

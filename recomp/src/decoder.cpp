@@ -28,6 +28,9 @@ bool Insn::is_cond_branch() const {
 const char* Insn::implausible_reason() const {
     if (too_many_operands) return "more than three operands (VEX/EVEX)";
     if (branch == ZYDIS_BRANCH_TYPE_FAR) return "far control transfer";
+    if (operand_width == 16 && (is_call() || is_ret() || mnem == ZYDIS_MNEMONIC_LEAVE ||
+                                (branch == ZYDIS_BRANCH_TYPE_NEAR && (is_jmp() || is_cond_branch()))))
+        return "16-bit stack frame or near control transfer";
     if (attributes & ZYDIS_ATTRIB_IS_PRIVILEGED) return "privileged instruction";
     // JCXZ uses the address-size prefix to select CX. It has no memory operand.
     if (address_width == 16 && mnem != ZYDIS_MNEMONIC_JCXZ) return "16-bit addressing";

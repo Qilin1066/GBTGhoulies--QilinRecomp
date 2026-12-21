@@ -20,6 +20,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -157,6 +158,11 @@ public:
 
     static std::string name(uint32_t addr);
     static std::string inline_name(uint32_t addr);
+    // `qilin lift`'s output files: lifted_000.cpp, lifted_001.cpp, ...
+    // (three digits at least, more past 999), and the number of a file so
+    // named (nullopt: some other file).
+    static std::string chunk_name(int k);
+    static std::optional<int> chunk_index(std::string_view file_name);
 
 private:
     Decoder& dec_;

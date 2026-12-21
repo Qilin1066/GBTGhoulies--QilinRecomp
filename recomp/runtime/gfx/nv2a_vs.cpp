@@ -5,6 +5,7 @@
 //
 // The semantics follow the NV2A as documented by xemu's vertex shader
 // translator (nv2a/vsh.c), which was checked against hardware.
+#include <bit>
 #include <limits>
 #include <stdexcept>
 
@@ -28,12 +29,14 @@ struct Vs {
     Id inputs[16] = {};
     Id temps[13] = {};    // r0-r11, r12 = oPos
     Id outputs[13] = {};  // o-registers by address (oPos is temps[12])
+    bool writes_point_size = false;
     Id a0 = 0;            // int
     std::vector<Id> interface;
 
     Id zero4 = b.c_vec({0, 0, 0, 0}), w1 = b.c_vec({0, 0, 0, 1});
 
     Id constant(uint32_t index, bool relative) {
+        if (!relative && index >= kVsConstants) throw std::runtime_error("vertex program: invalid constant register");
         Id i = b.c_int(int32_t(index));
         if (relative) {
             i = b.op(op::IAdd, i32, {a0 ? a0 : b.c_int(0), i});
@@ -45,9 +48,16 @@ struct Vs {
     Id read(const vsh::Operand& o, const vsh::Instruction& in) {
         Id v = 0;
         switch (o.kind) {
-            case vsh::Src::Temp: v = temps[o.index]; break;
-            case vsh::Src::Input: v = inputs[o.index]; break;
+            case vsh::Src::Temp:
+                if (o.index >= std::size(temps)) throw std::runtime_error("vertex program: invalid temporary source");
+                v = temps[o.index];
+                break;
+            case vsh::Src::Input:
+                if (o.index >= std::size(inputs)) throw std::runtime_error("vertex program: invalid input register");
+                v = inputs[o.index];
+                break;
             case vsh::Src::Const: v = constant(in.constant, in.relative); break;
+            default: throw std::runtime_error("vertex program: invalid operand source");
         }
         if (o.swizzle[0] != 0 || o.swizzle[1] != 1 || o.swizzle[2] != 2 || o.swizzle[3] != 3)
             v = b.shuffle(v4, v, v, {o.swizzle[0], o.swizzle[1], o.swizzle[2], o.swizzle[3]});
@@ -60,6 +70,11 @@ struct Vs {
         if (mask == 0xF) return value;
         auto pick = [&](uint32_t k) { return (mask >> (3 - k)) & 1 ? 4 + k : k; };
         return b.shuffle(v4, old, value, {pick(0), pick(1), pick(2), pick(3)});
+    }
+
+    void write_temp(uint8_t index, Id value, uint8_t mask) {
+        if (index >= std::size(temps)) throw std::runtime_error("vertex program: invalid temporary destination");
+        temps[index] = masked(temps[index], value, mask);
     }
 
     Id x(Id v) { return b.extract(f, v, 0); }
@@ -100,13 +115,17 @@ struct Vs {
     // it leaves them (oPos in temps[12]).
     void run(const vsh::Program& program) {
         a0 = 0;
+        writes_point_size = false;
         for (Id& t : temps) t = w1;
         temps[12] = zero4;
         for (Id& o : outputs) o = w1;
 
         for (const vsh::Instruction& in : program.code) {
-            // Every operand is read before anything is written.
-            const Id a = read(in.a, in), bb = read(in.b, in), c = read(in.c, in);
+            // Read only operands used by either slot. Both slots see the old
+            // address and temporary registers, even when the MAC is ARL.
+            const Id a = in.uses_a() ? read(in.a, in) : 0;
+            const Id bb = in.uses_b() ? read(in.b, in) : 0;
+            const Id c = in.uses_c() ? read(in.c, in) : 0;
             Id m = 0, l = 0;
             if (in.mac == vsh::Mac::Arl) {
                 a0 = b.op(op::ConvertFToS, i32, {b.ext(glsl::Floor, f, {x(a)})});
@@ -114,14 +133,25 @@ struct Vs {
                 m = mac(in, a, bb, c);
             }
             if (in.ilu != vsh::Ilu::Nop) l = ilu(in, c);
-            if (m && in.mac_temp_mask) temps[in.temp] = masked(temps[in.temp], m, in.mac_temp_mask);
-            if (l && in.ilu_temp_mask) temps[in.ilu_temp()] = masked(temps[in.ilu_temp()], l, in.ilu_temp_mask);
+            if (m && in.mac_temp_mask) write_temp(in.temp, m, in.mac_temp_mask);
+            if (l && in.ilu_temp_mask) write_temp(in.ilu_temp(), l, in.ilu_temp_mask);
             if (in.out_mask) {
                 const Id v = in.out_from_ilu ? l : m;
                 if (!v) throw std::runtime_error("vertex program: an output write with no operation");
                 if (in.out_is_const) throw std::runtime_error("vertex program: writes to constants aren't supported yet");
                 if (in.out_address == vsh::kPos) temps[12] = masked(temps[12], v, in.out_mask);
-                else if (in.out_address < 13) outputs[in.out_address] = masked(outputs[in.out_address], v, in.out_mask);
+                else if (in.out_address == vsh::kFog) {
+                    // Fog consumes the first component selected by the output mask.
+                    const uint32_t mask = in.out_mask & 0xf;
+                    if (mask) outputs[vsh::kFog] = b.splat(b.extract(f, v, 4u - std::bit_width(mask)));
+                } else if (in.out_address == vsh::kPts) {
+                    if (in.out_mask & 8) {
+                        outputs[vsh::kPts] = v;
+                        writes_point_size = true;
+                    }
+                } else if (in.out_address < std::size(outputs)) {
+                    outputs[in.out_address] = masked(outputs[in.out_address], v, in.out_mask);
+                }
             }
             if (in.final) break;
         }
@@ -247,10 +277,8 @@ std::vector<uint32_t> vertex_program(const vsh::Program& program, uint32_t input
     // The point size, in pixels: the program's oPts.x where it writes it,
     // else D3DRS_POINTSIZE (the screen uniform's w); at least a pixel and
     // at most the hardware's 63.875 (the 6.3 size field D3D clamps to 0x1FF).
-    bool writes_size = false;
-    for (const auto& in : program.code) writes_size |= in.out_mask && !in.out_is_const && in.out_address == vsh::kPts;
     const Id screen = b.uniform_vec4(s.consts, b.c_int(kVsScreen));
-    const Id size_in = writes_size ? s.x(s.outputs[vsh::kPts]) : b.extract(s.f, screen, 3);
+    const Id size_in = s.writes_point_size ? s.x(s.outputs[vsh::kPts]) : b.extract(s.f, screen, 3);
     const Id point_size = b.builtin_var(spv::Storage::Output, s.f, spv::builtin::PointSize);
     const Id pixels = b.extract(s.f, b.uniform_vec4(s.consts, b.c_int(kVsPixels)), 0);  // the render resolution's scale
     b.store(point_size, b.op(spv::op::FMul, s.f, {b.ext(glsl::FClamp, s.f, {size_in, b.c_float(1), b.c_float(63.875f)}), pixels}));

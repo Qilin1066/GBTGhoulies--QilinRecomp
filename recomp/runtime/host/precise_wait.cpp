@@ -14,6 +14,14 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
+
+namespace {
+struct WaitTimer {
+    HANDLE handle = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                          TIMER_MODIFY_STATE | SYNCHRONIZE);
+    ~WaitTimer() { if (handle) CloseHandle(handle); }
+};
+}
 #endif
 
 namespace qilin::host::sched {
@@ -27,11 +35,12 @@ void precise_wait_until(Clock::time_point t) {
     // timer's short waits still ended up to 1.7 ms late in the self test.
     constexpr auto kSpin = milliseconds(2);
 #if defined(_WIN32)
-    static thread_local HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
     if (const auto left = t - kSpin - Clock::now(); left > Clock::duration::zero()) {
+        static thread_local WaitTimer timer;
         LARGE_INTEGER due;
         due.QuadPart = -std::max<long long>(1, duration_cast<nanoseconds>(left).count() / 100);  // relative, 100 ns units
-        if (!timer || !SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE) || WaitForSingleObject(timer, INFINITE) != WAIT_OBJECT_0)
+        if (!timer.handle || !SetWaitableTimer(timer.handle, &due, 0, nullptr, nullptr, FALSE) ||
+            WaitForSingleObject(timer.handle, INFINITE) != WAIT_OBJECT_0)
             std::this_thread::sleep_until(t - kSpin);
     }
     // The spin keeps the processor, at a raised priority, rather than

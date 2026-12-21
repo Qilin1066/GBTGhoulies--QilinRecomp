@@ -128,6 +128,7 @@ std::expected<Xbe, std::string> Xbe::parse(std::span<const uint8_t> d) try {
     // Exclusive range ends are uint32_t throughout the loader. An end of
     // exactly 4 GiB is unrepresentable too, even though the last byte fits.
     if (uint64_t(x.base) + x.size_headers >= 0x100000000ull) bad("headers wrap the address space");
+    if (uint64_t(x.base) + x.size_image >= 0x100000000ull) bad("declared image wraps the address space");
     // Offset of a header-area pointer, checking that n bytes from it are inside the headers.
     auto hdr = [&](uint32_t va, uint64_t n = 1) -> size_t {
         if (va < x.base || uint64_t(va - x.base) + n > x.size_headers)
@@ -170,7 +171,9 @@ std::expected<Xbe, std::string> Xbe::parse(std::span<const uint8_t> d) try {
     for (auto [kind, epk, ktk] : {std::tuple{"retail", kRetailEntryKey, kRetailThunkKey},
                                   std::tuple{"debug", kDebugEntryKey, kDebugThunkKey}}) {
         const uint32_t ep = ep_raw ^ epk;
-        if (std::ranges::any_of(x.sections, [&](const XbeSection& s) { return s.executable() && s.contains(ep); })) {
+        if (std::ranges::any_of(x.sections, [&](const XbeSection& s) {
+                return s.code && s.executable() && ep >= s.va && ep < s.file_end();
+            })) {
             x.kind = kind;
             x.entry = ep;
             x.kthunk = kt_raw ^ ktk;
@@ -221,13 +224,20 @@ std::expected<Xbe, std::string> Xbe::parse(std::span<const uint8_t> d) try {
     for (auto& s : x.sections) std::memcpy(x.image_.data() + (s.va - x.base), d.data() + s.raw, s.rsize);
     x.index_code_sections();
 
-    // Kernel thunk table: ordinals with the high bit set, zero-terminated.
+    // A zero in an unmapped gap or a BSS tail cannot terminate the table.
+    if (x.kthunk % 4 != 0) bad("misaligned kernel thunk table");
+    uint32_t thunk_end = 0;
+    const uint32_t header_end = x.base + x.size_headers;
+    if (x.kthunk >= x.base && x.kthunk < header_end) thunk_end = header_end;
+    else if (const auto* section = x.section_at(x.kthunk)) thunk_end = section->file_end();
     for (uint32_t a = x.kthunk;; a += 4) {
-        if (!x.mapped(a, 4)) bad("kernel thunk table is not inside the image");
+        if (a >= thunk_end || thunk_end - a < 4) bad("kernel thunk table exceeds its file-backed area");
         const uint32_t v = x.u32(a);
         if (v == 0) break;
         if (!(v & 0x80000000u)) bad("kernel thunk entry without the ordinal flag");
-        x.kernel_imports.push_back(v & 0x7FFFFFFF);
+        const uint32_t ordinal = v & 0x7FFFFFFF;
+        if (!ordinal) bad("kernel thunk entry uses ordinal zero");
+        x.kernel_imports.push_back(ordinal);
         if (x.kernel_imports.size() > 400) bad("kernel thunk table not terminated");
     }
     return x;

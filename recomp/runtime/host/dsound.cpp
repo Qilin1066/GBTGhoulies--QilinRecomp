@@ -68,6 +68,7 @@ constexpr uint32_t kDsOk = 0;
 // E_OUTOFMEMORY, DSERR_FXUNAVAILABLE, E_INVALIDARG: what the library returns
 // when its memory runs out, a hardware limit is reached, or a parameter is bad.
 constexpr uint32_t kDsOutOfMemory = 0x8007000E, kDsFxUnavailable = 0x88780032, kDsInvalidParam = 0x80070057;
+constexpr uint32_t kDsInvalidCall = 0x88780032;  // DSERR_INVALIDCALL, MAKE_DSHRESULT(50)
 constexpr uint32_t kNotifyStop = 0xFFFFFFFFu;  // DSBPN_OFFSETSTOP
 // XMEDIAPACKET status values (the XDK's: S_OK, E_PENDING, E_ABORT).
 constexpr uint32_t kPacketSuccess = 0, kPacketPending = 0x8000000Au, kPacketFlushed = 0x80004004u;
@@ -324,6 +325,22 @@ void mix_block(DirectSound& d, uint32_t n) {
     }
 }
 
+// The cursor moved, or the voice started or stopped, between mix blocks
+// (Play, Stop, SetCurrentPosition, SetBufferData; the lock held): the next
+// block judges its notifications from here. Without it a Stop fired every
+// offset past the stop point, a jump every offset between the old and the
+// new cursor, and the block after a Play none at all. A stop signals
+// DSBPN_OFFSETSTOP, as the original's does, and no offset on the way.
+void notify_moved(Buffer& b) {
+    if (b.notifies.empty()) return;
+    const bool on = b.voice.playing();
+    if (b.notify_playing && !on)
+        for (const Buffer::Notify& note : b.notifies)
+            if (note.offset == kNotifyStop) ds().notify_events.push_back(note.event);
+    b.notify_pos = b.voice.position_bytes();
+    b.notify_playing = on;
+}
+
 // Brings the mix up to now (the lock held).
 void catch_up_locked() {
     DirectSound& d = ds();
@@ -407,6 +424,10 @@ void deliver(rt::Context& c) {
             if (pk.completed_size) st(c, pk.completed_size, k.bytes);
             if (pk.status) st(c, pk.status, k.status);
             calls.push_back({pk.event, b.callback, b.context, pk.context, k.status});
+            if (!b.refs && b.packets.empty()) {
+                d.buffers.erase(it);
+                free_guest_object(k.stream);
+            }
         }
     }
     // Outside the lock: the event can switch threads, the callback is guest code.
@@ -419,13 +440,23 @@ void deliver(rt::Context& c) {
 
 // ---------------------------------------------------------------- formats
 // WAVEFORMATEX: wFormatTag, nChannels, nSamplesPerSec, nAvgBytesPerSec,
-// nBlockAlign, wBitsPerSample, cbSize.
+// nBlockAlign, wBitsPerSample, cbSize. The original (0x1C8D05) validates
+// nothing and returns no error: it copies the channels, the rate and the
+// block size (nBlockAlign, 0x1C8C8B) for PCM, the same with 4 bits for
+// Xbox ADPCM whatever wBitsPerSample says (0x1C8C95), and leaves any other
+// tag unset. What the runtime's voices can't play as the console would (more
+// channels, other tags or sizes, a block size other than the one the mixer
+// steps by) stops the runtime. The game's formats all come from DirectSound's
+// own builders (XAudioCreatePcmFormat 0x1C8BDF, XAudioCreateAdpcmFormat
+// 0x1C8C29) or, for Bink, as channels x bits / 8 (0x1AA2AF), so all pass.
 audio::Format read_format(rt::Context& c, uint32_t wfx, const char* fn) {
+    if (!wfx) unmodelled(fn, "no format (a null WAVEFORMATEX)");
     audio::Format f;
-    const uint32_t tag = ld16(c, wfx), channels = ld16(c, wfx + 2), bits = ld16(c, wfx + 14);
+    const uint32_t tag = ld16(c, wfx), bits = ld16(c, wfx + 14);
+    f.channels = ld16(c, wfx + 2);
     f.rate = ld(c, wfx + 4);
-    f.channels = channels;
-    if (channels < 1 || channels > 2) unmodelled(fn, strf("%u channels", channels));
+    if (f.channels < 1 || f.channels > 2) unmodelled(fn, strf("%u channels", unsigned(f.channels)));
+    if (!f.rate) unmodelled(fn, "a format of 0 samples a second");
     if (tag == 1 && (bits == 8 || bits == 16)) {
         f.codec = audio::Format::Codec::Pcm;
         f.bits = bits;
@@ -435,6 +466,8 @@ audio::Format read_format(rt::Context& c, uint32_t wfx, const char* fn) {
     } else {
         unmodelled(fn, strf("wave format tag %#x with %u bits", tag, bits));
     }
+    const uint32_t block = ld16(c, wfx + 12);
+    if (block != f.block_bytes()) unmodelled(fn, strf("a block size (nBlockAlign) of %u bytes, not %u", block, f.block_bytes()));
     return f;
 }
 
@@ -466,6 +499,7 @@ void direct_sound_create(rt::Context& c) {
     if (!d.object) {
         d.object = guest_object(c);
         d.epoch = host::clock::now();
+        if (d.out) d.out->prime();
         d.mem = c.mem, d.mem_size = c.mem_size;
         // With virtual time the mix is brought up to the clock only from the
         // game's own threads (pump_audio, the calls), so completions come at
@@ -479,7 +513,10 @@ void direct_sound_create(rt::Context& c) {
             }
         }
         std::printf("qilin_run: DirectSound: %u Hz software mix %s, to %s%s%s\n", audio::kOutputRate,
-                    host::clock::is_virtual() ? "on guest threads" : "on its own thread", d.out && d.out->channels() == 6 ? "5.1" : "stereo", d.wav ? ", written to " : "", d.wav ? d.dump_path.c_str() : "");
+                    host::clock::is_virtual() ? "on guest threads" : "on its own thread",
+                    // (No device, muted or headless: "to stereo" read as if it played.)
+                    !d.out ? "no sound device (muted)" : d.out->channels() == 6 ? "5.1" : "stereo",
+                    d.wav ? ", written to " : "", d.wav ? (d.dump_path + " (stereo)").c_str() : "");
     }
     ++d.refs;
     st(c, arg(c, 1), d.object);
@@ -519,10 +556,12 @@ void create_sound_buffer(rt::Context& c) {
     if (flags & 0x80000) unmodelled("IDirectSound_CreateSoundBuffer", "an effects input buffer (DSBCAPS_FXIN)");
     auto b = std::make_unique<Buffer>();
     b->flags = flags;
+    // (A buffer may have no format: a submix destination without one is mono.)
+    const auto format = wfx ? std::optional(read_format(c, wfx, "IDirectSound_CreateSoundBuffer")) : std::nullopt;
     if (flags & 0x2000) {  // DSBCAPS_MIXIN: a submix destination, with the format's channels
-        b->voice.make_submix(wfx ? read_format(c, wfx, "IDirectSound_CreateSoundBuffer").channels : 1);
-    } else if (wfx) {
-        b->voice.set_format(read_format(c, wfx, "IDirectSound_CreateSoundBuffer"));
+        b->voice.make_submix(format ? format->channels : 1);
+    } else if (format) {
+        b->voice.set_format(*format);
     }
     b->voice.mix_bins = read_mix_bins(c, bins);
     b->voice.mix_bins_explicit = bins != 0;
@@ -554,8 +593,14 @@ void buffer_release(rt::Context& c) {
     const uint32_t refs = --b.refs;
     if (refs == 0) {
         catch_up(c);
-        for (auto& [addr, other] : ds().buffers)
-            if (other->output == a) unmodelled("IDirectSoundBuffer_Release", "releasing a submix buffer other buffers still feed");
+        for (auto& [addr, other] : ds().buffers) {
+            if (other->output != a) continue;
+            // A stream the game has released already, kept only until its
+            // flushed packets are reported (stream_release, at a raised IRQL),
+            // plays nothing more: it lets go of the submix rather than stopping the runtime.
+            if (other->refs == 0 && other->stream && !other->voice.playing()) other->output = 0;
+            else unmodelled("IDirectSoundBuffer_Release", "releasing a submix buffer other buffers still feed");
+        }
         if (b.own) ds().spare_memory.emplace(b.own_bytes, b.own);
         ds().buffers.erase(a);
         free_guest_object(a);
@@ -583,6 +628,7 @@ void set_buffer_data(rt::Context& c) {
     Buffer& b = buffer(c, arg(c, 0), "IDirectSoundBuffer_SetBufferData");
     if (b.voice.submix()) unmodelled("IDirectSoundBuffer_SetBufferData", "sample data for a submix buffer");
     b.voice.stop();
+    notify_moved(b);
     b.synchronized_loop.reset();
     uint32_t data = arg(c, 1);
     const uint32_t bytes = arg(c, 2);
@@ -689,11 +735,15 @@ BUFFER_SETTER(use_3d_voice_data, 8, {
 })
 BUFFER_SETTER(set_loop_region, 12, b.voice.set_loop_region(arg(c, 1), arg(c, 2)))
 BUFFER_SETTER(set_play_region, 12, b.voice.set_play_region(arg(c, 1), arg(c, 2)))
-BUFFER_SETTER(set_current_position, 8, b.voice.set_position(arg(c, 1)))
+BUFFER_SETTER(set_current_position, 8, {
+    b.voice.set_position(arg(c, 1));
+    notify_moved(b);
+})
 BUFFER_SETTER(stop, 4, {
     b.synchronized_loop.reset();
     if (b.voice.submix()) b.submix_played = false;
     else b.voice.stop();
+    notify_moved(b);
 })
 
 // HRESULT Set3DVoiceData(LPDIRECTSOUNDBUFFER, LPCDS3DVOICEDATA): the 3D
@@ -860,6 +910,7 @@ void play(rt::Context& c) {
         if (flags & 2) b.voice.set_position(0);
         if (arm || b.synchronized_loop) b.synchronized_loop = (flags & 1) != 0;
         else b.voice.play((flags & 1) != 0);
+        notify_moved(b);
     }
     ret(c, kDsOk, 16);
 }
@@ -883,6 +934,7 @@ void stop_ex(rt::Context& c) {
     } else {
         b.voice.stop();
     }
+    notify_moved(b);
     ret(c, kDsOk, 16);
 }
 
@@ -995,14 +1047,14 @@ void create_stream(rt::Context& c, const char* fn, uint32_t desc, uint32_t out) 
     // hardware. A software mixer reporting each packet as it finishes
     // playing hears the same either way. Any other flag stops the runtime.
     if (flags & ~0x20400010u) unmodelled(fn, strf("stream flags %#x", flags));
-    if (!wfx) unmodelled(fn, "a stream without a format");
+    const audio::Format format = read_format(c, wfx, fn);
     auto b = std::make_unique<Buffer>();
     b->stream = true;
     b->flags = flags;
     b->max_packets = max_packets;
     b->callback = ld(c, desc + 12);
     b->context = ld(c, desc + 16);
-    b->voice.set_format(read_format(c, wfx, fn));
+    b->voice.set_format(format);
     b->voice.make_stream();
     const uint32_t bins = ld(c, desc + 20);
     b->voice.mix_bins = read_mix_bins(c, bins);
@@ -1038,17 +1090,26 @@ Buffer& stream(rt::Context& c, uint32_t a, const char* fn) {
 void stream_add_ref(rt::Context& c) {
     Lock lock_(ds().m); ret(c, ++stream(c, arg(c, 0), "CDirectSoundStream_AddRef").refs, 4); }
 
+void flush_stream(uint32_t address, Buffer& buffer);
+
 void stream_release(rt::Context& c) {
-    Lock lock_(ds().m);
-    const uint32_t a = arg(c, 0);
-    Buffer& b = stream(c, a, "CDirectSoundStream_Release");
-    const uint32_t refs = --b.refs;
-    if (refs == 0) {
-        catch_up(c);
-        if (!b.packets.empty()) unmodelled("CDirectSoundStream_Release", "releasing a stream with packets still attached");
-        ds().buffers.erase(a);
-        free_guest_object(a);
+    uint32_t refs;
+    {
+        Lock lock_(ds().m);
+        const uint32_t address = arg(c, 0);
+        Buffer& b = stream(c, address, "CDirectSoundStream_Release");
+        refs = --b.refs;
+        if (refs == 0) {
+            catch_up(c);
+            flush_stream(address, b);
+            if (b.packets.empty()) {
+                ds().buffers.erase(address);
+                free_guest_object(address);
+            }
+            // Pending completions retain the stream until deliver() can run.
+        }
     }
+    if (!refs) deliver(c);
     ret(c, refs, 4);
 }
 
@@ -1088,20 +1149,13 @@ void stream_process(rt::Context& c) {
     DirectSound& d = ds();
     Buffer& b = stream(c, arg(c, 0), fn);
     const uint32_t pkt = arg(c, 1);
+    // What the runtime doesn't model stops it (audio.md); the original
+    // returns no error for any of these, so an error code would be invented.
+    if (!pkt) unmodelled(fn, "no packet");
     if (arg(c, 2)) unmodelled(fn, "an output packet");
-    // A flush waiting on the envelope's release happens now: the stream goes
-    // on with the new sound, as the release would have ended the old one.
-    if (b.flush_after_release) {
-        b.flush_after_release = false;
-        for (const audio::Voice::Done& done : b.voice.flush()) d.completions.push_back({arg(c, 0), done.id, done.bytes, kPacketFlushed});
-    }
-    // The packets it holds: those not yet completed (a completion waiting to
-    // be reported has freed its place, as the APU's has).
-    size_t held = b.packets.size();
-    for (const Completion& k : d.completions) held -= k.stream == arg(c, 0) && b.packets.count(k.id) ? 1 : 0;
-    if (held >= b.max_packets) unmodelled(fn, strf("more than the %u packets the stream takes", b.max_packets));
-    const uint32_t data = ld(c, pkt), bytes = ld(c, pkt + 4);
     if (ld(c, pkt + 20)) unmodelled(fn, "a packet with a time stamp");
+    const uint32_t data = ld(c, pkt), bytes = ld(c, pkt + 4);
+    if (bytes && !data) unmodelled(fn, strf("a packet of %u bytes at address 0", bytes));
     const uint32_t block = b.voice.format().block_bytes();
     if (bytes % block) unmodelled(fn, strf("a packet of %u bytes (not whole %u-byte blocks)", bytes, block));
     const uint32_t either = ld(c, pkt + 16);
@@ -1109,9 +1163,20 @@ void stream_process(rt::Context& c) {
     if (b.callback) {
         p.context = either;
     } else if (either) {
-        p.event = sched::handle_object(either);
+        p.event = sched::event_object(either);
         if (!p.event) unmodelled(fn, strf("a packet whose completion event handle %08X isn't an event", either));
     }
+
+    // A valid new packet cuts off a pending release and starts the new sound.
+    if (b.flush_after_release) {
+        b.flush_after_release = false;
+        for (const audio::Voice::Done& done : b.voice.flush()) d.completions.push_back({arg(c, 0), done.id, done.bytes, kPacketFlushed});
+    }
+    size_t held = b.packets.size();
+    for (const Completion& k : d.completions) held -= k.stream == arg(c, 0) && b.packets.count(k.id) ? 1 : 0;
+    if (held >= b.max_packets) unmodelled(fn, strf("more than the %u packets the stream takes", b.max_packets));
+
+    if (p.completed_size) st(c, p.completed_size, 0);
     if (p.status) st(c, p.status, kPacketPending);
     if (p.event) st(c, p.event + 4, 0);
     const uint32_t id = d.next_packet++;
@@ -1231,6 +1296,7 @@ void synch_playback(rt::Context& c) {
         if (b->synchronized_loop) {
             b->voice.play(*b->synchronized_loop);
             b->synchronized_loop.reset();
+            notify_moved(*b);
         }
     }
     ret(c, kDsOk, 4);
@@ -1259,15 +1325,17 @@ void voice_properties(rt::Context& c) {
         uint32_t bin = 0xFFFFFFFFu;
         int32_t volume = -10000;
         if (i < bins.size()) {
-            const int64_t attenuation = -(int64_t(bins[i].volume) + v.volume - v.headroom);  // millibels, >= 0
-            const uint32_t hw = std::min<uint32_t>(0xFFF, uint32_t(uint32_t(attenuation) * 64u / 100u));
+            // The route's level in millibels, through the same conversion the
+            // mixer uses: above full scale (a bin's positive volume) is no
+            // attenuation, not the wrapped-around maximum (silence) it read as.
+            const uint32_t hw = audio::attenuation_for(int64_t(bins[i].volume) + v.volume - v.headroom);
             bin = bins[i].bin;
             volume = -int32_t((hw * 100u) >> 6);
         }
         st(c, out + 4 + 8 * i, bin);
         st(c, out + 8 + 8 * i, uint32_t(volume));
     }
-    st(c, out + 0x44, uint32_t(int32_t(int16_t(v.pitch))));
+    st(c, out + 0x44, uint32_t(std::clamp<int32_t>(v.pitch, -32768, 32767)));  // as the mixer has it (wrapped, SetPitch(40000) read back as a low pitch)
     for (uint32_t k = 0; k < 5; ++k) st(c, out + 0x48 + 4 * k, 0);
     ret(c, kDsOk, 8);
 }
@@ -1315,7 +1383,7 @@ void set_notification_positions(rt::Context& c) {
     Lock lock_(ds().m);
     catch_up(c);
     Buffer& b = buffer(c, arg(c, 0), fn);
-    if (b.voice.playing()) unmodelled(fn, "changing a playing buffer's notifications (the original refuses: DSERR_INVALIDCALL)");
+    if (b.voice.playing()) return ret(c, kDsInvalidCall, 12);  // the original refuses a playing buffer's
     b.notifies = std::move(notifies);
     b.notify_pos = b.voice.position_bytes();
     b.notify_playing = false;
@@ -1434,6 +1502,7 @@ void pause_audio(bool paused) {
     } else {
         d.epoch += host::clock::now() - d.paused_at;
         d.paused = false;
+        if (d.out) d.out->prime();
     }
 }
 

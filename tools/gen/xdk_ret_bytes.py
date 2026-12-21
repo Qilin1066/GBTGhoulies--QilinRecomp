@@ -1,13 +1,15 @@
 """Generate recomp/runtime/host/xdk_ret_bytes.inc: how many argument bytes each
 named XDK library function pops when it returns, in the game's own build.
 
-The native replacements are registered by name (xdk_symbols.inc) and were
+The native replacements are registered by name (the XDK symbols `qilin lift`
+finds with XbSymbolDatabase) and were
 written against another XDK build; the runtime checks each call against this
 table, so a function whose arguments differ between the builds stops the
 runtime at its first call, named, instead of unbalancing the stack.
 
     qilin insns <default.xbe> --linear -o linear.insns.txt
-    python3 tools/gen/xdk_ret_bytes.py linear.insns.txt
+    qilin xdk-symbols <default.xbe> > symbols.txt
+    python3 tools/gen/xdk_ret_bytes.py linear.insns.txt symbols.txt
 
 The function's code is walked from its start (fall-through and direct jumps,
 no further than the next named symbol) and every `ret` reached must pop the
@@ -18,10 +20,10 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-if len(sys.argv) != 2:
+if len(sys.argv) != 3:
     sys.exit(__doc__)
 symbols = []
-for line in (ROOT / "recomp/runtime/host/xdk_symbols.inc").read_text().splitlines():
+for line in Path(sys.argv[2]).read_text().splitlines():
     m = re.match(r'\{0x([0-9A-F]+), "(\w+)", "(\w+)"\}', line)
     if m:
         symbols.append((int(m.group(1), 16), m.group(2), m.group(3)))
@@ -72,5 +74,6 @@ for name, n in rows:
     if name not in seen:
         seen.add(name)
         out.append(f'{{"{name}", {n}}},')
-(ROOT / "recomp/runtime/host/xdk_ret_bytes.inc").write_text("\n".join(out) + "\n")
+# LF line ends on every system, as the file is committed (Windows would write CRLF).
+(ROOT / "recomp/runtime/host/xdk_ret_bytes.inc").write_text("\n".join(out) + "\n", encoding="utf-8", newline="\n")
 print(len(seen), "functions")

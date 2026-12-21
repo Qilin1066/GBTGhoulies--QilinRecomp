@@ -238,6 +238,7 @@ bool set_input_script(std::string_view script, std::string* why, uint32_t port =
 // added, and the ports the script plugs in (bit n: port n).
 platform::PadState with_script(uint32_t port, platform::PadState s);
 uint32_t scripted_ports();
+uint64_t scripted_connection_id(uint32_t port);
 // Frames shown so far, for the script; the Direct3D layer counts each
 // with frame_shown().
 uint64_t frames_shown();
@@ -253,10 +254,15 @@ bool story_skip_frame(rt::Context& c, bool a_held);
 double thread_cpu_ms();
 // The kernel replacements, registered at kernel_addr(ordinal) (kernel.cpp).
 void register_kernel();
+// The build's line (build_line.hpp: "<title> QilinRecomp <version> (<system>
+// <processor>)") made and written to stdout and stderr (the launcher's
+// run.log and run-errors.log; iPadOS: stdout only, the one log.txt): first,
+// before anything else is logged (crash.cpp). Only the first call does it.
+void announce_build(const char* title);
 // A crash in native code, or an exception nobody caught, said on stderr
 // before the program ends as it would have (crash.cpp): once, at the start,
 // before guest RAM is mapped (its fault handler passes faults outside guest
-// memory on to the one before it).
+// memory on to the one before it). The build's line comes before it.
 void report_crashes();
 // Room on the calling thread's stack for that line after a stack overflow
 // (Windows; nothing elsewhere). Every guest thread's host thread calls it.
@@ -327,7 +333,24 @@ struct XdkSymbol {
     const char* name;
 };
 const XdkSymbol* xdk_symbol(uint32_t guest_addr);
-const XdkSymbol* xdk_symbol(std::string_view name);  // the first symbol of that name
+// The first symbol of that name. (With the tests' tables, a name not there
+// is given a made-up address unless `made_up` is false.)
+const XdkSymbol* xdk_symbol(std::string_view name, bool made_up = true);
+// The build's tables, from what `qilin lift` found in it (gen::kXdkSymbols
+// and gen::kBuildAddresses, set by the start-up before anything registers):
+// the XDK symbols, and the addresses the runtime hooks or calls by name.
+struct BuildAddress {
+    std::string name;
+    uint32_t address;
+};
+void set_build_tables(std::vector<XdkSymbol> symbols, std::vector<BuildAddress> addresses);
+// That address in this build; a name the lift didn't find stops the runtime, named.
+uint32_t build_address(std::string_view name);
+// The tests' tables, without a lifted build: every XDK name the replacements
+// look up, at made-up function addresses from 0x00F00000 (D3D's variables at
+// the pinned build's addresses, which the tests' memory has room for), and
+// the build addresses at the pinned build's.
+void use_test_build_tables();
 // The argument bytes a named library function pops when it returns in this
 // build (xdk_ret_bytes.inc, read from its code by tools/gen/xdk_ret_bytes.py),
 // or -1 where that isn't known: what a replacement registered by name must

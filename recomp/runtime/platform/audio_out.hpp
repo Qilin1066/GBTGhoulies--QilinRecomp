@@ -22,15 +22,15 @@ public:
     AudioOut() = default;
     AudioOut(const AudioOut&) = delete;
     AudioOut& operator=(const AudioOut&) = delete;
-    // Opens the default playback device for `channels` channels at `rate`:
+    // Opens a playback device for `channels` channels at `rate`:
     // 2 (stereo) or 6 (5.1: front left, right, centre, LFE, back left,
     // right), or 0 for the device's own (6 where it has that many). False
     // (with a message printed) where there's no sound device; the game then
     // runs silent and retries during mixing.
-    // `device` names a playback device (as playback_devices lists them) to
-    // use whatever the system's default is; empty, or a name not found (a
-    // message says so), is the default device, which SDL follows when the
-    // system's changes.
+    // `device` names a playback device (as playback_devices lists them).
+    // An empty or unavailable selection uses the system's default. SDL
+    // follows changes to that default. Retries keep the mixer's layout.
+    // An active stream accepts repeated requests only for the same configuration.
     bool start(uint32_t rate, uint32_t channels, const std::string& device = {});
     // The playback devices' names, for the settings menu.
     static std::vector<std::string> playback_devices();
@@ -42,6 +42,11 @@ public:
     // Before a mixer catch-up: after a long stall, discard stale output and
     // play only the last cushion of newly mixed frames. Captures are separate.
     void prepare_catch_up(uint64_t frames);
+    // Silence up to the cushion, where the queue has run short of it: when
+    // the mix starts (DirectSoundCreate, seconds after the device opened)
+    // and resumes after a pause, so the first blocks after don't arrive at
+    // an empty queue and crackle while the slow trim rebuilds it.
+    void prime();
 
     uint32_t channels() const { return channels_; }
     // For the sound log: frames queued for the device (-1 if unknown), and
@@ -54,9 +59,17 @@ public:
     uint64_t dropped() const { return dropped_; }
 
 private:
-    void stop();
+    bool open(bool auto_layout);
+    bool open_device(uint32_t id, bool auto_layout);
+    void close_device();
     void failed();
     uint64_t retry_at_ = 0, full_since_ = 0;
+    uint64_t next_device_check_ = 0;
+    uint32_t selected_device_id_ = 0;
+    uint32_t rejected_device_id_ = 0;
+    bool audio_initialized_ = false;
+    bool fallback_on_retry_ = false;
+    bool retrying_quietly_ = false;  // a retry has failed: the next ones aren't logged until one succeeds
     std::string device_;
     ::SDL_AudioStream* stream_ = nullptr;
     uint32_t rate_ = 0, channels_ = 0;

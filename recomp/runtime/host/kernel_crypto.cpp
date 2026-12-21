@@ -13,10 +13,13 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <span>
+#include <string>
 #include <vector>
 
 #include "crypto.hpp"
 #include "host.hpp"
+#include "strf.hpp"
 
 namespace qilin::host {
 
@@ -97,10 +100,18 @@ namespace {
 
 rt::Mem mem(const rt::Context& c) { return rt::Mem{c.mem, c.mem_size}; }
 
-std::vector<uint8_t> guest_bytes(const rt::Context& c, uint32_t addr, uint32_t n) {
-    std::vector<uint8_t> v(n);
-    for (uint32_t i = 0; i < n; ++i) v[i] = rt::ld8(mem(c), addr + i, 0);
-    return v;
+// The guest's bytes where they are: a length the guest got wrong is a stop
+// naming it, not a host allocation of up to 4 GB (std::bad_alloc) and a
+// copy a byte at a time.
+std::span<const uint8_t> guest_bytes(const rt::Context& c, uint32_t addr, uint32_t n, const char* fn) {
+    if (!n) return {};
+    if (uint64_t(addr) + n > (uint64_t(1) << 32)) {
+        static std::string why;
+        why = strf("%s: %u bytes at %08X run past the end of the address space", fn, n, addr);
+        rt::trap(0, why.c_str());
+    }
+    rt::check(mem(c), addr, n, 0);
+    return {c.mem + addr, n};
 }
 
 Sha1 load_context(const rt::Context& c, uint32_t ctx) {
@@ -127,7 +138,7 @@ void xc_sha_init(rt::Context& c) {
 // VOID XcSHAUpdate(PUCHAR pbSHAContext, PUCHAR pbInput, ULONG dwInputLength)
 void xc_sha_update(rt::Context& c) {
     Sha1 s = load_context(c, arg(c, 0));
-    const auto data = guest_bytes(c, arg(c, 1), arg(c, 2));
+    const auto data = guest_bytes(c, arg(c, 1), arg(c, 2), "XcSHAUpdate");
     s.update(data.data(), data.size());
     store_context(c, arg(c, 0), s);
     ret(c, c.eax, 12);
@@ -146,9 +157,9 @@ void xc_sha_final(rt::Context& c) {
 //     ULONG cbData, PBYTE pbData2, ULONG cbData2, PBYTE HmacData): HMAC-SHA1
 // of the two data blocks, one after the other.
 void xc_hmac(rt::Context& c) {
-    const auto key = guest_bytes(c, arg(c, 0), arg(c, 1));
-    const auto a = guest_bytes(c, arg(c, 2), arg(c, 3));
-    const auto b = guest_bytes(c, arg(c, 4), arg(c, 5));
+    const auto key = guest_bytes(c, arg(c, 0), arg(c, 1), "XcHMAC");
+    const auto a = guest_bytes(c, arg(c, 2), arg(c, 3), "XcHMAC");
+    const auto b = guest_bytes(c, arg(c, 4), arg(c, 5), "XcHMAC");
     const auto d = hmac_sha1(key.data(), key.size(), a.data(), a.size(), b.data(), b.size());
     for (uint32_t i = 0; i < 20; ++i) rt::st8(mem(c), arg(c, 6) + i, d[i], 0);
     ret(c, c.eax, 28);

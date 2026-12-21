@@ -3,8 +3,10 @@
 #include <array>
 #include <charconv>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "clock.hpp"
@@ -26,12 +28,15 @@ struct Script {
     std::vector<Press> presses;
     bool milliseconds = false;
     std::optional<clock::Clock::time_point> epoch;
+    uint64_t generation = 0;
 };
 std::array<Script, platform::Input::kPorts> g_scripts;
+std::mutex g_scripts_mutex;
 
 }  // namespace
 
 platform::PadState with_script(uint32_t port, platform::PadState s) {
+    const std::lock_guard lock(g_scripts_mutex);
     if (port >= g_scripts.size() || g_scripts[port].presses.empty()) return s;
     Script& script = g_scripts[port];
     s.connected = true;
@@ -53,7 +58,14 @@ platform::PadState with_script(uint32_t port, platform::PadState s) {
     return s;
 }
 
+uint64_t scripted_connection_id(uint32_t port) {
+    const std::lock_guard lock(g_scripts_mutex);
+    if (port >= g_scripts.size() || g_scripts[port].presses.empty()) return 0;
+    return (uint64_t{1} << 63) | g_scripts[port].generation;
+}
+
 uint32_t scripted_ports() {
+    const std::lock_guard lock(g_scripts_mutex);
     uint32_t active = 0;
     for (uint32_t port = 0; port < g_scripts.size(); ++port)
         if (!g_scripts[port].presses.empty()) active |= 1u << port;
@@ -61,10 +73,12 @@ uint32_t scripted_ports() {
 }
 
 bool set_input_script(std::string_view script, std::string* why, uint32_t port) {
-    if (port >= g_scripts.size()) {
-        *why = "controller port must be 1 through 4";
+    const auto fail = [why](std::string message) {
+        if (why) *why = std::move(message);
         return false;
-    }
+    };
+    if (port >= g_scripts.size()) return fail("controller port must be 1 through 4");
+    if (script.ends_with(',')) return fail("controller script ends with an empty press");
     struct Name {
         std::string_view name;
         uint16_t button;
@@ -84,7 +98,10 @@ bool set_input_script(std::string_view script, std::string* why, uint32_t port) 
         return r.ec == std::errc() && r.ptr == t.data() + t.size() && !t.empty();
     };
     const bool milliseconds = script.starts_with("ms:");
-    if (milliseconds) script.remove_prefix(3);
+    if (milliseconds) {
+        script.remove_prefix(3);
+        if (script.empty()) return fail("the millisecond script contains no controller presses");
+    }
     std::vector<Press> out;
     while (!script.empty()) {
         const size_t comma = script.find(',');
@@ -95,37 +112,38 @@ bool set_input_script(std::string_view script, std::string* why, uint32_t port) 
         uint64_t hold = milliseconds ? 100 : 6;
         if (colon == std::string_view::npos || !number(item.substr(0, colon), p.from) ||
             (slash != std::string_view::npos && (slash < colon || !number(item.substr(slash + 1), hold) || !hold))) {
-            *why = strf("\"%.*s\" isn't %s", int(item.size()), item.data(),
-                        milliseconds ? "MS:BUTTONS[/MS]" : "FRAME:BUTTONS[/FRAMES]");
-            return false;
+            return fail(strf("\"%.*s\" isn't %s", int(item.size()), item.data(),
+                             milliseconds ? "MS:BUTTONS[/MS]" : "FRAME:BUTTONS[/FRAMES]"));
         }
         if (hold > std::numeric_limits<uint64_t>::max() - p.from) {
-            *why = milliseconds ? "the controller press extends past the last representable millisecond"
-                                : "the controller press extends past the last representable frame";
-            return false;
+            return fail(milliseconds ? "the controller press extends past the last representable millisecond"
+                                     : "the controller press extends past the last representable frame");
         }
         std::string_view names = item.substr(colon + 1, slash == std::string_view::npos ? std::string_view::npos : slash - colon - 1);
+        if (names.ends_with('+')) return fail("controller press ends with an empty button");
         while (!names.empty()) {
             const size_t plus = names.find('+');
             const std::string_view n = names.substr(0, plus);
             names = plus == std::string_view::npos ? std::string_view() : names.substr(plus + 1);
             const auto it = std::ranges::find(kNames, n, &Name::name);
             if (it == std::end(kNames)) {
-                *why = strf("no button called \"%.*s\"", int(n.size()), n.data());
-                return false;
+                return fail(strf("no button called \"%.*s\"", int(n.size()), n.data()));
             }
             if (it->analog >= 0) p.analog |= uint8_t(1u << it->analog);
             if (it->thumb >= 0) p.thumbs[it->thumb] = it->value;
             p.buttons |= it->button;
         }
         if (!p.buttons && !p.analog && !p.thumbs[0] && !p.thumbs[1] && !p.thumbs[2] && !p.thumbs[3]) {
-            *why = strf("\"%.*s\" presses nothing", int(item.size()), item.data());
-            return false;
+            return fail(strf("\"%.*s\" presses nothing", int(item.size()), item.data()));
         }
         p.until = p.from + hold;
         out.push_back(p);
     }
-    g_scripts[port] = {std::move(out), milliseconds, std::nullopt};
+    const std::lock_guard lock(g_scripts_mutex);
+    const Script& previous = g_scripts[port];
+    const uint64_t generation = previous.generation + uint64_t(previous.presses.empty() && !out.empty());
+    g_scripts[port] = {std::move(out), milliseconds, std::nullopt, generation};
+    if (why) why->clear();
     return true;
 }
 

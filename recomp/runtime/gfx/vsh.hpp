@@ -46,6 +46,10 @@ struct Instruction {
     bool out_from_ilu = false;   // the o/c write takes the ILU's result (else the MAC's)
     bool final = false;
 
+    bool uses_a() const { return mac != Mac::Nop; }
+    bool uses_b() const { return uses_a() && mac != Mac::Mov && mac != Mac::Add && mac != Mac::Arl; }
+    bool uses_c() const { return ilu != Ilu::Nop || mac == Mac::Add || mac == Mac::Mad; }
+
     // The temporary the ILU writes: r1 whenever the MAC slot holds an
     // operation (whatever the MAC writes), else the instruction's temporary.
     // (The assembler keeps r1 free for this; programs read the ILU's result

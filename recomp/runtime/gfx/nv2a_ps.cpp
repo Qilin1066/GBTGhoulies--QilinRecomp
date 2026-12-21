@@ -201,6 +201,20 @@ const char* combiners_unsupported(const CombinerSetup& s) {
             return fail("a texture whose kind doesn't match its stage's texture mode");
     }
     if ((s.combiner_count & 0xFF) > 8) return "more than 8 combiner stages";
+    // What combiners() can't build, said here so the caller stops naming it
+    // (d3d.cpp's unmodelled) instead of an exception escaping the game's code.
+    for (uint32_t i = 0; i < (s.combiner_count & 0xFF); ++i)
+        for (const uint32_t outs : {s.rgb_outputs[i], s.alpha_outputs[i]}) {
+            const uint32_t mapping = outs >> 15 & 7;
+            if ((outs & 0xFFF) && (mapping == 5 || mapping == 7)) {
+                why = "combiner output mapping " + std::to_string(mapping) + " (stage " + std::to_string(i) + ")";
+                return why.c_str();
+            }
+        }
+    if (s.alpha_func && (s.alpha_func < 0x200 || s.alpha_func > 0x207)) {
+        why = "alpha test function " + std::to_string(s.alpha_func);
+        return why.c_str();
+    }
     return nullptr;
 }
 

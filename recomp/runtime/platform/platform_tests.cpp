@@ -5,6 +5,7 @@
 #include "audio_out.hpp"
 #include <SDL3/SDL.h>
 #include <algorithm>
+#include <utility>
 #include <array>
 #include <cstdio>
 #include <filesystem>
@@ -32,6 +33,26 @@ int main() {
     const auto root = fs::temp_directory_path() / fs::path(u8"ghoulies-settings-é-保存");
     fs::remove_all(root);
     fs::create_directories(root);
+    {
+        // One copy of the game at a time on a data folder (run.cpp): a second
+        // lock on it is refused while it's held; let go, the lock file is gone
+        // on Windows (none left behind after a run) and it can be taken again.
+        const fs::path held = fs::temp_directory_path() / "qilin-ghoulies-lock-test";
+        fs::create_directories(held);
+        std::string why;
+        CHECK(lock_folder(held, "test.lock", 0, &why) && why.empty());
+        CHECK(!lock_folder(held, "test.lock", 0, &why));
+        CHECK(lock_folder(held / "missing" / "deeper", "test.lock", 0, &why) && !why.empty());  // can't be made: the game goes on
+        CHECK(fs::exists(held / "test.lock"));
+        unlock_folder();
+#ifdef _WIN32
+        CHECK(!fs::exists(held / "test.lock"));  // deleted on close
+#endif
+        CHECK(lock_folder(held, "test.lock", 0, &why) && why.empty());
+        unlock_folder();
+        std::error_code held_ec;
+        fs::remove_all(held, held_ec);
+    }
     auto s = default_settings();
     s.volume = 37; s.sound_device = "USB interface";
     CHECK(save_settings(root, s));
@@ -50,8 +71,21 @@ int main() {
         CHECK(load_settings(locked).volume == default_settings().volume);
         CHECK(fs::is_directory(settings_file(locked)));
     }
+    // A hand edit with a line that can't be read: the file as it was is kept
+    // as ghoulies.ini.bak, since the menu's next save replaces that line.
+    {
+        const fs::path edited = root / "edited";
+        fs::create_directories(edited);
+        std::ofstream(settings_file(edited), std::ios::binary) << "[sound]\nvolume = 33\n[display]\nvsync = of\n";
+        CHECK(load_settings(edited).volume == 33);
+        fs::path backup = settings_file(edited);
+        backup += ".bak";
+        std::string kept;
+        CHECK(read_file(backup, kept) && kept.contains("vsync = of"));
+        CHECK(no_temporaries(edited));
+    }
     // Keys the program keeps (the menu, captures, full screen) can't be bound to a control.
-    CHECK(key_reserved("Escape") && key_reserved("F1") && key_reserved("F9") && key_reserved("F11") && !key_reserved("Space"));
+    CHECK(key_reserved("Escape") && key_reserved("F1") && key_reserved("F3") && key_reserved("F9") && key_reserved("F11") && !key_reserved("Space"));
     {
         // Texture packs: on and not dumping by default, both kept by the file.
         auto t = default_settings();
@@ -104,6 +138,21 @@ int main() {
     CHECK(!read_file(blocked, unchanged) && unchanged == "untouched");
     CHECK(!read_file(root / "missing", unchanged) && unchanged == "untouched");
     CHECK(no_temporaries(root));
+    // Temporaries a crash left mid-write are removed at the next start; other
+    // files, and temporaries in subfolders, are left alone.
+    {
+        const fs::path crashed = root / "crashed";
+        fs::create_directories(crashed / "partition1");
+        std::ofstream(crashed / ".qilin.tmp.write.123.0", std::ios::binary) << "half";
+        std::ofstream(crashed / ".qilin.tmp.write.123.1", std::ios::binary) << "half";
+        std::ofstream(crashed / "keep.bin", std::ios::binary) << "keep";
+        std::ofstream(crashed / "partition1" / ".qilin.tmp.write.9.0", std::ios::binary) << "x";
+        CHECK(remove_stale_temporaries(crashed) == 2);
+        CHECK(fs::exists(crashed / "keep.bin") && fs::exists(crashed / "partition1" / ".qilin.tmp.write.9.0"));
+        CHECK(!fs::exists(crashed / ".qilin.tmp.write.123.0") && remove_stale_temporaries(crashed) == 0);
+        CHECK(remove_stale_temporaries(root / "no-such-folder") == 0);
+        fs::remove_all(crashed);
+    }
     // Save-history copies stream beyond a chunk, preserve bytes and replace
     // existing destinations. Failures leave the previous destination intact.
     const auto source = root / fs::path(u8"source-é.bin"), destination = root / "snapshot.bin";
@@ -126,6 +175,38 @@ int main() {
     CHECK(no_temporaries(root));
     fs::remove_all(root);
 
+    // A controller's inputs to the Xbox controller's state: the default
+    // layout reads each as itself, to the extremes; a remapped control reads
+    // its new input, a stick direction or trigger as a button from halfway.
+    {
+        PadInputs in{};
+        in[kCtlA] = 32767;
+        in[kCtlLeftTrigger] = 128;                       // SDL's trigger axis, barely pressed
+        in[kCtlLeftStickLeft] = 32768;                   // fully left
+        in[kCtlLeftStickUp] = 32768;                     // fully up (SDL's -32768)
+        in[kCtlRightStickDown] = 32767;
+        PadState pad = map_pad(in, default_pad_map());
+        CHECK(pad.analog[kPadA] == 255 && pad.analog[kPadB] == 0 && pad.analog[kPadLeftTrigger] == 0 && !pad.buttons);
+        CHECK(pad.thumbs[0] == -32768 && pad.thumbs[1] == 32767 && pad.thumbs[2] == 0 && pad.thumbs[3] == -32767);
+        in[kCtlLeftTrigger] = 32767;
+        CHECK(map_pad(in, default_pad_map()).analog[kPadLeftTrigger] == 255);
+        PadMap m = default_pad_map();
+        m[kCtlStart] = kCtlLeftTrigger;     // Start on the left trigger
+        m[kCtlB] = kCtlRightStickDown;      // B on the right stick pushed down
+        m[kCtlA] = kControlCount;           // A on nothing
+        in[kCtlLeftTrigger] = 16000;
+        pad = map_pad(in, m);
+        CHECK(!(pad.buttons & kPadStart) && pad.analog[kPadA] == 0 && pad.analog[kPadB] == 255);
+        in[kCtlLeftTrigger] = 20000;
+        CHECK(map_pad(in, m).buttons & kPadStart);
+        // Held, it's let go only below three eighths: a trigger resting near
+        // halfway doesn't press and let go from frame to frame.
+        in[kCtlLeftTrigger] = 14000;
+        CHECK((map_pad(in, m, kPadStart).buttons & kPadStart) && !(map_pad(in, m).buttons & kPadStart));
+        in[kCtlLeftTrigger] = 12000;
+        CHECK(!(map_pad(in, m, kPadStart).buttons & kPadStart));
+    }
+
     CHECK(SDL_Init(SDL_INIT_GAMEPAD | SDL_INIT_EVENTS));
     Motors motors;
     SDL_VirtualJoystickDesc desc;
@@ -147,11 +228,11 @@ int main() {
         CHECK(hold_key("Space", false));
         input.rumble(0, 12345, 23456);
         CHECK(motors.left == 12345 && motors.right == 23456);
-        input.set_rumble_strength(50);  // the settings' strength scales both motors
-        input.rumble(0, 12345, 23456);
+        input.set_rumble_strength(50);
         CHECK(motors.left == 6172 && motors.right == 11728);
+        input.set_rumble_strength(0);
+        CHECK(!motors.left && !motors.right);
         input.set_rumble_strength(100);
-        input.rumble(0, 12345, 23456);
         CHECK(motors.left == 12345 && motors.right == 23456);
         input.set_rumble(false);
         CHECK(!motors.left && !motors.right);
@@ -205,12 +286,66 @@ int main() {
             focus.type = SDL_EVENT_WINDOW_FOCUS_GAINED;
             input.on_event(focus);
             CHECK(input.state(0).analog[kPadA] == 255);
+            // The game's rumble, kept while the motors rested, is taken up
+            // again with the focus (it stayed off until the game set it
+            // again); so too after the settings menu's pause, with what the
+            // game asked for meanwhile.
+            CHECK(motors.left == 100 && motors.right == 200);
+            input.pause_rumble(true);
+            CHECK(!motors.left && !motors.right);
+            input.rumble(0, 300, 400);
+            CHECK(!motors.left && !motors.right);
+            input.pause_rumble(false);
+            CHECK(motors.left == 300 && motors.right == 400);
+            input.set_rumble(false);
+            CHECK(!motors.left && !motors.right);
+            input.set_rumble(true);
+            CHECK(motors.left == 300 && motors.right == 400);
+            input.rumble(0, 0, 0);
+            CHECK(!motors.left && !motors.right);
+            // With a controller open through SDL, Windows' XInput isn't read
+            // directly (the menu's own controller path is SDL's then).
+            PadInputs direct{};
+            CHECK(!input.direct_pad(0, &direct) && !input.direct_pad(4, &direct));
+            // The settings' controller layout: A and B swapped, the bottom
+            // face button is B; back to the defaults, A again.
+            PadMap swapped = default_pad_map();
+            std::swap(swapped[kCtlA], swapped[kCtlB]);
+            input.set_pad(swapped);
+            CHECK(input.state(0).analog[kPadA] == 0 && input.state(0).analog[kPadB] == 255);
+            input.set_pad(default_pad_map());
+            CHECK(input.state(0).analog[kPadA] == 255 && input.state(0).analog[kPadB] == 0);
+            // The settings menu closed with A still down (on its Close
+            // button): the game doesn't see it until it's let go and
+            // pressed again; the sticks read as they are meanwhile.
+            CHECK(SDL_SetJoystickVirtualAxis(fifth, SDL_GAMEPAD_AXIS_LEFTX, 32767));
+            SDL_UpdateJoysticks(); pump();
+            input.hold_until_released();
+            CHECK(input.state(0).connected && input.state(0).analog[kPadA] == 0 && input.state(0).thumbs[0] == 32767);
+            CHECK(SDL_SetJoystickVirtualButton(fifth, SDL_GAMEPAD_BUTTON_SOUTH, false));
+            CHECK(SDL_SetJoystickVirtualAxis(fifth, SDL_GAMEPAD_AXIS_LEFTX, 0));
+            SDL_UpdateJoysticks(); pump();
+            CHECK(input.state(0).analog[kPadA] == 0);
+            CHECK(SDL_SetJoystickVirtualButton(fifth, SDL_GAMEPAD_BUTTON_SOUTH, true));
+            SDL_UpdateJoysticks(); pump();
+            CHECK(input.state(0).analog[kPadA] == 255);
             SDL_CloseJoystick(fifth);
         }
         for (auto joystick : extra) CHECK(SDL_DetachVirtualJoystick(joystick));
         pump();
         CHECK(input.connected_ports() == 1); // only the keyboard remains
         CHECK(input.connection_id(1) == 0 && input.connection_id(0) == uint64_t(1) << 32);
+    }
+    {
+        // Focus events still reach the keyboard when gamepad support did not start.
+        Input keyboard_only;
+        SDL_Event focus{};
+        focus.type = SDL_EVENT_WINDOW_FOCUS_LOST;
+        keyboard_only.on_event(focus);
+        CHECK(!keyboard_only.focused());
+        focus.type = SDL_EVENT_WINDOW_FOCUS_GAINED;
+        keyboard_only.on_event(focus);
+        CHECK(keyboard_only.focused());
     }
     SDL_Quit();
 
@@ -239,6 +374,13 @@ int main() {
         output.prepare_catch_up(480);
         output.push(samples, 480);
         CHECK(output.pushed() - pushed == 3360);
+        // Once the queue has played out, prime() puts the cushion back
+        // (silence, not counted as pushed); a full queue is left alone.
+        SDL_Delay(200);
+        output.prime();
+        CHECK(output.queued_frames() >= 1800 && output.queued_frames() <= 2880);
+        output.prime();
+        CHECK(output.queued_frames() <= 2880 && output.pushed() - pushed == 3360);
     }
     CHECK(!SDL_WasInit(SDL_INIT_AUDIO)); // balanced subsystem ownership
     return failures ? 1 : 0;

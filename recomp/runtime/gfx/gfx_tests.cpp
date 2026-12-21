@@ -7,11 +7,18 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <stdexcept>
 #include <string>
 #include <utility>
+#if defined(_WIN32)
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 
 #include "gfx.hpp"
 #include "nv2a_shaders.hpp"
+#include "spirv.hpp"
 #include "texture.hpp"
 #include "vsh.hpp"
 
@@ -30,6 +37,218 @@ int failures = 0;
 bool pixel_is(const gfx::Image& im, uint32_t x, uint32_t y, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
     const uint8_t* p = &im.rgba[(size_t(y) * im.width + x) * 4];
     return p[0] == r && p[1] == g && p[2] == b && p[3] == a;
+}
+
+// A reader for what write_png writes, independent of it: chunks and their
+// CRCs, zlib's header and Adler-32, inflate (RFC 1951: stored, fixed and
+// dynamic blocks, as zlib's puff reads them) and the five row filters.
+// False for anything a PNG decoder would refuse.
+class Inflater {
+public:
+    Inflater(const uint8_t* p, size_t n) : p_(p), n_(n) {}
+    size_t at() const { return at_; }
+    std::array<uint32_t, 3> kinds{};  // the blocks read: stored, fixed, dynamic
+    bool run(std::vector<uint8_t>& out) {
+        for (bool last = false; !last;) {
+            last = bits(1) != 0;
+            const uint32_t type = bits(2);
+            if (bad_) return false;
+            if (type < 3) ++kinds[type];
+            if (type == 0) {  // stored: the rest of this byte dropped, then LEN, NLEN
+                bitbuf_ = 0, bitcnt_ = 0;
+                if (n_ - at_ < 4) return false;
+                const uint32_t len = p_[at_] | uint32_t(p_[at_ + 1]) << 8, nlen = p_[at_ + 2] | uint32_t(p_[at_ + 3]) << 8;
+                at_ += 4;
+                if (len != (~nlen & 0xFFFFu) || n_ - at_ < len) return false;
+                out.insert(out.end(), p_ + at_, p_ + at_ + len);
+                at_ += len;
+            } else if (type == 1) {
+                uint8_t l[288 + 30];
+                for (int s = 0; s < 288; ++s) l[s] = s < 144 ? 8 : s < 256 ? 9 : s < 280 ? 7 : 8;
+                std::fill(l + 288, l + 318, uint8_t(5));
+                Huff lit, dist;
+                build(lit, l, 288);
+                build(dist, l + 288, 30);
+                if (!codes(lit, dist, out)) return false;
+            } else if (type == 2) {
+                const int nlit = int(bits(5)) + 257, ndist = int(bits(5)) + 1, ncode = int(bits(4)) + 4;
+                if (bad_ || nlit > 286 || ndist > 30) return false;
+                static constexpr uint8_t kOrder[19] = {16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15};
+                uint8_t lengths[320] = {};
+                for (int i = 0; i < ncode; ++i) lengths[kOrder[i]] = uint8_t(bits(3));
+                Huff lencode;
+                if (build(lencode, lengths, 19) < 0) return false;
+                for (int index = 0; index < nlit + ndist;) {
+                    const int sym = decode(lencode);
+                    if (bad_ || sym < 0) return false;
+                    if (sym < 16) {
+                        lengths[index++] = uint8_t(sym);
+                        continue;
+                    }
+                    uint8_t len = 0;
+                    int rep = 0;
+                    if (sym == 16) {
+                        if (!index) return false;
+                        len = lengths[index - 1], rep = 3 + int(bits(2));
+                    } else {
+                        rep = sym == 17 ? 3 + int(bits(3)) : 11 + int(bits(7));
+                    }
+                    if (index + rep > nlit + ndist) return false;
+                    while (rep--) lengths[index++] = len;
+                }
+                Huff lit, dist;
+                if (build(lit, lengths, nlit) < 0 || build(dist, lengths + nlit, ndist) < 0 || !codes(lit, dist, out)) return false;
+            } else {
+                return false;
+            }
+        }
+        return !bad_;
+    }
+
+private:
+    struct Huff {
+        std::array<uint16_t, 16> count{};
+        std::vector<uint16_t> symbol;
+    };
+    uint32_t bits(int need) {
+        uint32_t v = bitbuf_;
+        while (bitcnt_ < need) {
+            if (at_ >= n_) return bad_ = true, 0;
+            v |= uint32_t(p_[at_++]) << bitcnt_;
+            bitcnt_ += 8;
+        }
+        bitbuf_ = v >> need, bitcnt_ -= need;
+        return v & ((1u << need) - 1);
+    }
+    static int build(Huff& h, const uint8_t* lengths, int n) {
+        h.count.fill(0), h.symbol.assign(size_t(n), 0);
+        for (int s = 0; s < n; ++s) ++h.count[lengths[s]];
+        if (h.count[0] == n) return 0;
+        int left = 1;
+        for (int len = 1; len < 16; ++len)
+            if ((left = 2 * left - h.count[size_t(len)]) < 0) return -1;  // over-subscribed
+        std::array<uint16_t, 16> offs{};
+        for (int len = 1; len < 15; ++len) offs[size_t(len + 1)] = uint16_t(offs[size_t(len)] + h.count[size_t(len)]);
+        for (int s = 0; s < n; ++s)
+            if (lengths[s]) h.symbol[offs[lengths[s]]++] = uint16_t(s);
+        return left;
+    }
+    int decode(const Huff& h) {
+        int code = 0, first = 0, index = 0;
+        for (int len = 1; len < 16; ++len) {
+            code |= int(bits(1));
+            const int count = h.count[size_t(len)];
+            if (code - count < first) return h.symbol[size_t(index + (code - first))];
+            index += count, first = (first + count) << 1, code <<= 1;
+        }
+        return bad_ = true, -1;
+    }
+    bool codes(const Huff& lit, const Huff& dist, std::vector<uint8_t>& out) {
+        static constexpr uint16_t kLenBase[29] = {3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258};
+        static constexpr uint8_t kLenExtra[29] = {0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0};
+        static constexpr uint16_t kDistBase[30] = {1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577};
+        static constexpr uint8_t kDistExtra[30] = {0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13};
+        for (;;) {
+            int sym = decode(lit);
+            if (bad_ || sym < 0) return false;
+            if (sym < 256) {
+                out.push_back(uint8_t(sym));
+                continue;
+            }
+            if (sym == 256) return true;
+            if ((sym -= 257) >= 29) return false;
+            const size_t len = kLenBase[sym] + bits(kLenExtra[sym]);
+            const int ds = decode(dist);
+            if (bad_ || ds < 0 || ds >= 30) return false;
+            const size_t distance = kDistBase[ds] + bits(kDistExtra[ds]);
+            if (bad_ || distance > out.size() || distance > 32768) return false;
+            for (size_t k = 0; k < len; ++k) {
+                const uint8_t byte = out[out.size() - distance];
+                out.push_back(byte);
+            }
+        }
+    }
+    const uint8_t* p_;
+    size_t n_, at_ = 0;
+    uint32_t bitbuf_ = 0;
+    int bitcnt_ = 0;
+    bool bad_ = false;
+};
+
+uint32_t test_crc32(const uint8_t* p, size_t n) {
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0; i < n; ++i) {
+        crc ^= p[i];
+        for (int k = 0; k < 8; ++k) crc = crc & 1 ? 0xEDB88320u ^ (crc >> 1) : crc >> 1;
+    }
+    return ~crc;
+}
+
+bool read_png_back(const std::string& file, gfx::Image& out, std::array<uint32_t, 3>* kinds = nullptr) {
+    const auto* p = reinterpret_cast<const uint8_t*>(file.data());
+    const auto be32 = [&](size_t at) { return uint32_t(p[at]) << 24 | uint32_t(p[at + 1]) << 16 | uint32_t(p[at + 2]) << 8 | p[at + 3]; };
+    if (file.size() < 8 || file.compare(0, 8, "\x89PNG\r\n\x1A\n") != 0) return false;
+    std::vector<uint8_t> zdata;
+    uint32_t width = 0, height = 0;
+    bool ended = false;
+    for (size_t at = 8; !ended;) {
+        if (file.size() - at < 12) return false;
+        const uint32_t length = be32(at);
+        if (length > file.size() - at - 12) return false;
+        const std::string type = file.substr(at + 4, 4);
+        if (test_crc32(p + at + 4, size_t(length) + 4) != be32(at + 8 + length)) return false;
+        const uint8_t* data = p + at + 8;
+        if (type == "IHDR") {
+            if (length != 13 || data[8] != 8 || data[9] != 6 || data[10] || data[11] || data[12]) return false;
+            width = be32(at + 8), height = be32(at + 12);
+        } else if (type == "IDAT") {
+            zdata.insert(zdata.end(), data, data + length);
+        } else if (type == "IEND") {
+            ended = at + 12 + length == file.size();
+            if (!ended) return false;
+        } else {
+            return false;  // (write_png writes no others)
+        }
+        at += 12 + size_t(length);
+    }
+    if (!width || !height || zdata.size() < 6 || (zdata[0] & 0x0F) != 8 || (zdata[0] * 256u + zdata[1]) % 31 != 0) return false;
+    Inflater inflate(zdata.data() + 2, zdata.size() - 2);
+    std::vector<uint8_t> raw;
+    if (!inflate.run(raw) || zdata.size() - 2 - inflate.at() != 4) return false;
+    if (kinds)
+        for (size_t k = 0; k < 3; ++k) (*kinds)[k] += inflate.kinds[k];
+    uint32_t a = 1, b = 0;
+    for (uint8_t byte : raw) a = (a + byte) % 65521, b = (b + a) % 65521;
+    const size_t end = 2 + inflate.at();
+    if ((b << 16 | a) != (uint32_t(zdata[end]) << 24 | uint32_t(zdata[end + 1]) << 16 | uint32_t(zdata[end + 2]) << 8 | zdata[end + 3])) return false;
+    const size_t row = size_t(width) * 4;
+    if (raw.size() != (row + 1) * height) return false;
+    out.width = width, out.height = height;
+    out.rgba.assign(row * height, 0);
+    for (uint32_t y = 0; y < height; ++y) {
+        const uint8_t filter = raw[y * (row + 1)];
+        const uint8_t* in = &raw[y * (row + 1) + 1];
+        uint8_t* cur = &out.rgba[y * row];
+        const uint8_t* up = y ? cur - row : nullptr;
+        for (size_t i = 0; i < row; ++i) {
+            const int left = i >= 4 ? cur[i - 4] : 0, above = up ? up[i] : 0, corner = up && i >= 4 ? up[i - 4] : 0;
+            int pred = 0;
+            switch (filter) {
+                case 0: break;
+                case 1: pred = left; break;
+                case 2: pred = above; break;
+                case 3: pred = (left + above) / 2; break;
+                case 4: {
+                    const int pp = left + above - corner, pa = std::abs(pp - left), pb = std::abs(pp - above), pc = std::abs(pp - corner);
+                    pred = pa <= pb && pa <= pc ? left : pb <= pc ? above : corner;
+                    break;
+                }
+                default: return false;
+            }
+            cur[i] = uint8_t(in[i] + pred);
+        }
+    }
+    return true;
 }
 
 // Synthetic readback regressions: lighting, transparent effects, temporary
@@ -375,6 +594,12 @@ void graphics_regressions(gfx::Renderer& r, const gfx::Config& cfg) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    // The direct and threaded test processes run at the same time in CTest.
+#if defined(_WIN32)
+    const std::string fixture_id = std::to_string(_getpid());
+#else
+    const std::string fixture_id = std::to_string(getpid());
+#endif
     // The PNG writer (no GPU needed): a picture with flat, smooth and noisy
     // parts compresses; noise alone is stored at little more than its size;
     // the worker thread writes the same bytes as the direct call, every file
@@ -392,7 +617,7 @@ int main(int argc, char** argv) {
             for (uint32_t x = 0; x < scene.width; ++x)
                 for (uint8_t v : {uint8_t(y < 50 ? 0 : x), uint8_t(y), uint8_t(y > 150 ? next() : x + y), uint8_t(255)}) scene.rgba.push_back(v);
         for (size_t i = 0; i < size_t(noise.width) * noise.height * 4; ++i) noise.rgba.push_back(next());
-        const std::filesystem::path dir = std::filesystem::temp_directory_path() / ("qilin_png_" + std::to_string(seed));
+        const std::filesystem::path dir = std::filesystem::temp_directory_path() / ("qilin_png_" + fixture_id);
         std::filesystem::create_directories(dir);
         CHECK(gfx::write_png((dir / "scene.png").string(), scene) && gfx::write_png((dir / "noise.png").string(), noise));
         for (int i = 0; i < 4; ++i) gfx::write_png_later((dir / ("later" + std::to_string(i) + ".png")).string(), i % 2 ? noise : scene);
@@ -402,8 +627,103 @@ int main(int argc, char** argv) {
         CHECK(b.size() > noise.rgba.size() && b.size() < noise.rgba.size() + noise.height + 200);
         for (int i = 0; i < 4; ++i) CHECK(file(dir / ("later" + std::to_string(i) + ".png")) == (i % 2 ? b : a));
         CHECK(!gfx::write_png((dir / "none" / "x.png").string(), scene));  // no such folder
+        const gfx::Image invalid{0x80000000u, 0x80000000u, {}};
+        CHECK(!gfx::write_png((dir / "invalid.png").string(), invalid));
+        CHECK(!std::filesystem::exists(dir / "invalid.png"));
+        // Written under another name and renamed: a write that can't finish
+        // (here: a folder where the file would go) leaves nothing behind,
+        // and one over an older picture leaves no part file either.
+        std::filesystem::create_directories(dir / "taken.png");
+        CHECK(!gfx::write_png((dir / "taken.png").string(), scene));
+        CHECK(!std::filesystem::exists(dir / "taken.png.part") && std::filesystem::is_directory(dir / "taken.png"));
+        CHECK(gfx::write_png((dir / "scene.png").string(), noise) && file(dir / "scene.png") == b);
+        CHECK(gfx::write_png((dir / "scene.png").string(), scene) && file(dir / "scene.png") == a);
+        CHECK(!std::filesystem::exists(dir / "scene.png.part"));
+        gfx::Image multi{520, 520, {}};
+        multi.rgba.resize(size_t(multi.width) * multi.height * 4);
+        for (uint8_t& channel : multi.rgba) channel = next();
+        CHECK(gfx::write_png((dir / "multi.png").string(), multi));
+        const std::string segmented = file(dir / "multi.png");
+        size_t chunks = 0;
+        for (size_t at = 8; at <= segmented.size() && segmented.size() - at >= 12;) {
+            uint32_t length = 0;
+            for (size_t n = 0; n < 4; ++n) length = (length << 8) | uint8_t(segmented[at + n]);
+            if (length > segmented.size() - at - 12) break;
+            if (segmented.compare(at + 4, 4, "IDAT") == 0) {
+                CHECK(length <= (1u << 20));
+                ++chunks;
+            }
+            at += 12 + length;
+        }
+        CHECK(chunks == 2);
+        // Read back by an inflate of the test's own, each file is the
+        // picture it was made from, byte for byte: stored blocks (the noise,
+        // several of them in multi), dynamic and fixed codes, long runs
+        // (flat), every row filter, a picture of one pixel and one row
+        // wider than a stored block.
+        {
+            gfx::Image flat{640, 90, std::vector<uint8_t>(size_t(640) * 90 * 4, 0)}, dot{1, 1, {9, 200, 30, 77}}, wide{20000, 1, {}};
+            for (size_t i = 0; i < flat.rgba.size(); i += 4) flat.rgba[i] = 40, flat.rgba[i + 3] = 255;
+            for (uint32_t x = 0; x < wide.width; ++x)
+                for (uint8_t v : {uint8_t(x), uint8_t(x >> 8), uint8_t(x % 7 ? 0 : next()), uint8_t(255)}) wide.rgba.push_back(v);
+            gfx::Image mixed{700, 400, {}};  // more tokens than one block takes, few of them matches
+            for (uint32_t y = 0; y < mixed.height; ++y)
+                for (uint32_t x = 0; x < mixed.width; ++x)
+                    for (uint8_t v : {uint8_t((x ^ y) & 0xF0), uint8_t(x * y >> 5), uint8_t(next() & 3), uint8_t(255)}) mixed.rgba.push_back(v);
+            const std::pair<const char*, const gfx::Image*> pictures[] = {{"scene.png", &scene}, {"noise.png", &noise}, {"multi.png", &multi},
+                                                                          {"flat.png", &flat},   {"dot.png", &dot},     {"wide.png", &wide},
+                                                                          {"mixed.png", &mixed}};
+            std::array<uint32_t, 3> kinds{};
+            for (const auto& [name, picture] : pictures) {
+                if (!std::filesystem::exists(dir / name)) CHECK(gfx::write_png((dir / name).string(), *picture));
+                gfx::Image back;
+                const bool read = read_png_back(file(dir / name), back, &kinds);
+                if (!read || back.width != picture->width || back.height != picture->height || back.rgba != picture->rgba)
+                    std::fprintf(stderr, "PNG %s doesn't read back as written\n", name);
+                CHECK(read && back.width == picture->width && back.height == picture->height && back.rgba == picture->rgba);
+            }
+            CHECK(kinds[0] && kinds[1] && kinds[2]);  // each kind of block written somewhere
+            const std::string written = file(dir / "flat.png");
+            CHECK(written.size() < 1000);  // (57,600 pixels of one colour)
+            std::string broken = file(dir / "scene.png");
+            broken[broken.size() / 2] ^= 0x20;
+            gfx::Image back;
+            CHECK(!read_png_back(broken, back));  // (the reader does refuse a damaged file)
+        }
         std::error_code ec;
         std::filesystem::remove_all(dir, ec);
+    }
+
+    // A texture larger than the device's images (a texture pack's
+    // replacement): its largest levels dropped while smaller ones remain,
+    // then halved with each texel the average of the 2 x 2 it covered;
+    // what fits already, a cube or blocks are left alone.
+    {
+        gfx::TextureData t;
+        t.width = 8, t.height = 4, t.levels = 3;  // 8x4, 4x2, 2x1
+        for (uint32_t l = 0; l < 3; ++l)
+            for (size_t i = 0; i < size_t(t.level_width(l)) * t.level_height(l); ++i)
+                for (uint8_t v : {uint8_t(10 * l), uint8_t(i), uint8_t(0), uint8_t(255)}) t.rgba.push_back(v);
+        gfx::TextureData fits = t;
+        CHECK(!gfx::shrink_to_fit(fits, 8) && fits.width == 8 && fits.rgba == t.rgba);
+        gfx::TextureData dropped = t;
+        CHECK(gfx::shrink_to_fit(dropped, 4) && dropped.width == 4 && dropped.height == 2 && dropped.levels == 2 &&
+              dropped.has_complete_data() && dropped.rgba[0] == 10 && dropped.rgba.size() == (8 + 2) * 4u);
+        gfx::TextureData one;
+        one.width = 4, one.height = 3;  // odd height: the last row is left out
+        for (uint32_t y = 0; y < 3; ++y)
+            for (uint32_t x = 0; x < 4; ++x)
+                for (uint8_t v : {uint8_t(x < 2 ? 10 * (x + 2 * y) : 200), uint8_t(255), uint8_t(0), uint8_t(255)}) one.rgba.push_back(v);
+        CHECK(gfx::shrink_to_fit(one, 2) && one.width == 2 && one.height == 1 && one.has_complete_data());
+        CHECK(one.rgba[0] == 15 && one.rgba[1] == 255 && one.rgba[4] == 200);  // (0 + 10 + 20 + 30) / 4, rounded
+        gfx::TextureData tall;
+        tall.width = 1, tall.height = 9;
+        tall.rgba.assign(9 * 4, 7);
+        CHECK(gfx::shrink_to_fit(tall, 4) && tall.width == 1 && tall.height == 4 && tall.has_complete_data() && tall.rgba[0] == 7);
+        gfx::TextureData cube;
+        cube.width = cube.height = 8, cube.faces = 6;
+        cube.rgba.assign(8 * 8 * 4 * 6, 1);
+        CHECK(!gfx::shrink_to_fit(cube, 4) && cube.width == 8);
     }
 
     // Vertex programs, before the renderer (no GPU needed): one of the game's
@@ -473,6 +793,87 @@ mad oPos.xyz, oPos.xyzz, r1.x, c-37.xyzz
         CHECK(!gfx::vsh::decode(not_vsh, 1, &error).has_value());
     }
 
+    {
+        namespace vsh = gfx::vsh;
+        const uint32_t mov[] = {0x00012078u, 0, 0x0020001bu, 0x08000000u, 0x0000f801u};
+        CHECK(!vsh::decode(nullptr, 1, nullptr));
+        CHECK(!vsh::decode(mov, 4, nullptr));
+        std::string stale = "old error";
+        const auto decoded = vsh::decode(mov, std::size(mov), &stale);
+        CHECK(decoded && stale.empty());
+        if (decoded) {
+            const auto compile = [&](const vsh::Program& p) { return gfx::nv2a::vertex_program(p, 1); };
+            const auto original = compile(*decoded);
+            auto p = *decoded;
+            p.code.front().b.index = 255;
+            p.code.front().b.kind = vsh::Src::Temp;
+            CHECK(compile(p) == original);  // An unused selector has no effect.
+
+            auto move = p.code.front();
+            move.a.kind = vsh::Src::Const;
+            move.constant = 93;
+            move.relative = true;
+            CHECK(vsh::disassemble(vsh::Program{0, {move}}) == "mov oPos, c[a0.x-3]\n");
+            move.a.swizzle[0] = 7;
+            move.ilu = static_cast<vsh::Ilu>(8);
+            move.ilu_temp_mask = 8;
+            const auto listing = vsh::disassemble(vsh::Program{0, {move}});
+            CHECK(listing.find(".?yzw") != std::string::npos && listing.find("ilu?") != std::string::npos);
+
+            move = p.code.front();
+            move.out_address = vsh::kPts;
+            move.out_mask = 8;
+            p.code.push_back(move);
+            p.code.front().b.kind = vsh::Src::Const;
+            p.code.front().relative = true;
+            p.code.back().a.kind = vsh::Src::Const;
+            p.code.back().constant = 0;
+            CHECK((gfx::vs_uniforms_read(&p) == std::array<uint64_t, 4>{0, 0, 0, 3}));
+            p.code.front().relative = false;
+            p.code.back().a.kind = vsh::Src::Input;
+            CHECK(compile(p) == original);
+            CHECK(vsh::disassemble(p) == vsh::disassemble(*decoded));
+            p.code.front().final = false;
+            CHECK(compile(p) != original);
+            p.code.back().out_mask = 4;
+            CHECK(compile(p) == original);  // oPts.y doesn't replace the render-state size.
+
+            p.code.back().out_address = vsh::kFog;
+            p.code.back().out_mask = 2;
+            const auto fog_code = compile(p);
+            bool reads_z = false;
+            for (size_t offset = 5; offset < fog_code.size(); offset += fog_code[offset] >> 16) {
+                if ((fog_code[offset] & 0xffff) == gfx::spv::op::CompositeExtract && fog_code[offset + 4] == 2)
+                    reads_z = true;
+            }
+            CHECK(reads_z);  // The fog factor must use the selected z component.
+
+            const auto rejects = [&](const vsh::Instruction& in) {
+                try {
+                    (void)compile(vsh::Program{0, {in}});
+                    return false;
+                } catch (const std::runtime_error&) {
+                    return true;
+                }
+            };
+            move = decoded->code.front();
+            move.a.kind = vsh::Src::Temp;
+            move.a.index = 13;
+            CHECK(rejects(move));
+            move.a.index = 12;
+            CHECK(!rejects(move));  // r12 mirrors oPos.
+            move.temp = 13;
+            move.mac_temp_mask = 8;
+            CHECK(rejects(move));
+            move.mac_temp_mask = 0;
+            move.a.kind = vsh::Src::Const;
+            move.constant = 192;
+            CHECK(rejects(move));  // The next uniform is renderer-owned.
+            move.constant = 191;
+            CHECK(!rejects(move));
+        }
+    }
+
     // A combiner setup (one stage: r0 = t0 * v0, final r0 with alpha test), as SPIR-V.
     {
         gfx::nv2a::CombinerSetup cs{};
@@ -487,6 +888,24 @@ mad oPos.xyz, oPos.xyzz, r1.x, c-37.xyzz
         cs.texture_dims[0] = 2;
         cs.alpha_func = 0x204;
         CHECK(gfx::nv2a::combiners_unsupported(cs) == nullptr);
+        {
+            // Output mappings 5 and 7 and an alpha function outside D3DCMP_*:
+            // named here, not thrown out of combiners() through the game's code.
+            gfx::nv2a::CombinerSetup bad = cs;
+            bad.rgb_outputs[0] |= 5u << 15;
+            CHECK(gfx::nv2a::combiners_unsupported(bad) != nullptr);
+            bad = cs;
+            bad.alpha_outputs[0] |= 7u << 15;
+            CHECK(gfx::nv2a::combiners_unsupported(bad) != nullptr);
+            bad = cs;
+            bad.rgb_outputs[1] = 5u << 15 | 0xC00u;  // past the stages in use: not looked at
+            CHECK(gfx::nv2a::combiners_unsupported(bad) == nullptr);
+            bad = cs;
+            bad.alpha_func = 0x208;
+            CHECK(gfx::nv2a::combiners_unsupported(bad) != nullptr);
+            bad.alpha_func = 0x207;  // ALWAYS
+            CHECK(gfx::nv2a::combiners_unsupported(bad) == nullptr);
+        }
         const auto spv = gfx::nv2a::combiners(cs);
         CHECK(spv.size() > 5 && spv[0] == 0x07230203u);
         // D3DTSS_ALPHAKILL: one more OpKill (the alpha test has one) for a stage
@@ -561,6 +980,61 @@ mad oPos.xyz, oPos.xyzz, r1.x, c-37.xyzz
                 std::fclose(f);
             }
     }
+    // Reject headers whose layout cannot be decoded or uploaded.
+    {
+        gfx::TextureShape shape;
+        std::string why;
+        CHECK(!gfx::texture_shape(0xff20, 0, &shape, nullptr));
+        CHECK(!gfx::texture_shape(0x0600, 0, &shape, &why) && !why.empty());
+        CHECK(!gfx::texture_shape(0x1220, 16, &shape, nullptr));  // 17 ARGB texels, pitch 64
+        CHECK(!gfx::texture_shape(0x0624 | (2u << 20) | (1u << 24), 0, &shape, nullptr));  // 4x2 cube
+        CHECK(!gfx::texture_shape(0x0634 | (2u << 28), 0, &shape, nullptr));  // volume cube
+        CHECK(!gfx::texture_shape(0x1224, 0, &shape, nullptr));  // linear cube
+        // Four mips of 4x1 are the three it has: 4x1, 2x1 and 1x1.
+        CHECK(gfx::texture_shape(0x0620 | (4u << 16) | (2u << 20), 0, &shape, nullptr) && shape.levels == 3 && shape.bytes == 28);
+        CHECK(!gfx::texture_shape(0x0630 | (15u << 20) | (15u << 24) | (3u << 28), 0, &shape, nullptr));
+        CHECK(gfx::texture_shape(0x0624 | (2u << 20) | (2u << 24), 0, &shape, nullptr) && shape.cube);
+    }
+
+    // A compressed volume stores independent blocks in each depth slice.
+    {
+        gfx::TextureShape shape;
+        CHECK(gfx::texture_shape(0x0c30 | (2u << 16) | (2u << 20) | (2u << 24) | (1u << 28), 0, &shape, nullptr));
+        std::array<uint8_t, 24> blocks{};
+        blocks[1] = 0xf8;  // red in mip 0, slice 0
+        blocks[8] = 0xe0; blocks[9] = 0x07;  // green in mip 0, slice 1
+        blocks[16] = 0x1f;  // blue in mip 1
+        const auto decoded = gfx::decode_texture(shape, blocks.data());
+        CHECK(shape.bytes == blocks.size() && decoded.rgba.size() == 144);
+        for (size_t i = 0; i < 16; ++i) {
+            CHECK(decoded.rgba[4 * i] == 255 && decoded.rgba[4 * i + 1] == 0 && decoded.rgba[4 * i + 3] == 255);
+            CHECK(decoded.rgba[64 + 4 * i] == 0 && decoded.rgba[64 + 4 * i + 1] == 255 && decoded.rgba[64 + 4 * i + 3] == 255);
+        }
+        for (size_t i = 128; i < 144; i += 4)
+            CHECK(decoded.rgba[i] == 0 && decoded.rgba[i + 2] == 255 && decoded.rgba[i + 3] == 255);
+    }
+
+    // Upload payloads must match every face and mip, including a partial BC block.
+    {
+        gfx::TextureData t;
+        t.width = t.height = 2;
+        t.levels = 2;
+        t.faces = 6;
+        t.blocks = gfx::Blocks::Bc1;
+        t.rgba.resize(96);
+        CHECK(t.has_complete_data());
+        t.rgba.pop_back();
+        CHECK(!t.has_complete_data());
+        t.rgba.resize(97);
+        CHECK(!t.has_complete_data());
+        t.rgba.resize(96);
+        t.levels = 3;
+        CHECK(!t.has_complete_data());
+        t.levels = 2;
+        t.faces = 0;
+        CHECK(!t.has_complete_data());
+    }
+
     // Swizzling: a 4x4 texture interleaves x and y bits, x first.
     CHECK(gfx::swizzle_offset(1, 0, 0, 4, 4, 1) == 1 && gfx::swizzle_offset(0, 1, 0, 4, 4, 1) == 2 &&
           gfx::swizzle_offset(3, 3, 0, 4, 4, 1) == 15 && gfx::swizzle_offset(0, 1, 0, 8, 2, 1) == 2 &&
@@ -618,6 +1092,64 @@ mad oPos.xyz, oPos.xyzz, r1.x, c-37.xyzz
                 CHECK(o[0] == p[abgr ? 0 : 2] && o[1] == p[1] && o[2] == p[abgr ? 2 : 0] &&
                       o[3] == (code == 0x1E ? 255 : p[3]));
             }
+        }
+    }
+
+    // Every texel format's channels, from one texel (bytes 12 34 56 78):
+    // where each channel's bits are and how they widen to 8 bits (v · 255 /
+    // max, to the nearest), and each linear format read as its swizzled twin.
+    {
+        const uint8_t texel[4] = {0x12, 0x34, 0x56, 0x78};
+        const auto wide = [](uint32_t v, uint32_t bits) {
+            const uint32_t most = (1u << bits) - 1;
+            return uint8_t((v * 255 + most / 2) / most);
+        };
+        const auto decode_one = [&](uint32_t code, std::array<uint8_t, 4>& rgba) {
+            gfx::TextureShape shape;  // 1x1 (a linear one: Size 0, a pitch of 64)
+            if (!gfx::texture_shape(code << 8 | 0x20, 0, &shape, nullptr) || shape.width != 1 || shape.height != 1 || shape.bytes > 64) return false;
+            std::array<uint8_t, 64> data{};
+            std::copy(texel, texel + 4, data.begin());
+            const gfx::TextureData t = gfx::decode_texture(shape, data.data());
+            if (t.rgba.size() != 4) return false;
+            std::copy(t.rgba.begin(), t.rgba.end(), rgba.begin());
+            return true;
+        };
+        // The 16-bit word is 0x3412: 0011 0100 0001 0010.
+        const std::pair<uint32_t, std::array<uint8_t, 4>> swizzled[] = {
+            {0x00, {0x12, 0x12, 0x12, 255}},                                     // L8
+            {0x01, {0x12, 0x12, 0x12, 0x12}},                                    // AL8
+            {0x02, {wide(13, 5), 0, wide(18, 5), 0}},                            // A1R5G5B5
+            {0x03, {wide(13, 5), 0, wide(18, 5), 255}},                          // X1R5G5B5
+            {0x04, {wide(4, 4), wide(1, 4), wide(2, 4), wide(3, 4)}},            // A4R4G4B4
+            {0x05, {wide(6, 5), wide(32, 6), wide(18, 5), 255}},                 // R5G6B5
+            {0x06, {0x56, 0x34, 0x12, 0x78}},                                    // A8R8G8B8
+            {0x07, {0x56, 0x34, 0x12, 255}},                                     // X8R8G8B8
+            {0x19, {0, 0, 0, 0x12}},                                             // A8
+            {0x1A, {0x12, 0x12, 0x12, 0x34}},                                    // A8L8
+            {0x27, {wide(13, 6), 0, uint8_t(-14 * 127 / 15), 255}},             // L6V5U5: V 0, U -14 (signed)
+            {0x28, {255, 0x34, 0x12, 255}},                                      // G8B8 (V8U8)
+            {0x29, {0x34, 255, 0x12, 255}},                                      // R8B8
+            {0x32, {0x34, 0x34, 0x34, 255}},                                     // L16: its high byte
+            {0x38, {wide(6, 5), wide(16, 5), wide(9, 5), 0}},                    // R5G5B5A1
+            {0x39, {wide(3, 4), wide(4, 4), wide(1, 4), wide(2, 4)}},            // R4G4B4A4
+            {0x3A, {0x12, 0x34, 0x56, 0x78}},                                    // A8B8G8R8
+            {0x3B, {0x34, 0x56, 0x78, 0x12}},                                    // B8G8R8A8
+            {0x3C, {0x78, 0x56, 0x34, 0x12}},                                    // R8G8B8A8
+        };
+        for (const auto& [code, want] : swizzled) {
+            std::array<uint8_t, 4> got{};
+            const bool ok = decode_one(code, got) && got == want;
+            if (!ok) std::fprintf(stderr, "texel format %#x: %u %u %u %u, not %u %u %u %u\n", code, got[0], got[1], got[2], got[3], want[0], want[1], want[2], want[3]);
+            CHECK(ok);
+        }
+        const std::pair<uint32_t, uint32_t> linear[] = {{0x10, 0x02}, {0x11, 0x05}, {0x12, 0x06}, {0x13, 0x00}, {0x16, 0x29}, {0x17, 0x28}, {0x1B, 0x01},
+                                                        {0x1C, 0x03}, {0x1D, 0x04}, {0x1E, 0x07}, {0x1F, 0x19}, {0x20, 0x1A}, {0x35, 0x32}, {0x37, 0x27},
+                                                        {0x3D, 0x38}, {0x3E, 0x39}, {0x3F, 0x3A}, {0x40, 0x3B}, {0x41, 0x3C}};
+        for (const auto& [lin, swz] : linear) {
+            std::array<uint8_t, 4> a{}, b{};
+            const bool ok = decode_one(lin, a) && decode_one(swz, b) && a == b;
+            if (!ok) std::fprintf(stderr, "linear texel format %#x doesn't read as %#x\n", lin, swz);
+            CHECK(ok);
         }
     }
 
@@ -680,6 +1212,63 @@ mad oPos.xyz, oPos.xyzz, r1.x, c-37.xyzz
     }
     std::printf("device: %s\n", r->device_name().c_str());
 
+    // Refuse incomplete uploads without affecting an existing GPU texture.
+    {
+        gfx::TextureData tex;
+        tex.width = tex.height = 2;
+        tex.rgba.resize(15, 0xff);
+        CHECK(!r->create_texture(tex));
+        tex.rgba.push_back(0xff);
+        CHECK(!r->update_texture(0, tex));
+        CHECK(!r->update_texture(0x7fffffffu, tex));
+        const uint32_t id = r->create_texture(tex);
+        CHECK(id);
+        tex.rgba.pop_back();
+        CHECK(!r->update_texture(id, tex));
+        tex.rgba.push_back(0xff);
+        CHECK(r->update_texture(id, tex));
+        gfx::TextureData volume;
+        volume.width = volume.height = 4;
+        volume.depth = 2;
+        volume.blocks = gfx::Blocks::Bc1;
+        volume.rgba.resize(16);
+        CHECK(volume.has_complete_data());
+        CHECK(!r->create_texture(volume));
+        CHECK(!r->update_texture(id, volume));
+        const uint32_t target = r->create_render_target(2, 2);
+        CHECK(target && !r->update_texture(target, tex));
+        r->destroy_texture(target);
+        r->destroy_texture(id);
+        CHECK(!r->update_texture(id, tex));
+    }
+
+    // A texture wider than any device's images (a texture pack's
+    // replacement past maxImageDimension2D): made, shrunk to fit, not the
+    // end of the run as vkCreateImage failing was.
+    {
+        gfx::TextureData wide;
+        wide.width = 65536, wide.height = 1;
+        wide.rgba.assign(size_t(wide.width) * 4, 0x80);
+        const uint32_t id = r->create_texture(wide);
+        CHECK(id);
+        if (id) r->destroy_texture(id);
+    }
+
+    // A short render-target image must not read beyond its CPU pixels.
+    {
+        const uint32_t id = r->create_render_target(2, 1);
+        gfx::Image red;
+        red.width = 2, red.height = 1;
+        red.rgba = {255, 0, 0, 255, 255, 0, 0, 255};
+        r->write_render_target(id, red);
+        gfx::Image truncated = red;
+        truncated.rgba.assign(7, 0);
+        r->write_render_target(id, truncated);
+        const auto read = r->read_render_target(id);
+        CHECK(read.rgba == red.rgba);
+        r->destroy_texture(id);
+    }
+
     // Buffers start black.
     CHECK(pixel_is(r->read_back_buffer(), 0, 0, 0, 0, 0, 0));
 
@@ -694,6 +1283,20 @@ mad oPos.xyz, oPos.xyzz, r1.x, c-37.xyzz
     CHECK(pixel_is(back, 48, 40, 255, 0, 0, 255));
     CHECK(pixel_is(back, 63, 47, 255, 0, 0, 255));
 
+    // Invalid or released handles are harmless in both renderer modes.
+    {
+        const uint32_t target = r->create_render_target(2, 2);
+        r->destroy_texture(target);
+        const gfx::Image patch{1, 1, {0, 255, 0, 255}};
+        r->write_frame_buffer(UINT32_MAX, patch);
+        r->write_frame_buffer_rect(UINT32_MAX, 0, 0, patch);
+        CHECK(r->read_frame_buffer(UINT32_MAX).rgba.empty());
+        r->write_render_target(target, patch);
+        CHECK(r->read_render_target(target).rgba.empty());
+        CHECK(r->read_render_target(UINT32_MAX).rgba.empty());
+        CHECK(pixel_is(r->read_back_buffer(), 0, 0, 0, 0, 255, 255));
+    }
+
     // CopyRects applies overlapping destination rectangles in list order.
     {
         const uint32_t target = r->create_render_target(4, 1);
@@ -704,6 +1307,24 @@ mad oPos.xyz, oPos.xyzz, r1.x, c-37.xyzz
         CHECK(pixel_is(pixels, 2, 0, 255, 0, 0, 255) && pixel_is(pixels, 3, 0, 255, 0, 0, 255));
         r->destroy_texture(target);
     }
+
+    // Invalid copy regions leave the selected render target bound.
+    for (const uint32_t scale : {1u, 2u}) {
+        r->set_resolution_scale(scale, scale);
+        const uint32_t target = r->create_render_target(4, 2);
+        const gfx::Image patch{4, 2, std::vector<uint8_t>(4 * 2 * 4, 255)};
+        r->write_render_target(target, patch);
+        r->set_render_target(target, 0);
+        const std::vector<gfx::Renderer::CopyRegion> bad{{UINT32_MAX, 0, 2, 1, 0, 0}, {0, 0, 2, 1, UINT32_MAX, 0},
+                                                         {0, 0, 0x80000001u, 1, 0, 0}, {0, 0, 0, 1, 0, 0}};
+        r->copy_frame_to_target(r->back_index(), target, bad);
+        r->clear(nullptr, 0, gfx::kClearColor, red, 1.0f, 0);
+        CHECK(pixel_is(r->read_render_target(target), 0, 0, 255, 0, 0, 255));
+        r->set_render_target(0, gfx::Renderer::kDeviceDepth);
+        r->destroy_texture(target);
+        CHECK(pixel_is(r->read_back_buffer(), 0, 0, 0, 0, 255, 255));
+    }
+    r->set_resolution_scale(1, 1);
 
     // Present flips: the frame becomes the front buffer; the next back buffer is the other one.
     CHECK(r->back_index() == 0 && r->front_index() == 1);
@@ -728,6 +1349,13 @@ mad oPos.xyz, oPos.xyzz, r1.x, c-37.xyzz
         for (size_t i = 0; i < patch.rgba.size(); i += 4) patch.rgba[i + 1] = 255, patch.rgba[i + 3] = 255;  // green
         r->write_frame_buffer_rect(r->back_index(), 10, 20, patch);
         r->write_frame_buffer_rect(r->back_index(), cfg.width - 2, 0, patch);  // past the edge: nothing
+        r->write_frame_buffer_rect(r->back_index(), UINT32_MAX, 0, patch);
+        const gfx::Image truncated{3, 2, {255, 0, 0, 255}};
+        r->write_frame_buffer_rect(r->back_index(), 0, 0, truncated);
+        gfx::Image oversized{UINT32_MAX, UINT32_MAX, {255, 0, 0, 255}};
+        r->write_frame_buffer(r->back_index(), oversized);
+        CHECK(r->read_shown(UINT32_MAX, 1).rgba.empty());
+        CHECK(r->read_shown(0, 1).rgba.empty());
         r->present();
         const gfx::Image im = r->read_front_buffer_full();
         CHECK(im.width == cfg.width * scale && im.height == cfg.height * scale);
@@ -944,6 +1572,27 @@ mad oPos.xyz, oPos.xyzz, r1.x, c-37.xyzz
             CHECK(im.rgba.size() == r->read_presented(cfg.width * 2 + 7, cfg.height * 2).rgba.size() &&
                   im.rgba != r->read_presented(cfg.width * 2 + 7, cfg.height * 2).rgba);
         }
+
+        // Smooth the frame first, then apply the gamma ramp. A nonlinear ramp
+        // distinguishes that order from interpolating gamma-corrected endpoints.
+        uint8_t gamma[3][256]{};
+        for (auto& channel : gamma) {
+            channel[4] = 20;
+            channel[12] = 200;
+            channel[16] = 240;
+        }
+        for (size_t i = 0; i < frame.rgba.size(); i += 4)
+            frame.rgba[i] = frame.rgba[i + 1] = frame.rgba[i + 2] = uint8_t(i / 4 % cfg.width == 0 ? 0 : 16);
+        r->write_frame_buffer(r->front_index(), frame);
+        r->set_gamma_ramp(gamma);
+        pic.smooth = true;
+        r->set_picture(pic);
+        const gfx::Image gradient = r->read_presented(cfg.width * 2, cfg.height * 2);
+        CHECK(pixel_is(gradient, 0, 10, 0, 0, 0, 255) && pixel_is(gradient, 1, 10, 20, 20, 20, 255) &&
+              pixel_is(gradient, 2, 10, 200, 200, 200, 255) && pixel_is(gradient, 3, 10, 240, 240, 240, 255));
+        for (auto& channel : gamma)
+            for (unsigned i = 0; i < 256; ++i) channel[i] = uint8_t(i);
+        r->set_gamma_ramp(gamma);
         r->set_picture({});
         std::puts("present pass drawn without a window: blocks at twice the size, bars, the CRT look and smooth scaling");
         CHECK(r->validation_errors() == 0);

@@ -7,6 +7,7 @@
 #include <cstring>
 #include <iostream>
 #include <limits>
+#include <optional>
 #include <vector>
 
 namespace qilin::host::file_io {
@@ -25,6 +26,17 @@ inline std::ios::openmode open_mode(WriteAccess access) {
     return mode;
 }
 
+// Measures the already open stream and leaves its underlying cursor
+// unspecified. The caller can then seek while retaining its guest cursor.
+inline std::optional<uint64_t> stream_size(std::istream& stream) {
+    stream.clear();
+    stream.seekg(0, std::ios::end);
+    const auto end = stream.tellg();
+    stream.clear();
+    if (end < 0) return std::nullopt;
+    return static_cast<uint64_t>(end);
+}
+
 constexpr uint64_t kAppendOffset = std::numeric_limits<uint64_t>::max();
 
 inline uint64_t write_offset(WriteAccess access, uint64_t requested) {
@@ -41,17 +53,21 @@ inline bool flush(std::ostream& stream) {
 // NtWriteFile's all-ones offset means append. Return the resolved offset
 // so the caller advances its file position from the actual end of file.
 inline bool write(std::iostream& stream, uint64_t& offset, const char* bytes, uint32_t length) {
+    if (length && !bytes) return false;
     stream.clear();
-    if (offset == kAppendOffset) {
+    uint64_t target = offset;
+    if (target == kAppendOffset) {
         stream.seekp(0, std::ios::end);
         const std::streamoff end = stream.tellp();
         if (end < 0 || !stream) return false;
-        offset = static_cast<uint64_t>(end);
+        target = static_cast<uint64_t>(end);
     }
-    if (offset > static_cast<uint64_t>(std::numeric_limits<std::streamoff>::max()) - length) return false;
-    stream.seekp(static_cast<std::streamoff>(offset));
-    stream.write(bytes, length);
-    return flush(stream);
+    if (target > static_cast<uint64_t>(std::numeric_limits<std::streamoff>::max()) - length) return false;
+    if (!stream.seekp(static_cast<std::streamoff>(target))) return false;
+    if (length) stream.write(bytes, length);
+    if (!flush(stream)) return false;
+    offset = target;
+    return true;
 }
 
 // Tiny reads of a read-only file (a header, then a seek past its metadata to
@@ -62,7 +78,8 @@ class ArchiveReadAhead {
 public:
     uint32_t read(std::istream& stream, uint64_t& stream_position, uint64_t offset, uint64_t size,
                   char* output, uint32_t length) {
-        if (!length || offset >= size) return 0;
+        if (!output || !length || offset >= size || offset > uint64_t(std::numeric_limits<std::streamoff>::max())) return 0;
+        length = uint32_t(std::min<uint64_t>(length, size - offset));
 
         const unsigned older = recent_ ^ 1;
         const uint32_t recent_bytes = windows_[recent_].available(offset, length);
@@ -83,6 +100,10 @@ public:
         if (stream_position != offset || !stream.good()) {
             stream.clear();
             stream.seekg(std::streamoff(offset));
+            if (!stream) {
+                stream_position = kAppendOffset;  // the underlying cursor is unknown
+                return 0;
+            }
         }
         constexpr size_t window_bytes = 32 * 1024;
         Window& window = windows_[older];
@@ -90,8 +111,12 @@ public:
         window.offset = offset;
         stream.read(window.data.data(), std::streamsize(std::min<uint64_t>(size - offset, window_bytes)));
         window.bytes = size_t(stream.gcount());
-        stream_position = offset + window.bytes;
-        if (stream.bad() || (stream.fail() && !stream.eof())) window.bytes = 0;
+        if (stream.bad() || (stream.fail() && !stream.eof())) {
+            stream_position = kAppendOffset;
+            window.bytes = 0;
+        } else {
+            stream_position = offset + window.bytes;
+        }
         if (!window.bytes) return 0;
         recent_ = older;
         return window.copy(offset, output, length);

@@ -276,7 +276,12 @@ def build(args, work):
     cmd = [args.qilin, "lift", args.xbe, "--out", gen]
     if args.only:
         cmd += ["--only", args.only]
-    print(subprocess.run(cmd, check=True, capture_output=True, text=True).stdout.splitlines()[0])
+    lifted = subprocess.run(cmd, capture_output=True, text=True)
+    if lifted.returncode != 0:
+        # qilin's own explanation (a library function that doesn't lift, another build) is on stderr.
+        sys.stderr.write(lifted.stdout + lifted.stderr)
+        sys.exit(f"difftest: qilin lift failed (exit {lifted.returncode})")
+    print((lifted.stdout.splitlines() or [""])[0])
     srcs = sorted(os.path.join(gen, f) for f in os.listdir(gen) if f.endswith(".cpp"))
     srcs.append(os.path.join(HERE, "harness.cpp"))
     srcs.append(os.path.join(ROOT, "recomp", "runtime", "dispatch.cpp"))
