@@ -1446,7 +1446,14 @@ void FnEmitter::emit(const Insn& i, uint8_t live_out, uint8_t check_out) {
             if (d.kind == Operand::Kind::Mem) {
                 line(std::format("rt::st32(m, {}, {}, 0x{:X}u);", maddr(i, d), xmm_lane0(i, s), i.addr));
             } else if (s.kind == Operand::Kind::Mem) {  // load: upper lanes are zeroed
-                line(std::format("xmm{} = rt::Xmm{{{{{}, 0u, 0u, 0u}}}};", xmm_dst(i, d), xmm_lane0(i, s)));
+                std::string value = xmm_lane0(i, s);
+                // Ghoulies' projection builder reads its far clamp from
+                // read-only data. Supply it here for the active camera only.
+                if (conv_ && conv_->camera_far_limit && conv_->before_entry.contains(f_.start) &&
+                    s.base == ZYDIS_REGISTER_NONE && s.index == ZYDIS_REGISTER_NONE && s.seg == ZYDIS_REGISTER_DS &&
+                    uint32_t(s.disp) == conv_->camera_far_limit)
+                    value = std::format("rt::camera_far_limit(m, {}, 0x{:X}u)", maddr(i, s), i.addr);
+                line(std::format("xmm{} = rt::Xmm{{{{{}, 0u, 0u, 0u}}}};", xmm_dst(i, d), value));
             } else {  // register move: lane 0 only
                 line(std::format("xmm{}.u[0] = {};", xmm_dst(i, d), xmm_lane0(i, s)));
             }

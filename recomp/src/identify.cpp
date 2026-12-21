@@ -159,8 +159,8 @@ Identity no_xbe(const fs::path& folder, const SupportedBuild& build, std::span<c
             // Where the image itself can be chosen (the Windows launcher
             // extracts it), that's what to do: no other tool needed.
             best_found->message = allow_disc_image
-                                      ? std::format("{} It is {}, the right disc: choose the disc image {} itself.", holds, build.title, images[best].first)
-                                      : std::format("{} It is {}, the right disc. {}", holds, build.title, kExtract);
+                                      ? std::format("{} It is {}, the right disc: choose the disc image {} itself.", holds, best_found->title, images[best].first)
+                                      : std::format("{} It is {}, the right disc. {}", holds, best_found->title, kExtract);
             return *best_found;
         }
         return answer(2, std::format("{} {}", holds, kExtract));
@@ -170,12 +170,17 @@ Identity no_xbe(const fs::path& folder, const SupportedBuild& build, std::span<c
 
 std::string describe(const SupportedBuild& b) { return std::format("{}, {} (built {})", b.title, b.product, xbe_date(b.timestamp)); }
 
-// "the USA release": what the pinned description is, for the messages
-// about the others.
-std::string pinned_release(std::span<const game::BuildDescription> releases) {
-    for (const game::BuildDescription& b : releases)
-        if (b.pinned()) return std::format("the {} release", b.name);
-    return "no release";
+std::string pinned_releases(std::span<const game::BuildDescription> releases) {
+    std::vector<std::string_view> names;
+    for (const auto& release : releases)
+        if (release.pinned()) names.push_back(release.name);
+    if (names.empty()) return "no release";
+    std::string result = "the ";
+    for (size_t k = 0; k < names.size(); ++k) {
+        if (k) result += k + 1 == names.size() ? " and " : ", ";
+        result += names[k];
+    }
+    return result + (names.size() == 1 ? " release" : " releases");
 }
 
 }  // namespace
@@ -198,7 +203,9 @@ std::string xbe_date(uint32_t timestamp) {
 
 Identity identify_xbe(std::span<const uint8_t> bytes, std::string_view missing_folder, const SupportedBuild& build, std::string_view kind,
                       std::span<const game::BuildDescription> releases) {
-    const std::string wanted = " This download is for " + describe(build) + ".";
+    const std::string wanted = std::ranges::count_if(releases, &game::BuildDescription::pinned) > 1
+                                   ? std::format(" This download supports {} of {} ({}).", pinned_releases(releases), build.game, build.product)
+                                   : " This download is for " + describe(build) + ".";
     auto xbe = Xbe::parse(bytes);
     if (!xbe) {
         // (An image read whole: the disc wasn't extracted, so saying so would mislead.)
@@ -256,7 +263,7 @@ Identity identify_xbe(std::span<const uint8_t> bytes, std::string_view missing_f
         i.ok = buildable;
         const std::string what = std::format("{} {}, {} version {}: a release this port knows by its certificate ({}), but has only been "
                                              "checked against {}.",
-                                             this_is(kind), release.title, i.id, i.version, facts, pinned_release(releases));
+                                             this_is(kind), release.title, i.id, i.version, facts, pinned_releases(releases));
         if (!buildable) {
             i.message = what + " It can't be built yet: the game still needs some things this port knows only at the USA release's "
                                "addresses (`qilin lift` lists them, and anything it can't find in it). Please report it with its SHA-256." +
@@ -281,7 +288,7 @@ Identity identify_xbe(std::span<const uint8_t> bytes, std::string_view missing_f
         i.ok = false;
         i.message = std::format("This default.xbe is the right one, {}, but the folder has no {} folder beside it: extract the whole disc, not "
                                 "just default.xbe, and choose the folder that holds both.",
-                                build.title, missing_folder);
+                                release.title, missing_folder);
         return i;
     }
     i.message = std::format("This is {}, {} (built {}): the right disc.", release.title, i.id, xbe_date(xbe->timestamp));
@@ -290,7 +297,8 @@ Identity identify_xbe(std::span<const uint8_t> bytes, std::string_view missing_f
 
 Identity identify(const fs::path& input, std::string_view want, const SupportedBuild& build, bool allow_disc_image,
                   std::span<const game::BuildDescription> releases) {
-    if (!want.empty() && want != build.title) return answer(2, "This recompiler knows no build called " + std::string(want) + ".");
+    if (!want.empty() && want != build.game && want != build.title)
+        return answer(2, "This recompiler knows no build called " + std::string(want) + ".");
     std::error_code ec;
     const fs::file_status status = fs::status(input, ec);
     if (ec || !fs::exists(status)) return answer(2, "Can't find " + utf8_path(input) + ".");
@@ -325,7 +333,7 @@ Identity identify(const fs::path& input, std::string_view want, const SupportedB
                             result.ok = false;
                             result.message = std::format("This disc image's default.xbe is the right one, {}, but the image has no {} folder: "
                                                          "it isn't the whole disc.",
-                                                         build.title, needed);
+                                                         result.title, needed);
                             break;
                         }
                     }
@@ -335,7 +343,7 @@ Identity identify(const fs::path& input, std::string_view want, const SupportedB
                     if (found->code == 3) return *found;
                     found->code = 2;
                     found->ok = false;
-                    found->message = std::format("This is the disc image of {}, the right disc, not a folder. {}", build.title, kExtract);
+                    found->message = std::format("This is the disc image of {}, the right disc, not a folder. {}", found->title, kExtract);
                     return *found;
                 }
                 return answer(2, "This is the disc image. " + std::string(kExtract));

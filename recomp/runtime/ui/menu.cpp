@@ -6,6 +6,7 @@
 #include <SDL3/SDL.h>
 
 #include <algorithm>
+#include <bit>
 #include <cctype>
 #include <cfloat>
 #include <cstdlib>
@@ -90,7 +91,8 @@ struct Language {
     uint32_t value;
     const char* name;
 };
-constexpr Language kLanguages[] = {{1, "English"}, {3, "Deutsch"}, {4, "Fran\xc3\xa7" "ais"}, {5, "Espa\xc3\xb1ol"}, {6, "Italiano"}};
+constexpr Language kLanguages[] = {{1, "English"}, {3, "Deutsch"}, {4, "Fran\xc3\xa7" "ais"}, {5, "Espa\xc3\xb1ol"}, {6, "Italiano"},
+                                   {2, "Japanese"}, {7, "Korean"}, {8, "Chinese"}};
 
 void apply_menu_size(SDL_Window* window) {
     int height = 0;
@@ -715,6 +717,12 @@ void Menu::aspect_combo() {
     std::string current = std::to_string(s_.aspect_w) + ":" + std::to_string(s_.aspect_h);
     for (const Shape& k : kShapes)
         if (k.w == s_.aspect_w && k.h == s_.aspect_h) current = k.name;
+    static const char* const kDistances[] = {"1x (original)", "2x", "4x", "8x", "16x"};
+    int distance = std::countr_zero(s_.draw_distance);
+    if (ImGui::Combo("Draw distance", &distance, kDistances, 5)) {
+        s_.draw_distance = 1u << distance;
+        changed();
+    }
     if (ImGui::BeginCombo("Aspect ratio", current.c_str())) {
         for (const Shape& k : kShapes)
             if (ImGui::Selectable(k.name, k.w == s_.aspect_w && k.h == s_.aspect_h)) s_.aspect_w = k.w, s_.aspect_h = k.h, changed();
@@ -1001,7 +1009,7 @@ void Menu::game_page() {
         if (l.value == s_.language) current = l.name;
     if (ImGui::BeginCombo("Language (from the next start)", current)) {
         for (const Language& l : kLanguages)
-            if (ImGui::Selectable(l.name, l.value == s_.language)) s_.language = l.value;
+            if (s_.supports_language(l.value) && ImGui::Selectable(l.name, l.value == s_.language)) s_.language = l.value;
         ImGui::EndCombo();
     }
 

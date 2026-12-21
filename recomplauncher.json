@@ -6,17 +6,22 @@
   "inputs": [
     {
       "id": "game",
-      "label": "Grabbed by the Ghoulies (MS-083) — USA",
-      "help": "Select the extracted Xbox disc folder containing default.xbe and the game's files.",
+      "label": "Grabbed by the Ghoulies (MS-083) — USA, Europe/Australia, or Japan/Asia",
+      "help": "Select an Xbox ISO/XISO, an extracted disc folder, or its default.xbe with the game files beside it.",
       "role": "game",
       "formats": [
         {
           "type": "folder"
+        },
+        {
+          "type": "file",
+          "extensions": [
+            "iso",
+            "xiso",
+            "xbe"
+          ]
         }
-      ],
-      "check": {
-        "file": "default.xbe"
-      }
+      ]
     }
   ],
   "start": {

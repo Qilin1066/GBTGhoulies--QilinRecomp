@@ -2,6 +2,7 @@
 #include "build_line.hpp"
 #include "clock.hpp"
 #include "fatal.hpp"
+#include "japan_layout.hpp"
 #include "strf.hpp"
 
 #include <atomic>
@@ -273,6 +274,7 @@ struct BuildTables {
     std::deque<std::string> names;  // the tests' made-up symbols' names
     std::vector<BuildAddress> addresses;
     bool test = false;
+    bool japan_layout = false;
 };
 BuildTables& build_tables() {
     static BuildTables t;
@@ -280,12 +282,26 @@ BuildTables& build_tables() {
 }
 }  // namespace
 
-void set_build_tables(std::vector<XdkSymbol> symbols, std::vector<BuildAddress> addresses) {
+void set_build_tables(std::vector<XdkSymbol> symbols, std::vector<BuildAddress> addresses, bool japan_layout) {
     BuildTables& t = build_tables();
     t.symbols.assign(symbols.begin(), symbols.end());
     t.addresses = std::move(addresses);
     t.test = false;
+    t.japan_layout = japan_layout;
 }
+
+namespace {
+uint32_t layout_lookup(uint32_t reference, std::span<const std::pair<uint32_t, uint32_t>> values) {
+    if (!build_tables().japan_layout) return reference;
+    const auto it = std::ranges::lower_bound(values, reference, {}, &std::pair<uint32_t, uint32_t>::first);
+    if (it == values.end() || it->first != reference)
+        rt::trap(reference, "no Japan/Asia runtime layout entry for this reference");
+    return it->second;
+}
+}  // namespace
+
+uint32_t layout_address(uint32_t reference) { return layout_lookup(reference, kJapanAddresses); }
+uint32_t device_offset(uint32_t reference) { return layout_lookup(reference, kJapanDeviceOffsets); }
 
 void use_test_build_tables() {
     BuildTables& t = build_tables();
@@ -299,6 +315,7 @@ void use_test_build_tables() {
     t.names.clear();
     t.addresses.clear();
     t.test = true;
+    t.japan_layout = false;
 }
 
 uint32_t build_address(std::string_view name) {

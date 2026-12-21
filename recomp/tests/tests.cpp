@@ -663,8 +663,19 @@ int main(int argc, char** argv) {
         CHECK(pick.build == &usa && pick.match == game::BuildMatch::Pinned);
         pick = game::select_build("0", usa.title_id, 1, usa.timestamp);  // the USA's certificate, another hash
         CHECK(pick.build == &usa && pick.match == game::BuildMatch::Unchecked);
-        pick = game::select_build("0", usa.title_id, 4, 12345);  // a European certificate
-        CHECK(pick.build && pick.build->name == "Europe" && pick.match == game::BuildMatch::Unchecked);
+        const auto& pal = game::kBuilds[1];
+        CHECK(pal.pinned() && pal.sha256 != usa.sha256 && pal.regions == 4);
+        pick = game::select_build(pal.sha256, pal.title_id, pal.regions, pal.timestamp);
+        CHECK(pick.build == &pal && pick.match == game::BuildMatch::Pinned);
+        pick = game::select_build("0", pal.title_id, pal.regions, pal.timestamp);
+        CHECK(pick.build == &pal && pick.match == game::BuildMatch::Unchecked);
+        CHECK(game::select_build("0", pal.title_id, pal.regions, 12345).match == game::BuildMatch::None);
+        const auto& japan = game::kBuilds[2];
+        CHECK(japan.pinned() && !japan.reference_layout);
+        pick = game::select_build(japan.sha256, japan.title_id, japan.regions, japan.timestamp);
+        CHECK(pick.build == &japan && pick.match == game::BuildMatch::Pinned);
+        pick = game::select_build("0", japan.title_id, japan.regions, japan.timestamp);
+        CHECK(pick.build == &japan && pick.match == game::BuildMatch::Unchecked);
         pick = game::select_build("0", usa.title_id, 1, 12345);  // a USA certificate of another build
         CHECK(pick.match == game::BuildMatch::None);
         CHECK(game::select_build("0", 0x12345678u, 7, 0).match == game::BuildMatch::None);
@@ -1914,6 +1925,7 @@ int main(int argc, char** argv) {
         fs::create_directories(dir / "DEMAND");
         CHECK(id(dir).code == 0);
         CHECK(id(dir, "Grabbed by the Ghoulies (USA)").code == 0);
+        CHECK(id(dir, "Grabbed by the Ghoulies").code == 0);
         CHECK(id(dir / "default.xbe").code == 0);
         CHECK(id(dir, "Grabbed by the Ghoulies (Europe)").code == 2);
         CHECK(id(dir / "missing").code == 2);

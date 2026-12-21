@@ -27,7 +27,7 @@ void stf(const rt::Mem& m, uint32_t a, float v) { rt::st32(m, a, std::bit_cast<u
 float count_down(const rt::Mem& m, uint32_t obj) {
     float t = ldf(m, obj + 8);
     if (t > 0.0f) {
-        t -= ldf(m, kTimeStep);
+        t -= ldf(m, host::layout_address(kTimeStep));
         if (t == 0.0f) t = -1e-20f;
         stf(m, obj + 8, t);
     }
@@ -39,7 +39,7 @@ float count_down(const rt::Mem& m, uint32_t obj) {
 void finish(rt::Context& c, uint32_t obj) {
     const uint32_t esi = c.esi;
     c.ecx = obj, c.edx = 0, c.esi = obj;
-    call_guest(c, 0x12C830, {});
+    call_guest(c, host::layout_address(0x12C830), {});
     c.esi = esi;
 }
 
@@ -52,7 +52,7 @@ void screen_update_a(rt::Context& c) {
     const float t = count_down(m, obj);
     const uint32_t state = rt::ld32(m, obj + 4, 0);
     if (state == 1 && 0.0f > t) {
-        rt::st32(m, 0x510F80, 0, 0);
+        rt::st32(m, host::layout_address(0x510F80), 0, 0);
         rt::st32(m, obj + 4, 2, 0);
     } else if (state == 3 && 0.0f > t) {
         finish(c, obj);
@@ -72,15 +72,15 @@ void screen_update_b(rt::Context& c) {
     const uint32_t state = rt::ld32(m, obj + 4, 0);
     if (state == 1) {
         if (!(0.0f < t)) {
-            rt::st32(m, 0x510F80, 0, 0);
+            rt::st32(m, host::layout_address(0x510F80), 0, 0);
             rt::st32(m, obj + 4, 2, 0);
         }
     } else if (state == 3) {
         if (0.0f > t) {
             finish(c, obj);
         } else {
-            const float mark = ldf(m, obj + 12) * ldf(m, 0x32B244);
-            if (before > mark && mark >= t) call_guest(c, 0x39510, {0x431370, 1, 0});
+            const float mark = ldf(m, obj + 12) * ldf(m, host::layout_address(0x32B244));
+            if (before > mark && mark >= t) call_guest(c, host::layout_address(0x39510), {host::layout_address(0x431370), 1, 0});
         }
     }
     ret(c, rt::ld32(m, obj + 4, 0), 0);

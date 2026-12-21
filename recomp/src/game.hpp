@@ -240,6 +240,7 @@ struct RuntimeAddress {
     uint32_t pinned;
 };
 inline const std::vector<RuntimeAddress> kRuntimeAddresses = {
+    {"camera projection and frustum", 0xF5FD0},
     {"game main", 0x32390},                 // the game's main(), which the start-up calls (run.cpp)
     {"XapiInitProcess", 0x151011},          // XAPI's process initialisation (run.cpp)
     {"frame clock", 0x0FC030},              // d3d.cpp
@@ -249,6 +250,22 @@ inline const std::vector<RuntimeAddress> kRuntimeAddresses = {
     {"QueryPerformanceCounter", 0x14C29C},  // xapi.cpp
     {"OutputDebugStringA", 0x14B924},       // xapi.cpp
     {"XInitDevices jump", 0x1FDD30},        // xinput.cpp: a jump to XInitDevices, which the game calls
+};
+
+// Runtime globals read from absolute memory operands in anchored functions.
+// The offsets and instruction forms describe the retail code we have verified.
+struct RuntimeData {
+    std::string_view name;
+    uint32_t function, offset, pinned;
+    ZydisMnemonic mnemonic;
+    uint8_t operand;
+    std::string_view section;
+};
+inline constexpr RuntimeData kRuntimeData[] = {
+    {"active camera", 0xF5FD0, 0, 0x5077A8, ZYDIS_MNEMONIC_MOV, 1, ".data"},
+    {"projection depth cap", 0xF5FD0, 0xA, 0x32B35C, ZYDIS_MNEMONIC_MOVSS, 1, ".rdata"},
+    {"Bink MMX cache", 0x162840, 4, 0x336894, ZYDIS_MNEMONIC_MOV, 1, ".data"},
+    {"Bink MMX switch", 0x162840, 0x53, 0x54D9E0, ZYDIS_MNEMONIC_MOV, 0, ".data"},
 };
 
 // XDK functions the symbol database doesn't name, identified by reading
@@ -306,7 +323,6 @@ inline const std::vector<PinnedOnly> kRuntimePinned = {
     {"d3d.cpp, aspect.cpp: the game's display formats and widescreen flag", {0x42A460, 0x5077F8, 0x509703}},
     {"dsound.cpp: the HRTF lookup and DirectSound's stream vtables", {0x1E3B88, 0x1E34AC, 0x32B100, 0x20A028, 0x20A038}},
     {"game_fixes.cpp: the screen transitions' globals and calls", {0x12C830, 0x32B244, 0x39510, 0x431370, 0x5096C0, 0x510F80}},
-    {"xapi.cpp: Bink's MMX answer", {0x336894, 0x54D9E0}},
     {"story_skip.cpp: the scene loader's globals", {0x50E788, 0x510E58, 0x510ED9, 0x510F5C}},
 };
 
@@ -324,6 +340,7 @@ inline std::vector<uint32_t> anchored_addresses() {
     a.insert(a.end(), c.returns_past_caller.begin(), c.returns_past_caller.end());
     a.insert(a.end(), kDataPointerExclusions.begin(), kDataPointerExclusions.end());
     for (const RuntimeAddress& r : kRuntimeAddresses) a.push_back(r.pinned);
+    for (const RuntimeData& r : kRuntimeData) a.push_back(r.function);
     for (const ExtraSymbol& s : kExtraSymbols) a.push_back(s.pinned);
     std::ranges::sort(a);
     a.erase(std::unique(a.begin(), a.end()), a.end());

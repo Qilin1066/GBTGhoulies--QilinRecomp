@@ -10,10 +10,10 @@ it, or that the file isn't found). In a terminal, "getconf LONG_BIT" says
 program translated into C++ and compiled for your computer, drawn with
 Vulkan.
 
-No game data is included. You need your own copy of the game: @RELEASE@,
-its disc image extracted to a folder (for example with extract-xiso or
-xdvdfs). That gives a folder holding default.xbe and the folders bundles,
-demand, xwavebank and the rest.
+No game data is included. Use your own copy of @RELEASE@. Choose an
+Xbox disc image (.iso or .xiso) or an extracted folder with default.xbe
+and the bundles, demand and xwavebank folders. The launcher extracts images
+locally on first use.
 
 Changes: CHANGELOG.md on the project's page.
 
@@ -26,11 +26,9 @@ Playing
 2. Open the @PACKAGE@ folder and double-click "Play @TITLE@"
    (if your file manager asks, choose Execute or Run). From a terminal:
    ./"Play @TITLE@"
-3. Click "Choose your disc folder" and pick the folder you extracted the
-   disc into (the one holding default.xbe), or drag the folder onto the
-   window. (Where the desktop has no folder chooser, type or paste the
-   folder's path.) It tells you straight away if it's the wrong game or
-   another release.
+3. Click "Choose your disc" and select the Xbox image or the extracted
+   disc folder. You can also drag either onto the window. The launcher
+   checks which game and release you selected.
 4. Wait for the first build: a few minutes on a desktop PC. Your game
    files never leave your computer.
 5. Click Play. The window hides while the game runs. "Add to the

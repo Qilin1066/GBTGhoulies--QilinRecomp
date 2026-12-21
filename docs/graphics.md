@@ -221,3 +221,7 @@ From The Simpsons: Road Rage, which has Ridge Racer 7's (`host/texture_packs.*`,
 1. **The fixed-function pipelines**, as the game reaches them.
 2. **Speed:** fewer submissions per frame, vertex conversion off the game's thread.
 3. A real GPU's measurements of what each enhancement costs.
+
+## Draw distance
+
+**F1 → Display → Draw distance** scales the camera far plane and its visibility frustum from 1× to 16×. The camera’s near plane stays at its original distance.

@@ -35,7 +35,8 @@ exe=$(smoke_flag_value exe "$kit/game.txt" || true)
 [ -n "$title" ] && [ -n "$exe" ] || fail "kit/game.txt has no title or exe"
 case $exe in *.exe) fail "game.txt's exe is $exe: no .exe on Linux" ;; esac
 grep -qx 'compiler=toolchain/zig/zig' "$kit/game.txt" && grep -qx 'compiler_args=c++' "$kit/game.txt" || fail "game.txt doesn't name zig as the compiler"
-grep -qx 'input=folder' "$kit/game.txt" || fail "game.txt's input isn't a folder"
+grep -qx 'input=either' "$kit/game.txt" && grep -qx 'input_extensions=iso,xiso' "$kit/game.txt" &&
+    grep -qx 'extract_disc_images=1' "$kit/game.txt" || fail "game.txt doesn't enable Xbox disc images and folders"
 for f in "Play $title" README.txt kit/qilin kit/build-flags.txt kit/files.txt kit/VERSION kit/icon.png kit/toolchain/zig/zig \
          kit/lib/libghoulies_kit.a kit/include/guest.hpp kit/include/x87_math.hpp; do
     [ -f "$top/$f" ] || fail "no $f"
@@ -132,7 +133,7 @@ mkdir standin
 printf '\011\000' > standin/default.xbe
 for input in standin standin/default.xbe "$kit/VERSION"; do
     set +e
-    "$kit/qilin" identify "$input" --json --build "Grabbed by the Ghoulies (USA)" > identify.json 2> identify.log
+    "$kit/qilin" identify "$input" --json --build "$title" > identify.json 2> identify.log
     code=$?
     set -e
     [ "$code" -eq 2 ] && grep -q '"ok": false' identify.json && grep -q '"message": "' identify.json ||

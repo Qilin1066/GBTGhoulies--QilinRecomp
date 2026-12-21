@@ -45,10 +45,10 @@ struct State {
 State g;
 
 bool story_page_up(const rt::Mem& m) {
-    if (rt::ld32(m, kLoaderState, 0) != 1) return false;
+    if (rt::ld32(m, host::layout_address(kLoaderState), 0) != 1) return false;
     char name[96] = {};
     for (uint32_t k = 0; k + 1 < sizeof name; ++k)
-        if (!(name[k] = char(rt::ld8(m, kScriptName + k, 0)))) break;
+        if (!(name[k] = char(rt::ld8(m, host::layout_address(kScriptName) + k, 0)))) break;
     const size_t n = std::strlen(name);
     return std::strncmp(name, "id_script_", 10) == 0 && n > 4 && std::strcmp(name + n - 4, "book") == 0;
 }
@@ -62,9 +62,9 @@ bool story_skip_frame(rt::Context& c, bool a_held) {
     g.held = a_held;
     if (g.skipping) {
         // Each book script in turn as it runs; a script that isn't a book ends it.
-        const uint32_t state = rt::ld32(m, kLoaderState, 0);
+        const uint32_t state = rt::ld32(m, host::layout_address(kLoaderState), 0);
         if (state == 1 && !story_page_up(m)) g.skipping = false;
-        else if (state == 1 && !rt::ld32(m, kScriptFinished, 0)) rt::st32(m, kScriptFinished, 1, 0);
+        else if (state == 1 && !rt::ld32(m, host::layout_address(kScriptFinished), 0)) rt::st32(m, host::layout_address(kScriptFinished), 1, 0);
         return false;
     }
     if (!story_page_up(m)) {
@@ -78,7 +78,7 @@ bool story_skip_frame(rt::Context& c, bool a_held) {
         g.prompt_until = {};
         g.presses.clear();
         std::printf("qilin_run: the story skipped (A three times, then once more)\n");
-        rt::st32(m, kScriptFinished, 1, 0);
+        rt::st32(m, host::layout_address(kScriptFinished), 1, 0);
         return false;
     }
     if (pressed) {

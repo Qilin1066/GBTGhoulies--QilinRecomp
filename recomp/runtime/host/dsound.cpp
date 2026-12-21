@@ -765,9 +765,9 @@ void set_3d_voice_data(rt::Context& c) {
     uint8_t taps[2][31] = {};
     int32_t itd = 0;
     if (flags & 0x40) {
-        const uint32_t lookup = ld(c, kHrtfLookup);
+        const uint32_t lookup = ld(c, host::layout_address(kHrtfLookup));
         if (!lookup) unmodelled(fn, "a 3D voice's angles before the game has chosen an HRTF table");
-        const uint32_t mode = ld(c, kHrtfMode);
+        const uint32_t mode = ld(c, host::layout_address(kHrtfMode));
         const uint32_t full = ((mode & 0xFFFF) == 2 || (mode & 0x10000)) ? 1 : 0;
         const uint32_t azimuth = ld(c, p + 0x28), elevation = ld(c, p + 0x2C);
         const uint32_t esp = c.esp;
@@ -783,7 +783,7 @@ void set_3d_voice_data(rt::Context& c) {
             taps[1][k] = rt::ld8(mem(c), right + k, 0);
         }
         // The delay: the first table's when the azimuth is past the split, else the second's, negated.
-        const float split = std::bit_cast<float>(ld(c, kHrtfAzimuthSplit));
+        const float split = std::bit_cast<float>(ld(c, host::layout_address(kHrtfAzimuthSplit)));
         itd = std::bit_cast<float>(azimuth) >= split ? int32_t(rt::ld8(mem(c), left + 31, 0)) : -int32_t(rt::ld8(mem(c), right + 31, 0));
         hrtf = true;
     }
@@ -1061,8 +1061,8 @@ void create_stream(rt::Context& c, const char* fn, uint32_t desc, uint32_t out) 
     b->voice.mix_bins_explicit = bins != 0;
     b->voice.headroom = default_headroom(flags);
     const uint32_t obj = guest_object(c);
-    st(c, obj, kStreamVtable);
-    st(c, obj + 4, kStreamInnerVtable);
+    st(c, obj, host::layout_address(kStreamVtable));
+    st(c, obj + 4, host::layout_address(kStreamInnerVtable));
     ds().buffers[obj] = std::move(b);
     st(c, out, obj);
 }

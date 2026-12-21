@@ -77,17 +77,53 @@ namespace {
 // Everything specific to the game's build is in game.hpp, and applies only
 // to that build: another executable (--any-build) gets none of it.
 bool g_supported = false;
+std::optional<FoundBuild> g_relocated;
+std::vector<Range> g_libraries, g_lifted_regions;
+std::vector<Replaced> g_natives, g_replaced;
+std::vector<uint32_t> g_startup_roots, g_lifted_library_functions;
+
+uint32_t code_address(uint32_t reference) {
+    return g_relocated ? g_relocated->code_addresses.at(reference) : reference;
+}
+
+void configure_relocated_layout() {
+    for (const auto& [lo, hi] : g_relocated->libraries) g_libraries.push_back({lo, hi});
+    for (const auto& region : g_relocated->text_regions)
+        if (region.lifted && region.name != "eh-funclets") g_lifted_regions.push_back({region.lo, region.hi});
+    for (auto f : game::kNative) g_natives.push_back({code_address(f.addr), f.why});
+    for (auto f : game::kReplaced) g_replaced.push_back({code_address(f.addr), f.why});
+    for (uint32_t a : game::kStartupRoots) g_startup_roots.push_back(code_address(a));
+    for (uint32_t a : game::kLiftedLibraryFunctions) g_lifted_library_functions.push_back(code_address(a));
+}
+
+CfgConfig cfg_config(const Xbe& xbe) {
+    CfgConfig c = game::cfg_config(xbe, g_supported);
+    if (!g_relocated) return c;
+    c.text_regions = g_relocated->text_regions;
+    c.dataptr_lo = c.text_regions.front().lo;
+    c.dataptr_hi = code_address(game::kDataPointers.hi);
+    c.aligned_regions.clear();
+    for (const Range& region : g_lifted_regions) c.aligned_regions.emplace_back(region.lo, region.hi);
+    c.lib_dataptr_lo = g_libraries[5].lo;
+    c.lib_dataptr_hi = g_libraries[5].hi;
+    c.entries = g_startup_roots;
+    c.entries.insert(c.entries.end(), g_lifted_library_functions.begin(), g_lifted_library_functions.end());
+    c.library_tables = {{code_address(0x165C00), code_address(0x1707B0)}};
+    // These floating-point table words keep their numerical values across builds.
+    return c;
+}
+
 template <typename T>
 const std::vector<T>& only_supported(const std::vector<T>& v) {
     static const std::vector<T> none;
     return g_supported ? v : none;
 }
-const std::vector<Range>& libraries() { return only_supported(game::kLibraries); }
-const std::vector<Replaced>& natives() { return only_supported(game::kNative); }
-const std::vector<Replaced>& replaced_functions() { return only_supported(game::kReplaced); }
-const std::vector<uint32_t>& startup_roots() { return only_supported(game::kStartupRoots); }
-const std::vector<uint32_t>& lifted_library_functions() { return only_supported(game::kLiftedLibraryFunctions); }
-const std::vector<Range>& lifted_regions() { return only_supported(game::kLiftedRegions); }
+const std::vector<Range>& libraries() { return g_relocated ? g_libraries : only_supported(game::kLibraries); }
+const std::vector<Replaced>& natives() { return g_relocated ? g_natives : only_supported(game::kNative); }
+const std::vector<Replaced>& replaced_functions() { return g_relocated ? g_replaced : only_supported(game::kReplaced); }
+const std::vector<uint32_t>& startup_roots() { return g_relocated ? g_startup_roots : only_supported(game::kStartupRoots); }
+const std::vector<uint32_t>& lifted_library_functions() { return g_relocated ? g_lifted_library_functions : only_supported(game::kLiftedLibraryFunctions); }
+const std::vector<Range>& lifted_regions() { return g_relocated ? g_lifted_regions : only_supported(game::kLiftedRegions); }
 
 bool is_native(uint32_t a) { return std::ranges::any_of(natives(), [&](const Replaced& r) { return r.addr == a; }); }
 
@@ -412,7 +448,9 @@ int cmd_lift(const Xbe& xbe, std::span<const uint8_t> file, const game::Selected
     // another (--any-build), its XDK symbols only. The runtime takes them
     // from gen/build.cpp.
     FoundBuild found;
-    if (g_supported) {
+    if (g_relocated) {
+        found = *g_relocated;
+    } else if (g_supported) {
         auto facts = find_build_facts(xbe, file, selected);
         if (!facts) {
             std::println(stderr, "qilin: error: {}", facts.error());
@@ -453,7 +491,7 @@ int cmd_lift(const Xbe& xbe, std::span<const uint8_t> file, const game::Selected
         std::filesystem::create_directories(dir, ec);
         if (ec) throw Failure{std::format("cannot make the output folder {}: {}", *outdir, ec.message())};
     }
-    Cfg cfg(xbe, dec, game::cfg_config(xbe, g_supported));
+    Cfg cfg(xbe, dec, cfg_config(xbe));
     cfg.run();
     if (auto bad = check_declared_entries(cfg); !bad.empty()) {
         for (auto& b : bad) std::println(stderr, "qilin: error: {}", b);
@@ -465,7 +503,23 @@ int cmd_lift(const Xbe& xbe, std::span<const uint8_t> file, const game::Selected
         std::println(stderr, "qilin: error: --only {:08X}: no function starts there (`qilin cfg --json` lists them)", *only);
         return 3;
     }
-    const Conventions conv = g_supported ? game::conventions() : Conventions{};
+    Conventions conv = g_supported ? game::conventions() : Conventions{};
+    if (g_relocated) {
+        for (auto* flags : {&conv.flags_in, &conv.flags_out}) {
+            const auto reference = std::exchange(*flags, {});
+            for (auto [address, mask] : reference) flags->emplace(code_address(address), mask);
+        }
+        const auto stack_glue = std::exchange(conv.stack_glue, {});
+        for (uint32_t address : stack_glue) conv.stack_glue.insert(code_address(address));
+    }
+    for (const auto& [name, address] : found.addresses) {
+        if (name == "camera projection and frustum") {
+            conv.before_entry.insert(address);
+            conv.after_return.insert(address);
+        } else if (name == "projection depth cap") {
+            conv.camera_far_limit = address;
+        }
+    }
     Lifter lifter(dec, &conv);
 
     std::vector<uint32_t> done;
@@ -819,17 +873,18 @@ int run(std::string_view cmd, const std::string& path, std::span<const std::stri
     }
     if (recorded && !supported && !any_build) {
         std::println(stderr,
-                     "qilin: error: this is not the supported build of {} (USA).\n"
-                     "  its SHA-256:  {}\n  supported:    {}\n"
-                     "  (--any-build reads it all the same; nothing the project records is valid for it)",
-                     game::kTitle, hash, game::kSha256);
+                     "qilin: error: this is not the supported build of {}.\n"
+                     "  its SHA-256: {}\n",
+                     game::kTitle, hash);
+        for (const auto& release : game::kBuilds)
+            if (release.pinned()) std::println(stderr, "  {}: {}", release.name, release.sha256);
         if (selected.match == game::BuildMatch::Unchecked)
             std::println(stderr, "  By its certificate it is {}, which this port doesn't pin yet: `qilin lift` reports what it finds of it.",
                          selected.build->title);
         return 4;
     }
     if (cmd == "anchors") {
-        if (!supported) {
+        if (!supported || !selected.build->reference_layout) {
             std::println(stderr, "qilin: error: anchors are made from the pinned build only");
             return 4;
         }
@@ -840,6 +895,12 @@ int run(std::string_view cmd, const std::string& path, std::span<const std::stri
         }
         std::print("{}", *text);
         return 0;
+    }
+    if (supported && !selected.build->reference_layout && cmd != "info" && cmd != "imports" && cmd != "image") {
+        auto facts = find_build_facts(xbe, file, selected);
+        if (!facts) throw Failure{facts.error()};
+        g_relocated = std::move(*facts);
+        configure_relocated_layout();
     }
     if (cmd == "info") {
         const std::string js = xbe.to_json();
@@ -880,7 +941,7 @@ int run(std::string_view cmd, const std::string& path, std::span<const std::stri
     if (cmd == "align") {
         // Where directly-called functions start, modulo 16, per code section:
         // what game.hpp's aligned regions are drawn from.
-        Cfg cfg(xbe, dec, game::cfg_config(xbe, g_supported));
+        Cfg cfg(xbe, dec, cfg_config(xbe));
         cfg.run();
         std::set<uint32_t> called;
         for (auto& [a, fn] : cfg.functions()) called.insert(fn.calls.begin(), fn.calls.end());
@@ -902,14 +963,14 @@ int run(std::string_view cmd, const std::string& path, std::span<const std::stri
         return 0;
     }
     if (cmd == "cfg") {
-        Cfg cfg(xbe, dec, game::cfg_config(xbe, g_supported));
+        Cfg cfg(xbe, dec, cfg_config(xbe));
         cfg.run();
         std::print("{}", cfg.summary());
         if (auto p = opt(args, "--json")) write_file(native_path(*p), cfg.to_json());
         return 0;
     }
     if (cmd == "suspects") {
-        Cfg cfg(xbe, dec, game::cfg_config(xbe, g_supported));
+        Cfg cfg(xbe, dec, cfg_config(xbe));
         cfg.run();
         for (auto& s : cfg.suspects()) {
             const XbeSection* sec = xbe.code_section_at(s.start);
@@ -939,7 +1000,7 @@ int run(std::string_view cmd, const std::string& path, std::span<const std::stri
                 }
             }
         } else {
-            Cfg cfg(xbe, dec, game::cfg_config(xbe, g_supported));
+            Cfg cfg(xbe, dec, cfg_config(xbe));
             cfg.run();
             for (uint32_t a : cfg.all_instructions()) emit(out.get(), dec, *dec.decode(a));
         }
@@ -948,7 +1009,7 @@ int run(std::string_view cmd, const std::string& path, std::span<const std::stri
         return 0;
     }
     if (cmd == "coverage") {
-        Cfg cfg(xbe, dec, game::cfg_config(xbe, g_supported));
+        Cfg cfg(xbe, dec, cfg_config(xbe));
         cfg.run();
         const bool list = flag(args, "--list");
         std::println("{:<12} {:>7} {:>9} {:>8} {:>8} {:>8}  {:>8}", "region", "lifted", "code", "tables", "padding", "UNKNOWN", "accounted");
