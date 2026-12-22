@@ -31,6 +31,7 @@
 #include "host.hpp"
 #include "hud_placement.hpp"
 #include "scene_motion.hpp"
+#include "surface_memory.hpp"
 #include "input.hpp"
 #include "texture_packs.hpp"
 #include "ui/frame_times.hpp"
@@ -148,6 +149,11 @@ int main() {
     CHECK(host::device_offset(0x790) == 0x794 && host::device_offset(0xED0) == 0xEE0);
     host::use_test_build_tables();
     CHECK(host::layout_address(0x5096C0) == 0x5096C0 && host::device_offset(0x790) == 0x790);
+    // A texture's level let go leaves the texture's memory (a dying imp's
+    // shadow stays on the GPU); a texture, a depth surface with memory of its
+    // own and a vertex buffer free theirs.
+    CHECK(!host::destroy_frees_data(0x01050000));
+    CHECK(host::destroy_frees_data(0x01040000) && host::destroy_frees_data(0x81050000) && host::destroy_frees_data(0x01000000));
     {
         constexpr uint32_t camera = 0x1000, active = 0x2000, cap = 0x3000;
         host::set_build_tables({}, {{"active camera", active}, {"projection depth cap", cap}});
@@ -169,6 +175,130 @@ int main() {
         CHECK(std::bit_cast<float>(rt::ld32(m, cap, 0)) == 5000.0f);
     }
     host::use_test_build_tables();
+    // The projected shadows' fixes (game_fixes.cpp), as the lifted functions call them.
+    {
+        auto ram = std::make_unique<uint8_t[]>(0x560000);
+        rt::Context c{};
+        c.mem = ram.get();
+        c.mem_size = 0x560000;
+        const rt::Mem m{c.mem, c.mem_size};
+        const auto put = [&](uint32_t a, float v) { rt::st32(m, a, std::bit_cast<uint32_t>(v), 0); };
+        const auto get = [&](uint32_t a) { return std::bit_cast<float>(rt::ld32(m, a, 0)); };
+        constexpr uint32_t casters = 0x509C20, count = 0x50D71C, limit = 0x50D720, alpha = 0x50D763, random = 0x54DD7C;
+        const auto actor = [](uint32_t i) { return 0x10000u + 0x1000u * i; };
+        put(0x5096C0, 1.0f / 60.0f);
+        rt::st32(m, 0x509B74, 1, 0);  // the lights eased
+        rt::st8(m, alpha, 80, 0);
+        rt::st32(m, limit, 2, 0);     // a level's own limit
+        c.esp = 0x8000;
+        // A frame's casters, at these distances: 0x1211E0's calls around each.
+        const auto frame = [&](std::initializer_list<float> distances) {
+            rt::st32(m, count, 0, 0);
+            uint32_t i = 0;
+            for (const float d : distances) {
+                const uint32_t a = actor(i);
+                rt::st32(m, a + 0x30C, 1, 0);
+                c.eax = a;
+                CHECK(host::shadow_fix_begin(c, 0x1211E0));
+                rt::st8(m, a + 0x330, 1, 0);
+                CHECK(host::shadow_fix_begin(c, 0x121160));
+                c.xmm[0].u[0] = std::bit_cast<uint32_t>(d * d);
+                CHECK(host::shadow_fix_end(c, 0x121160));
+                rt::st32(m, casters + 0x25C * i, a, 0);
+                put(casters + 0x25C * i + 0x1D4, d * d);
+                rt::st32(m, count, ++i, 0);
+                CHECK(host::shadow_fix_end(c, 0x1211E0));
+            }
+            CHECK(host::shadow_fix_begin(c, 0xFE480) && host::shadow_fix_end(c, 0xFE480));
+            CHECK(rt::ld32(m, limit, 0) == 2);
+        };
+        // The alpha the caster at a place in the list is drawn with, and the game's after it.
+        const auto drawn = [&](uint32_t i) {
+            rt::st32(m, c.esp + 4, i, 0);
+            CHECK(host::shadow_fix_begin(c, 0xFE5A0) && host::shadow_fix_end(c, 0xFE5A0));
+            const uint8_t with = rt::ld8(m, alpha, 0);
+            c.eax = 1, c.ecx = 0;
+            CHECK(host::shadow_fix_begin(c, 0x64820) && host::shadow_fix_end(c, 0x64820));
+            CHECK(rt::ld8(m, alpha, 0) == 80);
+            return with;
+        };
+        // The two nearest, in their order; the third goes without.
+        frame({100.0f, 60.0f, 90.0f});
+        CHECK(rt::ld32(m, count, 0) == 2 && rt::ld32(m, casters, 0) == actor(1) && rt::ld32(m, casters + 0x25C, 0) == actor(2));
+        CHECK(drawn(0) == 80 && drawn(1) == 80);
+        // One barely nearer doesn't take a shadow; the list drawn again is the same.
+        frame({88.0f, 60.0f, 90.0f});
+        CHECK(rt::ld32(m, count, 0) == 2 && rt::ld32(m, casters + 0x25C, 0) == actor(2));
+        CHECK(host::shadow_fix_begin(c, 0xFE480) && host::shadow_fix_end(c, 0xFE480));
+        CHECK(rt::ld32(m, count, 0) == 2 && rt::ld32(m, casters + 0x25C, 0) == actor(2));
+        // One a good deal nearer does: its shadow fades in, the other's out.
+        frame({70.0f, 60.0f, 90.0f});
+        CHECK(rt::ld32(m, count, 0) == 3 && rt::ld32(m, casters + 0x25C, 0) == actor(0));
+        CHECK(drawn(0) == 80 && drawn(1) > 0 && drawn(1) < 20 && drawn(2) > 60 && drawn(2) < 80);
+        for (int i = 0; i < 20; ++i) frame({70.0f, 60.0f, 90.0f});
+        CHECK(rt::ld32(m, count, 0) == 2 && drawn(1) == 80);
+        // Near the distance shadows end at, one is faint.
+        frame({70.0f, 315.0f});
+        CHECK(drawn(0) == 80 && drawn(1) == 40);
+        // Furniture is tested for a shadow where it is, not where it stood when
+        // its room loaded, and only for the time of the test.
+        {
+            constexpr uint32_t room = 0x40000, thing = 0x50000;
+            rt::st32(m, 0x50E374, room, 0), rt::st32(m, 0x50E384, 1, 0), rt::st32(m, room + 0x950, thing, 0);
+            for (const uint32_t matrix : {thing + 0x130, thing + 0xB0})
+                for (uint32_t k = 0; k < 4; ++k) put(matrix + 20 * k, 1.0f);
+            for (uint32_t k = 0; k < 3; ++k) put(thing + 0x130 + 48 + 4 * k, -10.0f), put(thing + 0x1B0 + 4 * k, 12.0f);  // loaded at 10
+            put(thing + 0xB0 + 48, 200.0f);  // moved to 200, 0, 0
+            for (const uint8_t movable : {uint8_t(1), uint8_t(0)}) {
+                rt::st8(m, c.esp + 0x14, movable, 0);
+                c.eax = 1, c.ecx = 0;
+                CHECK(host::shadow_fix_begin(c, 0x64820));
+                CHECK(get(thing + 0x1B0) == (movable ? 202.0f : 12.0f) && get(thing + 0x1B4) == (movable ? 2.0f : 12.0f));
+                CHECK(host::shadow_fix_end(c, 0x64820));
+                CHECK(get(thing + 0x1B0) == 12.0f && get(thing + 0x1B4) == 12.0f);
+            }
+            rt::st32(m, 0x50E374, 0, 0);
+        }
+        // At 60 frames a second a flame throws the light off at every other draw.
+        const auto thrown = [&](uint32_t game) {
+            rt::st32(m, random, game, 0);
+            c.eax = actor(9);
+            rt::st32(m, c.eax + 0x30C, 1, 0);
+            host::shadow_fix_begin(c, 0x1211E0);
+            const uint32_t used = rt::ld32(m, random, 0);
+            rt::st8(m, actor(9) + 0x330, 1, 0);
+            host::shadow_fix_end(c, 0x1211E0);
+            CHECK(rt::ld32(m, random, 0) == game);
+            return used;
+        };
+        CHECK(thrown(1) == 1 && thrown(2) == 1 && thrown(3) == 3 && thrown(4) == 3);
+        // An update's tenth of the way is made this step's share of it.
+        put(actor(9) + 0x324, 10.0f);
+        put(actor(9) + 0x318, 1.0f);
+        thrown(5);
+        CHECK(std::fabs(get(actor(9) + 0x318) - 10.0f * (1.0f - std::sqrt(0.9f))) < 1e-4f);
+        // One moved across the room gets its light at once (the game's flag of a first draw).
+        put(actor(9) + 8, 500.0f);
+        c.eax = actor(9);
+        host::shadow_fix_begin(c, 0x1211E0);
+        CHECK(rt::ld8(m, actor(9) + 0x330, 0) == 0);
+        host::shadow_fix_end(c, 0x1211E0);
+
+        // What a capture says of the casters; a count past the list's end isn't followed.
+        for (uint32_t i = 0; i < 2; ++i) {
+            const uint32_t entry = casters + 0x25C * i;
+            for (uint32_t k = 0; k < 3; ++k) put(entry + 0x08 + 4 * k, float(100 * i + k));
+            put(entry + 0x1D4, float((i + 3) * (i + 3)));
+            rt::st32(m, entry + 0x1D8, i, 0), rt::st8(m, 0x50D724 + i, uint8_t(i), 0);
+        }
+        rt::st32(m, count, 2, 0);
+        const std::string said = host::shadow_report(c);
+        CHECK(said.starts_with("2 drawn, limit 2, 2 added"));
+        CHECK(said.contains("caster 0 order=0 at=(0.00 1.00 2.00)") && said.contains("distance=3.0 movable=0"));
+        CHECK(said.contains("caster 1 order=1 at=(100.00 101.00 102.00)") && said.contains("distance=4.0 movable=1"));
+        rt::st32(m, count, 0xFFFFFFFFu, 0);
+        CHECK(host::shadow_report(c).contains("caster 24 ") && !host::shadow_report(c).contains("caster 25 "));
+    }
     // The build's line (build_line.hpp), the log's first: the game, the
     // project's version, the system and processor; made by the first call.
     {

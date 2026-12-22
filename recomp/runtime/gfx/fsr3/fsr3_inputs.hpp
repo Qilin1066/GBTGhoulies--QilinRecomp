@@ -60,5 +60,8 @@ private:
 // The fragment shader of the motion of things that move on their own
 // (fsr3_object_motion.frag; the renderer draws them): its SPIR-V and size.
 const uint32_t* object_motion_shader(size_t* bytes);
+// The shaders of the mask of projected shadows that moved
+// (fsr3_shadows.vert and .frag; the renderer draws it).
+const uint32_t* shadows_shader(bool fragment, size_t* bytes);
 
 }  // namespace qilin::gfx::fsr3

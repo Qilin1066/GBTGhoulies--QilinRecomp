@@ -151,6 +151,12 @@ struct DrawCmd {
     // depth_slope times the polygon's depth slope plus depth_bias times the
     // depth buffer's smallest step (both 0: none).
     float depth_bias = 0, depth_slope = 0;
+    // The most that offset may come to, as a depth (0: no limit). Devices
+    // without depthBiasClamp have none.
+    float depth_bias_limit = 0;
+    // The floor drawn again with a picture projected onto it: a character's
+    // shadow, or a pool of light (host/d3d.cpp, is_floor_projection).
+    bool floor_projection = false;
     // Lines' width in pixels of the target (1 where the device draws only
     // thin lines: wide_lines()).
     float line_width = 1;
@@ -308,6 +314,11 @@ public:
 
     // Draws into the back buffer.
     virtual void draw(const DrawCmd& cmd) = 0;
+    // Makes ready what a later draw of this shader pair, blending and inputs
+    // into a target with depth would wait for (its pipeline), in the
+    // background; nothing is drawn, and its vertices, uniforms and textures
+    // aren't read.
+    virtual void prepare(const DrawCmd& cmd) { (void)cmd; }
 
     // Rendering into textures: a texture (an id like create_texture's, which
     // draws can sample and destroy_texture frees) that draws and clears go to
@@ -316,7 +327,13 @@ public:
     // the depth buffer, or a depth target (create_depth_target), any of them
     // at least the target's size. A draw can't sample the texture it draws into.
     static constexpr uint32_t kDeviceDepth = 0xFFFFFFFFu;
-    virtual uint32_t create_render_target(uint32_t width, uint32_t height) = 0;
+    // `scale`: drawn at this multiple of its size, the same across and down,
+    // whatever the render resolution is or becomes (the characters'
+    // silhouettes); 0: at the render resolution's, as every other target.
+    // One past what the device's images take is lowered to the most they do.
+    virtual uint32_t create_render_target(uint32_t width, uint32_t height, uint32_t scale = 0) = 0;
+    // A render target's scale changed, its picture scaled into the new image.
+    virtual void set_target_scale(uint32_t id, uint32_t scale) = 0;
     // A depth and stencil buffer of the depth buffer's format, cleared to zero;
     // destroy_texture frees it.
     virtual uint32_t create_depth_target(uint32_t width, uint32_t height) = 0;
@@ -354,8 +371,27 @@ public:
         uint32_t own_in_arena = 0, room_submissions = 0;
     };
     virtual Counts counts() const = 0;
-    // Validation messages of error severity so far (0 without the layers).
+    // Validation messages of error severity so far (0 without the layers),
+    // and with Config::validation, or QILIN_CHECK_DRAW_STATE=1, the draws
+    // recorded with state their command buffer didn't hold (state_guard.hpp,
+    // which needs no layers).
     virtual uint32_t validation_errors() const = 0;
+    // The draws with a depth bias or a picture projected on the floor, as
+    // they were recorded: what the command buffer held at the draw, not what
+    // was asked for (the draw trace and the captures show them), and any
+    // draw whose state was wrong. Kept from the next command buffer on while
+    // watched; taking them forgets them.
+    struct RecordedDraw {
+        uint64_t submission = 0;       // the command buffer it's in
+        uint32_t draw = 0;             // the how manieth of its draws, from 1
+        bool floor_projection = false;
+        bool depth_test = false, bias_on = false, bias_held = false;  // bias_held: this command buffer set the bias below
+        float bias = 0, slope = 0;
+        float asked_bias = 0, asked_slope = 0;
+        std::string wrong;  // the state the command buffer didn't hold, named
+    };
+    virtual void watch_recorded(bool on) { (void)on; }
+    virtual std::vector<RecordedDraw> take_recorded() { return {}; }
     // What the renderer spent since the last call on work a frame can't
     // count on: pipelines made for draws (the GPU's compiler) and textures
     // made or written. For the long-frame log.

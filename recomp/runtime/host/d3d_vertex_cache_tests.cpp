@@ -77,6 +77,45 @@ int main() {
             }
         }
     }
+    // The draws taken for projections on the floor (no GPU needed): the
+    // state 0x644F0 sets with either of 0x64820's pixel shaders, and
+    // nothing that differs from it in one thing.
+    {
+        gfx::DrawCmd cmd;
+        cmd.depth_test = cmd.blend = true, cmd.depth_compare = gfx::Compare::LessEqual;
+        gfx::nv2a::CombinerSetup cs{};
+        cs.texture_modes = 1, cs.rgb_inputs[0] = 0xC8C40000, cs.alpha_inputs[0] = 0xD8D41010;
+        REQUIRE(host::is_floor_projection(4, cmd, cs));
+        auto pool = cs;
+        pool.texture_modes = 1 | 5 << 5;  // texkill t1
+        REQUIRE(host::is_floor_projection(4, cmd, pool));
+        for (const int32_t zbias : {0, 1, 8, -4}) REQUIRE(!host::is_floor_projection(zbias, cmd, cs));
+        for (int k = 0; k < 7; ++k) {
+            auto other = cmd;
+            auto ocs = cs;
+            if (k == 0) other.depth_test = false;
+            if (k == 1) other.depth_write = true;
+            if (k == 2) other.blend = false;
+            if (k == 3) other.depth_compare = gfx::Compare::Equal;
+            if (k == 4) ocs.texture_modes = 1 | 1 << 5;
+            if (k == 5) ocs.rgb_inputs[0] = 0xC4C80000;
+            if (k == 6) ocs.alpha_inputs[0] = 0;
+            REQUIRE(!host::is_floor_projection(4, other, ocs));
+        }
+        // Without QILIN_FLOOR_PROJECTIONS one is drawn as it is.
+        if (!std::getenv("QILIN_FLOOR_PROJECTIONS")) {
+            gfx::DrawCmd shown = cmd;
+            REQUIRE(host::show_floor_projection(shown) && shown.depth_test && shown.blend && shown.write_mask == 0xF && !shown.fs_code);
+        }
+    }
+    // A capture's first frames are left alone, the others' targets read.
+    {
+        host::Capture capture;
+        REQUIRE(!capture.quiet(100));  // none being made
+        capture.log = stderr, capture.until = 100 + host::kCaptureFrames;
+        for (uint32_t k = 0; k < host::kCaptureFrames; ++k) REQUIRE(capture.quiet(100 + k) == (k < host::kQuietFrames));
+        capture.log = nullptr;
+    }
     host::Device d;
     gfx::Config config;
     config.width = 64; config.height = 48; config.validation = true;

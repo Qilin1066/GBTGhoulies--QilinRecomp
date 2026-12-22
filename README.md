@@ -45,6 +45,7 @@ In F1, tick **Original** to compare the original picture with your current displ
 - **Higher render resolution** — 1× to 4× the original 480 lines, or matched to the window's size.
 - **SMAA, AMD FSR 1 and FSR 3** — SMAA anti-aliasing, FSR 1 upscaling with adjustable sharpness, and FSR 3's temporal anti-aliasing and upscaling of the 3D scene (the HUD drawn whole after it).
 - **Anisotropic filtering** — up to whatever the graphics card offers, for sharper textures at an angle.
+- **Shadows** — the characters' shadows on the floor finer, softer, lighter, drawn farther away, faded out with distance or for more characters at once, and still beside candles if you like; one press in the menu sets them as the console drew them.
 - **CRT look** — optional scanlines and phosphor stripes, besides sharp whole-multiple scaling, fit or fill.
 - **Texture packs** — replacement textures loaded from the data folder, and the game's own textures saved out to make them.
 

@@ -93,7 +93,7 @@ private:
 enum class Op : uint8_t {
     Clear, Present, PresentAgain, ShowFront, SetPicture, SetAnisotropy, SetOverlay, WriteFrameBuffer, WriteFrameBufferRect,
     SetGammaRamp, CreateTexture, UpdateTexture, DestroyTexture, ArenaFree, Draw, CreateRenderTarget, CreateDepthTarget,
-    SetRenderTarget, PackDepth, WriteRenderTarget, CopyFrameToTarget, EndScene
+    SetRenderTarget, SetTargetScale, PackDepth, WriteRenderTarget, CopyFrameToTarget, EndScene, Prepare
 };
 struct Cmd {
     Op op;
@@ -327,12 +327,22 @@ public:
         if (++b.draw_count >= kBatchDraws) submit();
     }
 
-    uint32_t create_render_target(uint32_t width, uint32_t height) override {
+    void prepare(const DrawCmd& c) override {
+        DrawRec& rec = cur_->draws.emplace_back(c);
+        rec.cmd.vs_code = codes_[0].keep(c.vs_key, c.vs_code);
+        rec.cmd.fs_code = codes_[1].keep(c.fs_key, c.fs_code);
+        rec.cmd.vs_program = programs_.keep(c.vs_key, c.vs_program);
+        rec.cmd.fs_setup = setups_.keep(c.fs_key, c.fs_setup);
+        cur_->cmds.push_back({Op::Prepare, 0, 0, 0, 0, cur_->draws.size() - 1});
+    }
+
+    uint32_t create_render_target(uint32_t width, uint32_t height, uint32_t scale) override {
         const uint32_t id = next_id_++;
         made_[id] = {Kind::RenderTarget, width, height};
-        cur_->cmds.push_back({Op::CreateRenderTarget, id, width, height});
+        cur_->cmds.push_back({Op::CreateRenderTarget, id, width, height, scale});
         return id;
     }
+    void set_target_scale(uint32_t id, uint32_t scale) override { cur_->cmds.push_back({Op::SetTargetScale, id, scale}); }
     uint32_t create_depth_target(uint32_t width, uint32_t height) override {
         const uint32_t id = next_id_++;
         made_[id] = {Kind::DepthTarget, width, height};
@@ -367,6 +377,13 @@ public:
     }
     uint32_t validation_errors() const override {
         return const_cast<ThreadedRenderer*>(this)->answer("validation_errors", [&] { return r_->validation_errors(); });
+    }
+    void watch_recorded(bool on) override {
+        wait_idle("watch_recorded");
+        r_->watch_recorded(on);
+    }
+    std::vector<RecordedDraw> take_recorded() override {
+        return answer("take_recorded", [&] { return r_->take_recorded(); });
     }
     // What the render thread has taken from the renderer after each batch (a batch late at most).
     Costs take_costs() override {
@@ -570,9 +587,11 @@ private:
                 r_->draw(c);
                 break;
             }
-            case Op::CreateRenderTarget: set_real(k.a, r_->create_render_target(k.b, k.c)); break;
+            case Op::Prepare: r_->prepare(b.draws[k.at].cmd); break;
+            case Op::CreateRenderTarget: set_real(k.a, r_->create_render_target(k.b, k.c, k.d)); break;
             case Op::CreateDepthTarget: set_real(k.a, r_->create_depth_target(k.b, k.c)); break;
             case Op::SetRenderTarget: r_->set_render_target(real(k.a), real(k.b)); break;
+            case Op::SetTargetScale: r_->set_target_scale(real(k.a), k.b); break;
             case Op::PackDepth: r_->pack_depth(real(k.a), real(k.b)); break;
             case Op::WriteRenderTarget: r_->write_render_target(real(k.a), b.images[k.at]); break;
             case Op::CopyFrameToTarget: r_->copy_frame_to_target(k.a, real(k.b), b.regions[k.at]); break;

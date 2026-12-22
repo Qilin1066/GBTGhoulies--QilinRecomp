@@ -615,7 +615,7 @@ VkImageView view(const Frame& f, Src s) {
         case Output: return f.in->output;
         case Exposure: return r[kDefaultExposure].view;
         case FrameInfo: return r[kFrameInfo].view;
-        case Reactive: return r[kDefaultReactivity].view;
+        case Reactive: return f.in->reactive ? f.in->reactive : r[kDefaultReactivity].view;
         case ReconstructedDepth: return r[kReconstructedDepth].view;
         case DilatedMotion: return r[kDilatedMotion].view;
         case DilatedDepth: return r[kDilatedDepth].view;

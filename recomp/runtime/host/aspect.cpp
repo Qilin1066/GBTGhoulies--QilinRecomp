@@ -133,16 +133,22 @@ uint32_t camera_far_limit(const Mem& m, uint32_t address, uint32_t pc) {
     return ld32(m, address, pc);
 }
 
+uint32_t shadow_cell_edge(const Mem& m, uint32_t address, uint32_t pc) {
+    return std::bit_cast<uint32_t>(host::shadow_cell_edge(address, std::bit_cast<float>(ld32(m, address, pc))));
+}
+
 void before_entry(Context& c, uint32_t fn) {
     if (fn == host::build_address("camera projection and frustum")) {
         const auto* settings = host::d3d_config().settings;
         return host::camera_distance_begin(c, settings ? settings->draw_distance : 1);
     }
+    if (host::shadow_fix_begin(c, fn)) return;
     trap(fn, "unknown game entry hook");
 }
 
 void after_return(Context& c, uint32_t fn) {
     if (fn == host::build_address("camera projection and frustum")) return host::camera_distance_end(c);
+    if (host::shadow_fix_end(c, fn)) return;
     trap(fn, "unknown game return hook");
 }
 

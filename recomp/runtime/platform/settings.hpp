@@ -72,6 +72,15 @@ struct Settings {
     bool performance_overlay = false;
     uint32_t draw_distance = 1;  // camera far plane and frustum
     uint32_t anisotropy = 1;           // texture filtering: 1 (the console's), 2, 4, 8 or 16
+    // The characters' projected shadows. As the console drew them: softness 0,
+    // strength 100, distance 1, no fade, limit 5.
+    uint32_t shadow_resolution = 0;    // the silhouettes' own scale, 1, 2, 4 or 8; 0: the render resolution's
+    uint32_t shadow_softness = 0;      // the edges' blur, 0-100
+    uint32_t shadow_strength = 100;    // how dark, 0-100 percent of the game's own
+    uint32_t shadow_distance = 1;      // how far from the camera they are drawn: 1 (the game's 350 units), 2 or 4
+    bool shadow_fade = true;           // faded out toward that distance instead of cut off at it
+    uint32_t shadow_limit = 25;        // at most this many characters' at once, 5 (the console's) to 25
+    bool shadow_waver = true;          // candles and fires make them waver
     // Texture packs (host/texture_packs.hpp): PNG files in textures/load in the
     // data folder drawn in their textures' place; every texture drawn saved to
     // textures/dump, once.
@@ -131,6 +140,12 @@ void resolution_scale(const Settings& s, float aspect, uint32_t shown_lines, uin
 Settings default_settings();
 void default_keys(Settings& s);  // the keyboard's controls back to the defaults (docs/input.md)
 void default_pad(Settings& s);   // the controller's back to its own layout
+
+// The projected shadows' settings (shadow_*) as the console drew them, or
+// back to the defaults; and whether they are the console's now.
+void console_shadows(Settings& s);
+void default_shadows(Settings& s);
+bool shadows_are_console(const Settings& s);
 
 // ghoulies.ini in `folder`: read it, or write the defaults there if it's missing.
 Settings load_settings(const std::filesystem::path& folder);

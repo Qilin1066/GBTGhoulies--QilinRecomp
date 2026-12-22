@@ -46,6 +46,7 @@
 #include "file_store.hpp"
 #include "path.hpp"
 #include "spirv.hpp"
+#include "state_guard.hpp"
 #include "texture.hpp"
 #include "vsh.hpp"
 #include "volk.h"
@@ -168,6 +169,7 @@ struct Target {
     VkImageAspectFlags aspect = 0;
     uint32_t width = 0, height = 0;    // the image's, in pixels
     uint32_t sx = 1, sy = 1;           // the render resolution's scale: the game's size is width / sx by height / sy
+    bool own_scale = false;            // sx and sy are the target's own (create_render_target): a new render resolution leaves them
     VkFormat format = VK_FORMAT_UNDEFINED;
     VkImageUsageFlags usage = 0;
 };
@@ -257,7 +259,9 @@ public:
     void arena_free(uint32_t first, uint32_t vertices) override;
     Counts counts() const override { return counts_; }
     void draw(const DrawCmd& cmd) override;
-    uint32_t create_render_target(uint32_t width, uint32_t height) override;
+    void prepare(const DrawCmd& cmd) override;
+    uint32_t create_render_target(uint32_t width, uint32_t height, uint32_t scale) override;
+    void set_target_scale(uint32_t id, uint32_t scale) override;
     void copy_frame_to_target(uint32_t frame_index, uint32_t target_id, const std::vector<CopyRegion>& regions) override;
     uint32_t create_depth_target(uint32_t width, uint32_t height) override;
     void set_render_target(uint32_t id, uint32_t depth) override;
@@ -322,7 +326,9 @@ public:
         show(color_[front_]);
     }
     void set_gamma_ramp(const uint8_t ramp[3][256]) override;
-    uint32_t validation_errors() const override { return validation_errors_; }
+    uint32_t validation_errors() const override { return validation_errors_ + state_errors_; }
+    void watch_recorded(bool on) override;
+    std::vector<RecordedDraw> take_recorded() override { return std::exchange(recorded_, {}); }
     Costs take_costs() override { return std::exchange(costs_, {}); }
     void set_resolution_scale(uint32_t x, uint32_t y) override;
     uint32_t resolution_scale_x() const override { return config_.scale_x; }
@@ -337,7 +343,9 @@ private:
     bool pick_device(std::string* error);
     void create_device();
     // An image of the game's width × height (0: the frame buffers'), made at the render resolution.
-    Target create_target(VkFormat format, VkImageUsageFlags usage, VkImageAspectFlags aspect, uint32_t width = 0, uint32_t height = 0);
+    Target create_target(VkFormat format, VkImageUsageFlags usage, VkImageAspectFlags aspect, uint32_t width = 0, uint32_t height = 0,
+                         uint32_t scale = 0);
+    Target rescaled(Target& t, uint32_t scale);  // an image of its shape at another scale, its picture scaled into it
     Target create_image(VkFormat format, VkImageUsageFlags usage, VkImageAspectFlags aspect, uint32_t width, uint32_t height);
     uint32_t present_scale_[2] = {0, 0};  // the render resolution the present pass's shaders were made for
     // FSR 1 (fsr/): EASU scales the frame to the size it's shown at, RCAS
@@ -415,7 +423,7 @@ private:
     void destroy();
 
     void record();                                   // makes sure the frame's command buffer is recording
-    void transition(Target& t, VkImageLayout to);
+    void transition(Target& t, VkImageLayout to, bool discard = false);  // discard: what it holds isn't wanted any more
     void begin_pass();                               // makes sure the render pass is open, applying pending clears
     // What ends a pass (for QILIN_GPU_STATS): each pass on a tile-based GPU
     // stores its attachments, and the one after loads them again.
@@ -423,6 +431,7 @@ private:
         Other, Present, Show, Flush, Write, Read, Submission, Upload, Destroy, Copy, Scale, CreateTarget, PackDepth, SetTarget, SampleTarget, Count
     };
     void end_pass(EndWhy why = EndWhy::Other);
+    bool pass_part_ = false;  // the open pass covers only FSR 3's scene, not the whole back buffer
     // QILIN_GPU_STATS=1: the GPU's work for the frames, printed every 300
     // frames: render passes, what their attachments load and store (the
     // memory traffic a tile-based GPU has for them), why each ended, clears
@@ -433,6 +442,7 @@ private:
         uint64_t color_loads = 0, color_clears = 0, depth_loads = 0, depth_clears = 0, depth_passes = 0;
         uint64_t loaded = 0, stored = 0, depth_stored = 0;  // bytes
         uint64_t ends[size_t(EndWhy::Count)] = {};
+        uint64_t shadow_marks = 0, shadow_mark_passes = 0;  // FSR 3's shadow mask (draw_shadow_marks)
         uint64_t clear_attachments = 0, uploads = 0, upload_bytes = 0, gamma_sets = 0, gamma_identity = 0;
         uint64_t textures = 0, texture_bytes = 0;
         uint64_t compact_textures[5] = {}, compact_bytes[5] = {};  // by Packing
@@ -475,6 +485,12 @@ private:
     Config config_;
     std::string device_name_;
     uint32_t validation_errors_ = 0;
+    // Each draw's state compared with what its command buffer was told
+    // (state_guard.hpp): with QILIN_CHECK_DRAW_STATE=1 or the validation
+    // layers asked for, and while the recorded draws are watched.
+    bool check_state_ = false, watch_recorded_ = false;
+    uint32_t state_errors_ = 0;
+    std::vector<RecordedDraw> recorded_;
 
     VkInstance instance_ = VK_NULL_HANDLE;
     VkDebugUtilsMessengerEXT messenger_ = VK_NULL_HANDLE;
@@ -538,6 +554,7 @@ public:
     bool takes_blocks() const override { return takes_blocks_; }
     bool wide_lines() const override { return wide_lines_; }
     bool wide_lines_ = false;
+    bool bias_clamp_ = false;  // the device limits a depth bias (depthBiasClamp)
     float line_width_max_ = 1;
     float lod_bias_max_ = 2;  // the device's maxSamplerLodBias (Vulkan promises at least 2)
     // The device's maxImageDimension2D (Vulkan promises 4096; phones often
@@ -588,7 +605,7 @@ private:
         uint32_t stencil_read = 0, stencil_write = 0, stencil_ref = 0;
         float blend[4] = {};
         bool bias_on = false;
-        float bias = 0, slope = 0, line = 0;
+        float bias = 0, slope = 0, bias_clamp = 0, line = 0;
         VkPrimitiveTopology topology = VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
         VkBuffer index_buffer = VK_NULL_HANDLE;  // bound at 0: a draw's indices are its firstIndex on
         VkIndexType index_type = VK_INDEX_TYPE_UINT32;
@@ -675,6 +692,7 @@ private:
         uint8_t depth = 0;  // the target has a depth-stencil attachment
         auto operator<=>(const PipelineKey&) const = default;
     };
+    static PipelineKey pipeline_key(const DrawCmd& cmd, bool depth);
     std::map<PipelineKey, VkPipeline> pipelines_;
     // The last pipeline found made, with its key: about two draws in three
     // have the same as the draw before (the map's search was 1.3% of the
@@ -682,7 +700,8 @@ private:
     PipelineKey found_key_{};
     VkPipeline found_ = VK_NULL_HANDLE;
     Costs costs_;
-    VkPipeline make_pipeline(const PipelineKey& k, VkShaderModule vs, VkShaderModule fs) const;
+    // marks: for FSR 3's shadow mask (draw_shadow_marks) instead of a frame, the most of each channel kept.
+    VkPipeline make_pipeline(const PipelineKey& k, VkShaderModule vs, VkShaderModule fs, bool marks = false) const;
     // A pipeline no draw has needed before is made on a thread of its own
     // (builder_), not on the game's: the draw that wants it, and every draw
     // after it, are kept (deferred_) and recorded in their order once it is
@@ -695,6 +714,7 @@ private:
         VkShaderModule vs = VK_NULL_HANDLE, fs = VK_NULL_HANDLE;
         VkPipeline made = VK_NULL_HANDLE;
         std::atomic<bool> done{false};  // made is set
+        bool ahead = false;             // no draw waits for it yet (prepare): after those one does
     };
     struct Builder {
         std::thread worker;
@@ -727,12 +747,15 @@ private:
         VkStencilOp stencil_fail = VK_STENCIL_OP_KEEP, stencil_pass = VK_STENCIL_OP_KEEP, stencil_depth_fail = VK_STENCIL_OP_KEEP;
         uint32_t stencil_read = 0, stencil_write = 0, stencil_ref = 0;
         float blend[4] = {};
-        float bias = 0, slope = 0, line = 1;
+        float bias = 0, slope = 0, bias_clamp = 0, line = 1;
         VkPrimitiveTopology topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
         uint32_t count = 0, first_index = 0;  // vertices, or indices from first_index
+        bool floor_projection = false;        // DrawCmd::floor_projection
+        bool mark = false;                    // the same drawn again for FSR 3's shadow mask (mark_shadow)
     };
     std::vector<DrawRecord> deferred_;
     void record_draw(const DrawRecord& r);
+    void check_recorded(const DrawRecord& r);
     // FSR 3's motion of things that move on their own (DrawCmd::
     // vs_uniforms_before): each such draw of the scene kept, with last
     // frame's uniforms in the ring beside this frame's, and drawn again at
@@ -760,6 +783,32 @@ private:
     bool make_object_motion();
     VkPipeline object_motion_pipeline(const ObjectMotion& m);
     void draw_object_motion(Target& depth);
+    // FSR 3's mask for the projected shadows (DrawCmd::floor_projection). A
+    // shadow moves over a floor that has only the camera's motion, so the
+    // upscaler carried last frame's shadow along with the floor and blended
+    // it into this one's: ghosts behind a walking character, a shimmer about
+    // one that moves its arms. Each projection of the scene is drawn again
+    // into a mask of the scene's size (its program and combiners as they
+    // are, the same depth test), at the end of its pass: the one shadow
+    // texture still holds that character then. At the scene's end the pixels
+    // whose floor had something else projected on it last frame are marked
+    // (fsr3_shadows.frag), and the upscaler takes them from this frame.
+    // QILIN_FSR3_NO_SHADOW_MASK=1 leaves it out, to compare.
+    std::vector<DrawRecord> shadow_marks_;  // this pass's projections
+    std::map<PipelineKey, VkPipeline> shadow_mark_pipelines_;
+    Target shadow_masks_[2]{}, shadow_moved_{};  // this frame's projections and last frame's (by turns), and the mask
+    uint32_t shadow_mask_at_ = 0;                // which of the two is this frame's
+    bool shadow_mask_drawn_ = false, shadow_mask_before_ = false;  // this frame's, last frame's has something in it
+    float shadow_mask_jitter_[2] = {};           // last frame's
+    uint32_t shadow_mark_passes_ = 0, shadow_mark_most_ = 0;  // this frame's passes, and at most
+    int shadow_mask_ready_ = -1;                 // as fsr3_ready_
+    VkDescriptorSetLayout shadow_set_layout_ = VK_NULL_HANDLE;
+    VkPipelineLayout shadow_layout_ = VK_NULL_HANDLE;
+    VkPipeline shadow_pipeline_ = VK_NULL_HANDLE;
+    bool make_shadow_mask();
+    void mark_shadow(const DrawCmd& c, const DrawRecord& r);
+    void draw_shadow_marks();
+    VkImageView mark_moved_shadows(bool history);  // the mask, or none: nothing moved
     void flush_deferred();
     // The pipeline library: what each pipeline was made from (the vertex
     // program and the combiners, not their SPIR-V, which changes with the
@@ -1247,6 +1296,9 @@ void VulkanRenderer::create_device() {
     f2.features.largePoints = have.largePoints;
     // Lines wider than a pixel (D3D's LineWidth), where the device has them.
     f2.features.wideLines = have.wideLines;
+    // A limit on the depth bias (the projected shadows'), where the device has it.
+    f2.features.depthBiasClamp = have.depthBiasClamp;
+    bias_clamp_ = have.depthBiasClamp;
     // Anisotropic filtering (a setting), where the device has it.
     f2.features.samplerAnisotropy = have.samplerAnisotropy;
     if (have.samplerAnisotropy) {
@@ -1288,6 +1340,11 @@ void VulkanRenderer::create_device() {
     info.ppEnabledExtensionNames = extensions.data();
     check(vkCreateDevice(gpu_, &info, nullptr, &device_), "vkCreateDevice");
     volkLoadDevice(device_);
+    {
+        const char* e = std::getenv("QILIN_CHECK_DRAW_STATE");
+        check_state_ = config_.validation || (e && *e == '1');
+        if (check_state_) state_guard::install();
+    }
     vkGetDeviceQueue(device_, queue_family_, 0, &queue_);
     load_pipeline_cache();
     start_saver();
@@ -1317,11 +1374,16 @@ uint32_t VulkanRenderer::memory_type(uint32_t allowed, VkMemoryPropertyFlags wan
 }
 
 Target VulkanRenderer::create_target(VkFormat format, VkImageUsageFlags usage, VkImageAspectFlags aspect, uint32_t width,
-                                     uint32_t height) {
-    Target t = create_image(format, usage, aspect, (width ? width : config_.width) * config_.scale_x,
-                            (height ? height : config_.height) * config_.scale_y);
-    t.sx = config_.scale_x;
-    t.sy = config_.scale_y;
+                                     uint32_t height, uint32_t scale) {
+    if (!width) width = config_.width;
+    if (!height) height = config_.height;
+    // A scale of its own: no larger than the device's images take.
+    const uint32_t own = scale ? std::clamp(max_image_2d_ / std::max(width, height), 1u, scale) : 0;
+    const uint32_t sx = own ? own : config_.scale_x, sy = own ? own : config_.scale_y;
+    Target t = create_image(format, usage, aspect, width * sx, height * sy);
+    t.sx = sx;
+    t.sy = sy;
+    t.own_scale = own != 0;
     return t;
 }
 
@@ -1350,6 +1412,7 @@ Target VulkanRenderer::create_image(VkFormat format, VkImageUsageFlags usage, Vk
         spare_targets_.erase(spare_targets_.begin() + ptrdiff_t(i));
         t.layout = VK_IMAGE_LAYOUT_UNDEFINED;
         t.sx = t.sy = 1;
+        t.own_scale = false;
         return t;
     }
     Target t;
@@ -1481,6 +1544,13 @@ void VulkanRenderer::destroy() {
         if (motion_layout_) vkDestroyPipelineLayout(device_, motion_layout_, nullptr);
         if (motion_set_layout_) vkDestroyDescriptorSetLayout(device_, motion_set_layout_, nullptr);
         if (motion_pool_) vkDestroyDescriptorPool(device_, motion_pool_, nullptr);
+        for (auto& [key, p] : shadow_mark_pipelines_)
+            if (p) vkDestroyPipeline(device_, p, nullptr);
+        if (shadow_pipeline_) vkDestroyPipeline(device_, shadow_pipeline_, nullptr);
+        if (shadow_layout_) vkDestroyPipelineLayout(device_, shadow_layout_, nullptr);
+        if (shadow_set_layout_) vkDestroyDescriptorSetLayout(device_, shadow_set_layout_, nullptr);
+        for (Target* t : {&shadow_masks_[0], &shadow_masks_[1], &shadow_moved_})
+            if (t->image) drop_target(*t);
         fsr3_upscale_shutdown();
         fsr3_fg_shutdown();
         for (Target* t : {&fg_hudless_, &fg_with_hud_, &fg_out_})
@@ -1567,7 +1637,7 @@ void VulkanRenderer::record() {
     }
 }
 
-void VulkanRenderer::transition(Target& t, VkImageLayout to) {
+void VulkanRenderer::transition(Target& t, VkImageLayout to, bool discard) {
     // Dynamic-rendering instances have no implicit external dependency: a
     // layout kept from one pass to the next still needs a barrier to order
     // the first pass's writes before the second's.
@@ -1577,7 +1647,9 @@ void VulkanRenderer::transition(Target& t, VkImageLayout to) {
     VkImageMemoryBarrier2 b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
     layout_use(t.layout, b.srcStageMask, b.srcAccessMask);
     layout_use(to, b.dstStageMask, b.dstAccessMask);
-    b.oldLayout = t.layout;
+    // (Still after the last use of it: only its contents are let go, so a GPU
+    // that keeps them compressed has nothing to carry over.)
+    b.oldLayout = discard ? VK_IMAGE_LAYOUT_UNDEFINED : t.layout;
     b.newLayout = to;
     b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     b.image = t.image;
@@ -1593,7 +1665,7 @@ void VulkanRenderer::begin_pass() {
     if (pass_open_) return;
     record();
     Target& back = target();
-    transition(back, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    transition(back, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, pending_.color);  // (each silhouette starts with a whole clear)
     VkRenderingAttachmentInfo color{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
     color.imageView = back.view;
     color.imageLayout = back.layout;
@@ -1602,12 +1674,21 @@ void VulkanRenderer::begin_pass() {
     color.clearValue.color = pending_.color_value;
     VkRenderingAttachmentInfo depth{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO}, stencil{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
     VkRenderingInfo info{VK_STRUCTURE_TYPE_RENDERING_INFO};
-    info.renderArea = {{0, 0}, {back.width, back.height}};
+    // FSR 3's scene in the back buffer's top left: a pass that clears nothing
+    // loads and stores only that. Each character's shadow ends the pass and
+    // starts it again (its silhouette goes into a texture between), and a
+    // tile-based GPU read and wrote the whole buffer each time, four times
+    // the scene in Performance mode.
+    pass_part_ = in_scene() && !pending_.color && !pending_.depth && !pending_.stencil &&
+                 (scene_.width < back.width || scene_.height < back.height);
+    const VkExtent2D area = pass_part_ ? VkExtent2D{scene_.width, scene_.height} : VkExtent2D{back.width, back.height};
+    info.renderArea = {{0, 0}, area};
     info.layerCount = 1;
     info.colorAttachmentCount = 1;
     info.pColorAttachments = &color;
     if (Target* dt = depth_target()) {
-        transition(*dt, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+        transition(*dt, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                   pending_.depth && pending_.stencil && dt->width == back.width && dt->height == back.height);  // (one larger keeps the rest)
         depth.imageView = stencil.imageView = dt->view;
         depth.imageLayout = stencil.imageLayout = dt->layout;
         depth.storeOp = stencil.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
@@ -1623,13 +1704,13 @@ void VulkanRenderer::begin_pass() {
         GpuStats& s = stats_;
         ++s.passes;
         s.target_passes += current_rt_ != 0;
-        s.pass_color = VkDeviceSize(back.width) * back.height * 4;
+        s.pass_color = VkDeviceSize(area.width) * area.height * 4;
         s.color_clears += pending_.color, s.color_loads += !pending_.color;
         if (!pending_.color) s.loaded += s.pass_color;
         s.pass_depth = 0;
         if (Target* dt = depth_target()) {
             ++s.depth_passes;
-            s.pass_depth = VkDeviceSize(dt->width) * dt->height * (depth_format_ == VK_FORMAT_D24_UNORM_S8_UINT ? 4 : 5);
+            s.pass_depth = VkDeviceSize(pass_part_ ? area.width : dt->width) * (pass_part_ ? area.height : dt->height) * (depth_format_ == VK_FORMAT_D24_UNORM_S8_UINT ? 4 : 5);
             const bool cleared = pending_.depth && pending_.stencil;  // both aspects: nothing of it read
             s.depth_clears += cleared, s.depth_loads += !cleared;
             if (!cleared) s.loaded += s.pass_depth;
@@ -1655,6 +1736,7 @@ void VulkanRenderer::end_pass(EndWhy why) {
         stats_.depth_stored += stats_.pass_depth;
         if (stats_.pass_depth) stats_.depth_unread[stats_.pass_depth_image] = stats_.pass_depth;
     }
+    if (!shadow_marks_.empty()) draw_shadow_marks();
 }
 
 void VulkanRenderer::print_stats() {
@@ -1673,6 +1755,9 @@ void VulkanRenderer::print_stats() {
     if (times_)
         std::fprintf(stderr, "qilin: gpu stats: the GPU busy %.2f ms a frame, the present pass (SMAA, FSR, scaling, the menu) %.2f ms of it\n",
                      s.gpu_ms / f, s.present_ms / f);
+    if (s.shadow_marks)
+        std::fprintf(stderr, "qilin: gpu stats: FSR 3's shadow mask: %.2f projections drawn into it a frame, in %.2f passes\n",
+                     double(s.shadow_marks) / f, double(s.shadow_mark_passes) / f);
     if (fg_made_) std::fprintf(stderr, "qilin: gpu stats: frame generation has made %llu frames\n", (unsigned long long)fg_made_);
     static const char* const kWhy[] = {"other", "present", "show", "flush", "write", "read", "submission", "upload", "destroy",
                                        "copy", "scale", "create target", "pack depth", "set target", "sample target"};
@@ -1712,6 +1797,7 @@ void VulkanRenderer::clear(const Rect* rects, uint32_t count, uint32_t flags, co
     VkClearColorValue color{};
     for (int k = 0; k < 4; ++k) color.float32[k] = rgba[k];
 
+    if (whole && pass_open_ && pass_part_) end_pass();  // (it covers the scene alone: the clear is all of the buffer)
     if (whole && !pass_open_) {  // becomes the load operation of the pass that follows
         if (flags & kClearColor) pending_.color = true, pending_.color_value = color;
         if (flags & kClearDepth) pending_.depth = true, pending_.depth_value = depth;
@@ -2886,6 +2972,9 @@ void VulkanRenderer::start_scene() {
     const bool was = scene_.active;
     scene_.asked = scene_.ended = scene_.active = false;
     object_motion_.clear();
+    shadow_marks_.clear();
+    shadow_mask_drawn_ = false;
+    shadow_mark_passes_ = 0;
     if (!wanted) {
         scene_.reset = true;
         return;
@@ -3164,7 +3253,7 @@ void VulkanRenderer::draw_object_motion(Target& depth) {
         vkCmdSetCullMode(cmd_, r.cull);
         vkCmdSetFrontFace(cmd_, r.front);
         vkCmdSetDepthBiasEnable(cmd_, r.bias_on);
-        vkCmdSetDepthBias(cmd_, r.bias, 0.0f, r.slope);
+        vkCmdSetDepthBias(cmd_, r.bias, r.bias_clamp, r.slope);
         vkCmdSetPrimitiveTopology(cmd_, r.topology);
         if (r.indexed) {
             vkCmdBindIndexBuffer(cmd_, ring_, 0, r.index_u16 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
@@ -3180,6 +3269,212 @@ void VulkanRenderer::draw_object_motion(Target& depth) {
     mb.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
     vkCmdPipelineBarrier2(cmd_, &dep);
     drawn_.valid = false;  // its pipeline, sets and buffers are these now
+}
+
+// FSR 3's shadow mask: the pass that marks what moved (fsr3_shadows.frag),
+// from this frame's projections, last frame's and the motion.
+bool VulkanRenderer::make_shadow_mask() {
+    if (const char* e = std::getenv("QILIN_FSR3_NO_SHADOW_MASK"); e && *e == '1') return false;
+    // Each character's projection is a pass of its own: all of them on a
+    // discrete GPU, the nearest few (the game draws them nearest first)
+    // where passes cost memory traffic.
+    VkPhysicalDeviceProperties props{};
+    vkGetPhysicalDeviceProperties(gpu_, &props);
+    shadow_mark_most_ = props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 64 : 8;
+    VkDescriptorSetLayoutBinding b[3]{};
+    for (uint32_t i = 0; i < 3; ++i) {
+        b[i].binding = i;
+        b[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        b[i].descriptorCount = 1;
+        b[i].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    }
+    VkDescriptorSetLayoutCreateInfo sl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    sl.bindingCount = 3;
+    sl.pBindings = b;
+    if (vkCreateDescriptorSetLayout(device_, &sl, nullptr, &shadow_set_layout_) != VK_SUCCESS) return false;
+    const VkPushConstantRange push{VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16};
+    VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    pl.setLayoutCount = 1;
+    pl.pSetLayouts = &shadow_set_layout_;
+    pl.pushConstantRangeCount = 1;
+    pl.pPushConstantRanges = &push;
+    if (vkCreatePipelineLayout(device_, &pl, nullptr, &shadow_layout_) != VK_SUCCESS) return false;
+    VkShaderModule modules[2] = {};
+    VkPipelineShaderStageCreateInfo stages[2]{};
+    bool ok = true;
+    for (int i = 0; i < 2; ++i) {
+        size_t bytes = 0;
+        VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        mi.pCode = fsr3::shadows_shader(i == 1, &bytes);
+        mi.codeSize = bytes;
+        ok = ok && vkCreateShaderModule(device_, &mi, nullptr, &modules[i]) == VK_SUCCESS;
+        stages[i].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        stages[i].stage = i ? VK_SHADER_STAGE_FRAGMENT_BIT : VK_SHADER_STAGE_VERTEX_BIT;
+        stages[i].module = modules[i];
+        stages[i].pName = "main";
+    }
+    VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+    ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+    vp.viewportCount = vp.scissorCount = 1;
+    VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+    rs.polygonMode = VK_POLYGON_MODE_FILL;
+    rs.lineWidth = 1.0f;
+    VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkPipelineDepthStencilStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+    VkPipelineColorBlendAttachmentState att{};
+    att.colorWriteMask = VK_COLOR_COMPONENT_R_BIT;
+    VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+    cb.attachmentCount = 1;
+    cb.pAttachments = &att;
+    const VkDynamicState dynamic[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    VkPipelineDynamicStateCreateInfo dyn{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+    dyn.dynamicStateCount = 2;
+    dyn.pDynamicStates = dynamic;
+    const VkFormat format = VK_FORMAT_R8_UNORM;
+    VkPipelineRenderingCreateInfo ri{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
+    ri.colorAttachmentCount = 1;
+    ri.pColorAttachmentFormats = &format;
+    VkGraphicsPipelineCreateInfo info{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+    info.pNext = &ri;
+    info.stageCount = 2;
+    info.pStages = stages;
+    info.pVertexInputState = &vi;
+    info.pInputAssemblyState = &ia;
+    info.pViewportState = &vp;
+    info.pRasterizationState = &rs;
+    info.pMultisampleState = &ms;
+    info.pDepthStencilState = &ds;
+    info.pColorBlendState = &cb;
+    info.pDynamicState = &dyn;
+    info.layout = shadow_layout_;
+    ok = ok && vkCreateGraphicsPipelines(device_, pipeline_cache_, 1, &info, nullptr, &shadow_pipeline_) == VK_SUCCESS;
+    for (VkShaderModule m : modules)
+        if (m) vkDestroyShaderModule(device_, m, nullptr);
+    if (!ok) std::fprintf(stderr, "qilin: FSR 3: no shadow mask (its pass couldn't be made)\n");
+    return ok;
+}
+
+// The pass's projections (mark_shadow) into the mask, its depth buffer only tested against.
+void VulkanRenderer::draw_shadow_marks() {
+    const std::vector<DrawRecord> marks = std::exchange(shadow_marks_, {});
+    Target* depth = depth_target();
+    if (!depth || !scene_.width || !scene_.height) return;
+    if (shadow_masks_[0].width != scene_.width || shadow_masks_[0].height != scene_.height) {
+        for (Target& t : shadow_masks_) {
+            if (t.image) dead_targets_.push_back(t);  // (a frame on its way may still read it)
+            t = create_image(VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                             VK_IMAGE_ASPECT_COLOR_BIT, scene_.width, scene_.height);
+        }
+        shadow_mask_drawn_ = shadow_mask_before_ = false;
+    }
+    Target& mask = shadow_masks_[shadow_mask_at_];
+    transition(mask, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    transition(*depth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+    VkRenderingAttachmentInfo color{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO}, ds{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+    color.imageView = mask.view;
+    color.imageLayout = mask.layout;
+    color.loadOp = shadow_mask_drawn_ ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR;
+    color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    ds.imageView = depth->view;
+    ds.imageLayout = depth->layout;
+    ds.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD, ds.storeOp = VK_ATTACHMENT_STORE_OP_NONE;  // only tested against
+    VkRenderingInfo info{VK_STRUCTURE_TYPE_RENDERING_INFO};
+    info.renderArea = {{0, 0}, {scene_.width, scene_.height}};
+    info.layerCount = 1;
+    info.colorAttachmentCount = 1;
+    info.pColorAttachments = &color;
+    info.pDepthAttachment = info.pStencilAttachment = &ds;
+    vkCmdBeginRendering(cmd_, &info);
+    for (const DrawRecord& m : marks) record_draw(m);
+    vkCmdEndRendering(cmd_);
+    shadow_mask_drawn_ = true;
+    ++shadow_mark_passes_;
+    if (stats_.on) stats_.shadow_marks += marks.size(), ++stats_.shadow_mark_passes;
+}
+
+// At the scene's end, the motion written: the mask of the pixels whose floor
+// had something else projected on it last frame, in GENERAL. None without
+// projections in either frame, or without a last frame to compare with.
+VkImageView VulkanRenderer::mark_moved_shadows(bool history) {
+    const bool drawn = std::exchange(shadow_mask_drawn_, false), before = std::exchange(shadow_mask_before_, drawn);
+    const float jitter[2] = {shadow_mask_jitter_[0] - scene_.jitter_x, shadow_mask_jitter_[1] - scene_.jitter_y};
+    shadow_mask_jitter_[0] = scene_.jitter_x, shadow_mask_jitter_[1] = scene_.jitter_y;
+    Target &now = shadow_masks_[shadow_mask_at_], &was = shadow_masks_[shadow_mask_at_ ^ 1];
+    shadow_mask_at_ ^= 1;
+    if (!history || (!drawn && !before)) return VK_NULL_HANDLE;
+    auto pass = [&](Target& t, VkAttachmentLoadOp load, auto&& body) {
+        transition(t, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        VkRenderingAttachmentInfo color{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+        color.imageView = t.view;
+        color.imageLayout = t.layout;
+        color.loadOp = load, color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        VkRenderingInfo info{VK_STRUCTURE_TYPE_RENDERING_INFO};
+        info.renderArea = {{0, 0}, {t.width, t.height}};
+        info.layerCount = 1;
+        info.colorAttachmentCount = 1;
+        info.pColorAttachments = &color;
+        vkCmdBeginRendering(cmd_, &info);
+        body();
+        vkCmdEndRendering(cmd_);
+    };
+    // The frame of the two that had no projection: empty.
+    if (!drawn) pass(now, VK_ATTACHMENT_LOAD_OP_CLEAR, [] {});
+    if (!before) pass(was, VK_ATTACHMENT_LOAD_OP_CLEAR, [] {});
+    transition(now, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    transition(was, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    if (shadow_moved_.width != now.width || shadow_moved_.height != now.height) {
+        if (shadow_moved_.image) dead_targets_.push_back(shadow_moved_);
+        shadow_moved_ = create_image(VK_FORMAT_R8_UNORM, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                                     VK_IMAGE_ASPECT_COLOR_BIT, now.width, now.height);
+    }
+    // The motion's writes (the camera's pass, then the objects' draws) before this pass reads them.
+    VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+    mb.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+    mb.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+    mb.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+    mb.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+    VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    dep.memoryBarrierCount = 1;
+    dep.pMemoryBarriers = &mb;
+    vkCmdPipelineBarrier2(cmd_, &dep);
+    VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    ai.descriptorPool = descriptor_pool_;
+    ai.descriptorSetCount = 1;
+    ai.pSetLayouts = &shadow_set_layout_;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    check(vkAllocateDescriptorSets(device_, &ai, &set), "vkAllocateDescriptorSets");
+    SamplerDesc linear;
+    linear.u = linear.v = Address::Clamp;
+    linear.anisotropy = 0;
+    const VkSampler s = sampler(linear);
+    const VkDescriptorImageInfo images[3] = {{s, now.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+                                             {s, was.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+                                             {s, fsr3_.motion_view(), VK_IMAGE_LAYOUT_GENERAL}};
+    VkWriteDescriptorSet w[3]{};
+    for (uint32_t i = 0; i < 3; ++i) {
+        w[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        w[i].dstSet = set, w[i].dstBinding = i, w[i].descriptorCount = 1;
+        w[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        w[i].pImageInfo = &images[i];
+    }
+    vkUpdateDescriptorSets(device_, 3, w, 0, nullptr);
+    pass(shadow_moved_, VK_ATTACHMENT_LOAD_OP_DONT_CARE, [&] {
+        const VkViewport viewport{0, 0, float(now.width), float(now.height), 0, 1};
+        const VkRect2D scissor{{0, 0}, {now.width, now.height}};
+        const float push[4] = {1.0f / float(now.width), 1.0f / float(now.height), jitter[0], jitter[1]};
+        vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, shadow_pipeline_);
+        vkCmdSetViewport(cmd_, 0, 1, &viewport);
+        vkCmdSetScissor(cmd_, 0, 1, &scissor);
+        vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, shadow_layout_, 0, 1, &set, 0, nullptr);
+        vkCmdPushConstants(cmd_, shadow_layout_, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof push, push);
+        vkCmdDraw(cmd_, 3, 1, 0, 0);
+    });
+    transition(shadow_moved_, VK_IMAGE_LAYOUT_GENERAL);
+    drawn_.valid = false;  // its pipeline and sets are this pass's now
+    return shadow_moved_.view;
 }
 
 void VulkanRenderer::finish_scene(const SceneEnd* s) {
@@ -3234,6 +3529,7 @@ void VulkanRenderer::finish_scene(const SceneEnd* s) {
     in.reset = scene_.reset || !camera || s->cut;
     in.hdr = false;
     in.sharpness = picture_.sharpness;
+    in.reactive = mark_moved_shadows(!in.reset);
     if (!fsr3_upscale_record(cmd_, in)) {
         // Off from the next frame (this one's scene stays as it was drawn).
         std::fprintf(stderr, "qilin: FSR 3 is off: the upscaler failed\n");
@@ -3352,7 +3648,6 @@ void VulkanRenderer::write(Target& t, const Image& im, uint32_t x0, uint32_t y0)
                 std::memcpy(bgra, px, 4);
             }
         });
-        const bool was_open = pass_open_;
         end_pass(EndWhy::Write);
         record();
         Target& u = upload_scratch_;
@@ -3371,7 +3666,9 @@ void VulkanRenderer::write(Target& t, const Image& im, uint32_t x0, uint32_t y0)
         blit.dstOffsets[1] = {int32_t(right), int32_t(bottom), 1};
         vkCmdBlitImage(cmd_, u.image, u.layout, t.image, t.layout, 1, &blit, VK_FILTER_NEAREST);
         if (before == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) transition(t, before);
-        if (was_open) begin_pass();
+        // (The pass isn't opened again here, nor where a target is made: the
+        // next draw or clear does, and it is usually into another target. On
+        // a tile-based GPU the frame was loaded and stored whole for nothing.)
         return;
     }
     const uint32_t w = im.width * t.sx, h = im.height * t.sy;
@@ -3394,7 +3691,6 @@ void VulkanRenderer::write(Target& t, const Image& im, uint32_t x0, uint32_t y0)
             for (uint32_t k = 0; k < t.sy; ++k) std::memcpy(bgra + (size_t(gy) * t.sy + k) * row_bytes, row.data(), row_bytes);
         }
     });
-    const bool was_open = pass_open_;
     end_pass(EndWhy::Write);
     record();
     const VkImageLayout before = t.layout;  // a render target goes back to being sampled
@@ -3405,7 +3701,6 @@ void VulkanRenderer::write(Target& t, const Image& im, uint32_t x0, uint32_t y0)
     r.imageExtent = {w, h, 1};
     vkCmdCopyBufferToImage(cmd_, staging, t.image, t.layout, 1, &r);
     if (before == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) transition(t, before);
-    if (was_open) begin_pass();
 }
 
 // The front buffer as present_through_pass shows it at width × height,
@@ -4099,14 +4394,37 @@ bool library_read(std::string_view& in, vsh::Program& p, nv2a::CombinerSetup& cs
 
 }  // namespace
 
-VkPipeline VulkanRenderer::pipeline(const DrawCmd& c, std::shared_ptr<Build>* pending) {
+VulkanRenderer::PipelineKey VulkanRenderer::pipeline_key(const DrawCmd& c, bool depth) {
     PipelineKey k;
     k.vs = c.vs_key, k.fs = c.fs_key, k.inputs = c.inputs, k.constant_inputs = c.constant_inputs & c.inputs, k.primitive = topology_class(c.primitive);
-    k.blend = c.blend, k.write_mask = c.write_mask, k.depth = target_has_depth();
+    k.blend = c.blend, k.write_mask = c.write_mask, k.depth = depth;
     if (c.blend) {
         k.factors[0] = uint8_t(c.src_color), k.factors[1] = uint8_t(c.dst_color), k.factors[2] = uint8_t(c.src_alpha), k.factors[3] = uint8_t(c.dst_alpha);
         k.ops[0] = uint8_t(c.color_op), k.ops[1] = uint8_t(c.alpha_op);
     }
+    return k;
+}
+
+// Queued behind the pipelines draws are waiting for. One the library knows is
+// made already, or about to be; without the builder's thread
+// (QILIN_SYNC_PIPELINES) the draw makes it.
+void VulkanRenderer::prepare(const DrawCmd& c) {
+    if (!builder_.worker.joinable()) return;
+    const PipelineKey k = pipeline_key(c, true);
+    if (pipelines_.contains(k) || building_.contains(k) || library_.sources.contains(k)) return;
+    auto b = std::make_shared<Build>();
+    b->key = k, b->vs = shader(c.vs_key, c.vs_code), b->fs = shader(c.fs_key, c.fs_code), b->ahead = true;
+    building_[k] = b;
+    record_in_library(k, c);
+    {
+        std::lock_guard<std::mutex> hold(builder_.lock);
+        builder_.queue.push_back(b);
+    }
+    builder_.wake.notify_one();
+}
+
+VkPipeline VulkanRenderer::pipeline(const DrawCmd& c, std::shared_ptr<Build>* pending) {
+    const PipelineKey k = pipeline_key(c, target_has_depth());
     if (found_ && k == found_key_) return found_;
     if (auto it = pipelines_.find(k); it != pipelines_.end()) {
         found_key_ = k, found_ = it->second;
@@ -4115,6 +4433,10 @@ VkPipeline VulkanRenderer::pipeline(const DrawCmd& c, std::shared_ptr<Build>* pe
     if (auto it = building_.find(k); it != building_.end()) {  // asked for already
         const std::shared_ptr<Build> b = it->second;
         if (deferred_.empty() && b->done) return take_build(b);
+        if (b->ahead) {  // now a draw waits for it
+            std::lock_guard<std::mutex> hold(builder_.lock);
+            b->ahead = false;
+        }
         *pending = b;
         return VK_NULL_HANDLE;
     }
@@ -4171,8 +4493,10 @@ void VulkanRenderer::start_builder() {
                 std::unique_lock<std::mutex> hold(builder_.lock);
                 builder_.wake.wait(hold, [&] { return builder_.stop || !builder_.queue.empty(); });
                 if (builder_.stop) return;
-                b = builder_.queue.front();
-                builder_.queue.pop_front();
+                auto next = std::ranges::find_if(builder_.queue, [](const std::shared_ptr<Build>& q) { return !q->ahead; });
+                if (next == builder_.queue.end()) next = builder_.queue.begin();
+                b = *next;
+                builder_.queue.erase(next);
             }
             const VkPipeline p = make_pipeline(b->key, b->vs, b->fs);
             {
@@ -4233,7 +4557,7 @@ void VulkanRenderer::flush_deferred() {
 
 // A draw pipeline for the key's state and these shaders. Reads only what
 // stays the same after init, so the library's worker makes them too.
-VkPipeline VulkanRenderer::make_pipeline(const PipelineKey& k, VkShaderModule vs, VkShaderModule fs) const {
+VkPipeline VulkanRenderer::make_pipeline(const PipelineKey& k, VkShaderModule vs, VkShaderModule fs, bool marks) const {
     VkPipelineShaderStageCreateInfo stages[2]{};
     stages[0].sType = stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
@@ -4277,6 +4601,12 @@ VkPipeline VulkanRenderer::make_pipeline(const PipelineKey& k, VkShaderModule vs
         att.alphaBlendOp = VkBlendOp(k.ops[1]);
     }
     att.colorWriteMask = k.write_mask;
+    if (marks) {
+        att.blendEnable = VK_TRUE;
+        att.srcColorBlendFactor = att.dstColorBlendFactor = att.srcAlphaBlendFactor = att.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        att.colorBlendOp = att.alphaBlendOp = VK_BLEND_OP_MAX;
+        att.colorWriteMask = 0xF;
+    }
     VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
     cb.attachmentCount = 1;
     cb.pAttachments = &att;
@@ -4289,7 +4619,7 @@ VkPipeline VulkanRenderer::make_pipeline(const PipelineKey& k, VkShaderModule vs
     VkPipelineDynamicStateCreateInfo dyn{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
     dyn.dynamicStateCount = uint32_t(std::size(dynamic));
     dyn.pDynamicStates = dynamic;
-    const VkFormat color_format = VK_FORMAT_B8G8R8A8_UNORM;
+    const VkFormat color_format = marks ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_B8G8R8A8_UNORM;
     VkPipelineRenderingCreateInfo ri{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
     ri.colorAttachmentCount = 1;
     ri.pColorAttachmentFormats = &color_format;
@@ -4871,6 +5201,43 @@ void VulkanRenderer::copy_frame_to_target(uint32_t frame_index, uint32_t target_
     if (copying) transition(to, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 }
 
+Target VulkanRenderer::rescaled(Target& t, uint32_t scale) {
+    Target n = create_target(t.format, t.usage, t.aspect, t.width / t.sx, t.height / t.sy, scale);
+    const VkImageLayout was = t.layout;
+    transition(n, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    if (t.aspect == VK_IMAGE_ASPECT_COLOR_BIT) {
+        transition(t, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        VkImageBlit blit{};
+        blit.srcSubresource = blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        blit.srcOffsets[1] = {int32_t(t.width), int32_t(t.height), 1};
+        blit.dstOffsets[1] = {int32_t(n.width), int32_t(n.height), 1};
+        vkCmdBlitImage(cmd_, t.image, t.layout, n.image, n.layout, 1, &blit, VK_FILTER_LINEAR);
+        if (was == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) transition(n, was);  // sampled between passes, as it was
+    } else {
+        const VkClearDepthStencilValue zero{};
+        const VkImageSubresourceRange range{n.aspect, 0, 1, 0, 1};
+        vkCmdClearDepthStencilImage(cmd_, n.image, n.layout, &zero, 1, &range);
+    }
+    return n;
+}
+
+void VulkanRenderer::set_target_scale(uint32_t id, uint32_t scale) {
+    auto it = render_targets_.find(id);
+    if (it == render_targets_.end()) return;
+    Target& t = it->second;
+    const uint32_t most = std::max(max_image_2d_ / std::max(t.width / t.sx, t.height / t.sy), 1u);
+    const uint32_t x = scale ? std::min(scale, most) : config_.scale_x, y = scale ? std::min(scale, most) : config_.scale_y;
+    if (x == t.sx && y == t.sy) {
+        t.own_scale = scale != 0;
+        return;
+    }
+    end_pass(EndWhy::Scale);
+    record();
+    const Target n = rescaled(t, scale);
+    dead_targets_.push_back(t);  // draws before this may still sample it
+    t = n;
+}
+
 void VulkanRenderer::set_resolution_scale(uint32_t x, uint32_t y) {
     x = std::clamp<uint32_t>(x, 1, 8), y = std::clamp<uint32_t>(y, 1, 8);
     // (No larger than the device's images take: see init.)
@@ -4884,29 +5251,19 @@ void VulkanRenderer::set_resolution_scale(uint32_t x, uint32_t y) {
     std::vector<Target> old;
     record();
     auto remake = [&](Target& t) {
-        Target n = create_target(t.format, t.usage, t.aspect, t.width / t.sx, t.height / t.sy);
-        const VkImageLayout was = t.layout;
-        transition(n, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-        if (t.aspect == VK_IMAGE_ASPECT_COLOR_BIT) {
-            transition(t, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-            VkImageBlit blit{};
-            blit.srcSubresource = blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            blit.srcOffsets[1] = {int32_t(t.width), int32_t(t.height), 1};
-            blit.dstOffsets[1] = {int32_t(n.width), int32_t(n.height), 1};
-            vkCmdBlitImage(cmd_, t.image, t.layout, n.image, n.layout, 1, &blit, VK_FILTER_LINEAR);
-            if (was == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) transition(n, was);  // sampled between passes, as it was
-        } else {
-            const VkClearDepthStencilValue zero{};
-            const VkImageSubresourceRange range{n.aspect, 0, 1, 0, 1};
-            vkCmdClearDepthStencilImage(cmd_, n.image, n.layout, &zero, 1, &range);
-        }
+        const Target n = rescaled(t, 0);
         old.push_back(t);
         t = n;
     };
     for (Target& t : color_) remake(t);
     if (depth_.image) remake(depth_);
-    for (auto& [id, t] : render_targets_) remake(t);
+    for (auto& [id, t] : render_targets_)
+        if (!t.own_scale) remake(t);  // (a dying character's silhouette, drawn once, stays as sharp as it was)
     for (auto& [id, t] : depth_targets_) remake(t);
+    // The scene FSR 3 was to draw next was of the old size (and may not fit
+    // the new images): this frame is drawn as it is, the next starts afresh.
+    scene_.active = false;
+    scene_.reset = true;
     submit();
     wait_idle();
     drop_spare_targets();  // at the old render resolution's sizes
@@ -4925,12 +5282,11 @@ void VulkanRenderer::set_resolution_scale(uint32_t x, uint32_t y) {
     drawn_.valid = false;
 }
 
-uint32_t VulkanRenderer::create_render_target(uint32_t width, uint32_t height) {
+uint32_t VulkanRenderer::create_render_target(uint32_t width, uint32_t height, uint32_t scale) {
     Target t = create_target(VK_FORMAT_B8G8R8A8_UNORM,
                              VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                                  VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-                             VK_IMAGE_ASPECT_COLOR_BIT, width, height);
-    const bool was_open = pass_open_;
+                             VK_IMAGE_ASPECT_COLOR_BIT, width, height, scale);
     end_pass(EndWhy::CreateTarget);
     record();
     transition(t, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
@@ -4940,7 +5296,6 @@ uint32_t VulkanRenderer::create_render_target(uint32_t width, uint32_t height) {
     transition(t, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     const uint32_t id = next_texture_++;
     render_targets_[id] = t;
-    if (was_open) begin_pass();
     return id;
 }
 
@@ -4949,7 +5304,6 @@ uint32_t VulkanRenderer::create_depth_target(uint32_t width, uint32_t height) {
                              VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                                  (depth_sampled_ ? VK_IMAGE_USAGE_SAMPLED_BIT : 0),
                              VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, width, height);
-    const bool was_open = pass_open_;
     end_pass(EndWhy::CreateTarget);
     record();
     transition(t, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
@@ -4958,7 +5312,6 @@ uint32_t VulkanRenderer::create_depth_target(uint32_t width, uint32_t height) {
     vkCmdClearDepthStencilImage(cmd_, t.image, t.layout, &zero, 1, &range);
     const uint32_t id = next_texture_++;
     depth_targets_[id] = t;
-    if (was_open) begin_pass();
     return id;
 }
 
@@ -5124,6 +5477,23 @@ void VulkanRenderer::set_render_target(uint32_t id, uint32_t depth) {
     rt_depth_ = depth;
 }
 
+// A projection of the scene (as draw() worked it out) kept for the mask:
+// drawn into it when the pass it's in ends (end_pass), in the same submission.
+void VulkanRenderer::mark_shadow(const DrawCmd& c, const DrawRecord& r) {
+    if (shadow_mask_ready_ < 0) shadow_mask_ready_ = make_shadow_mask();
+    if (!shadow_mask_ready_ || shadow_mark_passes_ >= shadow_mark_most_ || !c.vs_code || !c.fs_code) return;
+    PipelineKey k;
+    k.vs = c.vs_key, k.fs = c.fs_key, k.inputs = c.inputs, k.constant_inputs = c.constant_inputs & c.inputs;
+    k.primitive = topology_class(c.primitive), k.depth = 1;
+    auto [p, fresh] = shadow_mark_pipelines_.try_emplace(k);
+    if (fresh) p->second = make_pipeline(k, shader(c.vs_key, c.vs_code), shader(c.fs_key, c.fs_code), true);
+    DrawRecord& m = shadow_marks_.emplace_back(r);
+    m.build.reset();
+    m.pipeline = p->second;
+    m.mark = true;
+    m.depth_write = m.stencil_test = false;  // the scene's depth and stencil stay as they are
+}
+
 void VulkanRenderer::draw(const DrawCmd& c) {
     const bool indexed = c.indices || c.indices_u16;
     if (c.vertex_count == 0 || (indexed && c.index_count == 0)) return;
@@ -5280,7 +5650,10 @@ void VulkanRenderer::draw(const DrawCmd& c) {
     const float kx = in_scene() ? scene_.scale_x : 1.0f, ky = in_scene() ? scene_.scale_y : 1.0f;
     r.slope = c.depth_slope * std::max(float(ssx) * kx, float(ssy) * ky);
     r.bias = c.depth_bias;
+    r.floor_projection = c.floor_projection;
     r.bias_on = c.depth_bias != 0 || r.slope != 0;
+    // Vulkan's clamp has the offset's sign (the two factors have the same).
+    r.bias_clamp = bias_clamp_ ? std::copysign(c.depth_bias_limit, r.bias + r.slope) : 0.0f;
     r.line = wide_lines_ ? std::clamp(c.line_width * float(ssy) * ky, 1.0f, line_width_max_) : 1.0f;
     r.topology = kTopology[uint8_t(c.primitive)];
     r.indexed = indexed, r.index_u16 = !c.indices && c.indices_u16;
@@ -5293,6 +5666,7 @@ void VulkanRenderer::draw(const DrawCmd& c) {
         m.before = before, m.program = c.vs_program, m.vs_key = c.vs_key, m.constant_inputs = c.constant_inputs & c.inputs;
         m.submission = submissions_;
     }
+    if (c.floor_projection && r.depth_test && in_scene() && fsr3_ready_ == 1) mark_shadow(c, r);
     if (r.build || !deferred_.empty()) deferred_.push_back(std::move(r));
     else record_draw(r);
 }
@@ -5359,8 +5733,12 @@ void VulkanRenderer::record_draw(const DrawRecord& r) {
         vkCmdSetStencilReference(cmd_, VK_STENCIL_FACE_FRONT_AND_BACK, r.stencil_ref), was.stencil_ref = r.stencil_ref;
     if (all || std::memcmp(was.blend, r.blend, sizeof was.blend) != 0) vkCmdSetBlendConstants(cmd_, r.blend), std::memcpy(was.blend, r.blend, sizeof was.blend);
     if (all || was.bias_on != r.bias_on) vkCmdSetDepthBiasEnable(cmd_, r.bias_on), was.bias_on = r.bias_on;
-    if (r.bias_on && (all || was.bias != r.bias || was.slope != r.slope))
-        vkCmdSetDepthBias(cmd_, r.bias, 0.0f, r.slope), was.bias = r.bias, was.slope = r.slope;
+    // Set in every command buffer's first draw, biased or not: `was` keeps the
+    // last command buffer's offset, and a biased draw later in this one with
+    // the same offset set nothing and was drawn with an undefined one (the
+    // projected shadows, often a frame's only biased draws, flickered).
+    if (all || (r.bias_on && (was.bias != r.bias || was.slope != r.slope || was.bias_clamp != r.bias_clamp)))
+        vkCmdSetDepthBias(cmd_, r.bias, r.bias_clamp, r.slope), was.bias = r.bias, was.slope = r.slope, was.bias_clamp = r.bias_clamp;
     if (all || was.line != r.line) vkCmdSetLineWidth(cmd_, r.line), was.line = r.line;
     if (all || was.topology != r.topology) vkCmdSetPrimitiveTopology(cmd_, r.topology), was.topology = r.topology;
     was.valid = true;
@@ -5373,6 +5751,42 @@ void VulkanRenderer::record_draw(const DrawRecord& r) {
     } else {
         vkCmdDraw(cmd_, r.count, 1, uint32_t(r.first_vertex), 0);
     }
+    if (check_state_ || watch_recorded_) check_recorded(r);
+}
+
+void VulkanRenderer::watch_recorded(bool on) {
+    if (on == watch_recorded_) return;
+    watch_recorded_ = on;
+    recorded_.clear();
+    if (check_state_) return;  // in place already
+    if (on) state_guard::install();
+    else state_guard::remove();
+}
+
+// The draw just recorded, against what its command buffer really holds: all
+// that record_draw left as it was should be what this draw wants.
+void VulkanRenderer::check_recorded(const DrawRecord& r) {
+    state_guard::DynamicState want;
+    want.viewport = r.viewport, want.scissor = r.scissor, want.cull = r.cull, want.front = r.front;
+    want.depth_test = r.depth_test, want.depth_write = r.depth_write, want.depth_compare = r.depth_compare;
+    want.stencil_test = r.stencil_test, want.stencil_fail = r.stencil_fail, want.stencil_pass = r.stencil_pass;
+    want.stencil_depth_fail = r.stencil_depth_fail, want.stencil_compare = r.stencil_compare;
+    want.stencil_read = r.stencil_read, want.stencil_write = r.stencil_write, want.stencil_ref = r.stencil_ref;
+    std::copy(std::begin(r.blend), std::end(r.blend), want.blend.begin());
+    want.bias_on = r.bias_on, want.bias = r.bias, want.clamp = r.bias_clamp, want.slope = r.slope, want.line = r.line, want.topology = r.topology;
+    state_guard::CommandState& state = state_guard::state_of(cmd_);
+    std::string wrong = state.draw(r.pipeline, want);
+    if (!wrong.empty() && ++state_errors_ <= 20)
+        std::fprintf(stderr, "qilin: renderer: draw %u of submission %llu recorded with the wrong state: %s\n", state.draws(),
+                     (unsigned long long)submissions_, wrong.c_str());
+    // (Not without end, should nobody take them.)
+    if (!watch_recorded_ || r.mark || !state.begun() || recorded_.size() >= 4096 || (wrong.empty() && !r.bias_on && !r.floor_projection)) return;
+    RecordedDraw& to = recorded_.emplace_back();
+    to.submission = submissions_, to.draw = state.draws(), to.floor_projection = r.floor_projection;
+    const state_guard::DynamicState& held = state.held();
+    to.depth_test = held.depth_test, to.bias_on = held.bias_on, to.bias_held = state.holds(state_guard::CommandState::kBias);
+    to.bias = held.bias, to.slope = held.slope, to.asked_bias = r.bias, to.asked_slope = r.slope;
+    to.wrong = std::move(wrong);
 }
 
 }  // namespace

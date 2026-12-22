@@ -11,6 +11,7 @@
 #include <iterator>
 #include <sstream>
 #include <string_view>
+#include <tuple>
 #include <utility>
 
 namespace qilin::platform {
@@ -186,6 +187,13 @@ bool read_uint(std::string_view v, uint32_t lo, uint32_t hi, uint32_t* out) {
     *out = n;
     return true;
 }
+// A multiple the setting takes only as 1, 2, 4... up to `hi`; one refused leaves it as it was.
+bool read_multiple(std::string_view v, uint32_t hi, uint32_t* out) {
+    uint32_t n = 0;
+    if (!read_uint(v, 1, hi, &n) || (n & (n - 1))) return false;
+    *out = n;
+    return true;
+}
 const char* on(bool b) { return b ? "on" : "off"; }
 bool known_section(std::string_view s) {
     return s == "display" || s == "controls" || s == "controller" || s == "sound" || s == "console";
@@ -257,6 +265,33 @@ Settings default_settings() {
     return s;
 }
 
+// Every shadow_* setting, in one place for what copies or compares them all.
+static auto shadow_settings(auto& s) {
+    return std::tie(s.shadow_resolution, s.shadow_softness, s.shadow_strength, s.shadow_distance, s.shadow_fade, s.shadow_limit,
+                    s.shadow_waver);
+}
+
+void console_shadows(Settings& s) {
+    s.shadow_resolution = 1;  // its 256x256, whatever the render resolution
+    s.shadow_softness = 0;
+    s.shadow_strength = 100;
+    s.shadow_distance = 1;
+    s.shadow_fade = false;
+    s.shadow_limit = 5;
+    s.shadow_waver = true;  // the candles' waver is the game's own
+}
+
+void default_shadows(Settings& s) {
+    const Settings defaults;
+    shadow_settings(s) = shadow_settings(defaults);
+}
+
+bool shadows_are_console(const Settings& s) {
+    Settings console;
+    console_shadows(console);
+    return shadow_settings(s) == shadow_settings(std::as_const(console));
+}
+
 void set_original_display(Settings& s, bool original) {
     if (original == bool(s.enhanced_display)) return;
     if (original) {
@@ -269,6 +304,7 @@ void set_original_display(Settings& s, bool original) {
         s.look = Settings::Look::Plain;
         s.frame_rate = Settings::FrameRate::Original;
         s.anisotropy = 1;
+        console_shadows(s);
         s.texture_packs = false;
         s.aspect_w = 4;
         s.aspect_h = 3;
@@ -285,6 +321,7 @@ void set_original_display(Settings& s, bool original) {
     s.look = enhanced->look;
     s.frame_rate = enhanced->frame_rate;
     s.anisotropy = enhanced->anisotropy;
+    shadow_settings(s) = shadow_settings(*enhanced);
     s.texture_packs = enhanced->texture_packs;
     s.aspect_w = enhanced->aspect_w;
     s.aspect_h = enhanced->aspect_h;
@@ -351,6 +388,30 @@ std::string settings_text(const Settings& s) {
          "anisotropy = " << s.anisotropy << "\n"
          "# draw_distance: 1 (original), 2, 4, 8 or 16.\n"
          "draw_distance = " << s.draw_distance << "\n"
+         "# The characters' shadows on the floor. As the console drew them:\n"
+         "# resolution 1, softness 0, strength 100, distance 1, fade off, limit 5,\n"
+         "# waver on.\n"
+         "# shadow_resolution: auto (the render resolution's), or 1 (256x256, the\n"
+         "# original), 2, 4 or 8 times as fine. Higher costs graphics speed.\n"
+         "shadow_resolution = ";
+    if (s.shadow_resolution) o << s.shadow_resolution;
+    else o << "auto";
+    o << "\n"
+         "# How blurred their edges are, 0-100; 0: as the original. Costs graphics speed.\n"
+         "shadow_softness = " << s.shadow_softness << "\n"
+         "# How dark they are: 0 (none) to 100 (the original) percent.\n"
+         "shadow_strength = " << s.shadow_strength << "\n"
+         "# How far from the camera they are drawn: 1 (original), 2 or 4 times as\n"
+         "# far. Farther means more of them, which costs speed.\n"
+         "shadow_distance = " << s.shadow_distance << "\n"
+         "# on: they fade out toward that distance; off: they vanish at it (original).\n"
+         "shadow_fade = " << on(s.shadow_fade) << "\n"
+         "# At most this many characters' shadows at once, the nearest of the first\n"
+         "# 25 in view; a level can ask for its own number. 5\n"
+         "# (original) to 25. More costs speed.\n"
+         "shadow_limit = " << s.shadow_limit << "\n"
+         "# on: candles and fires make them waver (original); off: they hold still.\n"
+         "shadow_waver = " << on(s.shadow_waver) << "\n"
          "# texture_packs: PNG files named <width>x<height>_<hash>.png in\n"
          "# textures/load in the data folder (or in folders in it) are drawn in\n"
          "# their textures' place, at any size. dump_textures: every texture drawn\n"
@@ -539,6 +600,17 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
                 ok = number(1, 16, &multiplier) && !(multiplier & (multiplier - 1));
                 if (ok) s.draw_distance = multiplier;
             }
+            else if (key == "shadow_resolution") {
+                ok = lv == "auto" ? (s.shadow_resolution = 0, true) : read_multiple(v, 8, &s.shadow_resolution);
+                expect = "auto, 1, 2, 4 or 8";
+            } else if (key == "shadow_softness") ok = number(0, 100, &s.shadow_softness);
+            else if (key == "shadow_strength") ok = number(0, 100, &s.shadow_strength);
+            else if (key == "shadow_distance") {
+                ok = read_multiple(v, 4, &s.shadow_distance);
+                expect = "1, 2 or 4";
+            } else if (key == "shadow_fade") ok = flag(&s.shadow_fade);
+            else if (key == "shadow_limit") ok = number(5, 25, &s.shadow_limit);
+            else if (key == "shadow_waver") ok = flag(&s.shadow_waver);
             else if (key == "texture_packs") ok = flag(&s.texture_packs);
             else if (key == "dump_textures") ok = flag(&s.dump_textures);
             else if (key == "aspect") {

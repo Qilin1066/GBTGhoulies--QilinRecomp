@@ -4,6 +4,7 @@
 // the hardware's, as D3D's D3DPIXELSHADERDEF encodes them (PS_* in the
 // XDK's d3d8types.h). Values are floats, not the hardware's 9-bit signed
 // fixed point: results agree to within its precision.
+#include <cmath>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -162,6 +163,57 @@ struct Ps {
         return b.op(op::INotEqual, boolean, {b.op(op::BitwiseAnd, b.t_uint(), {u, b.c_uint(1)}), b.c_uint(0)});
     }
 };
+
+// A soft shadow's silhouette: the picture projected (t = s, t, r, q; `scale`
+// the stage's), averaged over a disk of radius `radius` in the picture's own
+// coordinates, so the blur is as wide on the floor whatever the target's
+// size, the render resolution or the distance. The taps are also spread over
+// the pixel's own footprint on the picture: a shadow far off, or a
+// silhouette drawn larger than it's shown, has fewer pixels than texels, and
+// one tap each made its edges crawl as anything moved. Pixels that can't get
+// any of it (behind the light, facing away from it, outside the picture and
+// its blur) are dropped before the taps: the floor's meshes drawn for a
+// shadow reach far past it.
+Id soft_shadow(Ps& p, Id sampler, Id t, Id scale, Id radius, Id diffuse) {
+    Builder& b = p.b;
+    constexpr int kTaps = 32;  // a tap's step is 1/32 of the game's 80/255: under 3 levels
+    const Id v2 = b.t_vec(2), q = p.comp(t, 3), zero = b.c_float(0);
+    const Id st = b.op(op::FMul, v2, {b.shuffle(v2, t, t, {0, 1}), b.shuffle(v2, scale, scale, {0, 1})});
+    const Id uv = b.op(op::FDiv, v2, {st, b.splat(q, 2)});
+    // The footprint, before anything is dropped. Bounded: across the light's
+    // plane (q through 0) it has no end.
+    const Id most = b.c_vec({0.1f, 0.1f}), least = b.c_vec({-0.1f, -0.1f});
+    const Id dx = b.ext(glsl::FClamp, v2, {b.op(op::DPdx, v2, {uv}), least, most});
+    const Id dy = b.ext(glsl::FClamp, v2, {b.op(op::DPdy, v2, {uv}), least, most});
+    const Id footprint = b.op(op::FAdd, v2, {b.ext(glsl::FAbs, v2, {dx}), b.ext(glsl::FAbs, v2, {dy})});
+    const Id reach = b.op(op::FAdd, v2, {b.op(op::FMul, v2, {footprint, b.c_vec({0.5f, 0.5f})}), b.splat(radius, 2)});
+    const Id before = b.op(op::FOrdLessThan, b.t_bvec(2), {uv, b.op(op::FNegate, v2, {reach})});
+    const Id after = b.op(op::FOrdGreaterThan, b.t_bvec(2), {uv, b.op(op::FAdd, v2, {b.c_vec({1, 1}), reach})});
+    const Id outside = b.op(op::LogicalOr, p.boolean, {b.op(op::Any, p.boolean, {before}), b.op(op::Any, p.boolean, {after})});
+    const Id seen = b.op(op::LogicalAnd, p.boolean, {b.op(op::FOrdGreaterThan, p.boolean, {q, zero}),
+                                                     b.op(op::FOrdGreaterThan, p.boolean, {p.comp(diffuse, 3), zero})});
+    b.kill_if(b.op(op::LogicalOr, p.boolean, {outside, b.op(op::LogicalNot, p.boolean, {seen})}));
+    // The colour is the texels' that have some, by their alpha: the empty
+    // picture around a coloured silhouette (a dying imp's) is black, and
+    // would darken its blurred edge.
+    Id color = p.zero4, alpha = zero;
+    for (int i = 0; i < kTaps; ++i) {
+        // The disk by the golden angle, the pixel by the R2 sequence.
+        const double turn = 2.399963229728653 * i, out = std::sqrt((i + 0.5) / kTaps);
+        auto part = [&](double step) { const double x = 0.5 + step * (i + 1); return float(x - std::floor(x) - 0.5); };
+        const Id disk = b.c_vec({float(out * std::cos(turn)), float(out * std::sin(turn))});
+        Id at = b.op(op::FAdd, v2, {uv, b.op(op::VectorTimesScalar, v2, {disk, radius})});
+        at = b.op(op::FAdd, v2, {at, b.op(op::VectorTimesScalar, v2, {dx, b.c_float(part(0.7548776662466927))})});
+        at = b.op(op::FAdd, v2, {at, b.op(op::VectorTimesScalar, v2, {dy, b.c_float(part(0.5698402909980532))})});
+        constexpr uint32_t kLod = 2;  // the image operand: at this level
+        const Id texel = b.op(op::ImageSampleExplicitLod, p.v4, {sampler, at, kLod, zero});
+        const Id a = p.comp(texel, 3);
+        color = b.op(op::FAdd, p.v4, {color, b.op(op::VectorTimesScalar, p.v4, {texel, a})});
+        alpha = b.op(op::FAdd, p.f, {alpha, a});
+    }
+    color = b.op(op::FDiv, p.v4, {color, b.splat(b.ext(glsl::FMax, p.f, {alpha, b.c_float(1e-4f)}))});
+    return b.vec4(p.comp(color, 0), p.comp(color, 1), p.comp(color, 2), b.op(op::FMul, p.f, {alpha, b.c_float(1.0f / kTaps)}));
+}
 
 }  // namespace
 
@@ -349,6 +401,8 @@ std::vector<uint32_t> combiners(const CombinerSetup& s) {
                 if (dims == 3) {
                     const Id div = b.op(op::FDiv, p.v3, {b.shuffle(p.v3, coords, coords, {0, 1, 2}), b.splat(q, 3)});
                     result = b.op(op::ImageSampleImplicitLod, p.v4, {smp, div});
+                } else if (i == 0 && s.shadow == kShadowSoft) {
+                    result = soft_shadow(p, smp, t[i], scale, p.comp(p.uniform(kFsAlphaRef), 2), d0);
                 } else {
                     result = b.op(op::ImageSampleProjImplicitLod, p.v4, {smp, b.shuffle(p.v3, coords, coords, {0, 1, 3})});
                 }
@@ -475,8 +529,10 @@ std::vector<uint32_t> combiners(const CombinerSetup& s) {
     // With no final combiner set up (both input words 0), the output is r0.
     if (!s.final_abcd && !s.final_efgh) color = p.clamp01(p.regs[kR0]);
 
-    // The alpha test, on the 8-bit alpha against the reference.
-    if (s.alpha_func && s.alpha_func != 0x207) {
+    // The alpha test, on the 8-bit alpha against the reference. Not for a
+    // soft shadow: the game's (above 5 of the 80 its shadows have) would cut
+    // the blurred edge off in a line; blending leaves alpha 0 undrawn.
+    if (s.alpha_func && s.alpha_func != 0x207 && s.shadow != kShadowSoft) {
         const Id a8 = b.ext(glsl::RoundEven, p.f, {b.op(op::FMul, p.f, {p.comp(color, 3), b.c_float(255)})});
         const Id ref = p.comp(p.uniform(kFsAlphaRef), 0);
         uint16_t pass_op = 0;
@@ -493,6 +549,14 @@ std::vector<uint32_t> combiners(const CombinerSetup& s) {
         }
         const Id pass = never ? b.c_bool(false) : b.op(pass_op, p.boolean, {a8, ref});
         b.kill_if(b.op(op::LogicalNot, p.boolean, {pass}));
+    }
+
+    // A shadow's strength, after the test, so its outline stays the same. The
+    // game blends SRCALPHA, INVSRCALPHA: the alpha alone is how much of the
+    // floor it takes.
+    if (s.shadow) {
+        const Id strength = p.comp(p.uniform(kFsAlphaRef), 1);
+        color = b.vec4(p.comp(color, 0), p.comp(color, 1), p.comp(color, 2), b.op(op::FMul, p.f, {p.comp(color, 3), strength}));
     }
 
     const Id out = b.output(p.v4, 0);

@@ -68,6 +68,8 @@ struct Conventions {
     std::set<uint32_t> after_return;
     std::set<uint32_t> before_entry;
     uint32_t camera_far_limit = 0;  // read by the hooked projection builder
+    uint32_t shadow_floor = 0;             // the function laying shadows on the floor, and
+    std::set<uint32_t> shadow_cell_edges;  // the constants it reads through rt::shadow_cell_edge
 };
 
 class Lifter {

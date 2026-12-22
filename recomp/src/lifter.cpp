@@ -1453,6 +1453,11 @@ void FnEmitter::emit(const Insn& i, uint8_t live_out, uint8_t check_out) {
                     s.base == ZYDIS_REGISTER_NONE && s.index == ZYDIS_REGISTER_NONE && s.seg == ZYDIS_REGISTER_DS &&
                     uint32_t(s.disp) == conv_->camera_far_limit)
                     value = std::format("rt::camera_far_limit(m, {}, 0x{:X}u)", maddr(i, s), i.addr);
+                // The same for the constants the shadows' floor cells are chosen by.
+                if (conv_ && conv_->shadow_floor && conv_->shadow_floor == f_.start &&
+                    s.base == ZYDIS_REGISTER_NONE && s.index == ZYDIS_REGISTER_NONE && s.seg == ZYDIS_REGISTER_DS &&
+                    conv_->shadow_cell_edges.contains(uint32_t(s.disp)))
+                    value = std::format("rt::shadow_cell_edge(m, {}, 0x{:X}u)", maddr(i, s), i.addr);
                 line(std::format("xmm{} = rt::Xmm{{{{{}, 0u, 0u, 0u}}}};", xmm_dst(i, d), value));
             } else {  // register move: lane 0 only
                 line(std::format("xmm{}.u[0] = {};", xmm_dst(i, d), xmm_lane0(i, s)));

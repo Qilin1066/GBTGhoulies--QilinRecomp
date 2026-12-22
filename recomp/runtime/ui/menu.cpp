@@ -755,6 +755,47 @@ void Menu::aspect_combo() {
     }
 }
 
+// The characters' shadows on the floor (shadow_*). The game reads the
+// settings themselves as it draws, so a change shows from its next frame.
+void Menu::shadow_settings() {
+    static const char* const kResolutions[] = {"Auto (follows the render resolution)", "1x, 256x256 (the original)", "2x, 512x512",
+                                               "4x, 1024x1024", "8x, 2048x2048"};
+    int resolution = s_.shadow_resolution ? 1 + std::countr_zero(s_.shadow_resolution) : 0;
+    if (ImGui::Combo("Shadow resolution", &resolution, kResolutions, 5))
+        s_.shadow_resolution = resolution ? 1u << (resolution - 1) : 0, changed();
+    ImGui::SameLine();
+    ImGui::TextDisabled("(costs speed)");
+    int softness = int(s_.shadow_softness), strength = int(s_.shadow_strength), limit = int(s_.shadow_limit);
+    if (ImGui::SliderInt("Shadow softness", &softness, 0, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp))
+        s_.shadow_softness = uint32_t(softness), changed();
+    ImGui::SameLine();
+    ImGui::TextDisabled("(0%%: the original; costs speed)");
+    if (ImGui::SliderInt("Shadow strength", &strength, 0, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp))
+        s_.shadow_strength = uint32_t(strength), changed();
+    ImGui::SameLine();
+    ImGui::TextDisabled("(100%%: the original; 0%%: none)");
+    static const char* const kDistances[] = {"1x (original)", "2x", "4x"};
+    int distance = std::countr_zero(s_.shadow_distance);
+    if (ImGui::Combo("Shadow distance", &distance, kDistances, 3)) s_.shadow_distance = 1u << distance, changed();
+    ImGui::SameLine();
+    ImGui::TextDisabled("(costs speed)");
+    if (ImGui::Checkbox("Fade out with distance (off: they vanish at it, as the original)", &s_.shadow_fade)) changed();
+    if (ImGui::SliderInt("Most shadows at once", &limit, 5, 25, "%d", ImGuiSliderFlags_AlwaysClamp))
+        s_.shadow_limit = uint32_t(limit), changed();
+    ImGui::SameLine();
+    ImGui::TextDisabled("(5: the original; costs speed)");
+    if (ImGui::Checkbox("Waver by candles and fires (as the original)", &s_.shadow_waver)) changed();
+    // (Never greyed out: a controller's place in the menu would be lost with the button.)
+    if (ImGui::Button("Shadows as the console")) platform::console_shadows(s_), changed();
+    ImGui::SameLine();
+    if (ImGui::Button("Default shadows")) platform::default_shadows(s_), changed();
+    if (platform::shadows_are_console(s_)) {
+        ImGui::SameLine();
+        ImGui::TextDisabled("(as the console now)");
+    }
+    ImGui::TextDisabled("Shadows update when play resumes.");
+}
+
 void Menu::display_page() {
     bool original = bool(s_.enhanced_display);
     if (ImGui::Checkbox("Original", &original)) {
@@ -851,6 +892,9 @@ void Menu::display_page() {
         ImGui::TextDisabled("Corner HUD groups move together; central messages stay centred.");
         ImGui::TextDisabled("Placement updates when play resumes.");
     }
+
+    ImGui::SeparatorText("Shadows");
+    shadow_settings();
 
     ImGui::SeparatorText("Enhancements");
     const uint32_t most = renderer_.max_anisotropy();

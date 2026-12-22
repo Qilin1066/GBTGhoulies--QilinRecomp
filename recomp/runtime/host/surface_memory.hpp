@@ -6,6 +6,11 @@
 
 namespace qilin::host {
 
+// Whether D3D_DestroyResource (0x175890) frees a resource's data with its
+// header, by its Common word: a surface's only where bit 31 says the data is
+// the surface's own (not a texture's level), every other kind's here.
+constexpr bool destroy_frees_data(uint32_t common) { return (common & 0x70000u) != 0x50000u || (common & 0x80000000u) != 0; }
+
 // Guest storage for a 32-bit color or depth surface. Linear row padding is
 // outside the pixels: it affects the address span but not content tracking.
 struct SurfaceMemory {

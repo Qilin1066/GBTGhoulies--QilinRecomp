@@ -35,13 +35,20 @@ enum FsUniform : uint32_t {
     kFsFinalC0 = 16,
     kFsFinalC1 = 17,
     kFsFogColor = 18,  // rgb
-    kFsAlphaRef = 19,  // x: the alpha test's reference, 0..1
+    kFsAlphaRef = 19,  // x: the alpha test's reference, 0..1; y, z: a softened or lightened shadow's strength (0..1) and blur radius (ShadowLook)
     kFsTexScale = 20,  // [4] per stage: xy multiply the coordinates (texel units for linear textures, else 1)
     kFsFogParams = 24, // xy: the fog unit's two parameters (fog_mode)
     kFsBumpMat = 25,   // [4] per stage: the bump-environment matrix's four entries, in the GPU's order
     kFsBumpLum = 29,   // [4] per stage: x the luminance scale, y its offset (BUMPENVMAP_LUM)
     kFsUniformVec4s = 33,
 };
+
+// What a character's projected shadow is drawn with besides the game's own
+// shader (CombinerSetup::shadow; host/d3d.cpp, shadow_look): its alpha times
+// kFsAlphaRef.y, and with Soft its silhouette (stage 0, PROJECT2D) blurred
+// over kFsAlphaRef.z of the picture's width and height each way.
+enum ShadowLook : uint16_t { kShadowPlain = 0, kShadowStrength = 1, kShadowSoft = 2 };
+inline constexpr float kShadowBlur = 0.04f;  // the radius at the setting's most (shadow_softness 100)
 
 // What decides a fragment shader (the constants are uniforms, so they don't).
 struct CombinerSetup {
@@ -62,7 +69,11 @@ struct CombinerSetup {
     uint32_t point_sprite = 0;
     // D3DTSS_ALPHAKILL per stage (bit n for stage n): pixels whose texel there has alpha 0 are discarded.
     uint32_t alpha_kill = 0;
-    uint32_t two_sided = 0;  // select back diffuse/specular outputs on back faces
+    uint16_t two_sided = 0;  // select back diffuse/specular outputs on back faces
+    // ShadowLook. Beside two_sided, in what was the upper half of it, so
+    // every other setup keeps its bytes: the same keys, and pipeline
+    // libraries written before this are still read.
+    uint16_t shadow = kShadowPlain;
 
     bool operator==(const CombinerSetup&) const = default;
     uint64_t hash() const;

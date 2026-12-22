@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -154,6 +155,29 @@ inline const std::vector<Replaced> kNative = {
     {0x14C29C, "QueryPerformanceCounter: rdtsc; the runtime reads the host clock"},
     {0x162840, "Bink's MMX probe (pushfd/popfd on the ID flag, then cpuid): the runtime answers as the Xbox's Pentium III, which has MMX"},
 };
+// Lifted functions the runtime runs code before and after (rt::before_entry,
+// rt::after_return): the projected shadows' (game_fixes.cpp). The runtime
+// has their data's addresses in this layout only, so a build laid out
+// otherwise (Japan/Asia) is lifted without them.
+inline const std::vector<uint32_t> kShadowHooks = {
+    0x1211E0,  // an actor's shadow: its light, and the actor added to the frame's casters
+    0x0FE480,  // which of the frame's casters get their shadow drawn
+    0x121160,  // a caster's distance from the camera
+    0x0FE4D0,  // whether a caster's surroundings are in view
+    0x1238F0,  // the nearest effect's light
+    0x052270,  // the nearest of the level's lights
+    0x0FE5A0,  // a caster's silhouette
+    0x064820,  // the shadow laid on the floor
+    0x05DA50,  // a cloth's silhouette
+    0x1162F0,  // the dead imps' marks on the floor: their fade
+    0x115BB0,  // the cloths' (curtains, webs, flags) step
+    0x102500,  // a cloth's points moved on by one step
+    0x1151F0,  // whether a cloth has come to rest
+    0x114090,  // whether a cloth's shadow is in view
+};
+// The last of them reads two constants through the runtime (rt::shadow_cell_edge).
+inline constexpr uint32_t kShadowFloor = 0x64820;
+inline const std::set<uint32_t> kShadowCellEdges = {0x32B244, 0x32B3A4};
 // A library's own data section holding tables of its functions: Bink's
 // blitter tables in BINKDATA point into the BINK… sections.
 inline constexpr std::string_view kLibDataSection = "BINKDATA";
@@ -323,6 +347,11 @@ inline const std::vector<PinnedOnly> kRuntimePinned = {
     {"d3d.cpp, aspect.cpp: the game's display formats and widescreen flag", {0x42A460, 0x5077F8, 0x509703}},
     {"dsound.cpp: the HRTF lookup and DirectSound's stream vtables", {0x1E3B88, 0x1E34AC, 0x32B100, 0x20A028, 0x20A038}},
     {"game_fixes.cpp: the screen transitions' globals and calls", {0x12C830, 0x32B244, 0x39510, 0x431370, 0x5096C0, 0x510F80}},
+    {"game_fixes.cpp: the projected shadows' functions and casters",
+     {0x1211E0, 0x121160, 0xFE4D0, 0x1238F0, 0x52270, 0xFE480, 0xFE5A0, 0x64820, 0x5DA50, 0x1747B0, 0x50E374, 0x50E384, 0x32B244, 0x32B3A4, 0x5077A8, 0x509B74, 0x509C20, 0x50D71C,
+      0x50D720, 0x50D724, 0x50D763, 0x511B20, 0x511B70, 0x5120F0, 0x54DD7C}},
+    {"game_fixes.cpp: the imps' marks, and the cloths and their shadows",
+     {0x1162F0, 0x5462F0, 0x5462F8, 0x32B124, 0x115BB0, 0x4312C4, 0x102500, 0x1151F0, 0x32B10C, 0x32B200, 0x114090, 0x159BA0, 0x5077A8}},
     {"story_skip.cpp: the scene loader's globals", {0x50E788, 0x510E58, 0x510ED9, 0x510F5C}},
 };
 

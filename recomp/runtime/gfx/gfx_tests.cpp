@@ -2,8 +2,11 @@
 // checked by reading the frames back. Exits 77 (skipped) without Vulkan.
 #include <algorithm>
 #include <array>
+#include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -19,6 +22,7 @@
 #include "gfx.hpp"
 #include "nv2a_shaders.hpp"
 #include "spirv.hpp"
+#include "state_guard.hpp"
 #include "texture.hpp"
 #include "vsh.hpp"
 
@@ -593,6 +597,278 @@ void graphics_regressions(gfx::Renderer& r, const gfx::Config& cfg) {
 }
 }  // namespace
 
+// The check of the recorded state itself (state_guard.hpp), no GPU needed:
+// a command buffer that never set the depth bias a draw wants is named, as is
+// state another pass's pipeline undid and state left from another draw.
+void state_guard_checks() {
+    using gfx::state_guard::CommandState;
+    using gfx::state_guard::DynamicState;
+    const VkPipeline game = VkPipeline(uintptr_t(1)), other_game = VkPipeline(uintptr_t(2)), pass = VkPipeline(uintptr_t(3));
+    DynamicState plain, biased;
+    biased.bias_on = VK_TRUE, biased.bias = -128, biased.slope = -1;
+    auto set_all = [](CommandState& s) {
+        for (uint32_t p = 0; p < CommandState::kPieces; ++p)
+            if (p != CommandState::kBias) (void)s.set(CommandState::Piece(p));
+    };
+    CommandState s;
+    CHECK(s.draw(game, plain).empty());  // not seen from its start: nothing is known, nothing said
+    s.begin();
+    s.bind(game), set_all(s);
+    CHECK(s.draw(game, plain).empty());
+    s.set(CommandState::kBiasOn).bias_on = VK_TRUE;
+    CHECK(s.draw(game, biased) == "depth bias never set in this command buffer");
+    CHECK(!s.holds(CommandState::kBias));
+    DynamicState& held = s.set(CommandState::kBias);
+    held.bias = -128, held.slope = -1;
+    CHECK(s.draw(game, biased).empty() && s.holds(CommandState::kBias));
+    s.bind(other_game);  // the game's own pipelines keep the dynamic state
+    CHECK(s.draw(other_game, biased).empty());
+    biased.slope = -2;
+    CHECK(s.draw(other_game, biased) == "depth bias another draw's");
+    biased.slope = -1;
+    s.bind(pass), s.bind(game);  // one that has it fixed doesn't
+    CHECK(s.draw(game, biased).contains("depth bias not set since another pass's pipeline"));
+    s.begin();  // nor does the next command buffer
+    s.bind(game), set_all(s);
+    s.set(CommandState::kBiasOn).bias_on = VK_TRUE;
+    CHECK(s.draw(game, biased) == "depth bias never set in this command buffer");
+}
+
+// What the projected shadows ask of the renderer (host/d3d.cpp,
+// is_floor_projection): the floor drawn again by another vertex program and
+// from another mesh passes the depth test everywhere, with the depth bias
+// they get, at every render resolution and in every command buffer; and one
+// target cleared, drawn and sampled for one character after another within a
+// frame gives each its own silhouette.
+void shadow_regressions(gfx::Renderer& r, const gfx::Config& cfg) {
+    namespace vsh = gfx::vsh;
+    namespace nv2a = gfx::nv2a;
+    using Row = std::array<double, 4>;
+    using Matrix = std::array<Row, 4>;  // rows, on column vectors
+    const uint32_t was_x = r.resolution_scale_x(), was_y = r.resolution_scale_y(), errors = r.validation_errors();
+    const float black[4] = {0, 0, 0, 1};
+
+    // ---- The two programs: v0 through one matrix (c0-c3), or first into
+    // the world (c10-c13) and then through the camera's (c0-c3), each with
+    // the screen-space end XGAssembleShader gives every program.
+    auto dp4 = [](vsh::Src from, uint8_t index, uint8_t constant, uint32_t column, bool to_position) {
+        vsh::Instruction in{};
+        in.mac = vsh::Mac::Dp4;
+        in.a.kind = from, in.a.index = index, in.b.kind = vsh::Src::Const, in.constant = uint8_t(constant + column);
+        const uint8_t mask = uint8_t(8u >> column);
+        if (to_position) in.out_mask = mask, in.out_address = vsh::kPos;
+        else in.temp = 0, in.mac_temp_mask = mask;
+        return in;
+    };
+    vsh::Instruction divide{}, place{};  // mul oPos.xyz, r12, c-38 + rcc r1.x, r12.w; mad oPos.xyz, r12, r1.x, c-37
+    divide.mac = vsh::Mac::Mul, divide.ilu = vsh::Ilu::Rcc;
+    divide.a.index = 12, divide.b.kind = vsh::Src::Const, divide.constant = 58, divide.c.index = 12;
+    for (uint8_t& lane : divide.c.swizzle) lane = 3;
+    divide.out_mask = 0xE, divide.out_address = vsh::kPos, divide.ilu_temp_mask = 8;
+    place.mac = vsh::Mac::Mad;
+    place.a.index = 12, place.b.index = 1, place.c.kind = vsh::Src::Const, place.constant = 59;
+    for (uint8_t& lane : place.b.swizzle) lane = 0;
+    place.out_mask = 0xE, place.out_address = vsh::kPos, place.final = true;
+    vsh::Program direct, by_world;
+    for (uint32_t k = 0; k < 4; ++k) direct.code.push_back(dp4(vsh::Src::Input, 0, 0, k, true));
+    for (uint32_t k = 0; k < 4; ++k) by_world.code.push_back(dp4(vsh::Src::Input, 0, 10, k, false));
+    for (uint32_t k = 0; k < 4; ++k) by_world.code.push_back(dp4(vsh::Src::Temp, 0, 0, k, true));
+    for (vsh::Program* p : {&direct, &by_world}) p->code.push_back(divide), p->code.push_back(place);
+    const auto direct_vs = nv2a::vertex_program(direct, 1), by_world_vs = nv2a::vertex_program(by_world, 1);
+    nv2a::CombinerSetup flat{};
+    flat.final_abcd = 1, flat.final_efgh = 0x1400;  // the final combiner's C0
+    const auto flat_fs = nv2a::combiners(flat);
+
+    // The camera 6 above the floor, 20 back, looking down at it; planes 1 and 500.
+    const double pitch = 0.3, focal = 1.8, near_z = 1, far_z = 500;
+    const double cp = std::cos(pitch), sp = std::sin(pitch), q = far_z / (far_z - near_z);
+    const double eye_y = 6, eye_z = -20;
+    const Row up{0, cp, sp, -(cp * eye_y + sp * eye_z)}, ahead{0, -sp, cp, sp * eye_y - cp * eye_z};
+    Matrix camera{};
+    camera[0][0] = focal * cfg.height / cfg.width;
+    for (size_t k = 0; k < 4; ++k) camera[1][k] = up[k] * focal, camera[2][k] = ahead[k] * q, camera[3][k] = ahead[k];
+    camera[2][3] -= near_z * q;
+    // The receivers' own space: turned, scaled and moved, the floor not at its zero.
+    const double turn = 0.7, size = 1.37, ct = std::cos(turn), st = std::sin(turn);
+    const Matrix world{Row{size * ct, 0, size * st, 5.3}, Row{0, size, 0, 2.7}, Row{-size * st, 0, size * ct, -7.1}, Row{0, 0, 0, 1}};
+
+    std::vector<float> vsu(nv2a::kVsUniformVec4s * 4, 0), fsu(nv2a::kFsUniformVec4s * 4, 0);
+    vsu[nv2a::kVsPixels * 4] = vsu[nv2a::kVsPixels * 4 + 1] = 1;
+    auto screen = [&](uint32_t w, uint32_t h) {
+        vsu[nv2a::kVsScreen * 4] = 2.0f / float(w), vsu[nv2a::kVsScreen * 4 + 1] = 2.0f / float(h), vsu[nv2a::kVsScreen * 4 + 2] = 1;
+    };
+    screen(cfg.width, cfg.height);
+    for (size_t k = 0; k < 4; ++k)
+        for (size_t n = 0; n < 4; ++n) vsu[k * 4 + n] = float(camera[k][n]), vsu[(10 + k) * 4 + n] = float(world[k][n]);
+    const float half_w = float(cfg.width) / 2, half_h = float(cfg.height) / 2;
+    const float to_screen[8] = {half_w, -half_h, 1, 1, half_w, half_h, 0, 0};
+    std::copy(std::begin(to_screen), std::end(to_screen), vsu.begin() + 58 * 4);
+    for (int k = 0; k < 4; ++k) fsu[nv2a::kFsTexScale * 4 + k] = 1;
+
+    using Vertices = std::vector<std::array<float, 4>>;
+    auto put = [](Vertices& to, double x, double y, double z) { to.push_back({float(x), float(y), float(z), 1}); };
+    auto put_local = [&](Vertices& to, double x, double z) {  // a point of the floor, in the receivers' space
+        const double dx = x - 5.3, dz = z + 7.1;
+        put(to, (ct * dx - st * dz) / size, -2.7 / size, (st * dx + ct * dz) / size);
+    };
+    Vertices floor, wall, cells;
+    for (const auto& [x, z] : {std::pair{-60.0, -15.0}, {-60.0, 90.0}, {60.0, 90.0}, {-60.0, -15.0}, {60.0, 90.0}, {60.0, -15.0}}) put(floor, x, 0, z);
+    // Something in front of the floor, off the ground: no shadow falls on it.
+    for (const auto& [x, y] : {std::pair{-3.0, 1.5}, {-3.0, 4.0}, {-1.0, 4.0}, {-3.0, 1.5}, {-1.0, 4.0}, {-1.0, 1.5}}) put(wall, x, y, -4);
+    constexpr int kCells = 7;
+    for (int i = 0; i < kCells; ++i)
+        for (int j = 0; j < kCells; ++j) {
+            const double x0 = -7 + 2.0 * i, x1 = x0 + 2, z0 = -9 + 3.0 * j, z1 = z0 + 3;
+            // Each cell cut along the other diagonal than the last.
+            const std::array<std::pair<double, double>, 4> at = {{{x0, z0}, {x0, z1}, {x1, z1}, {x1, z0}}};
+            for (const int k : (i + j) % 2 ? std::array{0, 1, 2, 0, 2, 3} : std::array{1, 2, 3, 1, 3, 0})
+                put_local(cells, at[size_t(k)].first, at[size_t(k)].second);
+        }
+
+    gfx::DrawCmd base;
+    base.fs_key = 20001, base.fs_code = &flat_fs;
+    base.inputs = 1;
+    base.vs_uniforms = vsu.data(), base.fs_uniforms = fsu.data();
+    base.scissor = {0, 0, cfg.width, cfg.height};
+    base.depth_compare = gfx::Compare::LessEqual;
+    auto draw = [&](gfx::DrawCmd d, const Vertices& v, float red, float green, float blue) {
+        d.attributes[0] = v[0].data(), d.vertex_count = uint32_t(v.size());
+        const float colour[4] = {red, green, blue, 1};
+        std::copy(std::begin(colour), std::end(colour), fsu.begin() + nv2a::kFsFinalC0 * 4);
+        r.draw(d);
+    };
+    auto draw_scene = [&] {
+        gfx::DrawCmd d = base;
+        d.vs_key = 20002, d.vs_code = &direct_vs;
+        d.depth_test = d.depth_write = true;
+        draw(d, floor, 1, 0, 0);
+        draw(d, wall, 0, 0, 1);
+    };
+    auto draw_projection = [&](bool tested) {  // with the state and the bias translate_state gives one
+        gfx::DrawCmd d = base;
+        d.vs_key = 20003, d.vs_code = &by_world_vs;
+        d.depth_test = tested, d.floor_projection = true;
+        d.depth_bias = -128, d.depth_slope = -1;
+        draw(d, cells, 0, 1, 0);
+    };
+    auto clear = [&] { r.clear(nullptr, 0, gfx::kClearColor | gfx::kClearDepth | gfx::kClearStencil, black, 1, 0); };
+    r.set_render_target(0, gfx::Renderer::kDeviceDepth);
+    // Everywhere the projection falls, but for what stands in front of it:
+    // the scene without it, and with it and no depth test, say where.
+    auto check_projection = [&](const gfx::Image& bare, const gfx::Image& untested, const gfx::Image& im, const char* what) {
+        uint32_t covered = 0, missing = 0, in_front = 0, over = 0;
+        for (uint32_t y = 0; y < cfg.height; ++y)
+            for (uint32_t x = 0; x < cfg.width; ++x) {
+                if (pixel_is(bare, x, y, 255, 0, 0, 255) && pixel_is(untested, x, y, 0, 255, 0, 255)) ++covered, missing += !pixel_is(im, x, y, 0, 255, 0, 255);
+                if (pixel_is(bare, x, y, 0, 0, 255, 255) && pixel_is(untested, x, y, 0, 255, 0, 255)) ++in_front, over += !pixel_is(im, x, y, 0, 0, 255, 255);
+            }
+        if (missing || over || covered < 200 || in_front < 10)
+            std::fprintf(stderr, "projected on the floor, %s: %u of %u pixels missing, %u of %u over what's in front\n", what, missing, covered, over, in_front);
+        CHECK(covered >= 200 && missing == 0);
+        CHECK(in_front >= 10 && over == 0);
+    };
+    for (const auto& [sx, sy] : {std::pair{1u, 1u}, {2u, 2u}, {3u, 2u}, {4u, 4u}}) {
+        r.set_resolution_scale(sx, sy);
+        clear(), draw_scene();
+        const gfx::Image bare = r.read_back_buffer();
+        clear(), draw_scene(), draw_projection(false);
+        const gfx::Image untested = r.read_back_buffer();
+        clear(), draw_scene(), draw_projection(true);
+        check_projection(bare, untested, r.read_back_buffer(), (std::to_string(sx) + "x" + std::to_string(sy)).c_str());
+        // Command buffers that start with draws without a bias and then draw
+        // one with the last command buffer's: each sets it for itself. (With
+        // the bias left as it was, a GPU may still get it right; the check of
+        // the recorded state, counted in validation_errors, doesn't.)
+        r.watch_recorded(true);
+        for (int buffer = 0; buffer < 3; ++buffer) {
+            r.flush();
+            clear(), draw_scene(), draw_projection(true);
+            r.flush();
+            const auto recorded = r.take_recorded();
+            CHECK(recorded.size() == 1);
+            for (const auto& d : recorded) {
+                CHECK(d.floor_projection && d.depth_test && d.draw == 3 && d.wrong.empty());
+                CHECK(d.bias_on && d.bias_held && d.bias == -128 && d.slope == -float(std::max(sx, sy)));
+            }
+        }
+        r.watch_recorded(false);
+        CHECK(r.take_recorded().empty());
+        check_projection(bare, untested, r.read_back_buffer(), "in a later command buffer");
+        CHECK(r.validation_errors() == errors);
+    }
+
+    // ---- One target for every character: cleared whole, a silhouette drawn
+    // (column k of 8, in its own colour), then sampled PROJECT2D onto the
+    // back buffer, eight times in a frame, over two frames.
+    vsh::Program pass;
+    for (const auto& [input, output] : {std::pair{0u, vsh::kPos}, {3u, vsh::kD0}, {9u, vsh::kT0}}) {
+        vsh::Instruction mov{};
+        mov.mac = vsh::Mac::Mov, mov.a.kind = vsh::Src::Input, mov.a.index = uint8_t(input);
+        mov.out_mask = 0xF, mov.out_address = uint8_t(output);
+        pass.code.push_back(mov);
+    }
+    pass.code.back().final = true;
+    const auto pass_vs = nv2a::vertex_program(pass, 1u | 1u << 3 | 1u << 9);
+    nv2a::CombinerSetup coloured{}, sampled{};
+    coloured.final_abcd = 4, coloured.final_efgh = 0x1400;  // v0
+    sampled.combiner_count = 1, sampled.texture_modes = 1, sampled.texture_dims[0] = 2;
+    sampled.rgb_inputs[0] = 0x08040000, sampled.alpha_inputs[0] = 0x18140000;  // t0 * v0
+    sampled.rgb_outputs[0] = sampled.alpha_outputs[0] = 0xC00;
+    sampled.final_abcd = 0xC, sampled.final_efgh = 0x1C00;
+    const auto coloured_fs = nv2a::combiners(coloured), sampled_fs = nv2a::combiners(sampled);
+    constexpr uint32_t kSide = 8;  // the target's, and a character's place on the back buffer
+    auto quad = [&](gfx::DrawCmd d, float x0, float y0, float x1, float y1, const float colour[4]) {
+        const float at[6][4] = {{x0, y0, 0.5f, 1}, {x1, y0, 0.5f, 1}, {x1, y1, 0.5f, 1}, {x0, y0, 0.5f, 1}, {x1, y1, 0.5f, 1}, {x0, y1, 0.5f, 1}};
+        const float uv[6][4] = {{0, 0, 0, 2}, {2, 0, 0, 2}, {2, 2, 0, 2}, {0, 0, 0, 2}, {2, 2, 0, 2}, {0, 2, 0, 2}};  // (0 to 1, over q = 2)
+        d.vs_key = 20004, d.vs_code = &pass_vs;
+        d.inputs = 1u | 1u << 3 | 1u << 9, d.constant_inputs = 1u << 3;
+        d.vertex_count = 6, d.attributes[0] = &at[0][0], d.attributes[3] = colour, d.attributes[9] = &uv[0][0];
+        r.draw(d);
+    };
+    const float nothing[4] = {0, 0, 0, 0}, white[4] = {1, 1, 1, 1};
+    for (const uint32_t scale : {1u, 2u}) {
+        r.set_resolution_scale(scale, scale);
+        const uint32_t target = r.create_render_target(kSide, kSide);
+        for (int frame = 0; frame < 2; ++frame) {
+            if (frame) r.present();
+            r.set_render_target(0, gfx::Renderer::kDeviceDepth);
+            clear();
+            const uint32_t places = std::min(8u, cfg.width / kSide);
+            for (uint32_t k = 0; k < places; ++k) {
+                const float colour[4] = {float(k & 1), float(k >> 1 & 1), 1, 1};
+                gfx::DrawCmd d = base;
+                r.set_render_target(target, 0);
+                r.clear(nullptr, 0, gfx::kClearColor, nothing, 1, 0);
+                screen(kSide, kSide);
+                d.fs_key = 20005, d.fs_code = &coloured_fs, d.scissor = {0, 0, kSide, kSide};
+                quad(d, float(k), 0, float(k + 1), float(kSide), colour);
+                r.set_render_target(0, gfx::Renderer::kDeviceDepth);
+                screen(cfg.width, cfg.height);
+                d.fs_key = 20006, d.fs_code = &sampled_fs, d.scissor = base.scissor;
+                d.textures[0] = target;
+                d.samplers[0].mag = d.samplers[0].min = gfx::Filter::Nearest;
+                d.samplers[0].u = d.samplers[0].v = gfx::Address::Clamp;
+                quad(d, float(k * kSide), 8, float((k + 1) * kSide), float(8 + kSide), white);
+            }
+            const gfx::Image im = r.read_back_buffer();
+            uint32_t wrong = 0;
+            for (uint32_t k = 0; k < places; ++k)
+                for (uint32_t y = 0; y < kSide; ++y)
+                    for (uint32_t x = 0; x < kSide; ++x) {
+                        const uint8_t* p = &im.rgba[(size_t(8 + y) * im.width + k * kSide + x) * 4];
+                        const bool in = x == k;
+                        wrong += p[0] != (in && (k & 1) ? 255 : 0) || p[1] != (in && (k >> 1 & 1) ? 255 : 0) || p[2] != (in ? 255 : 0);
+                    }
+            if (wrong) std::fprintf(stderr, "one target for every silhouette, %ux, frame %d: %u pixels wrong\n", scale, frame, wrong);
+            CHECK(places == 8 && wrong == 0);
+        }
+        r.destroy_texture(target);
+    }
+    r.set_resolution_scale(was_x, was_y);
+    CHECK(r.validation_errors() == errors);
+    std::puts("projected shadows: on the floor whole at every scale and in every command buffer, each with its own silhouette");
+}
+
 int main(int argc, char** argv) {
     // The direct and threaded test processes run at the same time in CTest.
 #if defined(_WIN32)
@@ -600,6 +876,8 @@ int main(int argc, char** argv) {
 #else
     const std::string fixture_id = std::to_string(getpid());
 #endif
+    state_guard_checks();
+
     // The PNG writer (no GPU needed): a picture with flat, smooth and noisy
     // parts compresses; noise alone is stored at little more than its size;
     // the worker thread writes the same bytes as the direct call, every file
@@ -918,6 +1196,22 @@ mad oPos.xyz, oPos.xyzz, r1.x, c-37.xyzz
             CHECK(kills(killing) == kills(spv) + 1 && k.hash() != cs.hash());
             k.alpha_kill = 2;  // stage 1: no texture mode
             CHECK(kills(gfx::nv2a::combiners(k)) == kills(spv));
+        }
+        // A character's shadow with a softness or strength of the player's:
+        // shaders of their own under keys of their own. two_sided's bytes
+        // are as they were before `shadow` was put beside it (32 bits), so
+        // the pipeline libraries players have still match.
+        {
+            gfx::nv2a::CombinerSetup soft = cs, light = cs;
+            soft.shadow = gfx::nv2a::kShadowSoft, light.shadow = gfx::nv2a::kShadowStrength;
+            CHECK(soft.hash() != cs.hash() && light.hash() != cs.hash() && soft.hash() != light.hash());
+            const auto samples = [](const std::vector<uint32_t>& code) { return std::ranges::count(code, (7u << 16) | 88u); };  // OpImageSampleExplicitLod
+            CHECK(samples(spv) == 0 && samples(gfx::nv2a::combiners(light)) == 0 && samples(gfx::nv2a::combiners(soft)) == 32);
+            gfx::nv2a::CombinerSetup two = cs;
+            two.two_sided = 1;
+            uint32_t word = 0;
+            std::memcpy(&word, &two.two_sided, 4);
+            CHECK(word == 1 && offsetof(gfx::nv2a::CombinerSetup, two_sided) + 4 == sizeof(gfx::nv2a::CombinerSetup));
         }
         if (const char* dir = std::getenv("QILIN_SPV_DIR"))
             if (std::FILE* f = std::fopen((std::string(dir) + "/test_ps.spv").c_str(), "wb")) {
@@ -1324,6 +1618,35 @@ mad oPos.xyz, oPos.xyzz, r1.x, c-37.xyzz
         r->destroy_texture(target);
         CHECK(pixel_is(r->read_back_buffer(), 0, 0, 0, 0, 255, 255));
     }
+    // A target with a scale of its own (the characters' silhouettes) keeps
+    // its picture through a new render resolution and a new scale, bound or
+    // not, and takes clears in the game's pixels after either.
+    {
+        r->set_resolution_scale(2, 1);
+        const uint32_t target = r->create_render_target(4, 4, 4);
+        const gfx::Rect middle{1, 1, 2, 2}, corner{3, 3, 1, 1};
+        r->set_render_target(target, 0);
+        r->clear(nullptr, 0, gfx::kClearColor, blue, 1.0f, 0);
+        r->clear(&middle, 1, gfx::kClearColor, red, 1.0f, 0);
+        auto intact = [&](uint8_t corner_red, uint8_t corner_blue) {
+            const gfx::Image p = r->read_render_target(target);
+            return p.width == 4 && p.height == 4 && pixel_is(p, 0, 0, 0, 0, 255, 255) && pixel_is(p, 1, 1, 255, 0, 0, 255) &&
+                   pixel_is(p, 2, 2, 255, 0, 0, 255) && pixel_is(p, 3, 1, 0, 0, 255, 255) &&
+                   pixel_is(p, 3, 3, corner_red, 0, corner_blue, 255);
+        };
+        CHECK(intact(0, 255));
+        r->set_resolution_scale(1, 1);
+        CHECK(intact(0, 255));
+        r->set_target_scale(target, 2);
+        CHECK(intact(0, 255));
+        r->clear(&corner, 1, gfx::kClearColor, red, 1.0f, 0);
+        CHECK(intact(255, 0));
+        r->set_render_target(0, gfx::Renderer::kDeviceDepth);
+        r->set_target_scale(target, 0);  // the render resolution's again
+        CHECK(intact(255, 0));
+        r->destroy_texture(target);
+        r->set_target_scale(target, 2);  // released: harmless
+    }
     r->set_resolution_scale(1, 1);
 
     // Present flips: the frame becomes the front buffer; the next back buffer is the other one.
@@ -1477,7 +1800,7 @@ mad oPos.xyz, oPos.xyzz, r1.x, c-37.xyzz
             const float reversed[3][4] = {{0, 0, 0.5f, 1}, {0, 40, 0.5f, 1}, {40, 0, 0.5f, 1}};
             for (uint32_t mode = 1; mode <= 1; ++mode) {
                 gfx::nv2a::CombinerSetup tcs = cs;
-                tcs.two_sided = mode;
+                tcs.two_sided = uint16_t(mode);
                 const auto tfs = gfx::nv2a::combiners(tcs);
                 for (int flip = 0; flip < 2; ++flip) {
                     gfx::DrawCmd t = d;
@@ -1521,6 +1844,105 @@ mad oPos.xyz, oPos.xyzz, r1.x, c-37.xyzz
                 r->draw(defaults_draw);
                 CHECK(pixel_is(r->read_back_buffer(), 5, 5, 0, partial ? 255 : 0, 0, 255));
             }
+        }
+        // Depth bias, as the projected shadows have it. A red triangle behind
+        // a green one (0.5), sloping away 0.01 a pixel: 32 slopes toward the
+        // eye bring it in front, in one submission after another (each begins
+        // with a draw without an offset, and must set the same offset again),
+        // and not once the offset is limited to 1/4096 (a shadow on a floor
+        // seen edge on, which would otherwise show through a wall).
+        {
+            const float slope[3][4] = {{0, 0, 0.55f, 1}, {40, 0, 0.95f, 1}, {0, 40, 0.55f, 1}};
+            const float sloped[3][4] = {{1, 0, 0, 1}, {1, 0, 0, 1}, {1, 0, 0, 1}};
+            gfx::DrawCmd near_one = d;
+            near_one.depth_test = near_one.depth_write = true;
+            near_one.depth_compare = gfx::Compare::LessEqual;
+            gfx::DrawCmd biased = near_one;
+            biased.attributes[0] = &slope[0][0];
+            biased.attributes[3] = &sloped[0][0];
+            biased.depth_write = false;
+            biased.depth_bias = -128, biased.depth_slope = -32;
+            for (const float limit : {0.0f, 0.0f, 1.0f / 4096}) {
+                biased.depth_bias_limit = limit;
+                r->clear(nullptr, 0, gfx::kClearColor | gfx::kClearDepth, black, 1, 0);
+                r->draw(near_one);
+                r->draw(biased);
+                CHECK(pixel_is(r->read_back_buffer(), 5, 5, limit ? 0 : 255, limit ? 255 : 0, 0, 255));
+            }
+        }
+
+        // A character's shadow (0x64820's state and pixel shader): a
+        // silhouette, the left half of a picture, projected over the whole
+        // frame in black at the game's 80/255. Its own shader has a hard
+        // edge down the middle; the strength changes only how dark it is;
+        // softened, the edge is a ramp about the same line, as dark as
+        // before inside and clean outside. Then behind the light (q < 0)
+        // the soft one draws nothing.
+        {
+            gfx::vsh::Program project;
+            gfx::vsh::Instruction mov_t0 = mov_d0, to_d0 = mov_d0;
+            to_d0.final = false;
+            mov_t0.a.index = 9;
+            mov_t0.out_address = gfx::vsh::kT0;
+            project.code = {mov_pos, to_d0, mov_t0};
+            const auto pvs = gfx::nv2a::vertex_program(project, 0b1000001001);
+            gfx::nv2a::CombinerSetup game{};
+            game.rgb_inputs[0] = 0xC8C40000u, game.rgb_outputs[0] = 0xC0u;
+            game.alpha_inputs[0] = 0xD8D41010u, game.alpha_outputs[0] = 0xC0u;
+            game.combiner_count = 1;
+            game.final_abcd = 0x0000000Cu, game.final_efgh = 0x00001C00u;
+            game.texture_modes = 1, game.texture_dims[0] = 2;
+            game.alpha_func = 0x204;
+            gfx::TextureData half;
+            half.width = half.height = 64;
+            for (uint32_t i = 0; i < 64 * 64; ++i)
+                for (int k = 0; k < 4; ++k) half.rgba.push_back(i % 64 < 32 ? 255 : 0);
+            const uint32_t silhouette = r->create_texture(half);
+            const float w = float(cfg.width), h = float(cfg.height), a = 80.0f / 255.0f;
+            const float at[3][4] = {{0, 0, 0.5f, 1}, {2 * w, 0, 0.5f, 1}, {0, 2 * h, 0.5f, 1}};
+            const float tint[3][4] = {{0, 0, 0, a}, {0, 0, 0, a}, {0, 0, 0, a}};
+            const float st[3][4] = {{0, 0, 0, 2}, {4, 0, 0, 2}, {0, 4, 0, 2}};
+            const float behind[3][4] = {{0, 0, 0, -2}, {-4, 0, 0, -2}, {0, -4, 0, -2}};
+            const float white[4] = {1, 1, 1, 1};
+            auto row = [&](gfx::nv2a::ShadowLook look, float strength, const float (&coordinates)[3][4]) {
+                gfx::nv2a::CombinerSetup setup = game;
+                setup.shadow = look;
+                const auto code = gfx::nv2a::combiners(setup);
+                std::vector<float> uniforms(gfx::nv2a::kFsUniformVec4s * 4, 0.0f);
+                uniforms[gfx::nv2a::kFsAlphaRef * 4] = 5;
+                uniforms[gfx::nv2a::kFsAlphaRef * 4 + 1] = strength;
+                uniforms[gfx::nv2a::kFsAlphaRef * 4 + 2] = 0.1f;
+                for (uint32_t k = 0; k < 3; ++k) uniforms[gfx::nv2a::kFsTexScale * 4 + k] = 1;
+                gfx::DrawCmd p = d;
+                p.vs_key = 0x5AD0, p.vs_code = &pvs, p.fs_key = 0x5AD1 + look, p.fs_code = &code;
+                p.inputs = 0b1000001001;
+                p.attributes[0] = &at[0][0], p.attributes[3] = &tint[0][0], p.attributes[9] = &coordinates[0][0];
+                p.blend = true;
+                p.src_color = p.src_alpha = gfx::BlendFactor::SrcAlpha, p.dst_color = p.dst_alpha = gfx::BlendFactor::OneMinusSrcAlpha;
+                p.textures[0] = silhouette;
+                p.samplers[0].u = p.samplers[0].v = gfx::Address::Border;
+                p.fs_uniforms = uniforms.data();
+                r->clear(nullptr, 0, gfx::kClearColor, white, 1, 0);
+                r->prepare(p);
+                r->draw(p);
+                const gfx::Image drawn = r->read_back_buffer();
+                std::vector<int> across;
+                for (uint32_t x = 0; x < cfg.width; ++x) across.push_back(drawn.rgba[(size_t(cfg.height / 2) * drawn.width + x) * 4]);
+                return across;
+            };
+            auto close_to = [](int value, int wanted) { return std::abs(value - wanted) <= 2; };
+            const size_t middle = cfg.width / 2, inside = cfg.width / 4, outside = cfg.width * 3 / 4;
+            const auto plain = row(gfx::nv2a::kShadowPlain, 0, st);
+            CHECK(close_to(plain[inside], 175) && close_to(plain[middle - 2], 175) && close_to(plain[middle + 2], 255) && close_to(plain[outside], 255));
+            const auto lighter = row(gfx::nv2a::kShadowStrength, 0.5f, st);
+            CHECK(close_to(lighter[inside], 215) && close_to(lighter[middle - 2], 215) && close_to(lighter[middle + 2], 255));
+            const auto softer = row(gfx::nv2a::kShadowSoft, 1, st);
+            CHECK(close_to(softer[inside], 175) && close_to(softer[outside], 255));
+            CHECK(softer[middle - 2] > plain[middle - 2] + 4 && softer[middle + 2] < plain[middle + 2] - 4);
+            CHECK(std::is_sorted(softer.begin() + std::ptrdiff_t(inside), softer.begin() + std::ptrdiff_t(outside)));
+            const auto nothing = row(gfx::nv2a::kShadowSoft, 1, behind);
+            CHECK(std::ranges::all_of(nothing, [](int v) { return v == 255; }));
+            r->destroy_texture(silhouette);
         }
         // A texture: a 2x2 checker sampled by PASSTHRU-free PROJECT2D at texel centres.
         gfx::TextureData t;
@@ -1837,6 +2259,8 @@ mad oPos.xyz, oPos.xyzz, r1.x, c-37.xyzz
         r->destroy_texture(target);
         CHECK(r->validation_errors() == 0);
     }
+
+    shadow_regressions(*r, cfg);
 
     if (failures) std::fprintf(stderr, "%d check(s) failed\n", failures);
     else std::printf("all renderer tests passed\n");

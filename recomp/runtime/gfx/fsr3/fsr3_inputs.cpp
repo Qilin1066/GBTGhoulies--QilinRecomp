@@ -191,4 +191,9 @@ const uint32_t* object_motion_shader(size_t* bytes) {
     return kFsr3ObjectMotion;
 }
 
+const uint32_t* shadows_shader(bool fragment, size_t* bytes) {
+    *bytes = fragment ? sizeof kFsr3ShadowsFrag : sizeof kFsr3ShadowsVert;
+    return fragment ? kFsr3ShadowsFrag : kFsr3ShadowsVert;
+}
+
 }  // namespace qilin::gfx::fsr3

@@ -94,6 +94,8 @@ int main() {
         for (const char* section : {"[display]", "[controls]", "[sound]", "[console]"}) CHECK(has(text, section));
         for (const char* key : {"fullscreen =", "scaling =", "smooth =", "fsr =", "sharpness =", "antialiasing =", "fsr3_mode =", "fsr3_frame_generation =", "performance_overlay =", "look =",
                                 "scanlines =", "mask =", "vsync =", "frame_rate =", "low_latency =", "anisotropy =", "texture_packs =",
+                                "shadow_resolution =", "shadow_softness =", "shadow_strength =", "shadow_distance =", "shadow_fade =",
+                                "shadow_limit =", "shadow_waver =",
                                 "dump_textures =", "aspect =", "resolution =", "hud =", "hud_placement =", "hud_inset_x =", "hud_inset_y =",
                                 "rumble =", "rumble_strength =", "stick_deadzone =", "volume =", "mute_unfocused =", "channels =", "device =",
                                 "language ="})
@@ -173,6 +175,84 @@ int main() {
         CHECK(s.vsync == d.vsync && s.anisotropy == d.anisotropy && s.volume == d.volume && s.channels == d.channels && s.language == d.language);
         CHECK(s.sharpness == 50);
         for (const std::string& w : warnings) CHECK(w.starts_with("line "));
+    }
+    // The shadows' settings: every one changed survives the round trip.
+    {
+        Settings s = default_settings();
+        s.shadow_resolution = 4;
+        s.shadow_softness = 45;
+        s.shadow_strength = 70;
+        s.shadow_distance = 2;
+        s.shadow_fade = false;
+        s.shadow_limit = 12;
+        s.shadow_waver = false;
+        std::vector<std::string> warnings;
+        const Settings b = parse_settings(settings_text(s), warnings);
+        CHECK(warnings.empty());
+        CHECK(b.shadow_resolution == 4 && b.shadow_softness == 45 && b.shadow_strength == 70 && b.shadow_distance == 2);
+        CHECK(!b.shadow_fade && b.shadow_limit == 12 && !b.shadow_waver);
+        // Each is read into its own field, at both ends of what it takes.
+        const Settings low = parse_settings("[display]\nshadow_resolution = 1\nshadow_softness = 0\nshadow_strength = 0\nshadow_distance = 1\n"
+                                            "shadow_limit = 5\n", warnings);
+        CHECK(low.shadow_resolution == 1 && low.shadow_softness == 0 && low.shadow_strength == 0 && low.shadow_distance == 1 && low.shadow_limit == 5);
+        const Settings high = parse_settings("[display]\nshadow_resolution = 8\nshadow_softness = 100\nshadow_strength = 100\nshadow_distance = 4\n"
+                                             "shadow_limit = 25\n", warnings);
+        CHECK(high.shadow_resolution == 8 && high.shadow_softness == 100 && high.shadow_strength == 100 && high.shadow_distance == 4 && high.shadow_limit == 25);
+        CHECK(parse_settings("[display]\nshadow_resolution = 2\nshadow_resolution = Auto\n", warnings).shadow_resolution == 0);
+        CHECK(warnings.empty());
+        // A file from before them has the defaults.
+        const Settings old = parse_settings("[display]\nvsync = on\n", warnings), d = default_settings();
+        CHECK(warnings.empty() && old.shadow_resolution == d.shadow_resolution && old.shadow_strength == 100 && old.shadow_distance == 1);
+        CHECK(old.shadow_limit == d.shadow_limit && old.shadow_fade == d.shadow_fade && old.shadow_waver == d.shadow_waver);
+    }
+    // Shadow values out of range, or not one of the multiples: each named with what
+    // it takes and left as it was (a multiple of 3 or a limit of 0 would reach the renderer).
+    {
+        std::vector<std::string> warnings;
+        const Settings s = parse_settings("[display]\nshadow_resolution = 2\nshadow_resolution = 3\nshadow_resolution = 16\nshadow_softness = 101\n"
+                                          "shadow_strength = -1\nshadow_distance = 2\nshadow_distance = 3\nshadow_distance = 8\nshadow_distance = 0\n"
+                                          "shadow_fade = slowly\nshadow_limit = 4\nshadow_limit = 26\nshadow_waver = 2\n",
+                                          warnings);
+        const Settings d = default_settings();
+        CHECK(s.shadow_resolution == 2 && s.shadow_distance == 2);
+        CHECK(s.shadow_softness == d.shadow_softness && s.shadow_strength == d.shadow_strength && s.shadow_limit == d.shadow_limit);
+        CHECK(s.shadow_fade == d.shadow_fade && s.shadow_waver == d.shadow_waver);
+        CHECK(warnings.size() == 11);
+        if (warnings.size() == 11) {
+            CHECK(has(warnings[0], "auto, 1, 2, 4 or 8 expected") && has(warnings[2], "0-100 expected"));
+            CHECK(has(warnings[4], "1, 2 or 4 expected") && has(warnings[7], "on or off expected") && has(warnings[8], "5-25 expected"));
+        }
+    }
+    // The Original comparison draws the shadows as the console did; the
+    // player's are what the file keeps meanwhile, and are back after it.
+    {
+        Settings s = default_settings();
+        CHECK(!shadows_are_console(s));
+        s.shadow_resolution = 8;
+        s.shadow_softness = 30;
+        s.shadow_strength = 60;
+        s.shadow_distance = 4;
+        s.shadow_fade = true;
+        s.shadow_limit = 20;
+        s.shadow_waver = false;
+        const std::string mine = settings_text(s);
+        set_original_display(s, true);
+        CHECK(shadows_are_console(s));
+        CHECK(s.shadow_resolution == 1 && s.shadow_softness == 0 && s.shadow_strength == 100 && s.shadow_distance == 1);
+        CHECK(!s.shadow_fade && s.shadow_limit == 5 && s.shadow_waver);
+        CHECK(settings_text(s) == mine);
+        set_original_display(s, false);
+        CHECK(!shadows_are_console(s) && settings_text(s) == mine);
+        CHECK(s.shadow_resolution == 8 && s.shadow_softness == 30 && s.shadow_strength == 60 && s.shadow_distance == 4);
+        CHECK(s.shadow_fade && s.shadow_limit == 20 && !s.shadow_waver);
+        // The menu's two buttons touch the shadows only.
+        s.anisotropy = 8;
+        console_shadows(s);
+        CHECK(shadows_are_console(s) && s.anisotropy == 8);
+        default_shadows(s);
+        Settings d = default_settings();
+        d.anisotropy = 8;
+        CHECK(settings_text(s) == settings_text(d));
     }
     // The picture's shape and the render resolution.
     {

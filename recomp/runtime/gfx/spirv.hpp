@@ -24,7 +24,7 @@ enum : uint16_t {
     TypeArray = 28, TypeStruct = 30, TypePointer = 32, TypeFunction = 33, ConstantTrue = 41, ConstantFalse = 42,
     Constant = 43, ConstantComposite = 44, Function = 54, FunctionEnd = 56, Variable = 59, Load = 61, Store = 62,
     AccessChain = 65, Decorate = 71, MemberDecorate = 72, VectorExtractDynamic = 77, VectorShuffle = 79,
-    CompositeConstruct = 80, CompositeExtract = 81, CompositeInsert = 82, ImageSampleImplicitLod = 87,
+    CompositeConstruct = 80, CompositeExtract = 81, CompositeInsert = 82, ImageSampleImplicitLod = 87, ImageSampleExplicitLod = 88,
     ImageSampleProjImplicitLod = 91, ConvertFToU = 109, ConvertFToS = 110, ConvertSToF = 111, ConvertUToF = 112,
     Bitcast = 124, SNegate = 126, FNegate = 127, IAdd = 128, FAdd = 129, ISub = 130, FSub = 131, IMul = 132, FMul = 133,
     FDiv = 136, VectorTimesScalar = 142, Dot = 148, Any = 154, All = 155, LogicalOr = 166, LogicalAnd = 167,

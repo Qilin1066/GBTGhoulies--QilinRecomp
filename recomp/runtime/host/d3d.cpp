@@ -131,6 +131,7 @@ struct Device {
     // The flat draws' extents in the frame buffer (x0, x1, y0, y1, the
     // game's pixels), this frame's and the last's: a line of text the game
     // draws in pieces moves as one when the HUD is re-anchored.
+    uint32_t floor_projections = 0;  // traced since the last Swap: a "draw" line's number, and its "recorded" line's
     std::vector<std::array<float, 4>> flat_now, flat_before;  // the last Swap's present (the frame rate counter)  // when the last early acquire returned (the display's refresh)
     std::vector<uint32_t> frame_buffers;  // guest surfaces; frame_buffers[i] is the renderer's buffer i
     // Frame buffers the CPU locked (cpu_frames.cpp below): the renderer's
@@ -212,6 +213,7 @@ struct Device {
     // The registers written since issue_draw last copied them, [lo, hi):
     // only those are copied for the next draw (3 KB a draw was copied whole).
     uint32_t vs_dirty_lo = 0, vs_dirty_hi = 192;
+    const void* vs_copied_by = nullptr;  // the thread's copy (issue_draw's vsu) those were last copied into
     void vs_written(uint32_t reg, uint32_t count) {
         vs_dirty_lo = std::min(vs_dirty_lo, reg), vs_dirty_hi = std::max(vs_dirty_hi, reg + count);
     }
@@ -246,6 +248,14 @@ struct Device {
     // What each was made from, for the renderer's pipeline library (gfx::DrawCmd::vs_program).
     std::unordered_map<uint64_t, gfx::vsh::Program> vs_programs;
     std::unordered_map<uint64_t, gfx::nv2a::CombinerSetup> fs_setups;
+    // The characters' shadow draws seen, one for each kind of pipeline they
+    // take, with the game's own combiners: what a change of the settings has
+    // made ahead (prepare_shadow_shaders).
+    struct ShadowDraw {
+        gfx::DrawCmd cmd;  // its state: none of its vertices or uniforms
+        gfx::nv2a::CombinerSetup cs;
+    };
+    std::vector<ShadowDraw> shadow_draws;
     // Programs that place vertices by one matrix, oPos = (v0·c[n], …, v0·c[n+3])
     // as the first four instructions: n (0-191), or -1 (flat_overlay).
     std::unordered_map<uint64_t, int> position_matrix;
@@ -286,6 +296,7 @@ struct Device {
     // A vertex buffer as the write tracking (Tracking, below) knows it.
     struct TrackedBuffer {
         uint32_t gen = 0;  // its last lock or registration
+        uint32_t locked = ~0u;  // the swap that came in (buffer_vouched)
         bool freed = false, foreign = false;
     };
     // Vertex streams converted once and kept in the renderer's vertex arena
@@ -378,10 +389,12 @@ struct Device {
         uint32_t format = 0;
         uint64_t guest = 0;     // hash of the guest bytes when last rendered
         uint32_t pitch = 0;     // bytes a row, for a linear one
+        uint32_t scale = 0;     // the image's own scale (silhouette_scale), 0: the render resolution's
         uint32_t checked_swap = ~0u, checked_epoch = ~0u;  // when guest was last compared with the memory
         uint32_t seen = 0;  // the write-tracking generation that comparison vouches for (texture_since; 0 for none)
     };
     std::map<uint32_t, TargetTexture> targets;
+    uint32_t target_scale = 0;  // the scale of what's drawn into now (apply_target), 0: the render resolution's
     // Depth surfaces other than the device's, as the renderer's depth
     // targets, by the guest address of their data.
     struct DepthTarget {
@@ -444,6 +457,7 @@ void apply_settings(Device& d, const platform::Settings& s);
 // draw samples holds (swap_n_address.pam).
 bool trace_draws(const Device& d);
 bool trace_wanted(const std::string& line);
+void trace_line(const std::string& line);
 bool g_trace_matched = false;  // a line was logged this frame: QILIN_TRACE_DUMP keeps it
 
 // A capture (F9): the next kCaptureFrames frames as the draw trace gives
@@ -452,13 +466,22 @@ bool g_trace_matched = false;  // a line was logged this frame: QILIN_TRACE_DUMP
 // It's how a picture fault on a GPU this was never run on is seen: the
 // player presses F9 while it shows and sends the file.
 constexpr uint32_t kCaptureFrames = 12;
+// The first of them are drawn as they are without a capture, their render
+// targets not read: reading one submits the frame drawn so far, and what's
+// drawn next begins a command buffer. Every shadow did then, its target read
+// just before it was drawn, which set all of its state anew and hid the
+// very fault the capture was made for (the depth bias not set, v0.53.2).
+constexpr uint32_t kQuietFrames = 4;
 struct Capture {
     std::filesystem::path dir;
     FILE* log = nullptr;  // open while capturing
     uint32_t until = 0;   // the last swap captured
     std::unordered_map<uint32_t, uint32_t> version, dumped;  // a render target's draws so far, and at its last dump
     uint32_t files = 0;
+    // Whether the frame drawn at this swap is one of the first (kQuietFrames).
+    bool quiet(uint32_t swap) const { return log && swap + kCaptureFrames < until + kQuietFrames; }
 } g_capture;
+bool g_recorded_watched = false;  // the renderer keeps the draws it recorded for the trace (deliver_frame)
 void update_aspect(rt::Context& c, Device& d, bool settings_changed);
 
 Device& device(const char* fn) {
@@ -727,6 +750,21 @@ void stop_run(const Device& d) {
 void deliver_frame(Device& d) {
     host::frame_shown();  // (--press counts them)
     const uint64_t n = d.renderer->frames_presented();
+    // The frame's biased and projected draws as the command buffers have
+    // them, for the trace: in the order of their "draw" lines.
+    if (g_recorded_watched) {
+        uint32_t projections = 0;
+        for (const gfx::Renderer::RecordedDraw& r : d.renderer->take_recorded()) {
+            std::string line = strf("recorded %u submission=%llu draw=%u", d.swaps - 1, (unsigned long long)r.submission, r.draw);
+            if (r.floor_projection) line += strf(" floor-projection=%u", projections++);
+            line += strf(" ztest=%d bias=%d", int(r.depth_test), int(r.bias_on));
+            if (r.bias_on) line += r.bias_held ? strf(" %g/%g", double(r.bias), double(r.slope)) : std::string(" UNSET");
+            if (r.bias_on && (!r.bias_held || r.bias != r.asked_bias || r.slope != r.asked_slope))
+                line += strf(" (asked for %g/%g)", double(r.asked_bias), double(r.asked_slope));
+            if (!r.wrong.empty()) line += " WRONG: " + r.wrong;
+            trace_line(line + "\n");
+        }
+    }
     static const char* trace_dir = std::getenv("QILIN_TRACE_DUMP");
     if ((!d.config.dump_dir.empty() && n % d.config.dump_every == 0) || g_capture.log || (trace_dir && trace_draws(d) && std::exchange(g_trace_matched, false))) {
         gfx::Image im = d.renderer->read_front_buffer();
@@ -739,7 +777,7 @@ void deliver_frame(Device& d) {
         gfx::write_png_later(path, std::move(im));  // compressing takes longer than a frame at high resolutions
         // A capture's first four frames at the render resolution too (full_NNNNN.png): what the
         // reduction to the game's size averages away (thin stripes, edges) shows there.
-        if (g_capture.log && g_capture.until - d.swaps > kCaptureFrames - 4) {
+        if (g_capture.quiet(d.swaps - 1)) {
             gfx::Image full = d.renderer->read_front_buffer_full();
             for (size_t i = 0; i < full.rgba.size(); i += 4) {
                 for (int k = 0; k < 3; ++k) full.rgba[i + k] = d.gamma[k][full.rgba[i + k]];
@@ -908,17 +946,24 @@ void get_back_buffer2(rt::Context& c) {
     ret(c, s, 4);
 }
 
-// D3DSurface* D3DDevice_GetDepthStencilSurface2(): adds a reference; null without one.
+// D3DSurface* D3DDevice_GetDepthStencilSurface2(): the depth surface
+// SetRenderTarget last set, with a reference added; null without one.
 void get_depth_stencil_surface2(rt::Context& c) {
-    Device& d = device("D3DDevice_GetDepthStencilSurface2");
-    if (d.depth) add_ref(c, d.depth);
-    ret(c, d.depth, 0);
+    device("D3DDevice_GetDepthStencilSurface2");
+    const uint32_t s = ld(c, g_device_storage + host::device_offset(kDevDepth));
+    if (s) add_ref(c, s);
+    ret(c, s, 0);
 }
 
-// D3DSurface* D3DDevice_GetRenderTarget2(): the back buffer until SetRenderTarget exists.
+// D3DSurface* D3DDevice_GetRenderTarget2(): the surface being drawn into,
+// with a reference added: the back buffer, or a texture's. The game takes it
+// (and the depth surface) before each character's silhouette goes into the
+// shadow texture, sets it back after, and projects the shadow into it: with
+// the back buffer always given, a scene drawn into a texture lost its
+// shadows, and all it drew after the first, to the back buffer.
 void get_render_target2(rt::Context& c) {
-    Device& d = device("D3DDevice_GetRenderTarget2");
-    const uint32_t s = d.frame_buffers[d.renderer->back_index()];
+    device("D3DDevice_GetRenderTarget2");
+    const uint32_t s = ld(c, g_device_storage + host::device_offset(kDevRenderTarget));
     add_ref(c, s);
     ret(c, s, 0);
 }
@@ -1038,6 +1083,13 @@ Since buffer_since(const Device& d, const Device::TrackedBuffer& b, uint32_t see
 }
 // The generation a comparison made now vouches for (0 where the tracking doesn't).
 uint32_t seen_now(const Device& d, Since s) { return s == Since::EachFrame ? 0 : d.track.gen; }
+// The same for a vertex buffer: nothing in the frame it was locked in, as
+// the pointer the lock gave may be written through until the frame's end. A
+// character drawn into its shadow's texture, and its vertices written on
+// through the same pointer, would be drawn itself as it was then, and in
+// every frame until the next lock. Compared again at each draw of that frame
+// and once in the next.
+uint32_t buffer_vouched(const Device& d, const Device::TrackedBuffer& b, Since s) { return b.locked == d.swaps ? 0 : seen_now(d, s); }
 
 [[noreturn]] void tracking_missed(const Device& d, const char* what, uint32_t at) {
     unmodelled("QILIN_CHECK_TRACKING",
@@ -1065,6 +1117,7 @@ void track_resource(rt::Context& c, Device& d, uint32_t resource, bool destroy, 
     if (type == kTypeVertexBuffer) {
         Device::TrackedBuffer& b = t.buffers[data];
         b.gen = ++t.gen;
+        b.locked = d.swaps;
         if (foreign) b.foreign = true;
         else b.freed = destroy;
     } else if (type == kTypeTexture || type == kTypeSurface) {
@@ -1094,17 +1147,28 @@ void cpu_frame_to_guest(rt::Context& c, Device& d, uint32_t index);
 void sweep_vertex_runs(Device& d, uint32_t idle);
 void flush_cpu_frames(rt::Context& c, Device& d);
 void hand_back_target(rt::Context& c, Device& d, uint32_t data);
-Device::TargetTexture& texture_target(rt::Context& c, Device& d, uint32_t data, uint32_t w, uint32_t h, uint32_t fmt, uint32_t pitch);
+void drop_freed_target(Device& d, uint32_t data);
+Device::TargetTexture& texture_target(rt::Context& c, Device& d, uint32_t data, uint32_t w, uint32_t h, uint32_t fmt, uint32_t pitch,
+                                      uint32_t scale = 0, bool overwritten = false);
 
 void block_on_resource(rt::Context& c) {
     const uint32_t from = ld(c, c.esp);
+    const bool destroy = from == host::layout_address(kReturnFromDestroy);
+    // A surface that is a level of a texture (GetSurfaceLevel's) released:
+    // D3D_DestroyResource frees its header only, and its pixels stay the
+    // texture's, as the GPU drew them. A dying imp's shadow (0x116530) is
+    // drawn once and its surface let go at once: read back here, it waited
+    // for the GPU, and was projected from then on from 64x64 texels.
+    if (destroy && !destroy_frees_data(ld(c, arg(c, 0)))) return ret(c, c.eax, 4);
     if (from != host::layout_address(kReturnFromDestroy) && from != host::layout_address(kReturnFromLock2D) && trace_locks())
         std::fprintf(stderr, "qilin: D3D_BlockOnResource from %08X\n", from);
     if (g_device) ++g_device->memory_epoch;
     if (g_device) g_device->vertex_buffer_locked(ld(c, arg(c, 0) + 4));  // should it be a vertex buffer
     // A texture the GPU drew or copied into: its texels come back to guest
-    // memory before the CPU touches them (a lock or a destroy reaches here).
-    if (g_device) hand_back_target(c, *g_device, ld(c, arg(c, 0) + 4));
+    // memory before the CPU touches them (a lock reaches here), or go with
+    // the memory when it's freed.
+    if (g_device && destroy) drop_freed_target(*g_device, ld(c, arg(c, 0) + 4));
+    else if (g_device) hand_back_target(c, *g_device, ld(c, arg(c, 0) + 4));
     if (g_device)
         for (uint32_t i = 0; i < g_device->frame_buffers.size(); ++i)
             if (g_device->frame_buffers[i] == arg(c, 0)) cpu_frame_to_guest(c, *g_device, i);
@@ -1219,9 +1283,10 @@ void block_until_idle(rt::Context& c) {
 //     float Z, DWORD Stencil): the render target and depth buffer within the
 //     viewport, as the original (0x176970) clears them: each rectangle given
 //     (D3DRECT: x1, y1, x2, y2) clipped to the viewport, or with none, the
-//     viewport itself. The game packs its characters' shadows into tiles of
-//     one 256×256 texture and clears each tile through its viewport.
-std::pair<uint32_t, uint32_t> apply_target(rt::Context& c, Device& d, const char* fn);
+//     viewport itself. (The game draws every character's silhouette into
+//     one 256×256 texture, cleared whole before each.)
+std::pair<uint32_t, uint32_t> surface_size(const rt::Context& c, uint32_t surf);
+std::pair<uint32_t, uint32_t> apply_target(rt::Context& c, Device& d, const char* fn, bool overwritten = false);
 void hand_back_target(rt::Context& c, Device& d, uint32_t data);
 bool trace_draws(const Device& d) {
     static const std::pair<uint32_t, uint32_t> range = [] {
@@ -1341,7 +1406,13 @@ void clear(rt::Context& c) {
     if (flags & kClearStencil) f |= gfx::kClearStencil;
     const float rgba[4] = {float((color >> 16) & 0xFF) / 255.0f, float((color >> 8) & 0xFF) / 255.0f, float(color & 0xFF) / 255.0f,
                            float(color >> 24) / 255.0f};
-    apply_target(c, d, "D3DDevice_Clear");
+    // All of the target in every channel (each silhouette begins so): what
+    // it held before, on the GPU or in guest memory, isn't wanted.
+    const auto [tw, th] = surface_size(c, ld(c, g_device_storage + host::device_offset(kDevRenderTarget)));
+    const bool whole = mask == 0xF && std::ranges::any_of(list, [w = tw, h = th](const gfx::Rect& r) {
+        return r.x <= 0 && r.y <= 0 && int64_t(r.x) + r.w >= w && int64_t(r.y) + r.h >= h;
+    });
+    apply_target(c, d, "D3DDevice_Clear", whole);
     if (trace_draws(d))
         trace_line(strf("clear %u rt=%08X flags=%x color=%08X z=%g s=%u rects=%zu first=%d,%d %ux%u\n", d.swaps,
                      ld(c, ld(c, g_device_storage + host::device_offset(kDevRenderTarget)) + 4), flags, color, double(z), stencil & 0xFF, list.size(), list[0].x, list[0].y,
@@ -1365,6 +1436,8 @@ void mute_follows_focus(Device& d) {
     const platform::Settings* s = d.config.settings;
     if (s && d.config.window && d.config.input && (s->mute_unfocused || d.muted) && d.muted == d.config.input->focused()) apply_volume(d, *s);
 }
+
+void prepare_shadow_shaders(Device& d);
 
 // The settings in effect: the picture and texture filtering, the volume,
 // the keyboard's keys and rumble (the settings menu calls it as they change).
@@ -1394,6 +1467,7 @@ void apply_settings(Device& d, const platform::Settings& s) {
         const std::filesystem::path textures = qilin::native_path(d.config.settings_folder) / "textures";
         d.packs.configure(s.texture_packs ? textures / "load" : std::filesystem::path{}, s.dump_textures ? textures / "dump" : std::filesystem::path{});
     }
+    prepare_shadow_shaders(d);
     apply_volume(d, s);
     if (platform::Input* in = d.config.input) {
         in->set_keys(s.keys);
@@ -1670,6 +1744,14 @@ void capture_step(rt::Context& c, Device& d) {
                      d.renderer->device_name().c_str(), d.renderer->resolution_scale_x(), d.renderer->resolution_scale_y(), s.aspect_w, s.aspect_h,
                      int(s.frame_rate), int(s.vsync), int(s.smaa), int(s.fsr), d.swaps,
                      g_capture.until - 1);
+        const char* view = std::getenv("QILIN_FLOOR_PROJECTIONS");
+        std::fprintf(g_capture.log,
+                     "shadows: resolution %u, softness %u, strength %u, distance %u, fade %d, limit %u, waver %d; anisotropy %u, fsr3 %d%s%s\n"
+                     "draws %u to %u are as without a capture: their render targets aren't read, and their frames are kept at the render "
+                     "resolution too (full_)\n",
+                     s.shadow_resolution, s.shadow_softness, s.shadow_strength, s.shadow_distance, int(s.shadow_fade), s.shadow_limit,
+                     int(s.shadow_waver), s.anisotropy, int(s.fsr3), view ? "; QILIN_FLOOR_PROJECTIONS=" : "", view ? view : "", d.swaps,
+                     d.swaps + kQuietFrames - 1);
     }
 }
 
@@ -1767,6 +1849,7 @@ void swap(rt::Context& c) {
     update_aspect(c, d, std::exchange(d.settings_changed, false));
     d.flat_before.swap(d.flat_now);
     d.flat_now.clear();
+    d.floor_projections = 0;
     if (d.swaps % 64 == 0) sweep_vertex_runs(d, 120);  // runs not drawn for 4 seconds leave the vertex arena
     if (d.swaps % 16 == 0)  // a run not drawn again within 16 frames starts over as new
         std::erase_if(d.run_candidates, [&](const auto& kv) { return d.swaps - kv.second > 16; });
@@ -1817,9 +1900,11 @@ void swap(rt::Context& c) {
                      k.own_in_arena, k.room_submissions, static_cast<unsigned long long>(d.runs_admitted),
                      static_cast<unsigned long long>(d.runs_turned_away), d.run_candidates.size());
     }
+    if (g_recorded_watched) trace_line(strf("casters %u ", d.swaps - 1) + host::shadow_report(c));
     deliver_frame(d);
     test_run(d);
     capture_step(c, d);
+    if (const bool traced = trace_draws(d); traced != g_recorded_watched) d.renderer->watch_recorded(g_recorded_watched = traced);
     pump_audio(c);
     pump_window(d);
     ret(c, d.swaps, 4);
@@ -2439,7 +2524,8 @@ bool stream_from_arena(rt::Context& c, Device& d, const std::array<Slot, 16>& sl
     const bool kept = r.vertices && r.src.size() == span;
     const bool still = kept && d.swaps - r.changed >= kSettledSwaps && r.checked_epoch >= locked;
     const bool seen = (since == Since::Same && r.src.size() == span) || (since == Since::EachFrame && still && r.checked_swap == d.swaps);
-    const bool quick = still && !seen && quick_look(d, key);
+    // (Whole where the tracking asks for it: buffer_vouched's frames too.)
+    const bool quick = still && !seen && since != Since::Compare && quick_look(d, key);
     const bool same = seen || (quick ? sample_bytes(src, span) == r.sample : kept && std::memcmp(r.src.data(), src, size_t(span)) == 0);
     if (check_settled() && same && (seen || quick) && std::memcmp(r.src.data(), src, size_t(span)) != 0)
         std::fprintf(stderr, "qilin: a settled vertex run changed without a lock (%s): %08X stride %u count %u, swap %u\n",
@@ -2460,7 +2546,7 @@ bool stream_from_arena(rt::Context& c, Device& d, const std::array<Slot, 16>& sl
     if (same) {
         r.changes = 0;
         r.checked_swap = d.swaps, r.checked_epoch = d.vertex_epoch;
-        r.seen = seen_now(d, since);
+        r.seen = buffer_vouched(d, *r.buffer, since);
     } else {
         r.changed = d.swaps;
         if (r.vertices && ++r.changes >= kUnstableChanges) {  // changes every time: not worth keeping
@@ -2494,7 +2580,7 @@ bool stream_from_arena(rt::Context& c, Device& d, const std::array<Slot, 16>& sl
         }
         r.src.assign(src, src + span);
         r.sample = sample_bytes(src, span);
-        r.seen = seen_now(d, since);
+        r.seen = buffer_vouched(d, *r.buffer, since);
     }
     for (uint32_t n = 0; n < 16; ++n) {
         if (!sl[n].bytes || sl[n].stream != stream) continue;
@@ -2697,6 +2783,7 @@ gfx::StencilOp stencil_op(const char* fn, uint32_t v) {
 }
 
 constexpr float kOverlayBias = 8.0f;  // see D3DRS_ZBIAS below
+constexpr float kOverlayBiasLimit = 1.0f / 4096;
 // D3D's render states this needs (XDK 5659 numbering).
 enum Rs : uint32_t {
     kRsPsConstant0 = 10, kRsPsConstant1 = 18, kRsPsAlphaOutputs = 26, kRsPsRgbInputs = 34, kRsPsCompareMode = 42,
@@ -3010,22 +3097,57 @@ void hand_back_target(rt::Context& c, Device& d, uint32_t data) {
     if (it == d.targets.end()) return;
     const Device::TargetTexture& t = it->second;
     if (trace_draws(d)) trace_line(strf("handback %u rt=%08X\n", d.swaps, data));
-    read_target_to_guest(c, d, data, t);
+    if (!t.guest_current) read_target_to_guest(c, d, data, t);  // (else the memory has these texels already: no wait for the GPU)
     d.renderer->destroy_texture(t.texture.id);
     d.targets.erase(it);
+}
+
+// The image of a texture whose memory is being freed: nothing reads its
+// texels any more, so they aren't read back (a wait for the GPU).
+void drop_freed_target(Device& d, uint32_t data) {
+    // (A depth surface's stayed until its address was a target's again: an
+    // image the size of the picture for each address levels had one at.)
+    if (auto depth = d.depth_targets.find(data); depth != d.depth_targets.end()) {
+        if (trace_draws(d)) trace_line(strf("dropped %u depth=%08X freed\n", d.swaps, data));
+        d.renderer->destroy_texture(depth->second.id);
+        if (depth->second.packed.id) d.renderer->destroy_texture(depth->second.packed.id);
+        d.depth_targets.erase(depth);
+    }
+    auto it = d.targets.find(data);
+    if (it == d.targets.end()) return;
+    if (trace_draws(d)) trace_line(strf("dropped %u rt=%08X freed\n", d.swaps, data));
+    d.renderer->destroy_texture(it->second.texture.id);
+    d.targets.erase(it);
+}
+
+// The scale of a silhouette's image, or 0 for any other target, drawn at the
+// render resolution's. The silhouettes (0xFE5A0's 256x256 texture, 0x116530's
+// 64x64 one for each dying imp) are the only square, swizzled A8R8G8B8
+// textures the game draws into, and it draws them with no depth buffer. They
+// are drawn at the setting's scale, or the render resolution's down, and the
+// same across: on a wide picture its scale across is more (7 to 4 at 64:27),
+// which is for the screen's wider pixels and only stretched a silhouette's.
+uint32_t silhouette_scale(const Device& d, uint32_t w, uint32_t h, uint32_t fmt, uint32_t depth) {
+    if (depth || fmt != kFmtA8R8G8B8 || w != h || (w != 256 && w != 64)) return 0;
+    const platform::Settings* s = d.config.settings;
+    return s && s->shadow_resolution ? std::min(s->shadow_resolution, 8u) : d.renderer->resolution_scale_y();
 }
 
 // The renderer's image for a texture's texels at `data` that the GPU draws
 // or copies into (by the guest address of its texels), made the first
 // time, and starting from (or taking again) what the guest's memory holds
 // when the CPU has written it since: on the Xbox the GPU writes over the
-// texture's memory.
-Device::TargetTexture& texture_target(rt::Context& c, Device& d, uint32_t data, uint32_t w, uint32_t h, uint32_t fmt, uint32_t pitch) {
+// texture's memory. `overwritten`: a clear of all of it comes next, so what
+// it held is neither uploaded nor read back.
+Device::TargetTexture& texture_target(rt::Context& c, Device& d, uint32_t data, uint32_t w, uint32_t h, uint32_t fmt, uint32_t pitch,
+                                      uint32_t scale, bool overwritten) {
     Device::TargetTexture& t = d.targets[data];
     const bool linear = fmt == kFmtLinA8R8G8B8 || fmt == kFmtLinX8R8G8B8;
     const bool recreate = !t.texture.id || t.texture.width != w || t.texture.height != h || t.format != fmt || (linear && t.pitch != pitch);
     if (recreate && t.texture.id) {
-        if (!t.guest_current && target_guest_hash(c, data, t) == t.guest) read_target_to_guest(c, d, data, t);
+        const SurfaceMemory was{t.texture.width, t.texture.height, t.pitch, t.texture.linear};
+        const bool covered = overwritten && was.bytes() <= SurfaceMemory{w, h, pitch, linear}.bytes();
+        if (!covered && !t.guest_current && target_guest_hash(c, data, t) == t.guest) read_target_to_guest(c, d, data, t);
         d.renderer->destroy_texture(t.texture.id);
     }
     // Compared once a frame, or not even that while no write event has come
@@ -3044,16 +3166,21 @@ Device::TargetTexture& texture_target(rt::Context& c, Device& d, uint32_t data, 
             d.depth_targets.erase(old);
         }
         t.texture = {};
-        t.texture.id = d.renderer->create_render_target(w, h);
+        t.texture.id = d.renderer->create_render_target(w, h, scale);
+        t.scale = scale;
         t.texture.width = w, t.texture.height = h, t.texture.dims = 2;
         t.texture.linear = linear;
         t.format = fmt;
         t.pitch = pitch;
         t.guest = ~guest;  // so its image starts as the memory's texels (below)
+    } else if (t.scale != scale) {  // the settings or the render resolution changed
+        d.renderer->set_target_scale(t.texture.id, scale);
+        t.scale = scale;
+        if (trace_draws(d)) trace_line(strf("scaled %u rt=%08X %ux%u scale=%u\n", d.swaps, data, w, h, scale));
     }
     // The texels the image starts from, or that the CPU wrote since the GPU
     // last drew: on the Xbox the GPU draws over the texture's memory.
-    if (t.guest != guest) {
+    if (t.guest != guest && !overwritten) {
         if (trace_draws(d)) trace_line(strf("upload %u rt=%08X id=%u\n", d.swaps, data, t.texture.id));
         d.renderer->write_render_target(t.texture.id, guest_image(c, data, w, h, linear, pitch));
         t.guest_current = true;
@@ -3110,11 +3237,12 @@ uint32_t resolve_depth(rt::Context& c, Device& d, const char* fn, uint32_t depth
     return depth_id;
 }
 
-std::pair<uint32_t, uint32_t> apply_target(rt::Context& c, Device& d, const char* fn) {
+std::pair<uint32_t, uint32_t> apply_target(rt::Context& c, Device& d, const char* fn, bool overwritten) {
     if (!d.cpu_frames.empty()) flush_cpu_frames(c, d);
     const uint32_t target = ld(c, g_device_storage + host::device_offset(kDevRenderTarget)), depth = ld(c, g_device_storage + host::device_offset(kDevDepth));
     if (target == d.frame_buffers[d.renderer->back_index()]) {
         d.renderer->set_render_target(0, resolve_depth(c, d, fn, depth, d.width, d.height));
+        d.target_scale = 0;
         return {d.width, d.height};
     }
     for (uint32_t fb : d.frame_buffers)
@@ -3133,8 +3261,9 @@ std::pair<uint32_t, uint32_t> apply_target(rt::Context& c, Device& d, const char
     if (size_t(data) + size_t(w) * h * 4 > c.mem_size) unmodelled(fn, strf("a render target past the end of memory (%08X)", data));
     const bool linear = fmt == kFmtLinA8R8G8B8 || fmt == kFmtLinX8R8G8B8;
     const uint32_t pitch = linear ? ((ld(c, target + 16) >> 24) + 1) * 64 : w * 4;
-    Device::TargetTexture& t = texture_target(c, d, data, w, h, fmt, pitch);
+    Device::TargetTexture& t = texture_target(c, d, data, w, h, fmt, pitch, silhouette_scale(d, w, h, fmt, depth), overwritten);
     d.renderer->set_render_target(t.texture.id, depth_id);
+    d.target_scale = t.scale;
     return {w, h};
 }
 
@@ -3671,6 +3800,112 @@ StageBinding bind_stage_textures(rt::Context& c, Device& d, const char* fn, uint
     return b;
 }
 
+// Whether a draw projects a picture onto the floor by drawing the floor's
+// receiver mesh again. One game function draws them all (0x64820, after the
+// state set at 0x644F0): ZBias 4, less-or-equal, no depth writes, blended,
+// stage 0 PROJECT2D times the vertex colour. By the flag at 0x504940 it has
+// one of two pixel shaders: "tex t0; mul r0, t0, v0" (0x425E6C, the
+// characters' shadows) or the same with "texkill t1" (0x425E7C, the coloured
+// pools of light from 0x11AF90), whose stage 1 is CLIPPLANE.
+bool is_floor_projection(int32_t zbias, const gfx::DrawCmd& cmd, const gfx::nv2a::CombinerSetup& cs) {
+    constexpr uint32_t kProject2d = 1, kClipPlane = 5;
+    const bool modes = cs.texture_modes == kProject2d || cs.texture_modes == (kProject2d | kClipPlane << 5);
+    return zbias == 4 && cmd.depth_test && !cmd.depth_write && cmd.blend && cmd.depth_compare == gfx::Compare::LessEqual && modes &&
+           cs.rgb_inputs[0] == 0xC8C40000 && cs.alpha_inputs[0] == 0xD8D41010;  // t0 * v0
+}
+
+// How the settings have a projected silhouette drawn: softened by
+// shadow_softness, and lightened to shadow_strength where it's a shadow. A
+// silhouette in another colour is an effect (the green a dying imp leaves on
+// the floor, 0x116530) and keeps its strength; the colour is the vertex
+// constant c4 (0x64AC7). The pools of light are neither (their setup has
+// CLIPPLANE at stage 1).
+struct ShadowSettings {
+    uint32_t softness = 0, strength = 100;
+};
+ShadowSettings shadow_settings(const Device& d) {
+    ShadowSettings s;
+    const platform::Settings* set = d.config.settings;
+    if (!set) return s;
+    s.softness = std::min(set->shadow_softness, 100u);
+    const uint32_t* tint = d.vs_constants[96 + 4];
+    if (!tint[0] && !tint[1] && !tint[2]) s.strength = std::min(set->shadow_strength, 100u);
+    return s;
+}
+bool is_character_shadow(const gfx::DrawCmd& cmd, const gfx::nv2a::CombinerSetup& cs) {
+    return cmd.floor_projection && cs.texture_modes == 1 && cs.texture_dims[0] == 2;
+}
+
+// The draw's pixel shader set to the setup's with a look (nv2a::ShadowLook).
+void set_shadow_shader(Device& d, gfx::nv2a::ShadowLook look, gfx::DrawCmd& cmd, gfx::nv2a::CombinerSetup& cs) {
+    cs.shadow = look;
+    const uint64_t key = cs.hash() ^ 2;  // as every setup's
+    auto& code = shader_code(d, key);
+    if (code.empty()) code = gfx::nv2a::combiners(cs), d.fs_setups[key] = cs;
+    cmd.fs_key = key, cmd.fs_code = &code, cmd.fs_setup = find_kept(d, d.fs_setups, key);
+}
+gfx::nv2a::ShadowLook shadow_look(const ShadowSettings& s) {
+    return s.softness ? gfx::nv2a::kShadowSoft : s.strength != 100 ? gfx::nv2a::kShadowStrength : gfx::nv2a::kShadowPlain;
+}
+
+// A shadow draw's pipeline noted, once for each kind.
+void note_shadow_draw(Device& d, const gfx::DrawCmd& cmd, const gfx::nv2a::CombinerSetup& cs) {
+    for (const Device::ShadowDraw& s : d.shadow_draws)
+        if (s.cmd.vs_key == cmd.vs_key && s.cmd.inputs == cmd.inputs && s.cmd.constant_inputs == cmd.constant_inputs) return;
+    if (d.shadow_draws.size() >= 8) return;
+    Device::ShadowDraw& s = d.shadow_draws.emplace_back(Device::ShadowDraw{cmd, cs});
+    s.cs.shadow = gfx::nv2a::kShadowPlain;
+    std::ranges::fill(s.cmd.attributes, nullptr);
+    s.cmd.indices = nullptr, s.cmd.indices_u16 = nullptr;
+    s.cmd.vs_uniforms = s.cmd.vs_uniforms_before = s.cmd.fs_uniforms = nullptr;
+}
+
+// The settings changed (in the menu, the game paused under it): the pipeline
+// the shadows will be drawn with made now, in the background, not while the
+// first frame after the menu waits for it.
+void prepare_shadow_shaders(Device& d) {
+    const platform::Settings* set = d.config.settings;
+    if (!set) return;
+    const gfx::nv2a::ShadowLook look = shadow_look({set->shadow_softness, set->shadow_strength});
+    for (const Device::ShadowDraw& s : d.shadow_draws) {
+        gfx::DrawCmd cmd = s.cmd;
+        gfx::nv2a::CombinerSetup cs = s.cs;
+        set_shadow_shader(d, look, cmd, cs);
+        d.renderer->prepare(cmd);
+    }
+}
+
+// QILIN_FLOOR_PROJECTIONS=solid, nodepth, off, or some of them with commas:
+// how those draws are shown, to tell a fault of theirs from another's
+// (docs/graphics.md, "Tracing draws"). solid: the whole receiver mesh red,
+// whatever its texture holds, so holes in it are the depth test's; nodepth:
+// without the depth test, so what still flickers is the texture's or its
+// coordinates'; off: not drawn. False for not drawn.
+std::string_view floor_projections_shown() {
+    static const std::string_view how = [] { const char* e = std::getenv("QILIN_FLOOR_PROJECTIONS"); return e ? e : ""; }();
+    return how;
+}
+bool floor_projections_off() { return floor_projections_shown().contains("off"); }
+bool show_floor_projection(gfx::DrawCmd& cmd) {
+    const std::string_view how = floor_projections_shown();
+    if (how.empty()) return true;
+    static const bool solid = how.contains("solid"), nodepth = how.contains("nodepth"), off = how.contains("off");
+    if (off) return false;
+    if (nodepth) cmd.depth_test = false;
+    if (solid) {
+        // White, into the red channel only: the floor stays seen under it.
+        static const gfx::nv2a::CombinerSetup white = [] {
+            gfx::nv2a::CombinerSetup s{};
+            s.final_abcd = 0x20, s.final_efgh = 0x1E00;  // D = 1 - 0
+            return s;
+        }();
+        static const std::vector<uint32_t> code = gfx::nv2a::combiners(white);
+        cmd.fs_key = white.hash(), cmd.fs_code = &code, cmd.fs_setup = nullptr;
+        cmd.blend = false, cmd.write_mask = 1;
+    }
+    return true;
+}
+
 void translate_state(rt::Context& c, Device& d, const char* fn, uint32_t prim, const Vertices& v, Translated& o) {
     const uint32_t dev = g_device_storage;
     auto rs = [&](uint32_t i) { return ld(c, g_render_state + 4 * i); };
@@ -3875,15 +4110,22 @@ void translate_state(rt::Context& c, Device& d, const char* fn, uint32_t prim, c
         // shadows striped and flickered at every resolution and frame rate.
         // Eight times the console's constant offset (32 steps of 24-bit
         // depth: under 2 micro-units, nothing in front comes that close).
-        if (!cmd.depth_write) cmd.depth_bias *= kOverlayBias;
+        // The slope's part grows without end on a receiver seen nearly edge
+        // on (its depth change over a pixel, a pixel it hardly covers): a
+        // shadow or a light on it could be drawn over what stood in front, a
+        // wall or a character, in lines that come and go as the camera
+        // moves. The offset stops at 4096 steps. By the rooms' own receiver
+        // meshes (cut from the visible ones, vertex for vertex), the two
+        // programs' depths differ by up to 400 steps and by 1/256 pixel of
+        // slope, so all but slivers seen edge on (a 200,000th of the area)
+        // still pass, and the offset is under 4 units within 120 of the eye.
+        if (!cmd.depth_write) cmd.depth_bias *= kOverlayBias, cmd.depth_bias_limit = kOverlayBiasLimit;
         // Ghoulies projects character silhouettes by drawing the receivers
         // again. On a moving camera the floor and projection can disagree
         // by more than 32 depth steps. Keep the depth test and give only
         // this blended PROJECT2D pass more room for the difference.
-        const bool projected_shadow = zbias == 4 && cmd.depth_test && !cmd.depth_write && cmd.blend &&
-            cmd.depth_compare == gfx::Compare::LessEqual && cs.texture_modes == 1 &&
-            cs.rgb_inputs[0] == 0xC8C40000 && cs.alpha_inputs[0] == 0xD8D41010;
-        if (projected_shadow) cmd.depth_bias = -128.0f;
+        cmd.floor_projection = is_floor_projection(zbias, cmd, cs);
+        if (cmd.floor_projection) cmd.depth_bias = -128.0f;
     }
     // D3DRS_LINEWIDTH, as SetRenderState_LineWidth (0x171570) gives the
     // GPU: the width times the supersampling scale, in eighths of a pixel
@@ -3903,6 +4145,15 @@ void translate_state(rt::Context& c, Device& d, const char* fn, uint32_t prim, c
     cmd.vs_key = vs_key, cmd.fs_key = fs_key, cmd.vs_code = &vs_code, cmd.fs_code = &fs_code;
     if (const auto* p = find_kept(d, d.vs_programs, vs_key)) cmd.vs_program = p;
     if (const auto* p = find_kept(d, d.fs_setups, fs_key)) cmd.fs_setup = p;
+    // The player's own softness and strength; at 0 and 100, the game's shader.
+    if (is_character_shadow(cmd, cs)) {
+        const ShadowSettings s = shadow_settings(d);
+        if (const gfx::nv2a::ShadowLook look = shadow_look(s)) {
+            set_shadow_shader(d, look, cmd, cs);
+            fsu[gfx::nv2a::kFsAlphaRef * 4 + 1] = float(s.strength) / 100.0f;
+            fsu[gfx::nv2a::kFsAlphaRef * 4 + 2] = float(s.softness) / 100.0f * gfx::nv2a::kShadowBlur;
+        }
+    }
     for (uint32_t stage = 0; stage < 4; ++stage) cmd.textures[stage] = o.binding.textures[stage], cmd.samplers[stage] = o.binding.samplers[stage];
     o.passthrough = passthrough, o.fixed_function = fixed_function;
     o.position_at = passthrough ? nullptr : find_kept(d, d.position_matrix, vs_key);
@@ -3923,6 +4174,7 @@ constexpr uint32_t kStateTablesBytes = 0x4A8;
 struct StateWords {
     uint32_t flags, shader[8], viewport[8], vs_flags, textures[4][3];
     uint32_t prim, mask, program_writes;
+    uint32_t shadow_softness, shadow_strength;  // shadow_settings, for draws with the shadows' ZBias
 };
 struct StateInputs {
     uint8_t tables[kStateTablesBytes];
@@ -3939,6 +4191,10 @@ void state_words(rt::Context& c, const Device& d, uint32_t prim, uint32_t mask, 
     for (uint32_t stage = 0; stage < 4; ++stage)
         if (const uint32_t tex = ld(c, dev + host::device_offset(0xF78) + 4 * stage)) in.textures[stage][0] = 1, in.textures[stage][1] = ld(c, tex + 12), in.textures[stage][2] = ld(c, tex + 16);
     in.prim = prim, in.mask = mask, in.program_writes = d.vs_program_writes;
+    if (ld(c, g_render_state + 4 * kRsZBias) == 4) {
+        const ShadowSettings s = shadow_settings(d);
+        in.shadow_softness = s.softness, in.shadow_strength = s.strength;
+    }
 }
 // QILIN_CHECK_STATE_CACHE=1: each draw whose translation is the draw
 // before's translated again too, any difference reported.
@@ -3973,7 +4229,9 @@ void compare_translations(const Device& d, const char* fn, StateCache& sc, const
                 std::memcmp(x.blend_constant, y.blend_constant, sizeof x.blend_constant) == 0, "blending");
     differs(std::bit_cast<uint32_t>(x.depth_bias) == std::bit_cast<uint32_t>(y.depth_bias) &&
                 std::bit_cast<uint32_t>(x.depth_slope) == std::bit_cast<uint32_t>(y.depth_slope) &&
-                std::bit_cast<uint32_t>(x.line_width) == std::bit_cast<uint32_t>(y.line_width), "bias or line width");
+                std::bit_cast<uint32_t>(x.depth_bias_limit) == std::bit_cast<uint32_t>(y.depth_bias_limit) &&
+                std::bit_cast<uint32_t>(x.line_width) == std::bit_cast<uint32_t>(y.line_width) && x.floor_projection == y.floor_projection,
+            "bias or line width");
     differs(x.depth_test == y.depth_test && x.depth_write == y.depth_write && x.depth_compare == y.depth_compare && x.stencil_test == y.stencil_test &&
                 x.stencil_compare == y.stencil_compare && x.stencil_fail == y.stencil_fail && x.stencil_depth_fail == y.stencil_depth_fail &&
                 x.stencil_pass == y.stencil_pass && x.stencil_ref == y.stencil_ref && x.stencil_read_mask == y.stencil_read_mask &&
@@ -4109,9 +4367,12 @@ void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertic
     // the others are as they were (the whole 3 KB at every draw was a
     // twentieth of the Grand Hallway's game thread).
     thread_local const Device* vsu_device = nullptr;
-    if (vsu_device != &d || vsu.size() != size_t(gfx::nv2a::kVsUniformVec4s) * 4) {
+    // (All of them where another thread's draw took the last registers
+    // written: the range is the device's, the copy each thread's own, which
+    // kept old ones otherwise, a shadow's matrix among them.)
+    if (vsu_device != &d || vsu.size() != size_t(gfx::nv2a::kVsUniformVec4s) * 4 || d.vs_copied_by != &vsu) {
         vsu.resize(gfx::nv2a::kVsUniformVec4s * 4);
-        vsu_device = &d, d.vs_dirty_lo = 0, d.vs_dirty_hi = 192;
+        vsu_device = &d, d.vs_copied_by = &vsu, d.vs_dirty_lo = 0, d.vs_dirty_hi = 192;
     }
     std::memcpy(vsu.data(), d.vs_constants, 10 * 16);
     std::memcpy(&vsu[58 * 4], d.vs_constants[58], 2 * 16);
@@ -4150,7 +4411,7 @@ void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertic
     vsu[gfx::nv2a::kVsScreen * 4 + 0] = 2.0f / float(target_w);
     vsu[gfx::nv2a::kVsScreen * 4 + 1] = 2.0f / float(target_h);
     vsu[gfx::nv2a::kVsScreen * 4 + 2] = zscale > 0 ? 1.0f / zscale : 1.0f;
-    vsu[gfx::nv2a::kVsPixels * 4] = float(d.renderer->resolution_scale_y());
+    vsu[gfx::nv2a::kVsPixels * 4] = float(d.target_scale ? d.target_scale : d.renderer->resolution_scale_y());
     vsu[gfx::nv2a::kVsPixels * 4 + 1] = 1.0f;  // the HUD's squeeze across, and the x it's about (flat_overlay)
     vsu[gfx::nv2a::kVsPixels * 4 + 2] = 0.0f;
 
@@ -4258,7 +4519,12 @@ void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertic
                  rs(kRsAlphaBlendEnable), rs(kRsSrcBlend), rs(kRsDestBlend), rs(kRsBlendOp), zenable, rs(kRsZWriteEnable), rs(kRsZFunc),
                  rs(kRsStencilEnable), ld(c, g_render_state + 4 * kRsZBias), cw, rs(kRsAlphaTestEnable), rs(kRsAlphaRef), cull, cs.texture_modes,
                  rs(kRsPsRgbInputs), rs(kRsPsRgbOutputs), ld(c, dev + host::device_offset(kDevVertexShader)),
-                 flat ? strf(" flat=%.0f..%.0f", double(flat_x0), double(flat_x1)).c_str() : "");
+                 ((flat ? strf(" flat=%.0f..%.0f", double(flat_x0), double(flat_x1)) : std::string()) +
+                  (cmd.depth_bias != 0 || cmd.depth_slope != 0 ? strf(" bias=%g/%g", double(cmd.depth_bias), double(cmd.depth_slope)) : "") +
+                  (cmd.floor_projection ? strf(" floor-projection=%u", d.floor_projections) : ""))
+                     .c_str());
+        const bool shown = !(is_character_shadow(cmd, cs) && words.shadow_strength == 0) && !floor_projections_off();
+        if (cmd.floor_projection && shown) ++d.floor_projections;  // (only what the renderer gets has a "recorded" line)
         // A capture has every draw of its first frame, and of the others
         // those that draw into a texture, sample one the game draws into, or
         // have a depth bias (the shadows, the effects), with their details:
@@ -4300,7 +4566,8 @@ void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertic
             std::fputs(x.c_str(), g_capture.log ? g_capture.log : stderr);
         }
         const std::string capture_dir = g_capture.log ? qilin::utf8_path(g_capture.dir) : std::string();
-        if (const char* dir = g_capture.log ? capture_dir.c_str() : std::getenv("QILIN_TRACE_DUMP"); dir && *dir && (g_capture.log || trace_wanted(line))) {
+        if (const char* dir = g_capture.log ? capture_dir.c_str() : std::getenv("QILIN_TRACE_DUMP");
+            dir && *dir && !g_capture.quiet(d.swaps) && (g_capture.log || trace_wanted(line))) {
             static uint32_t n = 0;
             for (uint32_t stage = 0; stage < 4; ++stage)
                 for (const auto& [addr, tt] : d.targets)
@@ -4405,9 +4672,17 @@ void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertic
         } else if (d.scene.drawn && (flat || !cmd.depth_test)) {
             end_fsr3_scene(d);
         }
+    } else if (d.picture.fsr3 && d.scene.ended && cmd.floor_projection &&
+               std::find(d.frame_buffers.begin(), d.frame_buffers.end(), ld(c, dev + host::device_offset(kDevRenderTarget))) != d.frame_buffers.end()) {
+        // The depth it's tested against is the scene's, at the render size and jittered: it lands in the wrong places.
+        if (static bool said = false; !std::exchange(said, true))
+            std::fprintf(stderr, "qilin: FSR 3: a shadow drawn after the scene ended (swap %u): it can flicker or be cut off with FSR 3 on\n", d.swaps);
     }
-    if (!no_draw) {
-        d.renderer->draw(cmd);
+    const bool character_shadow = is_character_shadow(cmd, cs);
+    if (character_shadow) note_shadow_draw(d, cmd, cs);
+    // At strength 0 nothing of it would be seen, and it writes no depth.
+    if (!no_draw && !(character_shadow && words.shadow_strength == 0)) {
+        if (!cmd.floor_projection || show_floor_projection(cmd)) d.renderer->draw(cmd);
         if (cmd.write_mask && !d.targets.empty()) {
             const uint32_t data = ld(c, ld(c, dev + host::device_offset(kDevRenderTarget)) + 4);
             if (auto target = d.targets.find(data); target != d.targets.end()) target->second.guest_current = false;

@@ -520,6 +520,15 @@ int cmd_lift(const Xbe& xbe, std::span<const uint8_t> file, const game::Selected
             conv.camera_far_limit = address;
         }
     }
+    if (g_supported && !g_relocated) {
+        for (const uint32_t address : game::kShadowHooks) {
+            if (!cfg.functions().contains(address)) throw Failure{std::format("no function starts at {:08X}, which game.hpp's kShadowHooks names", address)};
+            conv.before_entry.insert(address);
+            conv.after_return.insert(address);
+        }
+        conv.shadow_floor = game::kShadowFloor;
+        conv.shadow_cell_edges = game::kShadowCellEdges;
+    }
     Lifter lifter(dec, &conv);
 
     std::vector<uint32_t> done;

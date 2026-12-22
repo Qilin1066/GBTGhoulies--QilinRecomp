@@ -42,6 +42,9 @@ struct Fsr3UpscaleInput {
     bool reset, hdr;
     // RCAS sharpening after the upscale, 0 (least) to 1 (most); below 0, none.
     float sharpness = -1.0f;
+    // Where the history isn't to be trusted, 0 (it is) to 1: an R8 image of
+    // render_w × render_h, sampled, in GENERAL. None: trusted everywhere.
+    VkImageView reactive = VK_NULL_HANDLE;
 };
 // motion is RG16F in render pixels: where each pixel was last frame minus
 // where it is now, with no jitter in it.

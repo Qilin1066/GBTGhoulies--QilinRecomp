@@ -615,6 +615,7 @@ inline uint16_t ld16(const Mem& m, uint32_t a, uint32_t at) { check(m, a, 2, at)
 inline uint32_t ld32(const Mem& m, uint32_t a, uint32_t at) { check(m, a, 4, at); uint32_t v; std::memcpy(&v, m.base + a, 4); return v; }
 
 uint32_t camera_far_limit(const Mem& m, uint32_t address, uint32_t pc);
+uint32_t shadow_cell_edge(const Mem& m, uint32_t address, uint32_t pc);
 
 inline void st8(const Mem& m, uint32_t a, uint8_t v, uint32_t at) { check(m, a, 1, at); traced(a, 1); m.base[a] = v; }
 inline uint64_t ld64(const Mem& m, uint32_t a, uint32_t at) { check(m, a, 8, at); uint64_t v; std::memcpy(&v, m.base + a, 8); return v; }

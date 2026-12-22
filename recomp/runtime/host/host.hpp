@@ -141,6 +141,14 @@ void out_of_memory(const char* what, uint32_t bytes);
 void register_xapi();
 // Natively replaced game functions with latent bugs (game_fixes.cpp).
 void register_game_fixes();
+// The projected shadows' fixes beside two lifted functions (game_fixes.cpp):
+// whether fn is one of them.
+bool shadow_fix_begin(rt::Context& c, uint32_t fn);
+bool shadow_fix_end(rt::Context& c, uint32_t fn);
+// A constant 0x64820 chooses the floor's cells by (`edge`, the game's at `address`).
+float shadow_cell_edge(uint32_t address, float edge);
+// The casters whose shadows the last scene drew, a line each, for a capture.
+std::string shadow_report(rt::Context& c);
 // Nanoseconds spent reading the game's files since the last call (the long-frame log's).
 uint64_t take_file_read_ns();
 // The files the game wrote are closed on a thread of their own (a close can

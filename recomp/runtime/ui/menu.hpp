@@ -85,6 +85,7 @@ private:
     void controls_page();
     void display_page();
     void aspect_combo();
+    void shadow_settings();
     void game_page();
     void changed();
     void bind_pad(platform::Control input);

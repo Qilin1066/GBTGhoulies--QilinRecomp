@@ -15,6 +15,7 @@ namespace {
 void fvf(qilin::rt::Context& c) { qilin::host::ret(c, 0, 4); }
 void targets(qilin::rt::Context& c) { qilin::host::ret(c, 0, 8); }
 void defaults(qilin::rt::Context& c) { qilin::host::ret(c, 0, 0); }
+void one_argument(qilin::rt::Context& c) { qilin::host::ret(c, 0, 4); }
 }
 int main() {
     using namespace qilin;
@@ -44,6 +45,11 @@ int main() {
     host::register_hle(0x1739f0, "fixture FVF initialisation", fvf);
     host::register_hle(0x174170, "fixture target initialisation", targets);
     host::register_hle(0x179fe0, "fixture state initialisation", defaults);
+    // What SetRenderTarget calls of D3D's own: the surfaces' internal
+    // references, the depth format, the multisample scale, the viewport.
+    for (const uint32_t helper : {0x175970u, 0x175B90u, 0x174080u, 0x1715E0u}) host::register_hle(helper, "fixture D3D helper", one_argument);
+    for (const uint32_t helper : {0x17B080u, 0x17AF60u}) host::register_hle(helper, "fixture D3D helper", targets);
+    host::register_hle(0x171F40, "fixture viewport", defaults);
     const auto* create = host::xdk_symbol("Direct3D_CreateDevice");
     if (!create) return 1;
     std::array<uint32_t, 17> presentation{};
@@ -157,6 +163,38 @@ int main() {
         if (!check_projection({64, 0, 0, 0, 0, -36, 0, 0, 32, 12, 20, 1, 0, 0, -32, 0})) return 1;
         write32(0x181DAC, 2);  // The projection has far w = 4, so w scale is 16 / 4.
         if (!check_projection({256, 0, 0, 0, 0, -144, 0, 0, 128, 48, 80, 4, 0, 0, -128, 0})) return 1;
+        // GetRenderTarget2 and GetDepthStencilSurface2 give what
+        // SetRenderTarget last set, with a reference added: the game takes
+        // them before each character's silhouette and sets them back after,
+        // so the back buffer given in place of a texture sent the shadow, and
+        // the rest of the scene, to the back buffer.
+        {
+            const auto* set = host::xdk_symbol("D3DDevice_SetRenderTarget");
+            const auto* get_target = host::xdk_symbol("D3DDevice_GetRenderTarget2");
+            const auto* get_depth = host::xdk_symbol("D3DDevice_GetDepthStencilSurface2");
+            if (!set || !get_target || !get_depth) return 1;
+            constexpr uint32_t scene = 0x5500, scene_depth = 0x5520, silhouette = 0x5540, kSurface = 0x00050001;
+            std::memset(ram.get() + scene, 0, 0x60);
+            for (const uint32_t s : {scene, scene_depth, silhouette}) write32(s, kSurface);
+            const uint32_t saved_depth = read32(dev + 0x19F8);
+            const auto answers = [&](uint32_t target, uint32_t depth) {
+                const uint32_t refs = read32(target), depth_refs = depth ? read32(depth) : 0;
+                host::call_guest(context, get_target->address, {});
+                if (context.eax != target || read32(target) != refs + 1) return false;
+                host::call_guest(context, get_depth->address, {});
+                return context.eax == depth && (!depth || read32(depth) == depth_refs + 1);
+            };
+            write32(dev + 0x19F4, 0), write32(dev + 0x19F8, 0);
+            host::call_guest(context, set->address, {scene, scene_depth});
+            if (!answers(scene, scene_depth)) return 1;
+            host::call_guest(context, set->address, {silhouette, 0});  // no depth buffer: none given
+            if (!answers(silhouette, 0)) return 1;
+            host::call_guest(context, set->address, {scene, scene_depth});
+            if (!answers(scene, scene_depth)) return 1;
+            host::call_guest(context, set->address, {0, 0});  // the target kept, its depth buffer taken off
+            if (!answers(scene, 0)) return 1;
+            write32(dev + 0x19F8, saved_depth);
+        }
         write32(dev + 0x19F4, saved);
         host::shutdown_d3d();
         host::shutdown_d3d(); // idempotent; a subsequent device can be created
