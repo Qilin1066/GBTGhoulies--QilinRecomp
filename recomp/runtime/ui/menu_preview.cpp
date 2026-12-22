@@ -175,6 +175,8 @@ int main(int argc, char** argv) {
             break;
         }
         draw_card(*renderer, frame);
+        // Each page drawn in turn in a check without a person.
+        if (menu && open_menu && frames > 0 && frame % 8 == 7) menu->show_page(int(frame / 8 % 3));
         if (menu) menu->tick();
         renderer->present();
         const auto now = std::chrono::steady_clock::now();

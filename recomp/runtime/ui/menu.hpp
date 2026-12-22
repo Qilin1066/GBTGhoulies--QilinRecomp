@@ -62,6 +62,8 @@ public:
     void frame_shown(double ms, std::vector<std::string> details);
     // Frames between these two aren't counted (the menu's pause).
     void restart_frame_times() { frame_times_.clear(); }
+    // The page shown next: 0 Controls, 1 Display, 2 Game (the preview's checks draw each).
+    void show_page(int page) { want_page_ = page; }
     // F9 was pressed since the last call: a capture of the next frames is wanted.
     bool take_capture() { return std::exchange(capture_frames_, false); }
     // Reload (texture packs) was pressed since the last call: the load folder is read again.
@@ -89,6 +91,8 @@ private:
     void game_page();
     void changed();
     void bind_pad(platform::Control input);
+    void pause_for(const char* why);  // the menu opened by itself, saying why
+    void controller_list(int* count);
     // Controllers read through Windows' XInput directly (Input::direct_pad):
     // Back and Start, a press while the picture is looked at, or the input
     // being set, from what changed since the last call; direct_nav gives
@@ -127,7 +131,9 @@ private:
     bool pad_settling_ = false;   // a controller's input was just taken: the menu ignores controllers until it's let go
     bool pad_armed_ = false;      // capture_pad_ waits: what was held when it began (a stick still pushed) has been let go
     uint64_t capture_until_ = 0;  // when waiting gives up
-    std::string note_;
+    std::string note_;            // said at the menu's foot, in view whatever the page is scrolled to
+    int page_ = 0, want_page_ = -1;  // the page shown, and one asked for (-1: none)
+    uint32_t channels_at_start_ = 0;  // the sound output setting the game started with
     std::vector<std::string> sound_devices_;  // the playback devices, listed when the menu opens and its list does
 };
 

@@ -110,7 +110,7 @@ public:
     uint32_t region_size(uint32_t base) const;           // a reservation's size, 0 if base isn't one
     uint32_t lo() const { return lo_; }
     uint32_t hi() const { return hi_; }
-    uint64_t committed_bytes() const;
+    uint64_t committed_bytes() const { return committed_; }
     uint64_t uncommitted_bytes(uint32_t base, uint32_t size) const;  // in [base, base + size), of one reservation
     uint64_t reserved_bytes() const;
 
@@ -122,6 +122,7 @@ private:
     uint8_t* ram_ = nullptr;
     uint32_t lo_ = 0, hi_ = 0;
     bool host_backed_ = false;
+    uint64_t committed_ = 0;  // bytes in committed pages, kept as they change: every contiguous allocation asks (physical_room)
     std::map<uint32_t, Region> regions_;
     const std::pair<const uint32_t, Region>* find(uint32_t addr) const;
 };
@@ -145,6 +146,23 @@ void register_game_fixes();
 // whether fn is one of them.
 bool shadow_fix_begin(rt::Context& c, uint32_t fn);
 bool shadow_fix_end(rt::Context& c, uint32_t fn);
+// The same for what goes by the frame in the scenes and their characters (time_world.cpp).
+bool time_world_begin(rt::Context& c, uint32_t fn);
+bool time_world_end(rt::Context& c, uint32_t fn);
+// What the game's shakes, broken pieces, keys and sparks do by the frame made
+// to go by time, beside the lifted functions (time_actors.cpp): whether fn is
+// one of them.
+bool time_actors_begin(rt::Context& c, uint32_t fn);
+bool time_actors_end(rt::Context& c, uint32_t fn);
+// Shaking free, flickering lights, impact sounds, the shimmer and the health
+// roulette made to go by time, beside the lifted functions (time_ui.cpp):
+// whether fn is one of them.
+bool time_ui_begin(rt::Context& c, uint32_t fn);
+bool time_ui_end(rt::Context& c, uint32_t fn);
+// Curtains drawn open or shut and the menus' pictures fading in made to go by
+// time, beside the lifted functions (time_more.cpp): whether fn is one of them.
+bool time_more_begin(rt::Context& c, uint32_t fn);
+bool time_more_end(rt::Context& c, uint32_t fn);
 // A constant 0x64820 chooses the floor's cells by (`edge`, the game's at `address`).
 float shadow_cell_edge(uint32_t address, float edge);
 // The casters whose shadows the last scene drew, a line each, for a capture.
@@ -155,6 +173,22 @@ uint64_t take_file_read_ns();
 // wait seconds on an antivirus); this waits for every close and save-history
 // copy under way, before the process ends (shutdown_player).
 void finish_file_work();
+// The same from a fault handler or a crash, where nothing may lock: waits up
+// to two seconds for that work, which another thread is doing, to be done.
+void settle_file_work();
+
+// ---- A fault's report (guest_ram.cpp), for the handlers there and in crash.cpp.
+// The lifted function a host code address is in: the guest address of the
+// nearest one at or before `pc`, and how far past its start `pc` is; 0 if
+// there's none near. Set by run.cpp, which is linked with the generated code.
+inline uint32_t (*g_lifted_function_at)(uintptr_t pc, uintptr_t* offset) = nullptr;
+// Lines for the report into `out` (at most `size` bytes; the count written):
+// the code that faulted, as an offset in the program and as the game's
+// function, then the guest's registers and thread. No locks, no allocation.
+size_t describe_fault(char* out, size_t size, uintptr_t pc);
+#if !defined(_WIN32)
+uintptr_t fault_pc(const void* ucontext);  // the instruction a signal's third argument names, 0 if unknown
+#endif
 // Direct3D (d3d.cpp), over the Vulkan renderer.
 struct D3dConfig {
     std::string dump_dir;     // write each presented frame there as frame_NNNNN.png (--dump-frames)
@@ -206,6 +240,11 @@ void set_game_aspect(const rt::Mem& m, float aspect, bool running);
 // (the settings menu): nothing is mixed and the audio clock stands still.
 void set_output_volume(float volume);
 void pause_audio(bool paused);
+// The sound settings changed while the game runs: the output opened again on
+// the device named (empty: the system's default), or with 2 or 6 channels
+// (0: the device's own). Nothing without sound output (--mute).
+void set_audio_device(const std::string& device);
+void set_audio_channels(uint32_t channels);
 
 // DirectSound (dsound.cpp), over the software mixer; dump_wav non-empty
 // writes everything mixed there (--dump-audio).
@@ -229,6 +268,12 @@ uint64_t tsc_now(std::chrono::nanoseconds work = {});
 // up to `now` (tsc.cpp).
 void game_clock_pause(bool on);
 std::chrono::nanoseconds game_clock_stopped(std::chrono::steady_clock::time_point now);
+// The time the computer slept is left out too. game_clock_look: the
+// scheduler's clock thread, each millisecond (a gap of seconds between two
+// looks is a sleep). game_clock_slept: the sleep left out up to `now`, for the
+// clocks kept elsewhere (the display's vblanks).
+void game_clock_look(std::chrono::steady_clock::time_point now);
+std::chrono::nanoseconds game_clock_slept(std::chrono::steady_clock::time_point now);
 void add_idle_hook(void (*hook)(rt::Context&));
 
 // XInput (xinput.cpp): the controller ports, over `input` (null: nothing plugged in).

@@ -85,6 +85,18 @@ std::filesystem::path default_data_dir() {
 
 using host::call_guest;
 
+// For a crash's report (host::g_lifted_function_at): the lifted function
+// starting nearest at or before a host code address. Past 256 KB it's some
+// other code, linked after the game's.
+uint32_t lifted_function_at(uintptr_t pc, uintptr_t* offset) {
+    uintptr_t best = 0;
+    uint32_t function = 0;
+    for (size_t k = 0; k < gen::kFunctionCount; ++k)
+        if (const auto at = reinterpret_cast<uintptr_t>(gen::kFunctions[k].fn); at <= pc && at > best) best = at, function = gen::kFunctions[k].addr;
+    *offset = pc - best;
+    return best && pc - best < 0x40000 ? function : 0;
+}
+
 // One initializer table, [lo, hi): null and -1 entries are empty slots.
 void run_table(rt::Context& c, uint32_t lo, uint32_t hi) {
     const rt::Mem m{c.mem, c.mem_size};
@@ -165,6 +177,7 @@ int main(int argc, char** argv) {
 #if !defined(QILIN_IOS)
     host::report_crashes();  // (the iPad has its own: platform/ios.cpp)
 #endif
+    host::g_lifted_function_at = lifted_function_at;
     const qilin::CommandLine command_line(argc, argv);
     argc = command_line.count(); argv = command_line.values();
     host::sched::run_above_background();
@@ -541,7 +554,8 @@ int main(int argc, char** argv) {
     std::unique_ptr<platform::Window> window;
     if (!headless) {
         std::string why;
-        window = platform::Window::create("Grabbed by the Ghoulies", uint32_t(std::lround(480.0f * aspect)), 480, fullscreen, &why);
+        window = platform::Window::create("Grabbed by the Ghoulies", uint32_t(std::lround(480.0f * aspect)), 480, fullscreen, &why, false,
+                                          data_folder / "window.txt");
         // Without one there's no input, menu or way to close it: the game
         // ran on unseen, with sound, until ended in the task manager. A
         // run that stops by itself (--frames) goes on as --headless does.

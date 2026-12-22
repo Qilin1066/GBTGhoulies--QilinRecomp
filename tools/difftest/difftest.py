@@ -314,6 +314,13 @@ def build(args, work):
 # from what `qilin lift` writes and the code itself, and prints them.
 
 
+def open_work(work):
+    """A Runner on the library a run left in its --work, with that build's settings (the targeted checks)."""
+    insns = os.path.join(work, "insns.txt")
+    apply_settings(settings.derive(os.path.join(work, "gen"), insns))
+    return Runner(os.path.join(work, "image.bin"), os.path.join(work, LIB_NAME))
+
+
 class EmuFixups:
     """Where Unicorn (QEMU 5) differs from the hardware, make it follow the
     hardware, identically in both emulators:
@@ -1200,6 +1207,8 @@ def main():
     range_bounds = list(funcs)  # every lifted entry, before any filter
     if args.test:
         want = {int(x, 16) for x in args.test.split(",")}
+        if missing := sorted(want - set(funcs)):  # else nothing is tested, and that passes
+            sys.exit("difftest: no lifted function at " + ", ".join(f"{a:08X}" for a in missing))
         funcs = [f for f in funcs if f in want]
     if args.limit:
         funcs = funcs[:args.limit]

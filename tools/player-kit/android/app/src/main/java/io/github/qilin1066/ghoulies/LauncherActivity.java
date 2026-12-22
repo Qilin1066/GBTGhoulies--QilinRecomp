@@ -9,6 +9,7 @@ import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Bundle;
 import android.provider.DocumentsContract;
+import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -103,15 +104,22 @@ public final class LauncherActivity extends Activity {
             runOnUiThread(() -> { building = false; update(); status.setText(shown); });
         }, "self-test").start();
     }
+    static File gameLog(Context context) {
+        String game = context.getString(R.string.qilin_game);
+        return new File(context.getFilesDir(), "qilin/" + game + "/" + game + ".log");
+    }
     private File logFile() {
+        // The later of the build's and the game's: what went wrong last.
         File buildLog = DeviceBuild.log(this);
-        if (buildLog.isFile()) return buildLog;
-        String game = getString(R.string.qilin_game);
-        return new File(getFilesDir(), "qilin/" + game + "/" + game + ".log");
+        File gameLog = gameLog(this);
+        return gameLog.isFile() && gameLog.lastModified() >= buildLog.lastModified() ? gameLog : buildLog;
     }
     private void update() {
         choose.setEnabled(!copying && !building);
         log.setEnabled(!copying && !building);
+        // The screen going off would let the device sleep through a copy or a build.
+        if (copying || building) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         if (copying || building) { play.setEnabled(false); return; }
         boolean supported = hasVulkan13();
         boolean imported = complete(gameFolder(this));

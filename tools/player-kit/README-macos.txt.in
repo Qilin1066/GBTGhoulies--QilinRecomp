@@ -75,6 +75,12 @@ F1 or Esc, or Back and Start together on a controller: the settings menu
 (the game pauses): the display, the controls and the game's sound and
 language. On a Mac keyboard F1 may need the fn key. Option+Return, F11, or
 the window's green button: full screen. F3: the frame times.
+A controller's shoulder buttons turn the menu's pages. Back and Start are
+View and Menu on newer Xbox controllers, Create (or Share) and Options on
+PlayStation's, - and + on Nintendo's.
+A controller the menu lists as not known: put a gamecontrollerdb.txt with
+its mapping (SDL's community list on GitHub has thousands) in the folder of
+the settings, below, and start the game again.
 
 Saves and settings are kept in ~/Library/Application
 Support/qilin/@GAME@ (the settings in ghoulies.ini), with the disc folder

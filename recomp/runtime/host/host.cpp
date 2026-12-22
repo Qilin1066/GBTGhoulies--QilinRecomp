@@ -107,6 +107,7 @@ void VirtualMemory::init(uint8_t* ram, uint32_t lo, uint32_t hi, bool host_backe
     lo_ = lo;
     hi_ = hi;
     host_backed_ = host_backed;
+    committed_ = 0;
     regions_.clear();
 }
 
@@ -176,7 +177,7 @@ bool VirtualMemory::commit(uint32_t base, uint32_t size, uint32_t protect) {
     if (host_backed_) commit_guest_pages(first, uint32_t(end - first));
     for (uint64_t a = first; a < end; a += kPage) {
         uint32_t& p = pages[size_t((a - r->first) / kPage)];
-        if (!p) std::memset(ram_ + a, 0, kPage);
+        if (!p) std::memset(ram_ + a, 0, kPage), committed_ += kPage;
         p = protect ? protect : 4;
     }
     return true;
@@ -189,7 +190,11 @@ bool VirtualMemory::decommit(uint32_t base, uint32_t size) {
     const uint64_t end = size ? (uint64_t(base) + size + kPage - 1) & ~uint64_t(kPage - 1) : uint64_t(r->first) + r->second.size;
     if (end > uint64_t(r->first) + r->second.size) return false;
     auto& pages = const_cast<Region&>(r->second).page_protect;
-    for (uint64_t a = first; a < end; a += kPage) pages[size_t((a - r->first) / kPage)] = 0;
+    for (uint64_t a = first; a < end; a += kPage) {
+        uint32_t& p = pages[size_t((a - r->first) / kPage)];
+        if (p) committed_ -= kPage;
+        p = 0;
+    }
     if (host_backed_) free_guest_pages(first, uint32_t(end - first));
     return true;
 }
@@ -198,6 +203,7 @@ bool VirtualMemory::release(uint32_t base) {
     const auto it = regions_.find(base);
     if (it == regions_.end()) return false;
     if (host_backed_) free_guest_pages(base, it->second.size);
+    for (const uint32_t p : it->second.page_protect) committed_ -= p ? kPage : 0;
     regions_.erase(it);
     return true;
 }
@@ -234,12 +240,6 @@ std::optional<VirtualMemory::Info> VirtualMemory::query(uint32_t addr) const {
     return Info{page, 0, 0, end - page, kMemFree, 1, 0};  // PAGE_NOACCESS
 }
 
-uint64_t VirtualMemory::committed_bytes() const {
-    uint64_t n = 0;
-    for (const auto& [b, r] : regions_)
-        for (uint32_t p : r.page_protect) n += p ? kPage : 0;
-    return n;
-}
 uint64_t VirtualMemory::reserved_bytes() const {
     uint64_t n = 0;
     for (const auto& [b, r] : regions_) n += r.size;

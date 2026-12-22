@@ -143,12 +143,20 @@ void before_entry(Context& c, uint32_t fn) {
         return host::camera_distance_begin(c, settings ? settings->draw_distance : 1);
     }
     if (host::shadow_fix_begin(c, fn)) return;
+    if (host::time_world_begin(c, fn)) return;
+    if (host::time_actors_begin(c, fn)) return;
+    if (host::time_ui_begin(c, fn)) return;
+    if (host::time_more_begin(c, fn)) return;
     trap(fn, "unknown game entry hook");
 }
 
 void after_return(Context& c, uint32_t fn) {
     if (fn == host::build_address("camera projection and frustum")) return host::camera_distance_end(c);
     if (host::shadow_fix_end(c, fn)) return;
+    if (host::time_world_end(c, fn)) return;
+    if (host::time_actors_end(c, fn)) return;
+    if (host::time_ui_end(c, fn)) return;
+    if (host::time_more_end(c, fn)) return;
     trap(fn, "unknown game return hook");
 }
 

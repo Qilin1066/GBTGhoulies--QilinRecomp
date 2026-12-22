@@ -444,7 +444,7 @@ if(WIN32)
 endif()
 
 # ---- Runtime host side: native replacements (HLE) for code that isn't lifted ----
-add_library(qilin_host STATIC recomp/runtime/host/host.cpp recomp/runtime/host/xapi.cpp recomp/runtime/host/game_fixes.cpp recomp/runtime/host/story_skip.cpp recomp/runtime/host/kernel.cpp recomp/runtime/host/kernel_crypto.cpp recomp/runtime/host/sched.cpp
+add_library(qilin_host STATIC recomp/runtime/host/host.cpp recomp/runtime/host/xapi.cpp recomp/runtime/host/game_fixes.cpp recomp/runtime/host/time_world.cpp recomp/runtime/host/time_actors.cpp recomp/runtime/host/time_ui.cpp recomp/runtime/host/time_more.cpp recomp/runtime/host/story_skip.cpp recomp/runtime/host/kernel.cpp recomp/runtime/host/kernel_crypto.cpp recomp/runtime/host/sched.cpp
                               recomp/runtime/host/clock.cpp recomp/runtime/host/tsc.cpp
                               recomp/runtime/host/kernel_io.cpp recomp/runtime/host/xinput.cpp recomp/runtime/host/input_script.cpp
                               recomp/runtime/host/call_guest.cpp recomp/runtime/host/d3d.cpp
@@ -480,6 +480,27 @@ add_executable(qilin_host_tests recomp/runtime/host/host_tests.cpp
 target_link_libraries(qilin_host_tests PRIVATE qilin_host qilin_warnings)
 target_compile_definitions(qilin_host_tests PRIVATE QILIN_VERSION="${PROJECT_VERSION}")  # the build's line
 add_test(NAME qilin_host_tests COMMAND qilin_host_tests)
+add_executable(qilin_time_world_tests recomp/runtime/host/time_world_tests.cpp
+    recomp/runtime/dispatch.cpp tools/player-kit/link_check.cpp)
+target_link_libraries(qilin_time_world_tests PRIVATE qilin_host qilin_warnings)
+add_test(NAME qilin_time_world_tests COMMAND qilin_time_world_tests)
+set_tests_properties(qilin_time_world_tests PROPERTIES TIMEOUT 10)
+
+add_executable(qilin_time_actors_tests recomp/runtime/host/time_actors_tests.cpp
+    recomp/runtime/dispatch.cpp tools/player-kit/link_check.cpp)
+target_link_libraries(qilin_time_actors_tests PRIVATE qilin_host qilin_warnings)
+add_test(NAME qilin_time_actors_tests COMMAND qilin_time_actors_tests)
+set_tests_properties(qilin_time_actors_tests PROPERTIES TIMEOUT 10)
+add_executable(qilin_time_ui_tests recomp/runtime/host/time_ui_tests.cpp
+    recomp/runtime/dispatch.cpp tools/player-kit/link_check.cpp)
+target_link_libraries(qilin_time_ui_tests PRIVATE qilin_host qilin_warnings)
+add_test(NAME qilin_time_ui_tests COMMAND qilin_time_ui_tests)
+set_tests_properties(qilin_time_ui_tests PROPERTIES TIMEOUT 10)
+add_executable(qilin_time_more_tests recomp/runtime/host/time_more_tests.cpp
+    recomp/runtime/dispatch.cpp tools/player-kit/link_check.cpp)
+target_link_libraries(qilin_time_more_tests PRIVATE qilin_host qilin_warnings)
+add_test(NAME qilin_time_more_tests COMMAND qilin_time_more_tests)
+set_tests_properties(qilin_time_more_tests PROPERTIES TIMEOUT 10)
 
 add_executable(qilin_d3d_lifetime_tests recomp/runtime/host/d3d_lifetime_tests.cpp
     recomp/runtime/dispatch.cpp tools/player-kit/link_check.cpp)
@@ -538,7 +559,9 @@ endif()
 #   qilin lift default.xbe --out gen && cmake -B build -DQILIN_GEN_DIR=$PWD/gen
 set(QILIN_GEN_DIR "" CACHE PATH "qilin lift output directory to build qilin_run from")
 if(QILIN_GEN_DIR)
-    file(GLOB QILIN_GEN_SOURCES CONFIGURE_DEPENDS "${QILIN_GEN_DIR}/*.cpp")
+    # (a [ in the folder's own name would start a set of characters to match)
+    string(REPLACE "[" "[[]" qilin_gen_pattern "${QILIN_GEN_DIR}")
+    file(GLOB QILIN_GEN_SOURCES CONFIGURE_DEPENDS "${qilin_gen_pattern}/*.cpp")
     add_executable(qilin_run recomp/runtime/host/run.cpp recomp/runtime/dispatch.cpp ${QILIN_GEN_SOURCES})
     target_include_directories(qilin_run PRIVATE "${QILIN_GEN_DIR}")
     target_compile_definitions(qilin_run PRIVATE ${qilin_checked_memory})

@@ -231,7 +231,7 @@ bool mip_chain(std::vector<uint32_t>& px, uint32_t width, uint32_t height, uint3
     return true;
 }
 
-TexturePacks::TexturePacks() : thread_([this] { run(); }) {}
+TexturePacks::TexturePacks(size_t keep_bytes) : keep_bytes_(keep_bytes), thread_([this] { run(); }) {}
 
 TexturePacks::~TexturePacks() {
     {
@@ -292,7 +292,7 @@ bool TexturePacks::update() {
                 if (queue_.empty() && !busy_) idle_.notify_all();
             }
 
-            index_.clear(), ready_.clear(), requested_.clear();
+            index_.clear(), ready_.clear(), requested_.clear(), gone_.clear(), ready_bytes_ = 0;
             // Index regular files recursively. For duplicate names, use a
             // stable relative-path order independent of directory enumeration.
             std::error_code ec;
@@ -338,20 +338,54 @@ bool TexturePacks::update() {
         done.swap(done_), generations.swap(done_generation_);
     }
     for (size_t i = 0; i < done.size(); ++i)
-        if (generations[i] == generation_ && done[i].second) ready_[done[i].first] = std::move(done[i].second);
+        if (generations[i] == generation_ && done[i].second) {
+            ready_bytes_ += done[i].second->pixels.size() * sizeof(uint32_t);
+            ready_[done[i].first] = Ready{std::move(done[i].second)};
+        }
+    let_go();
+    return false;
+}
+
+// Past keep_bytes_: the replacements drawn longest ago dropped (the GPU has
+// them; those not drawn yet stay). Every one drawn was kept before, 85 MB for
+// each 4096x4096 one with its levels, until the program ended.
+void TexturePacks::let_go() {
+    while (ready_bytes_ > keep_bytes_) {
+        auto oldest = ready_.end();
+        for (auto it = ready_.begin(); it != ready_.end(); ++it)
+            if (it->second.drawn && (oldest == ready_.end() || it->second.drawn < oldest->second.drawn)) oldest = it;
+        if (oldest == ready_.end()) return;
+        ready_bytes_ -= oldest->second.image->pixels.size() * sizeof(uint32_t);
+        gone_.insert(requested_.extract(oldest->first));
+        ready_.erase(oldest);
+    }
+}
+
+bool TexturePacks::ready(const std::string& name) {
+    if (ready_.contains(name)) return true;
+    if (const auto it = gone_.find(name); it != gone_.end()) ask(name, it->second);
     return false;
 }
 
 const PackImage* TexturePacks::replacement(const std::string& name, bool mipmapped) {
-    if (const auto it = ready_.find(name); it != ready_.end()) return ++replaced_, it->second.get();
+    if (const auto it = ready_.find(name); it != ready_.end()) {
+        it->second.drawn = ++replaced_;
+        return it->second.image.get();
+    }
+    ask(name, mipmapped);
+    return nullptr;
+}
+
+// Read on the worker, once (until it's let go, or a reload).
+void TexturePacks::ask(const std::string& name, bool mipmapped) {
     const auto file = index_.find(name);
-    if (file == index_.end() || !requested_.insert(name).second) return nullptr;
+    if (file == index_.end() || !requested_.emplace(name, mipmapped).second) return;
     {
         const std::lock_guard lock(m_);
         queue_.push_back(Job{generation_, name, file->second, mipmapped, false, 0, 0, {}});
     }
     work_.notify_one();
-    return nullptr;
+    gone_.erase(name);  // (last: `name` stays valid as the caller's, not the map's)
 }
 
 void TexturePacks::dump(const std::string& name, uint32_t width, uint32_t height, std::vector<uint32_t> rgba) {

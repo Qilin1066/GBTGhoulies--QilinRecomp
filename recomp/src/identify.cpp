@@ -318,7 +318,8 @@ Identity identify(const fs::path& input, std::string_view want, const SupportedB
                 if (allow_disc_image) {
                     // The launcher extracts it (`qilin extract`), then checks the folder.
                     const auto disc = Xiso::open(utf8_path(input));
-                    if (!disc) return answer(2, "Can't open this Xbox disc image: " + disc.error());
+                    if (!disc) return answer(2, "Can't open this Xbox disc image: " + disc.error() +
+                                                         ". The image is damaged or cut short: make a new copy of your disc.");
                     const auto* executable = disc->find("default.xbe");
                     if (!executable || executable->directory) return answer(2, "This Xbox disc image has no default.xbe at its root.");
                     if (executable->size > kMaxExecutableBytes) return answer(2, "This disc's default.xbe exceeds 64 MB.");

@@ -55,6 +55,11 @@ constexpr uint32_t kBatchDraws = 32;
 // The most batches waiting: past it the game's thread waits (a loading screen
 // drawing without presenting).
 constexpr size_t kMostQueued = 64;
+// Texels wait for the render thread too: a batch goes at this many bytes of
+// them, and the game's thread waits while more than the most are queued (a
+// loading screen's textures, or a texture pack's, tens of megabytes each:
+// 64 batches of 32 were no bound on the memory).
+constexpr size_t kBatchTexels = size_t(32) << 20, kMostTexels = size_t(256) << 20;
 
 // Bytes copied for the render thread, each piece 16-byte aligned, the memory
 // kept from batch to batch (not cleared: every byte used is written).
@@ -122,10 +127,12 @@ struct Batch {
     std::vector<std::vector<Renderer::CopyRegion>> regions;
     std::vector<std::function<void(void*)>> overlays;
     uint32_t presents = 0, draw_count = 0;
+    size_t texels = 0;       // bytes in textures and images
     size_t last_fs = kNone;  // the last draw's pixel uniforms in bytes (a draw with the same takes them)
     void clear() {
         cmds.clear(), bytes.clear(), draws.clear(), textures.clear(), images.clear(), regions.clear(), overlays.clear();
         presents = draw_count = 0;
+        texels = 0;
         last_fs = kNone;
     }
 };
@@ -232,10 +239,12 @@ public:
     void write_frame_buffer(uint32_t index, const Image& image) override {
         cur_->cmds.push_back({Op::WriteFrameBuffer, index, 0, 0, 0, cur_->images.size()});
         cur_->images.push_back(image);
+        texels_queued(image.rgba.size());
     }
     void write_frame_buffer_rect(uint32_t index, uint32_t x, uint32_t y, const Image& image) override {
         cur_->cmds.push_back({Op::WriteFrameBufferRect, index, x, y, 0, cur_->images.size()});
         cur_->images.push_back(image);
+        texels_queued(image.rgba.size());
     }
     void show_front() override {
         cur_->cmds.push_back({Op::ShowFront});
@@ -253,6 +262,22 @@ public:
         made_[id] = {Kind::Texture, data.width, data.height};
         cur_->cmds.push_back({Op::CreateTexture, id, 0, 0, 0, cur_->textures.size()});
         cur_->textures.push_back(data);
+        texels_queued(data.rgba.size());
+        return id;
+    }
+    uint32_t give_texture(uint32_t id, TextureData&& data) override {
+        const auto found = made_.find(id);
+        const bool known = found != made_.end() && found->second.kind == Kind::Texture;
+        if (!data.has_complete_data() || (data.blocks != Blocks::None && (!takes_blocks_ || data.depth > 1))) {
+            if (known) destroy_texture(id);
+            return 0;
+        }
+        if (!known) id = next_id_++;
+        made_[id] = {Kind::Texture, data.width, data.height};
+        cur_->cmds.push_back({known ? Op::UpdateTexture : Op::CreateTexture, id, 0, 0, 0, cur_->textures.size()});
+        const size_t bytes = data.rgba.size();
+        cur_->textures.push_back(std::move(data));
+        texels_queued(bytes);
         return id;
     }
     bool takes_blocks() const override { return takes_blocks_; }
@@ -266,6 +291,7 @@ public:
             return false;
         cur_->cmds.push_back({Op::UpdateTexture, id, 0, 0, 0, cur_->textures.size()});
         cur_->textures.push_back(data);
+        texels_queued(data.rgba.size());
         return true;
     }
     void destroy_texture(uint32_t id) override {
@@ -366,6 +392,7 @@ public:
     void write_render_target(uint32_t id, const Image& image) override {
         cur_->cmds.push_back({Op::WriteRenderTarget, id, 0, 0, 0, cur_->images.size()});
         cur_->images.push_back(image);
+        texels_queued(image.rgba.size());
     }
     void copy_frame_to_target(uint32_t frame_index, uint32_t target_id, const std::vector<CopyRegion>& regions) override {
         cur_->cmds.push_back({Op::CopyFrameToTarget, frame_index, target_id, 0, 0, cur_->regions.size()});
@@ -431,12 +458,17 @@ private:
         std::array<uint64_t, 4> bits{};
     };
     std::array<Read, 32> read_{};
+    void texels_queued(size_t bytes) {
+        if ((cur_->texels += bytes) >= kBatchTexels) submit();
+    }
     void submit() {
         if (cur_->cmds.empty()) return;
+        const size_t texels = cur_->texels;
         std::unique_ptr<Batch> next;
         {
             std::unique_lock<std::mutex> hold(m_);
-            to_producer_.wait(hold, [&] { return queue_.size() < kMostQueued; });
+            to_producer_.wait(hold, [&] { return queue_.size() < kMostQueued && (!texels_waiting_ || texels_waiting_ + texels <= kMostTexels); });
+            texels_waiting_ += texels;
             queue_.push_back(std::move(cur_));
             if (!spare_.empty()) next = std::move(spare_.back()), spare_.pop_back();
         }
@@ -507,13 +539,18 @@ private:
             }
             run(*b);
             const Costs k = r_->take_costs();
+            // Emptied before the lock is taken: its textures' megabytes are
+            // freed here, and the game's thread wants the lock at each batch.
+            const uint32_t presents = b->presents;
+            const size_t texels = b->texels;
+            b->clear();
             {
                 std::lock_guard<std::mutex> hold(m_);
                 costs_.pipelines += k.pipelines, costs_.textures += k.textures;
                 costs_.pipeline_ms += k.pipeline_ms, costs_.texture_ms += k.texture_ms;
-                presents_done_ += b->presents;
+                presents_done_ += presents;
+                texels_waiting_ -= texels;
                 busy_ = false;
-                b->clear();
                 spare_.push_back(std::move(b));
             }
             to_producer_.notify_all();
@@ -621,6 +658,7 @@ private:
     std::deque<std::unique_ptr<Batch>> queue_;
     std::vector<std::unique_ptr<Batch>> spare_;
     uint64_t presents_done_ = 0;
+    size_t texels_waiting_ = 0;  // bytes of texels in the batches queued and the one being done
     bool busy_ = false, stop_ = false;
     Costs costs_;
     std::thread worker_;

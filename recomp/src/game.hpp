@@ -175,9 +175,46 @@ inline const std::vector<uint32_t> kShadowHooks = {
     0x1151F0,  // whether a cloth has come to rest
     0x114090,  // whether a cloth's shadow is in view
 };
-// The last of them reads two constants through the runtime (rt::shadow_cell_edge).
+// 0x64820 reads two constants through the runtime (rt::shadow_cell_edge).
 inline constexpr uint32_t kShadowFloor = 0x64820;
 inline const std::set<uint32_t> kShadowCellEdges = {0x32B244, 0x32B3A4};
+// The same, for what goes by the frame in the scenes and their characters (time_world.cpp).
+inline const std::vector<uint32_t> kTimeWorldHooks = {
+    0x084E50,  // the camera of the scenes where buttons are pressed in time: its jolt at each beat
+};
+// The same for what moves by the frame and not by the time step
+// (time_actors.cpp), in this layout only too.
+inline const std::vector<uint32_t> kTimeActorHooks = {
+    0x033C80,  // the frame's start, once a frame
+    0x048F90,  // the camera's shakes
+    0x03FB80,  // the pieces of a broken thing
+    0x044A90,  // a bit of a room's scenery thrown off
+    0x0446A0,  // those bits moved on
+    0x10CFE0,  // one of them moved by one step
+    0x06EA00,  // the ghouly key
+    0x06CFD0,  // the key that breaks
+    0x076720,  // an electric effect's sparks
+    0x057450,  // a portrait's blink
+    0x05D710,  // a cloth whose texture ripples, drawn
+};
+// The functions that shaking free, flickering lights and the rest of
+// time_ui.cpp are timed at, in this layout only too.
+inline const std::vector<uint32_t> kTimeUiHooks = {
+    0x109810,  // whether a stick is being shaken
+    0x1185E0,  // the level's light, which a script can have flicker
+    0x0FDDA0,  // the room's lamps, some of random colour or reach
+    0x0EE560,  // the sound of an effect's particle landing
+    0x11B7F0,  // the shimmer's vertices
+    0x1301A0,  // the health roulette
+};
+// The functions that count frames and never read the time step
+// (time_more.cpp), in this layout only too.
+inline const std::vector<uint32_t> kTimeMoreHooks = {
+    0x1137E0,  // the pairs of curtains drawn open or shut
+    0x0D9640,  // a menu screen drawn, with a picture that fades in once loaded
+    0x0E62F0,  // another
+    0x0DDF20,  // another
+};
 // A library's own data section holding tables of its functions: Bink's
 // blitter tables in BINKDATA point into the BINK… sections.
 inline constexpr std::string_view kLibDataSection = "BINKDATA";
@@ -352,6 +389,15 @@ inline const std::vector<PinnedOnly> kRuntimePinned = {
       0x50D720, 0x50D724, 0x50D763, 0x511B20, 0x511B70, 0x5120F0, 0x54DD7C}},
     {"game_fixes.cpp: the imps' marks, and the cloths and their shadows",
      {0x1162F0, 0x5462F0, 0x5462F8, 0x32B124, 0x115BB0, 0x4312C4, 0x102500, 0x1151F0, 0x32B10C, 0x32B200, 0x114090, 0x159BA0, 0x5077A8}},
+    {"time_world.cpp: the button scenes' camera", {0x84E50, 0x5096C0, 0x54DD7C}},
+    {"time_actors.cpp: what moves by the frame, and its data",
+     {0x33C80, 0x48F90, 0x3FB80, 0x44A90, 0x446A0, 0x10CFE0, 0x6EA00, 0x6CFD0, 0x76720, 0x57450, 0x5D710, 0x5096C0, 0x4312C4, 0x4E1738,
+      0x511B20, 0x4E60B8, 0x4E60BC, 0x5462B0}},
+    {"time_ui.cpp: what goes by the frame, and its data",
+     {0x109810, 0x1185E0, 0xFDDA0, 0xEE560, 0x11B7F0, 0x1301A0, 0x11E9C9, 0x5096C0, 0x4DEA58, 0x50E944, 0x50E94C, 0x509B7C, 0x510648,
+      0x51064C, 0x32B314, 0x433BE8, 0x433C60}},
+    {"time_more.cpp: what counts frames, and its data",
+     {0x1137E0, 0xD9640, 0xE62F0, 0xDDF20, 0x5096C0, 0x4DEA58, 0x50E388}},
     {"story_skip.cpp: the scene loader's globals", {0x50E788, 0x510E58, 0x510ED9, 0x510F5C}},
 };
 

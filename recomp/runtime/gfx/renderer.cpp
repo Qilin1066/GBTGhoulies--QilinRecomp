@@ -143,16 +143,18 @@ std::string vk_result_text(VkResult r) {
     return text;
 }
 
-[[noreturn]] void fatal(const char* what, VkResult r) {
+[[noreturn]] void stop_run(const std::string& text) {
     std::fflush(stdout);
     qilin::say_build_line(stderr);
-    std::fprintf(stderr, "qilin: Vulkan: %s failed: %s\n", what, vk_result_text(r).c_str());
-    const std::string text = std::string("Vulkan: ") + what + " failed: " + vk_result_text(r);
+    std::fprintf(stderr, "qilin: %s\n", text.c_str());
     qilin::report_fatal(text.c_str());  // shown on iPadOS (fatal.hpp)
     std::fflush(stderr);
     // At once, without exit's destructors: they wait on the render thread
     // and the GPU, which after a lost device never answer (the window hung).
     std::_Exit(3);
+}
+[[noreturn]] void fatal(const char* what, VkResult r) {
+    stop_run(std::string("Vulkan: ") + what + " failed: " + vk_result_text(r));
 }
 void check(VkResult r, const char* what) {
     if (r != VK_SUCCESS) fatal(what, r);
@@ -420,6 +422,7 @@ private:
     }
     bool target_has_depth() { return depth_target() != nullptr; }
     uint32_t memory_type(uint32_t allowed, VkMemoryPropertyFlags wanted) const;
+    VkDeviceMemory image_memory(const VkMemoryRequirements& req);
     void destroy();
 
     void record();                                   // makes sure the frame's command buffer is recording
@@ -533,6 +536,7 @@ private:
     // waits for the device to idle, a stall every frame on a compositor
     // that always says so.
     bool surface_lost_ = false;
+    VkResult lost_as_ = VK_ERROR_SURFACE_LOST_KHR;  // what said so (make_swapchain)
     uint32_t surface_losses_ = 0;        // in a row
     uint32_t suboptimal_remakes_ = 0;    // in a row
     bool acquired_suboptimal_ = false;   // the image to present came with VK_SUBOPTIMAL_KHR
@@ -702,7 +706,7 @@ private:
     Costs costs_;
     // marks: for FSR 3's shadow mask (draw_shadow_marks) instead of a frame, the most of each channel kept.
     VkPipeline make_pipeline(const PipelineKey& k, VkShaderModule vs, VkShaderModule fs, bool marks = false) const;
-    // A pipeline no draw has needed before is made on a thread of its own
+    // A pipeline no draw has needed before is made on threads of their own
     // (builder_), not on the game's: the draw that wants it, and every draw
     // after it, are kept (deferred_) and recorded in their order once it is
     // made, at the latest when anything else is recorded (flush_deferred,
@@ -717,7 +721,9 @@ private:
         bool ahead = false;             // no draw waits for it yet (prepare): after those one does
     };
     struct Builder {
-        std::thread worker;
+        uint32_t most = 0;                 // threads at the most; 0: none (QILIN_SYNC_PIPELINES)
+        std::vector<std::thread> workers;  // those started so far (ask_builder)
+        uint32_t idle = 0;                 // of them, waiting for work (under the lock)
         std::mutex lock;
         std::condition_variable wake, done;
         std::deque<std::shared_ptr<Build>> queue;
@@ -726,6 +732,7 @@ private:
     std::map<PipelineKey, std::shared_ptr<Build>> building_;  // asked for, not yet in pipelines_
     void start_builder();
     void stop_builder();
+    void ask_builder(const std::shared_ptr<Build>& b);
     VkPipeline take_build(const std::shared_ptr<Build>& b);
     // A draw's commands, as draw() works them out: recorded at once, or kept
     // while a pipeline is being made.
@@ -835,6 +842,7 @@ private:
         std::atomic<bool> stop{false};
     } library_;
     void write_library_entry(std::ostream& out, const PipelineKey& k, const std::string& sources);
+    void write_library();
     void start_library();
     void record_in_library(const PipelineKey& k, const DrawCmd& c);
     void stop_library();
@@ -911,6 +919,7 @@ private:
     // new one at the render resolution was a driver allocation of up to
     // 15 ms on the GPU's memory, at the scene changes that make them.
     std::vector<Target> dead_targets_;
+    bool told_memory_ = false;            // the device's memory ran out once (image_memory)
     std::vector<Target> spare_targets_;  // oldest first, at most kSpareTargets
     static constexpr size_t kSpareTargets = 8;
     void drop_target(Target& t);
@@ -1373,6 +1382,37 @@ uint32_t VulkanRenderer::memory_type(uint32_t allowed, VkMemoryPropertyFlags wan
     fatal("finding a memory type", VK_ERROR_FEATURE_NOT_PRESENT);
 }
 
+// An image's own memory: the device's. Where that has run out (a render
+// resolution or a texture pack too large for the GPU, another program holding
+// most of it), what the renderer only keeps for later goes first: the
+// textures and targets given back, waited for, and the spare targets. Then
+// any memory the image can lie in (the computer's, slower), and only then
+// does the run end.
+VkDeviceMemory VulkanRenderer::image_memory(const VkMemoryRequirements& req) {
+    VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    alloc.allocationSize = req.size;
+    alloc.memoryTypeIndex = memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkResult made = vkAllocateMemory(device_, &alloc, nullptr, &memory);
+    if (made == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
+        wait_idle();
+        drop_spare_targets();
+        made = vkAllocateMemory(device_, &alloc, nullptr, &memory);
+        constexpr VkMemoryPropertyFlags kNotForThese = VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT | VK_MEMORY_PROPERTY_PROTECTED_BIT |
+                                                       VK_MEMORY_PROPERTY_DEVICE_COHERENT_BIT_AMD;  // (a feature not turned on)
+        for (uint32_t i = 0; i < memory_.memoryTypeCount && made == VK_ERROR_OUT_OF_DEVICE_MEMORY; ++i) {
+            if (!(req.memoryTypeBits & (1u << i)) || (memory_.memoryTypes[i].propertyFlags & kNotForThese)) continue;
+            alloc.memoryTypeIndex = i;
+            made = vkAllocateMemory(device_, &alloc, nullptr, &memory);
+        }
+        if (made == VK_SUCCESS && !std::exchange(told_memory_, true))
+            std::fprintf(stderr, "qilin: %s ran out of its own memory: spare images were given up for a new one, which may be slower (said once; "
+                                 "a lower render resolution or smaller texture packs need less)\n", device_name_.c_str());
+    }
+    check(made, "vkAllocateMemory");
+    return memory;
+}
+
 Target VulkanRenderer::create_target(VkFormat format, VkImageUsageFlags usage, VkImageAspectFlags aspect, uint32_t width,
                                      uint32_t height, uint32_t scale) {
     if (!width) width = config_.width;
@@ -1435,10 +1475,7 @@ Target VulkanRenderer::create_image(VkFormat format, VkImageUsageFlags usage, Vk
     check(vkCreateImage(device_, &info, nullptr, &t.image), "vkCreateImage");
     VkMemoryRequirements req{};
     vkGetImageMemoryRequirements(device_, t.image, &req);
-    VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-    alloc.allocationSize = req.size;
-    alloc.memoryTypeIndex = memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    check(vkAllocateMemory(device_, &alloc, nullptr, &t.memory), "vkAllocateMemory");
+    t.memory = image_memory(req);
     check(vkBindImageMemory(device_, t.image, t.memory, 0), "vkBindImageMemory");
     VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
     view.image = t.image;
@@ -2004,8 +2041,9 @@ void VulkanRenderer::suboptimal() {
 // early is given up first; its acquire succeeded, so its semaphore is still
 // signalled and waited on.
 void VulkanRenderer::recreate_surface() {
-    if (++surface_losses_ > 5) fatal("the window's surface (lost five times in a row)", VK_ERROR_SURFACE_LOST_KHR);
-    std::fprintf(stderr, "qilin: Vulkan: the window's surface was lost; making it again\n");
+    if (++surface_losses_ > 5) fatal("the window's surface (lost five times in a row)", lost_as_);
+    std::fprintf(stderr, "qilin: Vulkan: the window's surface was lost (%s); making it again\n", vk_result_text(lost_as_).c_str());
+    lost_as_ = VK_ERROR_SURFACE_LOST_KHR;
     drop_early_image();
     check(vkDeviceWaitIdle(device_), "vkDeviceWaitIdle");
     for (VkImageView v : swap_views_) vkDestroyImageView(device_, v, nullptr);
@@ -2020,10 +2058,7 @@ void VulkanRenderer::recreate_surface() {
     VkBool32 presents = VK_FALSE;
     if (surface_) vkGetPhysicalDeviceSurfaceSupportKHR(gpu_, queue_family_, surface_, &presents);
     if (!surface_ || !presents) {
-        std::fflush(stdout);
-        std::fprintf(stderr, "qilin: Vulkan: the window's surface was lost and can't be made again on %s%s%s\n", device_name_.c_str(),
-                     error.empty() ? "" : ": ", error.c_str());
-        std::exit(3);
+        stop_run("Vulkan: the window's surface was lost and can't be made again on " + device_name_ + (error.empty() ? "" : ": ") + error);
     }
     surface_lost_ = false;
     swap_stale_ = true;
@@ -2110,16 +2145,19 @@ bool VulkanRenderer::make_swapchain(uint32_t width, uint32_t height) {
         extent.height = std::clamp(height, caps.minImageExtent.height, caps.maxImageExtent.height);
     }
     if (extent.width == 0 || extent.height == 0) return false;  // minimised
-    if (!(caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
-        std::fprintf(stderr, "qilin: Vulkan: the window's images can't be copied into on %s\n", device_name_.c_str());
-        std::exit(3);
-    }
+    if (!(caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT))
+        stop_run("Vulkan: the window's images can't be copied into on " + device_name_);
 
     if (swap_format_ == VK_FORMAT_UNDEFINED) {
         uint32_t n = 0;
-        vkGetPhysicalDeviceSurfaceFormatsKHR(gpu_, surface_, &n, nullptr);
+        VkResult asked = vkGetPhysicalDeviceSurfaceFormatsKHR(gpu_, surface_, &n, nullptr);
         std::vector<VkSurfaceFormatKHR> formats(n);
-        vkGetPhysicalDeviceSurfaceFormatsKHR(gpu_, surface_, &n, formats.data());
+        if (asked == VK_SUCCESS) asked = vkGetPhysicalDeviceSurfaceFormatsKHR(gpu_, surface_, &n, formats.data());
+        if (asked == VK_ERROR_SURFACE_LOST_KHR) {  // lost since its capabilities were asked: not a window without formats
+            surface_lost_ = true;
+            return false;
+        }
+        if (asked != VK_INCOMPLETE) check(asked, "vkGetPhysicalDeviceSurfaceFormatsKHR");
         formats.resize(n);
         auto blits = [&](VkFormat f) {
             VkFormatProperties fp{};
@@ -2133,10 +2171,7 @@ bool VulkanRenderer::make_swapchain(uint32_t width, uint32_t height) {
         if (swap_format_ == VK_FORMAT_UNDEFINED) {  // an sRGB format only: the copy would encode, so the picture is brighter
             for (const VkSurfaceFormatKHR& f : formats)
                 if (swap_format_ == VK_FORMAT_UNDEFINED && blits(f.format)) swap_format_ = f.format;
-            if (swap_format_ == VK_FORMAT_UNDEFINED) {
-                std::fprintf(stderr, "qilin: Vulkan: the window has no image format the renderer can copy into\n");
-                std::exit(3);
-            }
+            if (swap_format_ == VK_FORMAT_UNDEFINED) stop_run("Vulkan: the window has no image format the renderer can copy into");
             std::fprintf(stderr, "qilin: the window has only sRGB formats; colours will be lighter than the console's\n");
         }
     }
@@ -2187,8 +2222,13 @@ bool VulkanRenderer::make_swapchain(uint32_t width, uint32_t height) {
     info.clipped = VK_TRUE;
     info.oldSwapchain = swapchain_;
     VkSwapchainKHR made = VK_NULL_HANDLE;
-    if (const VkResult created = vkCreateSwapchainKHR(device_, &info, nullptr, &made); created == VK_ERROR_SURFACE_LOST_KHR) {
-        surface_lost_ = true;  // (the old swapchain is retired either way: recreate_surface destroys it)
+    // INITIALIZATION_FAILED: what drivers say when the window changed between
+    // its capabilities and here; NATIVE_WINDOW_IN_USE: the old surface's hold
+    // on the window not let go yet. Both are over once the surface is made
+    // again (five times in a row at most, as a lost one).
+    if (const VkResult created = vkCreateSwapchainKHR(device_, &info, nullptr, &made);
+        created == VK_ERROR_SURFACE_LOST_KHR || created == VK_ERROR_INITIALIZATION_FAILED || created == VK_ERROR_NATIVE_WINDOW_IN_USE_KHR) {
+        surface_lost_ = true, lost_as_ = created;  // (the old swapchain is retired either way: recreate_surface destroys it)
         return false;
     } else {
         check(created, "vkCreateSwapchainKHR");
@@ -2269,7 +2309,15 @@ void VulkanRenderer::show(Target& frame) {
         // picture, not the game. Nothing was acquired in each of these
         // cases, so the semaphore won't be signalled and goes back.
         const VkSemaphore sem = take_acquire_semaphore();
-        const VkResult got = vkAcquireNextImageKHR(device_, swapchain_, kAcquireWaitNs, sem, VK_NULL_HANDLE, &index);
+        // An image is there at once, as a rule. With none (vsync, every one
+        // waiting its turn on the display) the frame so far goes to the GPU
+        // before the wait: it sat here unsubmitted, the GPU idle, and was
+        // begun only when the display handed an image back.
+        VkResult got = vkAcquireNextImageKHR(device_, swapchain_, 0, sem, VK_NULL_HANDLE, &index);
+        if (got == VK_NOT_READY || got == VK_TIMEOUT) {
+            submit();
+            got = vkAcquireNextImageKHR(device_, swapchain_, kAcquireWaitNs, sem, VK_NULL_HANDLE, &index);
+        }
         if (got == VK_ERROR_OUT_OF_DATE_KHR || got == VK_ERROR_SURFACE_LOST_KHR || got == VK_TIMEOUT || got == VK_NOT_READY) {
             acquire_free_.push_back(sem);
             if (got == VK_ERROR_SURFACE_LOST_KHR) surface_lost_ = true;
@@ -3763,6 +3811,16 @@ Image VulkanRenderer::read(Target& t, bool full) {
     region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     region.imageExtent = {t.width, t.height, 1};
     vkCmdCopyImageToBuffer(cmd_, t.image, t.layout, readback_, 1, &region);
+    // The fence says the copy is done, not that the CPU sees what it wrote.
+    VkMemoryBarrier2 seen{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+    seen.srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+    seen.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    seen.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+    seen.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+    VkDependencyInfo to_host{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    to_host.memoryBarrierCount = 1;
+    to_host.pMemoryBarriers = &seen;
+    vkCmdPipelineBarrier2(cmd_, &to_host);
     if (before == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) transition(t, before);
     submit();
     wait_idle();
@@ -4409,18 +4467,14 @@ VulkanRenderer::PipelineKey VulkanRenderer::pipeline_key(const DrawCmd& c, bool 
 // made already, or about to be; without the builder's thread
 // (QILIN_SYNC_PIPELINES) the draw makes it.
 void VulkanRenderer::prepare(const DrawCmd& c) {
-    if (!builder_.worker.joinable()) return;
+    if (!builder_.most) return;
     const PipelineKey k = pipeline_key(c, true);
     if (pipelines_.contains(k) || building_.contains(k) || library_.sources.contains(k)) return;
     auto b = std::make_shared<Build>();
     b->key = k, b->vs = shader(c.vs_key, c.vs_code), b->fs = shader(c.fs_key, c.fs_code), b->ahead = true;
     building_[k] = b;
     record_in_library(k, c);
-    {
-        std::lock_guard<std::mutex> hold(builder_.lock);
-        builder_.queue.push_back(b);
-    }
-    builder_.wake.notify_one();
+    ask_builder(b);
 }
 
 VkPipeline VulkanRenderer::pipeline(const DrawCmd& c, std::shared_ptr<Build>* pending) {
@@ -4457,16 +4511,12 @@ VkPipeline VulkanRenderer::pipeline(const DrawCmd& c, std::shared_ptr<Build>* pe
         }
         library_.claimed.insert(k);
     }
-    if (builder_.worker.joinable()) {  // made on the builder's thread; this draw waits for it, in order
+    if (builder_.most) {  // made on a builder's thread; this draw waits for it, in order
         auto b = std::make_shared<Build>();
         b->key = k, b->vs = shader(c.vs_key, c.vs_code), b->fs = shader(c.fs_key, c.fs_code);
         building_[k] = b;
         record_in_library(k, c);
-        {
-            std::lock_guard<std::mutex> hold(builder_.lock);
-            builder_.queue.push_back(b);
-        }
-        builder_.wake.notify_one();
+        ask_builder(b);
         *pending = b;
         return VK_NULL_HANDLE;
     }
@@ -4486,12 +4536,32 @@ VkPipeline VulkanRenderer::pipeline(const DrawCmd& c, std::shared_ptr<Build>* pe
 
 void VulkanRenderer::start_builder() {
     if (const char* e = std::getenv("QILIN_SYNC_PIPELINES"); e && *e == '1') return;
-    builder_.worker = std::thread([this] {
+    // Several at once: a room or a character seen first brings a handful of
+    // new pipelines in one frame, and the frame waits for the last of them.
+    // Half the processor's threads at most, as the game and the render
+    // thread run beside them.
+    builder_.most = std::clamp(std::thread::hardware_concurrency() / 2, 1u, 4u);
+}
+
+// Queues one, and starts another thread only where those there are have more
+// than they can take at once: a renderer that makes no pipelines has none.
+void VulkanRenderer::ask_builder(const std::shared_ptr<Build>& b) {
+    bool enough;
+    {
+        std::lock_guard<std::mutex> hold(builder_.lock);
+        builder_.queue.push_back(b);
+        enough = builder_.queue.size() <= builder_.idle;
+    }
+    builder_.wake.notify_one();
+    if (enough || builder_.workers.size() >= builder_.most) return;
+    builder_.workers.emplace_back([this] {
         for (;;) {
             std::shared_ptr<Build> b;
             {
                 std::unique_lock<std::mutex> hold(builder_.lock);
+                ++builder_.idle;
                 builder_.wake.wait(hold, [&] { return builder_.stop || !builder_.queue.empty(); });
+                --builder_.idle;
                 if (builder_.stop) return;
                 auto next = std::ranges::find_if(builder_.queue, [](const std::shared_ptr<Build>& q) { return !q->ahead; });
                 if (next == builder_.queue.end()) next = builder_.queue.begin();
@@ -4509,13 +4579,14 @@ void VulkanRenderer::start_builder() {
 }
 
 void VulkanRenderer::stop_builder() {
-    if (!builder_.worker.joinable()) return;
+    if (builder_.workers.empty()) return;
     {
         std::lock_guard<std::mutex> hold(builder_.lock);
         builder_.stop = true;
     }
     builder_.wake.notify_all();
-    builder_.worker.join();
+    for (std::thread& t : builder_.workers) t.join();
+    builder_.workers.clear();
     for (auto& [k, b] : building_)
         if (b->done && b->made) vkDestroyPipeline(device_, b->made, nullptr);
     building_.clear();
@@ -4654,10 +4725,22 @@ void VulkanRenderer::write_library_entry(std::ostream& out, const PipelineKey& k
     out.write(reinterpret_cast<const char*>(&n), 4).write(sources.data(), std::streamsize(n));
 }
 
+constexpr uint32_t kLibraryLayout[2] = {34, uint32_t(sizeof(nv2a::CombinerSetup))};
+
+// The whole file again, through a temporary as the driver's cache is: written
+// over in place, a crash or a power cut partway lost every pipeline recorded
+// so far, and the next run made each at its first draw again.
+void VulkanRenderer::write_library() {
+    std::ostringstream out(std::ios::binary);
+    out.write(kLibraryMagic, 8).write(reinterpret_cast<const char*>(kLibraryLayout), 8);
+    for (const PipelineKey& k : library_.order) write_library_entry(out, k, library_.sources[k]);
+    platform::atomic_write(library_.path, out.view());  // (it fails: the old file stays, read as far as it goes)
+}
+
 void VulkanRenderer::start_library() {
     if (config_.pipeline_cache.empty()) return;
     library_.path = qilin::native_path(config_.pipeline_cache).replace_filename("pipeline_library.bin");  // a UTF-8 name
-    const uint32_t layout[2] = {34, uint32_t(sizeof(nv2a::CombinerSetup))};
+    const uint32_t* layout = kLibraryLayout;
     std::string data;
     if (std::ifstream in(library_.path, std::ios::binary); in) data.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
     struct Entry {
@@ -4697,11 +4780,7 @@ void VulkanRenderer::start_library() {
         }
         whole = in.empty();  // else what's after a damaged entry is dropped, and the file written again
     }
-    if (!whole || older) {
-        std::ofstream out(library_.path, std::ios::binary | std::ios::trunc);
-        out.write(kLibraryMagic, 8).write(reinterpret_cast<const char*>(layout), 8);
-        for (const PipelineKey& k : library_.order) write_library_entry(out, k, library_.sources[k]);
-    }
+    if (!whole || older) write_library();
     library_.out.open(library_.path, std::ios::binary | std::ios::app);
     if (entries.empty()) return;
     library_.worker = std::thread([this, entries = std::move(entries)] {
@@ -4762,12 +4841,7 @@ void VulkanRenderer::stop_library() {
     for (auto& [k, p] : library_.made) vkDestroyPipeline(device_, p, nullptr);
     library_.made.clear();
     library_.out.close();
-    if (library_.stale) {
-        const uint32_t layout[2] = {34, uint32_t(sizeof(nv2a::CombinerSetup))};
-        std::ofstream out(library_.path, std::ios::binary | std::ios::trunc);
-        out.write(kLibraryMagic, 8).write(reinterpret_cast<const char*>(layout), 8);
-        for (const PipelineKey& k : library_.order) write_library_entry(out, k, library_.sources[k]);
-    }
+    if (library_.stale) write_library();
 }
 
 VkSampler VulkanRenderer::sampler(const SamplerDesc& wanted) {
@@ -4970,10 +5044,8 @@ VulkanRenderer::Texture VulkanRenderer::make_texture(const TextureData& t, Packi
                   : packing == Packing::GreyAlpha || packing == Packing::RedGreen ? VK_FORMAT_R8G8_UNORM
                   : packing != Packing::Rgba      ? VK_FORMAT_R8_UNORM
                                                   : VK_FORMAT_R8G8B8A8_UNORM;
-    if (t.blocks != Blocks::None && (!takes_blocks_ || t.dims() == 3)) {
-        std::fprintf(stderr, "qilin: renderer: BC blocks for a device or shape that doesn't take them\n");
-        std::exit(3);
-    }
+    if (t.blocks != Blocks::None && (!takes_blocks_ || t.dims() == 3))
+        stop_run("renderer: BC blocks for a device or shape that doesn't take them");
     info.extent = {t.width, t.height, t.depth};
     info.mipLevels = t.levels;
     info.arrayLayers = layers;
@@ -4985,13 +5057,10 @@ VulkanRenderer::Texture VulkanRenderer::make_texture(const TextureData& t, Packi
     check(vkCreateImage(device_, &info, nullptr, &tex.image), "vkCreateImage");
     VkMemoryRequirements req{};
     vkGetImageMemoryRequirements(device_, tex.image, &req);
-    VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-    alloc.allocationSize = req.size;
-    alloc.memoryTypeIndex = memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    if (pool_take(req, alloc.memoryTypeIndex, tex)) {
+    if (pool_take(req, memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT), tex)) {
         check(vkBindImageMemory(device_, tex.image, texture_blocks_[tex.pooled - 1].memory, tex.pool_offset), "vkBindImageMemory");
     } else {
-        check(vkAllocateMemory(device_, &alloc, nullptr, &tex.memory), "vkAllocateMemory");
+        tex.memory = image_memory(req);
         check(vkBindImageMemory(device_, tex.image, tex.memory, 0), "vkBindImageMemory");
     }
     VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
@@ -5459,18 +5528,13 @@ bool VulkanRenderer::pack_depth(uint32_t depth_id, uint32_t rt_id) {
 
 void VulkanRenderer::set_render_target(uint32_t id, uint32_t depth) {
     if (id == current_rt_ && depth == rt_depth_) return;
-    if (id && !render_targets_.count(id)) {
-        std::fprintf(stderr, "qilin: renderer: no render target %u\n", id);
-        std::exit(3);
-    }
+    if (id && !render_targets_.count(id)) stop_run("renderer: no render target " + std::to_string(id));
     if (depth && !(id == 0 && depth == kDeviceDepth)) {  // (the back buffer with the device's depth buffer, or none if it has none)
         const Target& rt = id ? render_targets_.at(id) : color_[back_];
         const Target* dt = depth == kDeviceDepth ? (depth_.image ? &depth_ : nullptr)
                                                   : (depth_targets_.count(depth) ? &depth_targets_.at(depth) : nullptr);
-        if (!dt || dt->width < rt.width || dt->height < rt.height) {
-            std::fprintf(stderr, "qilin: renderer: depth buffer %u doesn't fit render target %u\n", depth, id);
-            std::exit(3);
-        }
+        if (!dt || dt->width < rt.width || dt->height < rt.height)
+            stop_run("renderer: depth buffer " + std::to_string(depth) + " doesn't fit render target " + std::to_string(id));
     }
     end_pass(EndWhy::SetTarget);
     current_rt_ = id;
@@ -5513,10 +5577,7 @@ void VulkanRenderer::draw(const DrawCmd& c) {
         auto rt = render_targets_.find(c.textures[i]);
         if (rt == render_targets_.end()) continue;
         views[i] = rt->second.view;
-        if (c.textures[i] == current_rt_) {
-            std::fprintf(stderr, "qilin: renderer: a draw samples the texture it draws into\n");
-            std::exit(3);
-        }
+        if (c.textures[i] == current_rt_) stop_run("renderer: a draw samples the texture it draws into");
         if (rt->second.layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
             end_pass(EndWhy::SampleTarget);
             record();

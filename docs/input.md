@@ -1,22 +1,22 @@
 # Input: controllers and the keyboard
 
-Last updated 2026-12-16 (v0.52.6: each control's controller input chosen in the settings menu and ghoulies.ini; v0.36.0: the keyboard's keys set in the settings menu and ghoulies.ini, rumble switch; v0.34.0: Windows' own XInput read directly when SDL lists no controller; v0.24.0: controllers through SDL3, the keyboard as controller 1).
+Last updated 2026-12-22 (unreleased: gamecontrollerdb.txt, pausing when a controller is lost; v0.52.6: each control's controller input chosen in the settings menu and ghoulies.ini; v0.36.0: the keyboard's keys set in the settings menu and ghoulies.ini, rumble switch; v0.34.0: Windows' own XInput read directly when SDL lists no controller; v0.24.0: controllers through SDL3, the keyboard as controller 1).
 
 The game reads the Xbox's four controller ports through XInput (the XDK's XPP library), which the runtime replaces natively (`recomp/runtime/host/xinput.cpp`) over SDL3's gamepad API (`recomp/runtime/platform/input.*`).
 
 ## What the game does
 
-It asks about one device type, gamepads (`XDEVICE_TYPE_GAMEPAD`, the descriptor at `0x1FCDC8`); any other type stops the runtime. At start-up (`0x155540`) it calls `XInitDevices`, then `XGetDevices` for the ports with a controller, and opens each. Each frame (`0x1555B0`) it asks `XGetDeviceChanges` what was plugged in or removed, closes and opens ports to match, reads every open port with `XInputGetState`, and, when its vibration option is on, sends each port's rumble with `XInputSetState`.
+It asks about one device type, gamepads (`XDEVICE_TYPE_GAMEPAD`, the descriptor at `0x1FCDC8`); any other type has no devices. At start-up (`0x155540`) it calls `XInitDevices`, then `XGetDevices` for the ports with a controller, and opens each. Each frame (`0x1555B0`) it asks `XGetDeviceChanges` what was plugged in or removed, closes and opens ports to match, reads every open port with `XInputGetState`, and, when its vibration option is on, sends each port's rumble with `XInputSetState`.
 
 | Function | Replacement |
 |---|---|
-| `XInitDevices` | Checks the device types reserved are gamepads |
+| `XInitDevices` | Nothing to reserve here |
 | `XGetDevices` | The ports with a controller; what XGetDeviceChanges counts from |
 | `XGetDeviceChanges` | Insertions and removals since the last call (or XGetDevices) |
-| `XInputOpen` | A handle for the port, or `NULL` with `ERROR_DEVICE_NOT_CONNECTED` (through XAPI's own `SetLastError`). Slots and polling parameters stop the runtime |
+| `XInputOpen` | A handle for the port, or `NULL` with `ERROR_DEVICE_NOT_CONNECTED` (through XAPI's own `SetLastError`). A slot other than 0 is not connected, a pad already open is `ERROR_SHARING_VIOLATION`, and polling parameters without `fAutoPoll` stop the runtime |
 | `XInputClose` | Closes the port, stopping its rumble |
 | `XInputGetState` | `XINPUT_STATE`: the packet number (it steps when the state changes), the digital buttons, the eight analog buttons, both sticks; `ERROR_DEVICE_NOT_CONNECTED` once the controller is gone |
-| `XInputSetState` | The two motors' speeds to the controller's rumble. The original sends it asynchronously and returns `ERROR_IO_PENDING`; here it's sent at once, so the request's status is already `ERROR_SUCCESS`. A completion event stops the runtime |
+| `XInputSetState` | The two motors' speeds to the controller's rumble. The original sends it asynchronously and returns `ERROR_IO_PENDING`; here it's sent at once, so the request's status is already `ERROR_SUCCESS` and its completion event, if any, is signalled |
 
 ## Controllers
 
@@ -34,7 +34,11 @@ Any controller SDL3 knows (Xbox, PlayStation, Switch and generic pads, over USB 
 
 The original controller's face, Black and White buttons are pressure-sensitive; SDL's buttons aren't, so a press reads fully pressed (255). Controllers take the lowest free port as they connect and keep it until they're removed; the player light, where a controller has one, shows the port. Controllers are read while the window is in the background, too. Since v0.46.0, a gamepad waiting at the four-port limit automatically takes a port when one opens; already assigned pads keep their ports.
 
-Rumble: the Xbox's left motor is the low-frequency one, as SDL's. SDL's rumble runs for a set time (at most about a minute); the game sends its rumble every frame, so it lasts until the game changes it, as on the console.
+Rumble: the Xbox's left motor is the low-frequency one, as SDL's. SDL's rumble runs for a set time (at most about a minute), so one the game leaves on is asked for again before that and lasts until the game changes it, as on the console. *Try it* on the Controls page plays the motors for a moment at the strength set.
+
+**Controllers SDL doesn't know.** A joystick without a mapping can't be read as a gamepad: the log and the Controls page name it. A `gamecontrollerdb.txt` in the data folder (beside `ghoulies.ini`), in the format of the community's SDL_GameControllerDB, is read as the game's first frame shows; a controller it maps then takes a port. The Controls page's button by a controller it doesn't know reads the file again, so a mapping put there while the game runs works at once. Only lines with this system's `platform:` count.
+
+**Which is which.** The Controls page lists each controller with the port it plays as, and any that has none. With `pause_controller_lost = on` (*Pause when a controller is disconnected*, off by default) the settings menu opens, pausing the game, when one goes: port 1 always has the keyboard, so the game itself doesn't see that controller leave.
 
 **Windows' XInput as a fallback** (v0.34.0). On one Windows machine with an Xbox controller connected, SDL listed no controller at all for the whole run, while the keyboard worked. When SDL has no gamepad open, the runtime reads Windows' own XInput directly (`XInput1_4.dll`, else 1.3 or 9.1.0, loaded at run time): its four slots are the four ports, and its buttons and sticks are the Xbox controller's own layout, with the shoulders as White and Black and rumble through `XInputSetState`. An empty slot is asked about once a second (asking costs a device scan). As soon as SDL opens a gamepad, SDL's controllers are used and XInput isn't read, so a controller is never read twice. At start the log says what SDL sees, and when SDL sees nothing, whether XInput does (`controller 1: Windows' XInput slot 1, read directly (SDL didn't list it)`). Such a controller also works the settings menu: Back and Start together open it, Start closes it, and its d-pad, sticks and buttons move about it; the Controls page lists it as read through Windows' XInput, and its buttons can be set by pressing them.
 
@@ -61,7 +65,7 @@ The keyboard is controller 1 (port 0): merged with the controller there, and on 
 | Backspace, Tab | Back |
 | F, H | Left, right stick click |
 
-F11 and Alt+Enter switch fullscreen (the window, not the game). F1 or Esc, or Back and Start together on a controller, open the settings menu.
+F11 and Alt+Enter switch fullscreen (the window, not the game); that Enter isn't Start, even if Alt is let go first. F1 or Esc, or Back and Start together on a controller, open the settings menu (on Android, the system's Back too); in it the shoulder buttons turn the pages. With `pause_unfocused = on` (the Display page) it also opens when another window takes the focus. The button that closes the menu isn't the game's until it's let go and pressed again. The mouse isn't used by the game: its pointer hides over the window after three seconds' rest.
 
 ## Not modelled yet
 

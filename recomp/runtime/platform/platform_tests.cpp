@@ -3,6 +3,7 @@
 #include "file_store.hpp"
 #include "input.hpp"
 #include "audio_out.hpp"
+#include "window_place.hpp"
 #include <SDL3/SDL.h>
 #include <algorithm>
 #include <utility>
@@ -104,6 +105,28 @@ int main() {
         const auto bad = parse_settings("[display]\nhud_placement = unknown\nhud_inset_x = 26\nhud_inset_y = -1\n", warnings);
         CHECK(warnings.size() == 3 && bad.hud_placement == Settings::HudPlacement::Original && bad.hud_inset_x == 0 && bad.hud_inset_y == 0);
         warnings.clear();
+    }
+    // The window's place between runs: read back as written, anything else in
+    // the file refused; restored as it was on the screens it was on, and in
+    // reach on others.
+    {
+        const WindowPlace kept{{-1800, 90, 1200, 700}, true};
+        CHECK(parse_place(place_text(kept)) == kept);
+        for (const char* bad : {"", "1 2 3", "0 0 0 0 normal", "10 10 800 600 sideways", "9999999 10 800 600 normal", "10 10 99999 600 normal"})
+            CHECK(!parse_place(bad));
+        const PlaceRect main{0, 0, 1920, 1040}, left{-1920, 0, 1920, 1080};
+        const std::array<PlaceRect, 2> both{main, left};
+        const std::array<PlaceRect, 1> one{main};
+        const std::array<PlaceRect, 1> small{PlaceRect{0, 0, 1280, 680}};
+        CHECK((fit_place({-1800, 90, 1200, 700}, both) == PlaceRect{-1800, 90, 1200, 700}));
+        CHECK((fit_place({-600, 90, 1200, 700}, both) == PlaceRect{-600, 90, 1200, 700}));   // across two
+        CHECK((fit_place({-1800, 90, 1200, 700}, one) == PlaceRect{360, 170, 1200, 700}));    // its screen gone: the main one's middle
+        CHECK((fit_place({100, 1000, 800, 600}, one) == PlaceRect{100, 1000, 800, 600}));     // hanging off, its title bar in reach
+        CHECK((fit_place({100, -300, 800, 600}, one) == PlaceRect{100, 32, 800, 600}));       // its title bar above the screen
+        CHECK((fit_place({1900, 200, 800, 600}, one) == PlaceRect{1820, 200, 800, 600}));     // a sliver of it left
+        const PlaceRect shrunk = fit_place({200, 200, 1600, 900}, small);                     // larger than the screen is now
+        CHECK(shrunk.w <= 1280 && shrunk.h <= 648 && shrunk.x >= 0 && shrunk.y >= 32 && shrunk.x + shrunk.w <= 1280 && shrunk.y + shrunk.h <= 680);
+        CHECK(std::abs(shrunk.w * 900 - shrunk.h * 1600) <= 1600);  // its shape kept
     }
     // The sticks' dead zone: within it the centre, beyond it the rest of the
     // travel stretched to the full range; none at 0.
@@ -329,12 +352,69 @@ int main() {
             CHECK(SDL_SetJoystickVirtualButton(fifth, SDL_GAMEPAD_BUTTON_SOUTH, true));
             SDL_UpdateJoysticks(); pump();
             CHECK(input.state(0).analog[kPadA] == 255);
+            // One that never rests (a worn trigger) doesn't keep the others
+            // held back: a button let go and pressed again counts.
+            CHECK(SDL_SetJoystickVirtualAxis(fifth, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, 0));  // half pressed (its rest is -32768)
+            SDL_UpdateJoysticks(); pump();
+            input.hold_until_released();
+            CHECK(input.state(0).analog[kPadA] == 0 && input.state(0).analog[kPadLeftTrigger] == 0);
+            CHECK(SDL_SetJoystickVirtualButton(fifth, SDL_GAMEPAD_BUTTON_SOUTH, false));
+            SDL_UpdateJoysticks(); pump();
+            CHECK(input.state(0).analog[kPadA] == 0);
+            CHECK(SDL_SetJoystickVirtualButton(fifth, SDL_GAMEPAD_BUTTON_SOUTH, true));
+            SDL_UpdateJoysticks(); pump();
+            CHECK(input.state(0).analog[kPadA] == 255 && input.state(0).analog[kPadLeftTrigger] == 0);
+            // The menu's Try it: felt though the motors rest under the menu,
+            // at the strength set, and not at all with rumble off.
+            input.pause_rumble(true);
+            motors = {};
+            input.set_rumble_strength(50);
+            input.test_rumble();
+            CHECK(motors.left == 0x6000 && motors.right == 0x6000);
+            motors = {};
+            input.set_rumble(false);
+            motors = {};
+            input.test_rumble();
+            CHECK(!motors.left && !motors.right);
+            input.set_rumble(true);
+            input.set_rumble_strength(100);
+            input.pause_rumble(false);
+            // Named by port, for the menu's list.
+            CHECK(input.pad_name(0) == "Ghoulies test controller" && input.pad_name(4).empty());
+            CHECK(input.uses(uint32_t(extra.back())) && !input.uses(uint32_t(id)));
             SDL_CloseJoystick(fifth);
         }
         for (auto joystick : extra) CHECK(SDL_DetachVirtualJoystick(joystick));
         pump();
         CHECK(input.connected_ports() == 1); // only the keyboard remains
         CHECK(input.connection_id(1) == 0 && input.connection_id(0) == uint64_t(1) << 32);
+    }
+    // A joystick SDL has no mapping for plays once the player's
+    // gamecontrollerdb.txt has one, without being plugged in again.
+    {
+        SDL_VirtualJoystickDesc odd;
+        SDL_INIT_INTERFACE(&odd);
+        odd.type = SDL_JOYSTICK_TYPE_UNKNOWN;
+        odd.nbuttons = 2;
+        odd.name = "Ghoulies odd pad";
+        const auto odd_id = SDL_AttachVirtualJoystick(&odd);
+        CHECK(odd_id && !SDL_IsGamepad(odd_id));
+        Input input;
+        CHECK(input.start() && !input.uses(uint32_t(odd_id)));
+        char guid[33] = "";
+        SDL_GUIDToString(SDL_GetJoystickGUIDForID(odd_id), guid, int(sizeof guid));
+        const auto file = fs::temp_directory_path() / fs::path(u8"ghoulies-gamecontrollerdb-é.txt");
+        CHECK(atomic_write(file, std::string("# a comment\n") + guid + ",Ghoulies odd pad,a:b1,start:b0,platform:" + SDL_GetPlatform() + ",\n"));
+        input.add_mappings(file.parent_path() / "ghoulies-no-such-file.txt");  // none: nothing changes
+        CHECK(!input.uses(uint32_t(odd_id)));
+        input.add_mappings(file);
+        SDL_Event e;
+        while (SDL_PollEvent(&e)) input.on_event(e);
+        CHECK(input.uses(uint32_t(odd_id)));
+        std::error_code file_ec;
+        fs::remove(file, file_ec);
+        CHECK(SDL_DetachVirtualJoystick(odd_id));
+        while (SDL_PollEvent(&e)) input.on_event(e);
     }
     {
         // Focus events still reach the keyboard when gamepad support did not start.
@@ -381,6 +461,17 @@ int main() {
         CHECK(output.queued_frames() >= 1800 && output.queued_frames() <= 2880);
         output.prime();
         CHECK(output.queued_frames() <= 2880 && output.pushed() - pushed == 3360);
+        // Another layout and device while it plays: open at once, taking
+        // frames of the new layout; a device that isn't there plays on the default.
+        output.select_channels(6);
+        CHECK(output.channels() == 6 && output.queued_frames() >= 0);
+        const std::vector<float> speakers(480 * 6, 0.0f);
+        output.push(speakers.data(), 480);
+        CHECK(output.pushed() - pushed == 3840);
+        output.select_device("no such device");
+        CHECK(output.channels() == 6 && output.queued_frames() >= 0);
+        output.select_channels(2);
+        CHECK(output.channels() == 2 && output.queued_frames() >= 0);
     }
     CHECK(!SDL_WasInit(SDL_INIT_AUDIO)); // balanced subsystem ownership
     return failures ? 1 : 0;

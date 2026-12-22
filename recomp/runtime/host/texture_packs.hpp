@@ -49,7 +49,11 @@ bool mip_chain(std::vector<uint32_t>& px, uint32_t width, uint32_t height, uint3
 
 class TexturePacks {
 public:
-    TexturePacks();
+    // The replacements kept once drawn (decoded, for a texture that shows the
+    // same picture elsewhere), in bytes: past it the ones drawn longest ago
+    // are let go, and read again if they're asked for again.
+    static constexpr size_t kKeepBytes = size_t{256} << 20;
+    explicit TexturePacks(size_t keep_bytes = kKeepBytes);
     ~TexturePacks();
     TexturePacks(const TexturePacks&) = delete;
     TexturePacks& operator=(const TexturePacks&) = delete;
@@ -70,7 +74,8 @@ public:
     // Whether the load folder has a replacement for this name; the
     // replacement, once it has been read (else null, and it is asked for, once).
     bool has(const std::string& name) const { return index_.contains(name); }
-    bool ready(const std::string& name) const { return ready_.contains(name); }
+    // (Read, drawn and let go before this was asked: read again.)
+    bool ready(const std::string& name);
     const PackImage* replacement(const std::string& name, bool mipmapped);
     // A texture as decoded (RGBA8 rows), saved to the dump folder under `name`, once a run.
     bool want_dump(const std::string& name) const { return !dump_.empty() && !dumped_.contains(name); }
@@ -81,6 +86,8 @@ public:
 
 private:
     void run();
+    void ask(const std::string& name, bool mipmapped);
+    void let_go();
 
     // Asked from any thread (configure, reload).
     std::mutex asked_m_;
@@ -89,8 +96,15 @@ private:
     // Direct3D's thread's.
     std::filesystem::path load_, dump_;
     std::unordered_map<std::string, std::filesystem::path> index_;
-    std::unordered_map<std::string, std::unique_ptr<PackImage>> ready_;
-    std::unordered_set<std::string> requested_, dumped_;
+    struct Ready {
+        std::unique_ptr<PackImage> image;
+        uint64_t drawn = 0;  // replaced_ when last taken, 0: not yet
+    };
+    std::unordered_map<std::string, Ready> ready_;
+    const size_t keep_bytes_;
+    size_t ready_bytes_ = 0;
+    std::unordered_map<std::string, bool> requested_, gone_;  // asked for; let go since (each: whether mipmapped)
+    std::unordered_set<std::string> dumped_;
     uint64_t generation_ = 0;
     uint32_t replaced_ = 0;
     // The worker: jobs in, replacements out.

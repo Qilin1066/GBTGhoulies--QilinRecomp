@@ -1,5 +1,6 @@
 package io.github.qilin1066.ghoulies;
 
+import android.app.ActivityManager;
 import android.content.Context;
 import android.util.Log;
 import java.io.BufferedInputStream;
@@ -21,6 +22,11 @@ import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -292,6 +298,61 @@ final class DeviceBuild {
         }
     }
 
+    // How many compilers run side by side: half the processor's cores, at most four, and no more
+    // than the memory free now holds at a gigabyte each.
+    private static int compileJobs(Context context) {
+        ActivityManager.MemoryInfo memory = new ActivityManager.MemoryInfo();
+        context.getSystemService(ActivityManager.class).getMemoryInfo(memory);
+        long room = (memory.availMem - memory.threshold) >> 30;
+        return (int) Math.max(1, Math.min(room, Math.min(4, Runtime.getRuntime().availableProcessors() / 2)));
+    }
+
+    private static void compileAll(Context context, Path stage, List<List<String>> compiles, Consumer<String> progress)
+            throws IOException, InterruptedException {
+        String total = " of " + compiles.size() + " files…";
+        AtomicInteger done = new AtomicInteger();
+        ConcurrentLinkedQueue<List<String>> failed = new ConcurrentLinkedQueue<>();
+        int jobs = Math.min(compileJobs(context), compiles.size());
+        if (jobs < 2) failed.addAll(compiles);
+        else {
+            progress.accept("Compiling " + compiles.size() + " files…");
+            ExecutorService pool = Executors.newFixedThreadPool(jobs);
+            try {
+                for (List<String> compile : compiles) pool.execute(() -> {
+                    try {
+                        run(context, stage, "Native compilation", compile);
+                        progress.accept("Compiled " + done.incrementAndGet() + total);
+                    } catch (IOException e) {
+                        failed.add(compile);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();  // the build was stopped
+                    }
+                });
+                pool.shutdown();
+                while (!pool.awaitTermination(1, TimeUnit.HOURS)) {}
+            } catch (InterruptedException e) {
+                // The stage folder stays until every compiler has stopped (run waits for its own).
+                pool.shutdownNow();
+                for (;;) {
+                    try {
+                        if (pool.awaitTermination(1, TimeUnit.HOURS)) break;
+                    } catch (InterruptedException repeated) {
+                        e.addSuppressed(repeated);
+                    }
+                }
+                Thread.currentThread().interrupt();
+                throw e;
+            }
+        }
+        // One at a time: all of them on a small device, else those that failed side by side (the
+        // system ends a compiler when memory runs out). One that fails here fails the build.
+        for (List<String> compile : failed) {
+            progress.accept("Compiling " + (done.get() + 1) + total);
+            run(context, stage, "Native compilation", compile);
+            done.incrementAndGet();
+        }
+    }
+
     // The sources compiled and linked with the runtime into libmain.so in the stage folder: the same
     // steps for the game's generated code and for the self-test.
     private static Path compileAndLink(Context context, Path kit, Path stage, Path generated, List<Path> sources,
@@ -299,10 +360,10 @@ final class DeviceBuild {
         String clang = tool(context, "qilin_clang").getPath();
         Path include = kit.resolve("sysroot/usr/include");
         List<String> objects = new ArrayList<>();
+        List<List<String>> compiles = new ArrayList<>();
         for (int i = 0; i < sources.size(); ++i) {
             Path source = sources.get(i);
             String object = stage.resolve("chunk-" + i + ".o").toString();
-            progress.accept("Compiling " + (i + 1) + " of " + sources.size() + " files…");
             List<String> compile = new ArrayList<>(List.of(clang, "clang", "--target=" + PLATFORM,
                 "-std=c++23", "-O2", "-DNDEBUG", "-fPIC", "-ffp-contract=off", "-w", "-nostdinc",
                 "-isystem", include.resolve("c++/v1").toString(),
@@ -311,9 +372,10 @@ final class DeviceBuild {
                 "-I", kit.resolve("include").toString(), "-I", generated.toString()));
             compile.addAll(DeviceRecipe.compilerFlags());
             compile.addAll(List.of("-c", source.toString(), "-o", object));
-            run(context, stage, "Native compilation", compile);
+            compiles.add(compile);
             objects.add(object);
         }
+        compileAll(context, stage, compiles, progress);
         progress.accept("Linking the game runtime…");
         Path abiLib = kit.resolve("sysroot/usr/lib").resolve(TRIPLE);
         Path apiLib = abiLib.resolve("33");

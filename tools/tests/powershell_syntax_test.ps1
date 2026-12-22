@@ -49,7 +49,7 @@ $tokens = $null
 $parseErrors = $null
 $script = [System.Management.Automation.Language.Parser]::ParseFile(
     (Join-Path $root "tools/build-ghoulies.ps1"), [ref]$tokens, [ref]$parseErrors)
-$helpers = @("Quote-GamePath", "Get-VsGenerator", "Test-DiscImage", "Read-GameSelection")
+$helpers = @("Quote-GamePath", "Get-VsGenerator", "Test-DiscImage", "Read-GameSelection", "Test-SameFile", "Get-StaleCacheReason", "Invoke-Quietly", "Resolve-DiscFolder")
 foreach ($name in $helpers) {
     $definition = $script.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name }, $true)
     if (-not $definition) { throw "build-ghoulies.ps1 has no function $name" }
@@ -81,6 +81,23 @@ try {
     Assert-Same "Test-DiscImage image" (Test-DiscImage $image) $true
     Assert-Same "Test-DiscImage folder" (Test-DiscImage $scratch) $false
     Assert-Same "Test-DiscImage other file" (Test-DiscImage $file) $false
+    # default.xbe itself, given for its folder.
+    $xbe = Join-Path $scratch "default.xbe"
+    [IO.File]::WriteAllBytes($xbe, [byte[]]@(0))
+    Assert-Same "Resolve-DiscFolder default.xbe" (Resolve-DiscFolder $xbe) (Resolve-DiscFolder $scratch)
+    # A build folder CMake would refuse: moved, or its Visual Studio gone.
+    $cache = Join-Path $scratch "CMakeCache.txt"
+    Assert-Same "Get-StaleCacheReason none" (Get-StaleCacheReason $scratch "C:\Ghoulies") ""
+    $here = $scratch.Replace("\", "/")
+    [IO.File]::WriteAllText($cache, "CMAKE_CACHEFILE_DIR:INTERNAL=$here`nCMAKE_HOME_DIRECTORY:INTERNAL=C:/Ghoulies`nCMAKE_GENERATOR_INSTANCE:INTERNAL=$here`n")
+    Assert-Same "Get-StaleCacheReason same" (Get-StaleCacheReason $scratch "C:\Ghoulies") ""
+    if (-not (Get-StaleCacheReason $scratch "D:\Ghoulies").Contains("moved")) { throw "Get-StaleCacheReason: a moved project isn't told" }
+    [IO.File]::WriteAllText($cache, "CMAKE_HOME_DIRECTORY:INTERNAL=C:/Ghoulies`nCMAKE_GENERATOR_INSTANCE:INTERNAL=$here/gone`n")
+    if (-not (Get-StaleCacheReason $scratch "C:\Ghoulies").Contains("gone")) { throw "Get-StaleCacheReason: a removed Visual Studio isn't told" }
+    # A program that fails with a message ends neither the script nor silently.
+    $said = Invoke-Quietly (Get-Process -Id $PID).Path @("-NoProfile", "-Command", "[Console]::Error.WriteLine('fatal: said so'); exit 3")
+    Assert-Same "Invoke-Quietly exit code" $LASTEXITCODE 3
+    if (-not $said.Contains("fatal: said so")) { throw "Invoke-Quietly: got [$said]" }
 } finally {
     [IO.Directory]::Delete($scratch, $true)
 }

@@ -149,6 +149,7 @@ struct ImageInfo {
     fs::path path;
     std::uint64_t size;
     fs::file_time_type time;
+    std::optional<FileStamp> stamp;  // where it settles whether the image changed (see same_input)
 };
 
 std::expected<ImageInfo, std::string> image_info(const fs::path& image) {
@@ -162,7 +163,13 @@ std::expected<ImageInfo, std::string> image_info(const fs::path& image) {
     if (ec) return std::unexpected("Can't read " + name + "'s size (" + ec.message() + ").");
     const auto time = fs::last_write_time(native, ec);
     if (ec) return std::unexpected("Can't read " + name + "'s modification time (" + ec.message() + ").");
-    return ImageInfo{absolute, size, time};
+    // As FileDigests: only for a file last changed over two seconds ago. (A
+    // .cue or .gdi names other files, which its own stamp says nothing of.)
+    auto stamp = file_stamp(absolute);
+    const auto now = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+    const std::string ext = lower(show(absolute.extension()));
+    if (stamp && (stamp->newest + 2 >= now || ext == ".cue" || ext == ".gdi")) stamp.reset();
+    return ImageInfo{absolute, size, time, std::move(stamp)};
 }
 
 bool unchanged(const ImageInfo& before) {
@@ -183,6 +190,10 @@ std::expected<std::string, std::string> extraction_input(const ImageInfo& info, 
 }
 
 bool same_input(const ImageInfo& info, std::string_view expected, const std::atomic<bool>* cancel) {
+    // The stamp taken before the image was first read still holds: it is the
+    // same, without reading gigabytes again.
+    if (info.stamp)
+        if (const auto now = file_stamp(info.path); now && now->key == info.stamp->key) return true;
     const auto current = extraction_input(info, cancel);
     return current && *current == expected;
 }

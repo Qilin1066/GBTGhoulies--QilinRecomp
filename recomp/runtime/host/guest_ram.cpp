@@ -20,6 +20,7 @@
 // into the runtime's stop, naming the guest address, as a checked access
 // would; a fault anywhere else goes on to whatever handled it before.
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -41,12 +42,23 @@
 #include <csignal>
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/ucontext.h>
 #include <unistd.h>
+#endif
+#if defined(__APPLE__)
+#include <mach-o/ldsyms.h>
 #endif
 #if defined(QILIN_IOS)
 #include <mach/mach.h>
 #include <mach/mach_error.h>
 #include <mach/vm_map.h>
+#endif
+
+// Where the program's image begins, for a code address as an offset in it.
+#if defined(_WIN32)
+extern "C" IMAGE_DOS_HEADER __ImageBase;
+#elif !defined(__APPLE__)
+extern "C" __attribute__((weak, visibility("hidden"))) const char __ehdr_start[];
 #endif
 
 namespace qilin::host {
@@ -265,7 +277,11 @@ int g_read_only_count = 0;
 // past 4 GB (the wrap view, which faults only where its pages are
 // read-only) the access was a register plus a displacement that wrapped:
 // the address named is the wrapped one, the x86's.
-void stop_at(uintptr_t host_address) {
+// Then where the code was (describe_fault): the address alone, of a bad
+// pointer, doesn't say which of the game's functions used it.
+[[noreturn]] void stop_at(uintptr_t host_address, uintptr_t pc) {
+    static std::atomic<bool> stopping{false};
+    if (stopping.exchange(true)) std::_Exit(3);  // a fault in this report: what's written stands
     const bool past_4g = uint64_t(host_address - uintptr_t(g_base)) >= k4G;
     const uint32_t guest = uint32_t(host_address - uintptr_t(g_base));
     bool read_only = false;
@@ -288,14 +304,20 @@ void stop_at(uintptr_t host_address) {
         WriteFile(err, "\n", 1, &written, nullptr);
     }
     WriteFile(err, line, DWORD(n), &written, nullptr);
+    char where[512];
+    WriteFile(err, where, DWORD(describe_fault(where, sizeof where, pc)), &written, nullptr);
 #else
     if (qilin::g_build_line_size) {
         [[maybe_unused]] const ssize_t build = write(2, qilin::g_build_line, qilin::g_build_line_size);
         [[maybe_unused]] const ssize_t end = write(2, "\n", 1);
     }
     [[maybe_unused]] const ssize_t written = write(2, line, n);
+    char where[512];
+    [[maybe_unused]] const ssize_t place = write(2, where, describe_fault(where, sizeof where, pc));
 #endif
     qilin::keep_stop(line + 16, n - 17);  // shown at the next start where nobody sees the log (fatal.hpp): from "guest memory", less the line's end
+    settle_file_work();  // a save the game was writing keeps its history's copy, as at rt::trap's stops
+    std::fflush(stdout);  // the log's last lines, which _Exit drops
     std::_Exit(3);
 }
 
@@ -305,7 +327,7 @@ bool in_reservation(uintptr_t a) { return g_base && a >= uintptr_t(g_base) && a 
 LONG CALLBACK on_fault(EXCEPTION_POINTERS* e) {
     const EXCEPTION_RECORD* r = e->ExceptionRecord;
     if (r->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && r->NumberParameters >= 2 && in_reservation(uintptr_t(r->ExceptionInformation[1])))
-        stop_at(uintptr_t(r->ExceptionInformation[1]));
+        stop_at(uintptr_t(r->ExceptionInformation[1]), uintptr_t(r->ExceptionAddress));
     return EXCEPTION_CONTINUE_SEARCH;
 }
 void install_fault_handler() {
@@ -316,7 +338,7 @@ void install_fault_handler() {
 #else
 struct sigaction g_previous_segv{}, g_previous_bus{};
 void on_fault(int sig, siginfo_t* info, void* context) {
-    if (in_reservation(uintptr_t(info->si_addr))) stop_at(uintptr_t(info->si_addr));
+    if (in_reservation(uintptr_t(info->si_addr))) stop_at(uintptr_t(info->si_addr), fault_pc(context));
     // Not guest memory: as before this handler was installed.
     const struct sigaction& previous = sig == SIGBUS ? g_previous_bus : g_previous_segv;
     if (previous.sa_flags & SA_SIGINFO) {
@@ -342,8 +364,85 @@ void install_fault_handler() {
 }
 #endif
 
+// How far into the program's own image `pc` is, or 0 if it isn't in it.
+uintptr_t image_offset(uintptr_t pc) {
+#if defined(_WIN32)
+    const auto image = reinterpret_cast<uintptr_t>(&__ImageBase);
+    const auto* headers = reinterpret_cast<const IMAGE_NT_HEADERS*>(image + uintptr_t(__ImageBase.e_lfanew));
+    const uintptr_t size = headers->OptionalHeader.SizeOfImage;
+#else
+#if defined(__APPLE__)
+    const auto image = reinterpret_cast<uintptr_t>(&_mh_execute_header);
+#else
+    const auto image = reinterpret_cast<uintptr_t>(__ehdr_start);
+#endif
+    const uintptr_t size = uintptr_t(1) << 28;  // (its size isn't at hand: far beyond any build's)
+#endif
+    return image && pc > image && pc - image < size ? pc - image : 0;
+}
 
 }  // namespace
+
+size_t describe_fault(char* out, size_t size, uintptr_t pc) {
+    size_t n = 0;
+    const auto text = [&](const char* t) {
+        while (*t && n < size) out[n++] = *t++;
+    };
+    const auto hex = [&](uint64_t v, int digits) {
+        while (digits < 16 && v >> (4 * digits)) ++digits;
+        for (int k = digits - 1; k >= 0 && n < size; --k) out[n++] = "0123456789ABCDEF"[(v >> (4 * k)) & 15u];
+    };
+    if (pc) {
+        text("  in the code at ");
+        hex(pc, 8);
+        if (const uintptr_t offset = image_offset(pc)) text(" (the program +0x"), hex(offset, 1), text(")");
+        uintptr_t past = 0;
+        if (const uint32_t fn = g_lifted_function_at ? g_lifted_function_at(pc, &past) : 0)
+            text(", in or just after the game's function "), hex(fn, 8), text(" (+0x"), hex(past, 1), text(")");
+        text("\n");
+    }
+    // The guest's side, as rt::trap gives it (a register the lifted code was
+    // holding in a local may be a few instructions old).
+    if (const rt::Context* c = current_context()) {
+        const struct { const char* name; uint32_t value; } registers[] = {
+            {"  eax ", c->eax}, {" ecx ", c->ecx}, {" edx ", c->edx}, {" ebx ", c->ebx},
+            {" esp ", c->esp},  {" ebp ", c->ebp}, {" esi ", c->esi}, {" edi ", c->edi}};
+        for (const auto& r : registers) text(r.name), hex(r.value, 8);
+        text("\n");
+        const auto word = [c](uint32_t a) {  // from RAM only: anywhere else could fault again
+            uint32_t v = 0;
+            if (c->mem && uint64_t(a) + 4 <= std::min<uint64_t>(rt::g_ram_size, c->mem_size)) std::memcpy(&v, c->mem + a, 4);
+            return v;
+        };
+        const uint32_t thread = c->fs_base ? word(c->fs_base + 0x28) : 0;  // the KPCR's CurrentThread
+        if (const uint32_t id = thread ? word(thread + 0x12C) : 0) {      // its ETHREAD's UniqueThread
+            char digits[11];
+            size_t at = sizeof digits - 1;
+            digits[at] = 0;
+            for (uint32_t v = id; v; v /= 10) digits[--at] = char('0' + v % 10);
+            text("  on guest thread "), text(digits + at), text("\n");
+        }
+    }
+    return n;
+}
+
+#if !defined(_WIN32)
+uintptr_t fault_pc(const void* context) {
+    if (!context) return 0;
+    [[maybe_unused]] const auto& machine = static_cast<const ucontext_t*>(context)->uc_mcontext;
+#if defined(__APPLE__) && defined(__x86_64__)
+    return uintptr_t(machine->__ss.__rip);
+#elif defined(__APPLE__) && defined(__aarch64__)
+    return uintptr_t(__darwin_arm_thread_state64_get_pc(machine->__ss));
+#elif defined(__linux__) && defined(__x86_64__)
+    return uintptr_t(machine.gregs[REG_RIP]);
+#elif defined(__linux__) && defined(__aarch64__)
+    return uintptr_t(machine.pc);
+#else
+    return 0;
+#endif
+}
+#endif
 
 uint8_t* map_guest_ram(uint32_t ram_size, std::string* error) {
     if (ram_size == 0 || ram_size % 0x10000) {

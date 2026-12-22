@@ -2222,8 +2222,18 @@ mad oPos.xyz, oPos.xyzz, r1.x, c-37.xyzz
             gfx::TextureData colour = next;
             colour.rgba[kind == 3 ? 2 : 1] ^= 1;
             CHECK(r->update_texture(packed, colour) == threaded);  // (through the render thread made again instead)
+            // Given with its texels (give_texture): into the image where it
+            // takes them, else made again; the picture the same either way.
+            gfx::TextureData given = next_rgba;
+            CHECK(r->give_texture(rgba, std::move(given)) == rgba);
+            std::vector<uint8_t> want[3];
+            for (int how = 0; how < 3; ++how) want[how] = drawn(rgba, how);
+            gfx::TextureData smaller = next;
+            const uint32_t remade = r->give_texture(rgba, std::move(smaller));
+            CHECK(remade != 0 && (remade == rgba) == threaded);
+            for (int how = 0; how < 3; ++how) CHECK(drawn(remade, how) == want[how]);
+            CHECK(r->give_texture(remade, gfx::TextureData{}) == 0);  // no texels: gone
             r->destroy_texture(packed);
-            r->destroy_texture(rgba);
         }
         std::puts("grey, grey and alpha, alpha, and red and green textures kept packed: drawn exactly as RGBA8");
     }

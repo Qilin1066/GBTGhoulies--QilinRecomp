@@ -1,5 +1,7 @@
 #include "input.hpp"
 
+#include "file_store.hpp"
+
 #include <cmath>
 #include <SDL3/SDL.h>
 
@@ -122,18 +124,24 @@ void halves(PadInputs& in, Control negative, Control positive, int v) {
 }
 
 // The keyboard, as a controller, by the settings' keys (docs/input.md has the defaults).
-PadState keyboard(const std::array<std::vector<int>, kControlCount>& keys, bool focused) {
+PadState keyboard(const std::array<std::vector<int>, kControlCount>& keys, bool focused, std::atomic<bool>& alt_enter) {
     PadState k;
     int key_count = 0;
     const bool* key = focused ? SDL_GetKeyboardState(&key_count) : nullptr;
     // Alt+Enter switches full screen (window.cpp): its Enter isn't also the
     // game's Start (Return is Start's key by default), which paused the game
     // or chose a menu entry as the window changed.
+    // It stays that until Enter is let go: Alt let go first, with Enter still
+    // down for a moment, was a press of Start all the same.
     const bool alt = key && key_count > SDL_SCANCODE_RALT && (key[SDL_SCANCODE_LALT] || key[SDL_SCANCODE_RALT]);
+    const bool enter = key && key_count > SDL_SCANCODE_RETURN && key[SDL_SCANCODE_RETURN];
+    if (!enter) alt_enter.store(false, std::memory_order_relaxed);
+    else if (alt) alt_enter.store(true, std::memory_order_relaxed);
+    const bool not_start = alt_enter.load(std::memory_order_relaxed);
     auto down = [&](Control c) {
         return std::ranges::any_of(keys[c], [&](int s) {
             if (s <= SDL_SCANCODE_UNKNOWN || s >= SDL_SCANCODE_COUNT) return false;
-            if (alt && s == SDL_SCANCODE_RETURN && !g_held[static_cast<size_t>(s)]) return false;
+            if (not_start && s == SDL_SCANCODE_RETURN && !g_held[static_cast<size_t>(s)]) return false;
             return (key && s < key_count && key[s]) || g_held[static_cast<size_t>(s)];
         });
     };
@@ -222,12 +230,8 @@ bool Input::start() {
     }
 #endif
     for (int k = 0; k < count; ++k) {
-        const char* name = SDL_GetJoystickNameForID(sticks[k]);
-        if (SDL_IsGamepad(sticks[k])) {
-            attach(uint32_t(sticks[k]));
-        } else {
-            std::printf("qilin_run: %s isn't known to SDL as a gamepad (no mapping), so it isn't used\n", name ? name : "a joystick");
-        }
+        if (SDL_IsGamepad(sticks[k])) attach(uint32_t(sticks[k]));
+        else say_unknown(uint32_t(sticks[k]));
     }
     SDL_free(sticks);
     return true;
@@ -238,6 +242,26 @@ Input::~Input() {
     for (Port& p : ports_)
         if (p.pad) SDL_CloseGamepad(p.pad);
     if (started_) SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
+}
+
+// Once a joystick: one plugged in while the game ran was passed over
+// without a word, and each found at the start is announced again after it.
+void Input::say_unknown(uint32_t id) {
+    if (std::ranges::find(unknown_, id) != unknown_.end()) return;
+    unknown_.push_back(id);
+    const char* name = SDL_GetJoystickNameForID(SDL_JoystickID(id));
+    std::printf("qilin_run: %s isn't known to SDL as a gamepad (no mapping), so it isn't used; a gamecontrollerdb.txt with its mapping, "
+                "in the data folder, makes it one\n", name ? name : "a joystick");
+}
+
+int Input::add_mappings(const std::filesystem::path& file) {
+    std::string text;
+    if (!started_ || !read_file(file, text)) return -1;
+    // (From memory: SDL's own reading of a file gives no reason either.)
+    const int n = SDL_AddGamepadMappingsFromIO(SDL_IOFromConstMem(text.data(), text.size()), true);
+    if (n < 0) std::printf("qilin_run: gamecontrollerdb.txt can't be read (SDL: %s)\n", SDL_GetError());
+    else std::printf("qilin_run: gamecontrollerdb.txt: %d controller mappings for this system\n", n);
+    return n;
 }
 
 void Input::attach(uint32_t id) {
@@ -303,15 +327,25 @@ void Input::on_event(const SDL_Event& e) {
     }
     if (!started_) return;
     if (e.type == SDL_EVENT_GAMEPAD_ADDED) attach(uint32_t(e.gdevice.which));
-    else if (e.type == SDL_EVENT_JOYSTICK_ADDED && SDL_IsGamepad(e.jdevice.which)) attach(uint32_t(e.jdevice.which));
+    else if (e.type == SDL_EVENT_JOYSTICK_ADDED) SDL_IsGamepad(e.jdevice.which) ? attach(uint32_t(e.jdevice.which)) : say_unknown(uint32_t(e.jdevice.which));
     else if (e.type == SDL_EVENT_GAMEPAD_REMOVED) detach(uint32_t(e.gdevice.which));
-    else if (e.type == SDL_EVENT_JOYSTICK_REMOVED) detach(uint32_t(e.jdevice.which));
+    else if (e.type == SDL_EVENT_JOYSTICK_REMOVED) std::erase(unknown_, uint32_t(e.jdevice.which)), detach(uint32_t(e.jdevice.which));
 }
 
 bool Input::any_sdl_pad() const {
     for (const Port& p : ports_)
         if (p.pad) return true;
     return false;
+}
+
+std::string Input::pad_name(uint32_t port) const {
+    if (port >= kPorts || !ports_[port].pad) return {};
+    const char* name = SDL_GetGamepadName(ports_[port].pad);
+    return name && *name ? name : "a controller";
+}
+
+bool Input::uses(uint32_t id) const {
+    return std::ranges::any_of(ports_, [&](const Port& p) { return p.pad && p.id == id; });
 }
 
 uint32_t Input::connected_ports() const {
@@ -381,24 +415,29 @@ PadState Input::state(uint32_t port) const {
         s.connected = connected;
     }
     if (port == 0) {
-        const PadState k = keyboard(keys_, focused_);
+        const PadState k = keyboard(keys_, focused_, alt_enter_);
         s.connected = true;
         s.buttons |= k.buttons;
         for (int i = 0; i < 8; ++i) s.analog[i] = std::max(s.analog[i], k.analog[i]);
         for (int i = 0; i < 4; ++i) s.thumbs[i] = stronger(s.thumbs[i], k.thumbs[i]);
     }
-    if (wait_release_[port].load(std::memory_order_relaxed)) {
+    if (uint32_t wait = wait_release_[port].load(std::memory_order_relaxed)) {
         // (Above 30 of 255: XInput's own trigger threshold, so a trigger
-        // resting a little pressed doesn't hold everything back.)
-        const bool held = s.buttons || std::ranges::any_of(s.analog, [](uint8_t v) { return v > 30; });
-        if (held) s.buttons = 0, std::ranges::fill(s.analog, uint8_t(0));
-        else wait_release_[port].store(false, std::memory_order_relaxed);
+        // resting a little pressed counts as let go.)
+        uint32_t held = s.buttons;
+        for (uint32_t i = 0; i < 8; ++i)
+            if (s.analog[i] > 30) held |= 0x10000u << i;
+        wait &= held;
+        wait_release_[port].store(wait, std::memory_order_relaxed);
+        s.buttons = uint16_t(s.buttons & ~wait);
+        for (uint32_t i = 0; i < 8; ++i)
+            if (wait & (0x10000u << i)) s.analog[i] = 0;
     }
     return s;
 }
 
 void Input::hold_until_released() {
-    for (auto& wait : wait_release_) wait.store(true, std::memory_order_relaxed);
+    for (auto& wait : wait_release_) wait.store(0xFFFFFFu, std::memory_order_relaxed);
 }
 
 void Input::set_keys(const std::vector<std::string> (&names)[kControlCount]) {
@@ -442,8 +481,31 @@ void Input::keep_rumbling() {
     // Asked again well inside SDL's longest (0xFFFF ms): the same speeds
     // only move the end on, without a new command to the controller.
     const uint64_t now = SDL_GetTicks();
+    if (test_until_ && now >= test_until_) {  // test_rumble's end on XInput: back to what's asked
+        test_until_ = 0;
+        for (uint32_t n = 0; n < kPorts; ++n) apply_rumble(n);
+    }
     for (uint32_t n = 0; n < kPorts; ++n)
         if (const Port& p = ports_[n]; p.pad && p.sent_at && now - p.sent_at >= 30000) apply_rumble(n, true);
+}
+
+void Input::test_rumble() {
+    if (!rumble_on_) return;
+    constexpr uint32_t kFor = 400;  // ms
+    const uint16_t speed = uint16_t(0xC000u * rumble_strength_ / 100);
+#ifdef _WIN32
+    if (!any_sdl_pad()) {
+        for (uint32_t n = 0; n < kPorts; ++n) (void)xinput().vibrate(n, speed, speed);
+        test_until_ = SDL_GetTicks() + kFor;
+        return;
+    }
+#endif
+    for (Port& p : ports_) {
+        if (!p.pad) continue;
+        SDL_RumbleGamepad(p.pad, speed, speed, kFor);
+        p.sent_left = p.sent_right = 0;  // (it ends by itself: as at rest after)
+        p.sent_at = 0;
+    }
 }
 
 bool Input::direct_pad(uint32_t port, PadInputs* out) const {

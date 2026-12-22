@@ -99,7 +99,11 @@ LONG WINAPI crashed(EXCEPTION_POINTERS* e) {
         std::fprintf(stderr, "qilin: crashed: exception %08lX%s at %p (%s+0x%llX), thread %lu\n", static_cast<unsigned long>(code),
                      access, at, name, offset,
                      static_cast<unsigned long>(GetCurrentThreadId()));
+        char where[512];
+        std::fwrite(where, 1, describe_fault(where, sizeof where, uintptr_t(at)), stderr);
         std::fflush(stderr);
+        settle_file_work();   // a save the game was writing keeps its history's copy
+        std::fflush(stdout);  // the log's last lines: the system ends the process without the C runtime's exit
     }
     return g_runtime_filter ? g_runtime_filter(e) : EXCEPTION_CONTINUE_SEARCH;
 }
@@ -108,7 +112,7 @@ LONG WINAPI crashed(EXCEPTION_POINTERS* e) {
 // written with write(). The handler is taken off as it's entered
 // (SA_RESETHAND), so returning runs the instruction again and the system
 // ends the program as it would have (with its core dump or crash report).
-void crashed(int sig, siginfo_t* info, void*) {
+void crashed(int sig, siginfo_t* info, void* context) {
     [[maybe_unused]] const ssize_t build = write(2, g_build_line, g_build_line_size);
     char line[160] = "\n";  // the build line's end (nothing written before announce_build)
     size_t n = g_build_line_size ? 1 : 0;
@@ -131,6 +135,11 @@ void crashed(int sig, siginfo_t* info, void*) {
     hex(reinterpret_cast<unsigned long long>(info ? info->si_addr : nullptr), 16);
     text("\n");
     [[maybe_unused]] const ssize_t written = write(2, line, n);
+    // The address above is the memory's (or the instruction's, for SIGILL
+    // and SIGFPE); the code's, and the game's function, are what find it.
+    char where[512];
+    [[maybe_unused]] const ssize_t place = write(2, where, describe_fault(where, sizeof where, fault_pc(context)));
+    settle_file_work();  // a save the game was writing keeps its history's copy
     // guest_ram.cpp's handler calls this one for a fault outside guest
     // memory and returns: the default taken back here, so the fault, coming
     // again, ends the process instead of coming back here.
@@ -154,6 +163,7 @@ void crashed(int sig, siginfo_t* info, void*) {
         std::fprintf(stderr, "qilin: std::terminate was called\n");
     }
     std::fflush(nullptr);
+    settle_file_work();  // a save the game was writing keeps its history's copy
     std::abort();
 }
 

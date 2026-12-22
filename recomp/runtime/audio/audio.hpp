@@ -216,6 +216,8 @@ private:
     void feed(Voice* submix, uint32_t frames);  // the processed signal into a submix's input
     float envelope_step();  // the envelope's level for one frame, advancing it
     void start_envelope();
+    void begin();  // a voice starting: the envelope, the fade-in, clean filters
+    void clear_filters();
 
     static constexpr uint64_t kEnvelopeUnit = 512;  // frames per envelope time unit
     Envelope eg_;
@@ -237,11 +239,27 @@ private:
         float at(uint32_t frame) const {
             return start + (target - start) * float(frame) / float(kGainRampFrames);
         }
+        // Towards g from where it is, or from silence for a voice just started.
+        void aim(float g, bool fresh) {
+            if (!fresh && target == g) return;
+            const float from = fresh ? 0.0f : target < 0.0f ? g : elapsed < kGainRampFrames ? at(elapsed) : target;
+            *this = {from, g, from == g ? kGainRampFrames : 0};
+        }
     };
     std::vector<RouteGain> route_gain_;
+    RouteGain feed_gain_;           // into its output buffer (feed)
     bool fresh_ = true;             // a new voice fades in over its first frame
     std::vector<float> scratch_;     // process(): channel rows
-    std::vector<float> hrtf_history_;  // the last 30 + itd frames of a 3D voice's signal, for its filter
+    // A 3D voice's filter reaches 31 taps back, past a delay of up to 63 frames.
+    static constexpr uint32_t kHrtfReach = 31 + 63;
+    std::vector<float> hrtf_history_;  // the last kHrtfReach - 1 frames of a 3D voice's signal, for its filter
+    // The filter last applied (none: not live), and while it fades from the
+    // one before (hrtf_faded_ of kGainRampFrames), that one, its delay in it.
+    bool hrtf_live_ = false;
+    uint8_t hrtf_taps_[2][31] = {};
+    int32_t hrtf_itd_ = 0;
+    uint32_t hrtf_faded_ = kGainRampFrames;
+    float hrtf_from_[2][kHrtfReach] = {};
     std::vector<float> hrtf_out_;      // process(): the left and right ears' rows
     std::vector<float> hrtf_ext_;      // process(): the history and the block, in a row
     std::vector<float> inter_;         // process(): the resampled source, interleaved
@@ -304,27 +322,42 @@ struct I3dl2Params {
     float reflections_delay = 0.007f;
     int32_t reverb = 200;
     float reverb_delay = 0.011f, diffusion = 100, density = 100, hf_reference = 5000;
+    bool operator==(const I3dl2Params&) const = default;
 };
 class I3dl2Reverb {
 public:
     I3dl2Reverb();
+    // New parameters while it runs come in over kFade frames, the old delays
+    // and levels fading out under them (set again meanwhile: once that's
+    // done); turned off, what still sounds fades out as long.
     void set(const I3dl2Params& p);
-    bool on() const { return on_; }
+    bool on() const { return on_ && !closing_ && !(next_ && next_->room <= kVolumeMin); }
     // Reads bins.bin(kI3dl2), adds into the four speaker bins.
     void process(Bins& bins);
 
 private:
-    static constexpr uint32_t kLines = 8;
+    static constexpr uint32_t kLines = 8, kFade = 1024;  // (21 ms)
+    void apply(const I3dl2Params& p);
+    void clear();
     I3dl2Params p_;
     bool on_ = false;
-    float in_gain_ = 0, in_lp_ = 0, in_lp_state_ = 0;
+    float in_lp_ = 0, in_lp_state_ = 0;
     std::vector<float> pre_;  // the input's delay line (reflections and the late reverb read it)
     uint32_t pre_pos_ = 0;
-    uint32_t reflection_taps_[4] = {}, late_delay_ = 0;
-    float reflections_gain_ = 0, late_gain_ = 0;
-    struct Allpass { std::vector<float> buf; uint32_t pos = 0; float g = 0; float run(float x); };
+    // What a change of parameters would switch in one sample. from_: as they
+    // were, while fade_ frames of the change are left.
+    struct Shape {
+        float in_gain = 0, reflections_gain = 0, late_gain = 0, diffusion = 0;
+        uint32_t reflection_taps[4] = {}, late_delay = 0;
+        float line_gain[kLines] = {};
+    };
+    Shape now_, from_;
+    uint32_t fade_ = 0;
+    bool closing_ = false;              // turned off, fading out
+    std::optional<I3dl2Params> next_;   // set during a fade: taken up at its end
+    struct Allpass { std::vector<float> buf; uint32_t pos = 0; float run(float x, float g); };
     Allpass diffusers_[2];
-    struct Line { std::vector<float> buf; uint32_t pos = 0; float gain = 0, lp = 0, state = 0; };
+    struct Line { std::vector<float> buf; uint32_t pos = 0; float lp = 0, state = 0; };
     Line lines_[kLines];
 };
 

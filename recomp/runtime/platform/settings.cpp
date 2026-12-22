@@ -304,6 +304,7 @@ void set_original_display(Settings& s, bool original) {
         s.look = Settings::Look::Plain;
         s.frame_rate = Settings::FrameRate::Original;
         s.anisotropy = 1;
+        s.draw_distance = 1;
         console_shadows(s);
         s.texture_packs = false;
         s.aspect_w = 4;
@@ -321,6 +322,7 @@ void set_original_display(Settings& s, bool original) {
     s.look = enhanced->look;
     s.frame_rate = enhanced->frame_rate;
     s.anisotropy = enhanced->anisotropy;
+    s.draw_distance = enhanced->draw_distance;
     shadow_settings(s) = shadow_settings(*enhanced);
     s.texture_packs = enhanced->texture_packs;
     s.aspect_w = enhanced->aspect_w;
@@ -440,9 +442,17 @@ std::string settings_text(const Settings& s) {
          "# its edges, 0 against them).\n"
          "hud_placement = " << (s.hud_placement == Settings::HudPlacement::Custom ? "custom" : "original") << "\n"
          "hud_inset_x = " << s.hud_inset_x << "\n"
-         "hud_inset_y = " << s.hud_inset_y << "\n";
+         "hud_inset_y = " << s.hud_inset_y << "\n"
+         "# The settings menu's text size, 75-200 percent (as far as the window has room).\n"
+         "menu_text_size = " << s.menu_text_size << "\n"
+         "# on: the settings menu opens, and pauses the game, when another window\n"
+         "# takes the focus.\n"
+         "pause_unfocused = " << on(s.pause_unfocused) << "\n";
     kept("display");
     o << "\n[controls]\n"
+         "# on: the settings menu opens, and pauses the game, when a controller is\n"
+         "# disconnected (its battery flat, say).\n"
+         "pause_controller_lost = " << on(s.pause_controller_lost) << "\n"
          "# The controllers' rumble: on or off.\n"
          "rumble = " << on(s.rumble) << "\n"
          "# The rumble's strength: 0-100 percent of what the game asks for.\n"
@@ -471,15 +481,16 @@ std::string settings_text(const Settings& s) {
          "volume = " << s.volume << "\n"
          "# Silent while another window has the focus: on or off.\n"
          "mute_unfocused = " << on(s.mute_unfocused) << "\n"
-         "# 0: the device's own (5.1 where it has six speakers), 2: stereo, 6: 5.1. From the next start.\n"
+         "# 0: the device's own (5.1 where it has six speakers), 2: stereo, 6: 5.1.\n"
          "channels = " << s.channels << "\n"
          "# The playback device, by its name as the settings menu lists it; empty: the\n"
-         "# system's default, followed when that changes. From the next start.\n"
+         "# system's default, followed when that changes.\n"
          "device = " << write_string(s.sound_device) << "\n";
     kept("sound");
     o << "\n[console]\n"
          "# The Xbox's language: 1 English, 2 Japanese, 3 German, 4 French,\n"
          "# 5 Spanish, 6 Italian, 7 Korean, 8 Chinese. Options depend on the disc.\n"
+         "# From the next start.\n"
          "language = " << s.language << "\n";
     kept("console");
     // Sections this version doesn't have, in the order the file had them.
@@ -527,9 +538,14 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
         // Empty, or a whole-line comment in the other INI convention (';'),
         // which a hand edit may use: neither is a setting.
         if (line.empty() || line.front() == ';') continue;
-        if (line.front() == '[' && line.back() == ']') {
-            section = lower(trim(line.substr(1, line.size() - 2)));
-            continue;
+        // (A ';' comment may follow it: taken as no section at all, the lines
+        // after it were read as the section before's.)
+        if (const size_t end = line.find(']'); line.front() == '[' && end != std::string::npos) {
+            const std::string rest = trim(line.substr(end + 1));
+            if (rest.empty() || rest.front() == ';') {
+                section = lower(trim(line.substr(1, end - 1)));
+                continue;
+            }
         }
         const size_t eq = line.find('=');
         auto warn = [&](const std::string& why) { warnings.push_back("line " + std::to_string(n) + ": " + why + " (ignored)"); };
@@ -539,7 +555,13 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
         }
         // Names and words are read whatever their case ("VSync = On", as a
         // hand edit may have it); the keyboard keys and the sound device keep theirs.
-        const std::string key = lower(trim(line.substr(0, eq))), v = trim(line.substr(eq + 1)), lv = lower(v);
+        const std::string key = lower(trim(line.substr(0, eq)));
+        std::string v = trim(line.substr(eq + 1));
+        // "50 ; my note": a comment, where the value is a word or a number (a
+        // key can be ';' itself, and a device's name can have one).
+        if (section == "display" || section == "console" || section == "controller" || (section == "sound" && key != "device"))
+            if (const size_t note = v.find(" ;"); note != std::string::npos) v = trim(v.substr(0, note));
+        const std::string lv = lower(v);
         bool ok = true, known = true;
         // What a refused value should have been, for the warning ("0-100", "on or off").
         std::string expect;
@@ -596,9 +618,8 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
             else if (key == "performance_overlay") ok = flag(&s.performance_overlay);
             else if (key == "anisotropy") ok = number(1, 16, &s.anisotropy);
             else if (key == "draw_distance") {
-                uint32_t multiplier;
-                ok = number(1, 16, &multiplier) && !(multiplier & (multiplier - 1));
-                if (ok) s.draw_distance = multiplier;
+                ok = read_multiple(v, 16, &s.draw_distance);
+                expect = "1, 2, 4, 8 or 16";  // (3 was refused with "1-16 expected")
             }
             else if (key == "shadow_resolution") {
                 ok = lv == "auto" ? (s.shadow_resolution = 0, true) : read_multiple(v, 8, &s.shadow_resolution);
@@ -629,12 +650,16 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
                 else ok = false;
             } else if (key == "hud_inset_x") ok = number(0, 25, &s.hud_inset_x);
             else if (key == "hud_inset_y") ok = number(0, 25, &s.hud_inset_y);
+            else if (key == "menu_text_size") ok = number(75, 200, &s.menu_text_size);
+            else if (key == "pause_unfocused") ok = flag(&s.pause_unfocused);
             else if (key == "resolution") {
                 ok = lv == "auto" ? (s.resolution = 0, true) : number(1, 4, &s.resolution);
                 expect = "auto or 1-4";
             } else ok = known = false;
         } else if (section == "controls") {
-            if (key == "rumble") {
+            if (key == "pause_controller_lost") {
+                ok = flag(&s.pause_controller_lost);
+            } else if (key == "rumble") {
                 ok = flag(&s.rumble);
             } else if (key == "rumble_strength") {
                 ok = number(0, 100, &s.rumble_strength);
@@ -746,8 +771,10 @@ Settings load_settings(const std::filesystem::path& folder) {
     for (const std::string& k : shared_keys(s)) std::printf("qilin_run: %s: the keyboard's %s\n", qilin::utf8_path(path).c_str(), k.c_str());
     // A line whose value couldn't be read (a hand edit such as `vsync = of`)
     // is written back with the setting's default when the menu next saves:
-    // the file as it was is kept beside it, so the edit isn't lost.
-    if (!warnings.empty()) {
+    // the file as it was is kept beside it, so the edit isn't lost. Lines of
+    // a newer version lose nothing (Settings::unknown): with one in the
+    // file, every start put the file as saved since over the kept edit.
+    if (warnings.size() > s.unknown.size()) {
         std::filesystem::path backup = path;
         backup += ".bak";
         if (atomic_write(backup, text))

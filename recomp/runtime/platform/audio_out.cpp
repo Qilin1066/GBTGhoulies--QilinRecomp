@@ -70,16 +70,37 @@ bool AudioOut::start(uint32_t rate, uint32_t channels, const std::string& device
     if (!rate || rate > 384000 || (channels != 0 && channels != 2 && channels != 6)) return false;
     if (stream_) return rate == rate_ && (!channels || channels == channels_) && device == device_;
     rate_ = rate;
+    asked_channels_ = channels;
     channels_ = channels ? channels : 2;
     device_ = device;
     target_frames_ = std::max(rate * kCushionMs / 1000, 1u);
     fallback_on_retry_ = false;
     rejected_device_id_ = 0;
     discard_ = 0;
-    // A small device buffer (about 10 ms at 48 kHz): the cushion queued here
-    // already covers the time between catch-ups, so a big one only adds delay.
-    SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, "512");
     return open(channels == 0);
+}
+
+void AudioOut::select_device(const std::string& device) {
+    if (!rate_ || device == device_) return;
+    device_ = device;
+    reopen();
+}
+void AudioOut::select_channels(uint32_t channels) {
+    if (!rate_ || channels == asked_channels_ || (channels != 0 && channels != 2 && channels != 6)) return;
+    asked_channels_ = channels;
+    reopen();
+}
+void AudioOut::reopen() {
+    // What earlier failures led to is no guide to what was chosen now.
+    fallback_on_retry_ = false;
+    rejected_device_id_ = 0;
+    retrying_quietly_ = false;
+    discard_ = 0;
+    const uint32_t playing = channels_;
+    if (asked_channels_) channels_ = asked_channels_;
+    if (open(asked_channels_ == 0)) return;
+    // Nothing opened: the old stream takes only the old layout's frames.
+    if (channels_ != playing) close_device();
 }
 
 bool AudioOut::open(bool auto_layout) {
@@ -121,10 +142,14 @@ bool AudioOut::open_device(uint32_t id, bool auto_layout) {
     // Once the mixer has produced frames, a reopened device must accept the
     // same layout, even when the new physical device has a different layout.
     uint32_t channels = channels_;
-    if (auto_layout) {
-        SDL_AudioSpec dev{};
-        channels = SDL_GetAudioDeviceFormat(id, &dev, nullptr) && dev.channels >= 6 ? 6 : 2;
-    }
+    SDL_AudioSpec dev{};
+    const bool known = SDL_GetAudioDeviceFormat(id, &dev, nullptr);
+    if (auto_layout) channels = known && dev.channels >= 6 ? 6 : 2;
+    // A small device buffer, about 10 ms: the cushion queued here already
+    // covers the time between catch-ups, so a big one only adds delay. Counted
+    // in the device's own frames: 512 were under 3 ms of a 192 kHz device.
+    const int buffer = 512 * (known ? std::clamp(dev.freq / 48000, 1, 8) : 1);
+    SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, std::to_string(buffer).c_str());
     SDL_AudioSpec spec{};
     spec.format = SDL_AUDIO_F32;
     spec.channels = int(channels);

@@ -1357,6 +1357,59 @@ int main(int argc, char** argv) {
             }
         }
     }
+    {
+        // A byte read from a table in a read-only section has the range of
+        // the file's bytes; one in a writable section can change.
+        for (const bool writable : {false, true}) {
+            auto bytes = make_xbe();
+            constexpr std::array<uint8_t, 17> code = {
+                0x83, 0xE1, 0x01,                          // 11000 and ecx, 1
+                0x0F, 0xB6, 0x81, 0x50, 0x21, 0x01, 0x00,  // 11003 movzx eax, byte [ecx + 0x12150]
+                0xFF, 0x24, 0x85, 0x00, 0x20, 0x01, 0x00,  // 1100A jmp [4*eax + 0x12000]
+            };
+            std::copy(code.begin(), code.end(), bytes.begin() + 0x1000);
+            bytes[0x1550] = 1, bytes[0x1551] = 2;
+            if (writable) bytes[0x200 + 56] |= 1;
+            auto image = Xbe::parse(bytes);
+            CHECK(image.has_value());
+            if (!image) continue;
+            Decoder d3(*image);
+            std::map<uint32_t, const Insn*> insns;
+            for (uint32_t a : {0x11000u, 0x11003u, 0x1100Au}) insns[a] = d3.decode(a);
+            const uint32_t entry[] = {0x11000}, want[] = {0x1100A};
+            const auto facts = index_ranges(*image, insns, entry, {}, want);
+            CHECK(facts.contains(0x1100A) && facts.at(0x1100A).index.lo == (writable ? 0u : 1u) &&
+                  facts.at(0x1100A).index.hi == (writable ? 0xFFu : 2u));
+        }
+    }
+    {
+        // A table whose lowest case isn't 0 (jmp [4*ecx + 0x11320], ecx 4 to 7)
+        // lies above its base: all of it is known to be a table.
+        auto bytes = make_xbe();
+        constexpr std::array<uint8_t, 19> code = {
+            0x8B, 0x4C, 0x24, 0x04,                    // 11340 mov ecx, [esp+4]
+            0x83, 0xE1, 0x03,                          // 11344 and ecx, 3
+            0x83, 0xC1, 0x04,                          // 11347 add ecx, 4
+            0xFF, 0x24, 0x8D, 0x20, 0x13, 0x01, 0x00,  // 1134A jmp [4*ecx + 0x11320]
+            0x90, 0x90,                                // 11351
+        };
+        std::copy(code.begin(), code.end(), bytes.begin() + 0x1340);
+        auto image = Xbe::parse(bytes);
+        CHECK(image.has_value());
+        if (image) {
+            Decoder d3(*image);
+            Cfg biased(*image, d3, cc);
+            biased.run();
+            const auto& fs3 = biased.functions();
+            CHECK(fs3.contains(0x11340) && fs3.at(0x11340).jtabs.size() == 1);
+            if (fs3.contains(0x11340) && fs3.at(0x11340).jtabs.size() == 1) {
+                const auto& t = fs3.at(0x11340).jtabs[0];
+                CHECK(t.first == 4 && t.data_lo() == 0x11330u && t.data_hi() == 0x11340u);
+            }
+            for (const auto& r : biased.coverage())
+                for (const auto& g : r.unknown_spans) CHECK(g.addr + g.size <= 0x11330u || g.addr >= 0x11340u);
+        }
+    }
     // qilin lift's chunk files, past 999 of them too (the stale ones are
     // found by these names).
     CHECK(Lifter::chunk_name(0) == "lifted_000.cpp" && Lifter::chunk_name(42) == "lifted_042.cpp" &&
@@ -2008,6 +2061,13 @@ int main(int argc, char** argv) {
             i = id(mine / "Broken.iso", {}, true);
             CHECK(i.code == 2 && !i.ok && i.message.starts_with("This Xbox disc image's default.xbe isn't a readable Xbox program"));
             fs::remove(mine / "Broken.iso", ec);
+            // One whose copy was cut short: its last file ends past the image.
+            auto cut = make_disc_with(right, {"bundles", "demand", "xwavebank"});
+            cut.resize(cut.size() - 2048);
+            put(mine / "Cut.iso", cut);
+            i = id(mine / "Cut.iso", {}, true);
+            CHECK(i.code == 2 && !i.ok && i.message.contains("outside the image") && i.message.ends_with("make a new copy of your disc."));
+            fs::remove(mine / "Cut.iso", ec);
             put(mine / "Part.iso", make_disc_with(right, {"bundles", "xwavebank"}));
             i = id(mine / "Part.iso", {}, true);
             CHECK(i.code == 2 && i.message.contains("no demand folder"));

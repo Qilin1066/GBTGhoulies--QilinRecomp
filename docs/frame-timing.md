@@ -29,6 +29,41 @@ Found 2026-11-17 by static analysis (`tools/cfg.py` + LLVM disassembly). Address
 
 **Latent bugs a shorter step finds.** The console never gave the game a step under 1/30 s. The screen transitions' updates (`0x12BC80`, `0x12BDD0`) count a timer down only while it's above zero and move on only once it's below: a timer landing on exactly zero stalls them for good. The transition opened at `0x12BD2C` starts at 1/60, so a step of exactly 1/60 left the game on its loading screen before the first fight. Both are replaced natively (`game_fixes.cpp`), as the originals but for a timer landing on zero counting as just past it. Checked at 30, 60 and unlocked (lavapipe, about 40 frames a second in the menus, 18 in the fight): the story, the loading and the first fight play through. Other code that assumes a long step may still turn up; `frame_rate = original` is the console's timing exactly. `QILIN_FIXED_STEP=seconds[,after]` gives the game that step every frame (from `after` seconds in) whatever the time, to try a 144 Hz step (0.00694) on a machine that can't draw that fast.
 
+**What went by the frame** in the game's own code is mended beside the lifted functions (`game.hpp`'s hook lists; a change to one needs the game lifted again), except with `frame_rate = original`: the shadows, cloths and imps' marks in `game_fixes.cpp` (`graphics.md`), and in `time_world.cpp` the camera of the scenes where buttons are pressed in time (`0x84E50`), whose jolt at each beat drew a new random angle every frame, and now does 30 times a second.
+
+**What moves by the frame.** Some of the game's code adds, shrinks or rolls a chance once a frame without the time step, right only at the console's 30 frames a second. Unless `frame_rate = original`, and only for steps under 1/30 s, the runtime gives each frame its share of that amount. For the characters, effects and scenery it does so in `time_actors.cpp`, beside the lifted functions (`game.hpp`, `kTimeActorHooks`, so a change to that list needs the game lifted again). With s the frame's step times 30:
+
+| Function | On the console, each 1/30 s | Now, each frame |
+|---|---|---|
+| `0x48F90` camera shakes | the offset changes side; once its time is up it shrinks every second frame | the same on 30 frames a second (a tick), else held |
+| `0x3FB80` pieces of broken things | speed added to the place, 0.05 off its height, spin × 0.95 | s of the speed, 0.05 s, 0.95^s; the same arc through the same places |
+| `0x44A90`, `0x446A0`, `0x10CFE0` bits of scenery thrown off | speed added, a damping, at rest below 0.0003 (squared) moved | s of the speed, the damping over that time, at rest below 0.0003 s² |
+| `0x6EA00` ghouly key | rises 0.2, turns 0.06 | s of each |
+| `0x6CFD0` breaking key | turns by an amount that shrinks to 0.992 | the sum of those turns over s, 0.992^s |
+| `0x76720` electric sparks | 40% chance of another picture | the same, on a tick |
+| `0x57450` portrait | 1% chance of a blink | the same, on a tick |
+| `0x5D710` rippling cloth | phase + 0.01 a draw | + 0.01 s |
+
+A tick is counted at `0x33C80`, which runs once a frame just after the clock.
+
+**Interface, light and effects by the frame.** Some of the game's code counts frames, or does something once a frame, whatever the time step. `time_ui.cpp` times six such functions beside the lifted originals (`game.hpp`, `kTimeUiHooks`: a change to that list needs the game lifted again). A tick is a frame in which one of the console's 30 a second starts, counted from `0x4DEA58` (the frame's number) and the step. Unless `frame_rate = original`, and only for steps under 1/30 s:
+
+| Function | On the console, each 1/30 s | Now, each frame |
+|---|---|---|
+| `0x109810` shaking the stick to break free | shaken if it moved more than 0.3 since the frame before | judged at a tick by how far it moves in 1/30 s |
+| `0x1185E0` the level's light flickering (scripts) | a new brightness every second frame | every second tick |
+| `0xFDDA0` lamps of random colour or reach | a new one when the frame's number has none of the lamp's bits | the tick's number, at a tick |
+| `0xEE560` an effect's particle landing | a sound if more than 5 frames since the last | more than 5 ticks |
+| `0x11B7F0` the shimmer over a level's marked surfaces | its noise moves by 0.002 | by 0.002 of the step x 30 |
+| `0x1301A0` the health roulette | another number | at a tick |
+
+**Counted in frames.** Four functions count their own calls and never read the step; `time_more.cpp` has them count ticks instead (`game.hpp`, `kTimeMoreHooks`, lifted again after a change), under the same conditions:
+
+| Function | On the console, each 1/30 s | Now, each frame |
+|---|---|---|
+| `0x1137E0` a pair of curtains drawn open or shut | 0.008 of the way, 100 times (3.3 s) | the same, on a tick |
+| `0xD9640`, `0xE62F0`, `0xDDF20` menu screens whose large picture fades in once loaded | 1/20 more of it, after 7 frames, 1 or 10 | the same, on a tick |
+
 ## Consequences for the port
 1. **High refresh rate (144 Hz etc.)** (done in v0.40.0, above): override `0xFC030` with host C++ that sets `dt` from real elapsed time (high-resolution clock), keeps the 5-frame clamp and runs the same 300 Hz tick accumulator. No render interpolation needed for the common case. The existing Windows Ghoulies recomp also runs at 60 fps/uncapped at correct speed after replacing its frame timer, which supports this.
 2. **Risk:** the Xbox never produced dt < 1/60 s. Any code that applies a per-frame (not per-dt) factor, such as damping, would run faster at 144 Hz. Mitigation: playtest at 30/60/144/240 Hz against xemu; keep an optional fixed-step mode (logic at 60 Hz plus render interpolation) as a fallback if specific systems misbehave.

@@ -253,6 +253,9 @@ private:
         if (br.hi - br.lo > 4095) return std::nullopt;
         const uint32_t t = uint32_t(m.disp);
         if (!xbe_.mapped(t + br.lo, br.hi - br.lo + 1)) return std::nullopt;
+        // A variable's bytes in the file say nothing of what it holds later.
+        const XbeSection* sec = xbe_.section_at(t + br.lo);
+        if (!sec || (sec->writable() && !sec->code)) return std::nullopt;
         uint8_t mn = 0xFF, mx = 0;
         for (uint32_t k = br.lo;; ++k) {
             const uint8_t v = xbe_.u8(t + k);

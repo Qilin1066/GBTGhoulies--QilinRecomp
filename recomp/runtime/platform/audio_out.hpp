@@ -32,6 +32,11 @@ public:
     // follows changes to that default. Retries keep the mixer's layout.
     // An active stream accepts repeated requests only for the same configuration.
     bool start(uint32_t rate, uint32_t channels, const std::string& device = {});
+    // Another device or layout (as start's) from now on, for the settings
+    // menu: opened at once, the old one playing until it has; retried during
+    // mixing if it can't be. Not while a push is under way on another thread.
+    void select_device(const std::string& device);
+    void select_channels(uint32_t channels);
     // The playback devices' names, for the settings menu.
     static std::vector<std::string> playback_devices();
     ~AudioOut();
@@ -60,6 +65,7 @@ public:
 
 private:
     bool open(bool auto_layout);
+    void reopen();
     bool open_device(uint32_t id, bool auto_layout);
     void close_device();
     void failed();
@@ -73,6 +79,7 @@ private:
     std::string device_;
     ::SDL_AudioStream* stream_ = nullptr;
     uint32_t rate_ = 0, channels_ = 0;
+    uint32_t asked_channels_ = 0;  // 0: the device's own
     uint32_t target_frames_ = 0;  // the cushion held queued
     float ratio_ = 1.0f;
     uint64_t pushed_ = 0, dropped_ = 0;

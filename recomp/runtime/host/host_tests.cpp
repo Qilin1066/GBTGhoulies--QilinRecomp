@@ -815,6 +815,17 @@ int main() {
             };
             CHECK(slot(1) == "66" && slot(2) == "6x" && slot(3) == "55" && slot(4) == "44" && slot(5) == "33");
             CHECK(!fs::exists(stage));
+            // The save written back unchanged, twice: one copy of it is
+            // kept, not one a time, and the older ones stay.
+            for (int time = 0; time < 3; ++time) {
+                CHECK(g.call("NtCreateFile", {handle, 0xC0100000, save_name, iosb, 0, 0x80, 0, 5, 0x60}) == 0);
+                const uint32_t same = g.u32(handle);
+                CHECK(g.call("NtWriteFile", {same, 0, 0, 0, iosb, text, 1, 0}) == 0);
+                CHECK(g.call("NtWriteFile", {same, 0, 0, 0, iosb, text, 1, 0}) == 0);
+                CHECK(g.call("NtClose", {same}) == 0);
+            }
+            host::settle_file_work();  // (as a fault's handler waits)
+            CHECK(slot(1) == "77" && slot(2) == "66" && slot(3) == "6x" && slot(4) == "55" && slot(5) == "44");
         }
         // A cache partition keeps no history.
         CHECK(g.call("NtCreateFile", {handle, 0xC0100000, g.attributes("\\Device\\Harddisk0\\Partition3\\c.bin"), iosb, 0, 0x80, 0, 5, 0x60}) == 0);
@@ -993,6 +1004,8 @@ int main() {
         CHECK(!host::warm_disc_wanted(fs::path("Other PNGs") / "TopSpin.png"));
         CHECK(!host::warm_disc_wanted(fs::path("cdxmedia") / "cdx.xwb"));
         CHECK(!host::warm_disc_wanted(fs::path("cdx.xbe")));
+        // A folder named outside any one code page: not an exception (on Windows, path::string()'s).
+        CHECK(!host::warm_disc_wanted(fs::path(u8"保存-é-Ж") / "a.bin"));
         CHECK(!host::warm_disc_wanted(fs::path("bundles")));
         CHECK(!host::warm_disc_wanted(fs::path()));
     }
@@ -1169,6 +1182,7 @@ int main() {
             uint8_t* base = host::map_guest_ram(0x100000, &why);
             if (!base) std::_Exit(10);
             base[0x1234] = 1;                                  // RAM: fine
+            host::g_lifted_function_at = [](uintptr_t, uintptr_t* offset) { return *offset = 0x1C, 0x00123450u; };
             volatile uint8_t* past = base + 0x7FFE1230u;       // the virtual memory, not committed
             *past = 1;
             std::_Exit(11);                                    // not reached
@@ -1182,6 +1196,11 @@ int main() {
         waitpid(child, &status, 0);
         CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 3);
         CHECK(text.find("guest memory access at 7FFE1230") != std::string::npos);
+#if defined(__x86_64__) || defined(__aarch64__)
+        // The code that did it, and the game's function there (the hook's answer).
+        CHECK(text.find("\n  in the code at ") != std::string::npos);
+        CHECK(text.find("the game's function 00123450 (+0x1C)") != std::string::npos);
+#endif
     }
     // A write to read-only data (protect_guest_pages: the XBE's read-only
     // sections) stops the runtime, naming the address as read-only data;

@@ -340,6 +340,14 @@ int main(int argc, char** argv) {
             fs::create_directories(target.parent_path());
             std::ofstream object(target, std::ios::binary);
             if (std::getenv("QILIN_STUB_EMPTY_COMPILE")) return 0;
+            if (std::getenv("QILIN_STUB_OUT_OF_MEMORY")) {  // each file's first compile, as LLVM says it
+                const fs::path asked = native(output + ".asked");
+                if (!fs::exists(asked)) {
+                    std::ofstream(asked, std::ios::binary) << "asked";
+                    std::fprintf(stderr, "LLVM ERROR: out of memory\nAllocation failed\n");
+                    return 1;
+                }
+            }
             if (std::getenv("QILIN_STUB_DISK_FULL")) {  // as clang says it when the drive fills up mid-build
                 std::fprintf(stderr, "error: unable to open output file '%s': 'No space left on device'\n", output.c_str());
                 return 1;

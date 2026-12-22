@@ -43,7 +43,7 @@ float flush(float x) { return std::fabs(x) < 0x1p-48f ? 0.0f : x; }
 
 }  // namespace
 
-float I3dl2Reverb::Allpass::run(float x) {
+float I3dl2Reverb::Allpass::run(float x, float g) {
     const float delayed = buf[pos];
     const float v = flush(x + g * delayed);
     buf[pos] = v;
@@ -60,46 +60,67 @@ I3dl2Reverb::I3dl2Reverb() {
     pre_.assign(frames_for(0.3f + 0.1f + 0.1f) + 1, 0.0f);  // the longest reflections delay and reverb delay, and the taps' spread
 }
 
+void I3dl2Reverb::clear() {
+    in_lp_state_ = 0;
+    pre_pos_ = 0;
+    std::fill(pre_.begin(), pre_.end(), 0.0f);
+    for (auto& diffuser : diffusers_) {
+        diffuser.pos = 0;
+        std::fill(diffuser.buf.begin(), diffuser.buf.end(), 0.0f);
+    }
+    for (auto& line : lines_) {
+        line.pos = 0;
+        line.state = 0;
+        std::fill(line.buf.begin(), line.buf.end(), 0.0f);
+    }
+    on_ = closing_ = false;
+    fade_ = 0;
+    next_.reset();
+}
+
 void I3dl2Reverb::set(const I3dl2Params& p) {
     const bool enabled = p.room > kVolumeMin;
-    if (on_ && !enabled) {
-        // A disabled room must not replay its previous echo when it returns.
-        in_lp_state_ = 0;
-        pre_pos_ = 0;
-        std::fill(pre_.begin(), pre_.end(), 0.0f);
-        for (auto& diffuser : diffusers_) {
-            diffuser.pos = 0;
-            std::fill(diffuser.buf.begin(), diffuser.buf.end(), 0.0f);
-        }
-        for (auto& line : lines_) {
-            line.pos = 0;
-            line.state = 0;
-            std::fill(line.buf.begin(), line.buf.end(), 0.0f);
-        }
+    if (!enabled) {
+        if (!on_) p_ = p;
+        else if (!fade_) closing_ = true, fade_ = kFade;
+        else if (!closing_) next_ = p;
+        return;
     }
+    // A disabled room must not replay its previous echo when it returns.
+    if (closing_) clear();
+    if (on_ && fade_) {  // (a sweep's steps: the latest once this one is in)
+        next_ = p;
+        return;
+    }
+    if (on_ && p == p_) return;
+    if (on_) from_ = now_, fade_ = kFade;
+    on_ = true;
+    apply(p);
+}
+
+void I3dl2Reverb::apply(const I3dl2Params& p) {
     p_ = p;
-    on_ = enabled;
-    in_gain_ = gain(p.room);
+    now_.in_gain = gain(p.room);
     in_lp_ = one_pole_for(gain(std::min(p.room_hf, 0)), p.hf_reference);
     // Reflections to +10 dB and reverb to +20 dB, as I3DL2 allows.
-    reflections_gain_ = p.reflections <= kVolumeMin ? 0.0f : float(math::pow10_millibels(std::min(p.reflections, 1000)));
-    late_gain_ = p.reverb <= kVolumeMin ? 0.0f : float(math::pow10_millibels(std::min(p.reverb, 2000)));
+    now_.reflections_gain = p.reflections <= kVolumeMin ? 0.0f : float(math::pow10_millibels(std::min(p.reflections, 1000)));
+    now_.late_gain = p.reverb <= kVolumeMin ? 0.0f : float(math::pow10_millibels(std::min(p.reverb, 2000)));
     // The reflections: four taps spread over 1-10 ms after the delay
     // (wider with less density); the late reverb from the delay after them.
     const float spread = 0.001f + 0.009f * (1.0f - std::clamp(p.density, 0.0f, 100.0f) / 100.0f * 0.5f);
     const float r0 = std::clamp(p.reflections_delay, 0.0f, 0.3f);
-    for (uint32_t t = 0; t < 4; ++t) reflection_taps_[t] = frames_for(r0 + spread * float(t) / 3.0f);
-    late_delay_ = frames_for(r0 + std::clamp(p.reverb_delay, 0.0f, 0.1f));
-    const float g = 0.7f * std::clamp(p.diffusion, 0.0f, 100.0f) / 100.0f;
-    diffusers_[0].g = diffusers_[1].g = g;
+    for (uint32_t t = 0; t < 4; ++t) now_.reflection_taps[t] = frames_for(r0 + spread * float(t) / 3.0f);
+    now_.late_delay = frames_for(r0 + std::clamp(p.reverb_delay, 0.0f, 0.1f));
+    now_.diffusion = 0.7f * std::clamp(p.diffusion, 0.0f, 100.0f) / 100.0f;
     // Each line's feedback: −60 dB over the decay time at low frequencies,
     // over decay time × HF ratio at the HF reference.
     const float t60 = std::clamp(p.decay_time, 0.1f, 20.0f), t60_hf = t60 * std::clamp(p.decay_hf_ratio, 0.1f, 2.0f);
-    for (Line& l : lines_) {
+    for (uint32_t k = 0; k < kLines; ++k) {
+        Line& l = lines_[k];
         const float seconds = float(l.buf.size()) / kRate;
-        l.gain = math::pow10(-3.0f * seconds / t60);
+        now_.line_gain[k] = math::pow10(-3.0f * seconds / t60);
         const float hf = math::pow10(-3.0f * seconds / t60_hf);
-        l.lp = hf < l.gain ? one_pole_for(hf / l.gain, p.hf_reference) : 0.0f;
+        l.lp = hf < now_.line_gain[k] ? one_pole_for(hf / now_.line_gain[k], p.hf_reference) : 0.0f;
     }
 }
 
@@ -110,33 +131,52 @@ void I3dl2Reverb::process(Bins& bins) {
     float* out[4] = {bins.bin(kFrontLeft), bins.bin(kFrontRight), bins.bin(kBackLeft), bins.bin(kBackRight)};
     const uint32_t size = uint32_t(pre_.size());
     auto tap = [&](uint32_t back) { return pre_[(pre_pos_ + size - std::min(back, size - 1)) % size]; };
-    // The late reverb's level: the lines' sum carries about √8 of the input.
-    const float late = late_gain_ * 0.35f;
     for (uint32_t i = 0; i < n; ++i) {
+        // The old parameters' share while a change comes in: 0 but then.
+        const float old = fade_ ? float(fade_) / float(kFade) : 0.0f;
+        const bool changing = fade_ && !closing_;
+        const auto mix = [&](float to, float from) { return changing ? to + (from - to) * old : to; };
         // The room: level, then the high frequencies' roll-off.
-        in_lp_state_ = flush((1.0f - in_lp_) * in[i] * in_gain_ + in_lp_ * in_lp_state_);
+        in_lp_state_ = flush((1.0f - in_lp_) * in[i] * mix(now_.in_gain, from_.in_gain) + in_lp_ * in_lp_state_);
         pre_[pre_pos_] = in_lp_state_;
         // Early reflections, one tap to each output.
         float o[4];
-        for (uint32_t t = 0; t < 4; ++t) o[t] = tap(reflection_taps_[t]) * reflections_gain_;
+        for (uint32_t t = 0; t < 4; ++t) o[t] = tap(now_.reflection_taps[t]) * now_.reflections_gain;
+        float into = tap(now_.late_delay);
+        if (changing) {
+            for (uint32_t t = 0; t < 4; ++t) o[t] = mix(o[t], tap(from_.reflection_taps[t]) * from_.reflections_gain);
+            into = mix(into, tap(from_.late_delay));
+        }
         // Late reverb: diffused, into the feedback network (a Householder
         // mix: each line takes its own output less a quarter of the sum).
-        const float x = diffusers_[1].run(diffusers_[0].run(tap(late_delay_)));
+        const float g = mix(now_.diffusion, from_.diffusion);
+        const float x = diffusers_[1].run(diffusers_[0].run(into, g), g);
         float y[kLines], sum = 0.0f;
         for (uint32_t k = 0; k < kLines; ++k) y[k] = lines_[k].buf[lines_[k].pos], sum += y[k];
         for (uint32_t k = 0; k < kLines; ++k) {
             Line& l = lines_[k];
-            float v = (y[k] - sum * (2.0f / kLines)) * l.gain;
+            float v = (y[k] - sum * (2.0f / kLines)) * mix(now_.line_gain[k], from_.line_gain[k]);
             l.state = flush((1.0f - l.lp) * v + l.lp * l.state);  // the high frequencies decay faster
             l.buf[l.pos] = flush(l.state + x);
             l.pos = l.pos + 1 == l.buf.size() ? 0 : l.pos + 1;
         }
+        // The late reverb's level: the lines' sum carries about √8 of the input.
+        const float late = mix(now_.late_gain, from_.late_gain) * 0.35f;
         o[0] += (y[0] + y[4]) * late;
         o[1] += (y[1] + y[5]) * late;
         o[2] += (y[2] + y[6]) * late;
         o[3] += (y[3] + y[7]) * late;
-        for (uint32_t t = 0; t < 4; ++t) out[t][i] += o[t];
+        for (uint32_t t = 0; t < 4; ++t) out[t][i] += closing_ ? o[t] * old : o[t];
         pre_pos_ = pre_pos_ + 1 == size ? 0 : pre_pos_ + 1;
+        if (!fade_ || --fade_) continue;
+        if (closing_) return clear();
+        if (next_ && next_->room <= kVolumeMin) {
+            closing_ = true, fade_ = kFade;
+        } else if (next_ && *next_ != p_) {
+            from_ = now_, fade_ = kFade;
+            apply(*next_);
+        }
+        next_.reset();
     }
 }
 

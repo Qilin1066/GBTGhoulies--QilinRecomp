@@ -5,6 +5,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <limits>
 #include <random>
 #include <vector>
@@ -247,6 +248,7 @@ int main() {
         sub.play(true);
         CHECK(sub.submix() && sub.playing());
         sub.clear_input(4);
+        src.mix_into(mem.data(), mem.size(), sub, 0);  // its gain settled: no fade-in
         src.mix_into(mem.data(), mem.size(), sub, 4);
         std::vector<float> o(8, 0.0f);
         o = stereo(sub, 4);
@@ -584,6 +586,78 @@ int main() {
         CHECK(retarget_output[43] == 0.0f);
     }
 
+    // The same into a submix: a new voice fades in, and a changed volume
+    // moves over 32 samples (each was a step, on every 3D sound).
+    {
+        std::vector<int16_t> dc(256, 16384);
+        std::memcpy(mem.data() + 0x5000, dc.data(), dc.size() * 2);
+        audio::Voice src, sub;
+        src.set_format(audio::Format{});
+        src.set_data(0x5000, uint32_t(dc.size() * 2));
+        src.play(true);
+        sub.make_submix(1);
+        sub.mix_bins = {{audio::kFrontLeft, 0}};
+        audio::Bins b;
+        const auto mixed_block = [&](uint32_t n) {
+            b.clear(n);
+            sub.mix(mem.data(), mem.size(), b, 0);  // the submix's own gain settled
+            sub.clear_input(n);
+            src.mix(mem.data(), mem.size(), b, n, &sub);
+            b.clear(n);
+            sub.mix(mem.data(), mem.size(), b, n);
+            return b.bin(audio::kFrontLeft);
+        };
+        const float* l = mixed_block(40);
+        CHECK(l[0] == 0.0f && near(l[16], 0.25f) && near(l[32], 0.5f));
+        src.volume = -10000;
+        l = mixed_block(40);
+        CHECK(near(l[0], 0.5f) && near(l[16], 0.25f) && l[32] == 0.0f);
+    }
+
+    // A 3D voice's filter moves from the last one over 32 samples when its
+    // angles change, whatever the block sizes, and a voice started again
+    // plays nothing of the sound before.
+    {
+        std::vector<int16_t> dc(512, 16384);
+        std::memcpy(mem.data() + 0x5000, dc.data(), dc.size() * 2);
+        std::memset(mem.data() + 0x5800, 0, 512);
+        const auto start = [&] {
+            audio::Voice voice;
+            voice.set_format(audio::Format{});
+            voice.set_data(0x5000, uint32_t(dc.size() * 2));
+            voice.mix_bins = {{audio::kFrontLeft, 0}};
+            voice.three_d.active = voice.three_d.hrtf = true;
+            voice.three_d.taps[0][0] = voice.three_d.taps[1][0] = 0x70;  // 1/2
+            voice.play(true);
+            return voice;
+        };
+        const auto left = [&](audio::Voice& voice, std::initializer_list<uint32_t> sizes) {
+            std::vector<float> o;
+            for (const uint32_t n : sizes) {
+                audio::Bins b;
+                b.clear(n);
+                voice.mix(mem.data(), mem.size(), b, n);
+                o.insert(o.end(), b.bin(audio::kFrontLeft), b.bin(audio::kFrontLeft) + n);
+            }
+            return o;
+        };
+        audio::Voice whole = start(), pieces = start();
+        (void)left(whole, {128});
+        (void)left(pieces, {128});
+        for (audio::Voice* voice : {&whole, &pieces}) voice->three_d.taps[0][0] = 0x60;  // 1/4
+        const auto a = left(whole, {64}), p = left(pieces, {5, 20, 39});
+        const float before = a[0], after = a[63];
+        CHECK(before > 0 && near(after, before / 2, 1e-5f) && near(a[16], before * 0.75f, 1e-5f) && near(a[31], after, before / 32));
+        CHECK(std::equal(a.begin(), a.end(), p.begin(), [](float x, float y) { return near(x, y, 1e-6f); }));
+
+        whole.stop();
+        whole.set_data(0x5800, 512);  // silence
+        whole.three_d.taps[0][0] = 0, whole.three_d.taps[0][30] = 0x70;
+        whole.play(true);
+        const auto quiet = left(whole, {128});
+        CHECK(std::all_of(quiet.begin(), quiet.end(), [](float x) { return x == 0.0f; }));
+    }
+
     // The parametric EQ (mode 2, mono: FCB): the state-variable filter as a
     // peaking EQ, y = x + G·q·band. DC passes as it is; a tone at the
     // centre frequency comes out (1 + G) times as loud (G = gain / 8192: 1 here).
@@ -842,6 +916,38 @@ int main() {
         silence.clear(audio::kOutputRate / 10);
         reverb.process(silence);
         CHECK(std::ranges::all_of(silence.data, [](float x) { return x == 0.0f; }));
+    }
+
+    {
+        // Changed while it sounds, the reverb moves over to the new delays and
+        // levels, and off it fades out: no jump between two samples beyond
+        // what a steady tone makes by itself (it switched in one sample).
+        audio::I3dl2Reverb rv;
+        audio::I3dl2Params p;
+        p.room = 0, p.reflections = 0, p.reverb = 0;
+        rv.set(p);
+        float last = 0, steady = 0, changed = 0;
+        uint32_t at = 0;
+        const auto run = [&](uint32_t frames, float& most) {
+            audio::Bins b;
+            b.clear(frames);
+            for (uint32_t i = 0; i < frames; ++i) b.bin(audio::kI3dl2)[i] = float(std::sin(double(at++) * 2 * 3.14159265358979 * 100 / 48000));
+            rv.process(b);
+            for (uint32_t i = 0; i < frames; ++i) most = std::max(most, std::fabs(b.bin(audio::kFrontLeft)[i] - last)), last = b.bin(audio::kFrontLeft)[i];
+        };
+        run(96000, steady);
+        p.reflections_delay = 0.012f, p.reverb_delay = 0.03f, p.reflections = -1500, p.decay_time = 3.0f;
+        rv.set(p);
+        run(2000, changed);
+        p.room = audio::kVolumeMin;
+        rv.set(p);
+        CHECK(!rv.on());
+        run(500, changed);
+        CHECK(last != 0.0f);
+        run(1500, changed);
+        CHECK(last == 0.0f);
+        if (changed > steady * 1.5f) std::printf("reverb steps: %g steady, %g changed\n", double(steady), double(changed));
+        CHECK(changed <= steady * 1.5f);
     }
 
     // The reverb, bit for bit on every platform: a second of noise into the

@@ -99,7 +99,12 @@ struct Settings {
     // their size) to the insets below from the screen's edges (0: against them).
     enum class HudPlacement : uint8_t { Original, Custom } hud_placement = HudPlacement::Original;
     uint32_t hud_inset_x = 0, hud_inset_y = 0;  // percentages of the framebuffer, 0-25
+    // The settings menu's text (and the hint's and the frame times'), in
+    // percent of the size the window gives it.
+    uint32_t menu_text_size = 100;     // 75-200
+    bool pause_unfocused = false;      // the settings menu opens, pausing the game, when another window takes the focus
     // [controls]
+    bool pause_controller_lost = false;  // ... and when a controller is disconnected (its battery flat)
     bool rumble = true;
     uint32_t rumble_strength = 100;    // the motors at this percentage of what the game asks for, 0-100
     // How much of each stick's travel from the centre reads as the centre,

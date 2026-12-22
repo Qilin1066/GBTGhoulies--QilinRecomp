@@ -17,6 +17,7 @@
 #include "file_store.hpp"
 #include "path.hpp"
 #include "settings.hpp"
+#include "ui/menu_scale.hpp"
 
 using namespace qilin::platform;
 
@@ -375,6 +376,72 @@ int main() {
         CHECK(warnings.size() == 4 && settings_text(again) == text);
         // The defaults keep nothing extra.
         CHECK(default_settings().unknown.empty());
+    }
+    // The menu's text size and the two pauses: off (and 100) by default, kept
+    // by the file, each read into its own field, out of range named.
+    {
+        std::vector<std::string> warnings;
+        Settings s = default_settings();
+        CHECK(s.menu_text_size == 100 && !s.pause_unfocused && !s.pause_controller_lost);
+        s.menu_text_size = 150, s.pause_unfocused = true;
+        Settings back = parse_settings(settings_text(s), warnings);
+        CHECK(warnings.empty() && back.menu_text_size == 150 && back.pause_unfocused && !back.pause_controller_lost);
+        back = parse_settings("[controls]\npause_controller_lost = on\n[display]\nmenu_text_size = 74\nmenu_text_size = 201\n", warnings);
+        CHECK(warnings.size() == 2 && back.menu_text_size == 100 && back.pause_controller_lost && !back.pause_unfocused);
+    }
+    // ';' comments after a section's name and after a value; a key that is
+    // ';', and a device's name holding one, aren't comments.
+    {
+        std::vector<std::string> warnings;
+        const Settings s = parse_settings("[display] ; the picture\nsharpness = 50 ; softer\nlook = crt ;mine\n[sound] ; loud\nvolume = 7 ; quieter\n"
+                                          "device = Desk ; left\n[controls]\na = Z, ;\n",
+                                          warnings);
+        CHECK(warnings.empty() && s.sharpness == 50 && s.look == Settings::Look::Crt && s.volume == 7);
+        CHECK(s.sound_device == "Desk ; left" && s.keys[kCtlA] == std::vector<std::string>({"Z", ";"}));
+    }
+    // A draw distance that isn't one of the multiples is told which are; the
+    // Original comparison has the console's, and gives the player's back.
+    {
+        std::vector<std::string> warnings;
+        Settings s = parse_settings("[display]\ndraw_distance = 8\ndraw_distance = 3\n", warnings);
+        CHECK(warnings.size() == 1 && has(warnings[0], "1, 2, 4, 8 or 16 expected") && s.draw_distance == 8);
+        const std::string mine = settings_text(s);
+        set_original_display(s, true);
+        CHECK(s.draw_distance == 1 && settings_text(s) == mine);
+        set_original_display(s, false);
+        CHECK(s.draw_distance == 8);
+    }
+    // The edit kept as ghoulies.ini.bak isn't replaced at later starts by a
+    // file whose only unread lines are a newer version's (which lose nothing).
+    {
+        namespace fs = std::filesystem;
+        const fs::path folder = fs::temp_directory_path() / "qilin-ghoulies-settings-backup";
+        std::error_code ec;
+        fs::remove_all(folder, ec);
+        fs::create_directories(folder, ec);
+        CHECK(atomic_write(settings_file(folder), "[display]\nvsync = of\nfuture_mode = 2\n"));
+        const Settings s = load_settings(folder);
+        CHECK(save_settings(folder, s));
+        (void)load_settings(folder);
+        fs::path backup = settings_file(folder);
+        backup += ".bak";
+        std::string kept;
+        CHECK(read_file(backup, kept) && has(kept, "vsync = of"));
+        fs::remove_all(folder, ec);
+    }
+    // The settings menu's text: as it was at the usual sizes; by the width in
+    // a narrow window; the display's own scale in a small one; and always
+    // some 70 characters across, whatever size is asked.
+    {
+        using qilin::ui::menu_scale;
+        const auto near = [](float a, float b) { return a > b - 0.01f && a < b + 0.01f; };
+        CHECK(near(menu_scale(1280, 720, 1, 100), 1.25f) && near(menu_scale(960, 720, 1, 100), 1.25f));
+        CHECK(near(menu_scale(2560, 1080, 1, 100), 1.875f) && near(menu_scale(3840, 2160, 1.5f, 100), 3.75f));
+        CHECK(near(menu_scale(720, 1280, 1, 100), 1.0f));     // tall: by its width
+        CHECK(near(menu_scale(1280, 720, 2, 100), 2.0f));     // small on a dense display
+        CHECK(near(menu_scale(1280, 720, 1, 150), 1.875f));
+        CHECK(near(menu_scale(960, 720, 1, 200), 960 / 490.0f));
+        CHECK(near(menu_scale(160, 120, 1, 100), 0.75f) && near(menu_scale(160, 120, 3, 200), 0.75f));
     }
     // A key on more than one control (a hand edit) is named, once, with the
     // controls it presses; the defaults have none.

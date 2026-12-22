@@ -17,6 +17,47 @@ std::atomic<bool> g_paused{false};
 std::atomic<int64_t> g_skipped{0};        // ns the game stood still under the menu, pauses ended
 clock::Clock::time_point g_paused_since;  // the pause under way (under the lock)
 
+// The computer asleep: Windows' and macOS's steady clocks count that time, so
+// a game left running overnight woke to counters hours on (its vblank callback
+// ran for every vblank of the night in one go, a movie ran to its end). The
+// scheduler's clock thread looks each millisecond (game_clock_look): a gap
+// this long between its looks is the computer's, not the game's, and is left
+// out as the menu's time is. The sound leaves out the same (skip_sleep_locked).
+constexpr int64_t kAsleep = 5'000'000'000;
+// What a gap still counts for: more than the clock thread is ever late by, so
+// no reader finds the time before one it read just ahead of the sleep.
+constexpr int64_t kKept = 50'000'000;
+std::atomic<int64_t> g_looked{0};  // the last look, ns on the clock; 0: none yet (or virtual time)
+std::atomic<int64_t> g_slept{0};   // ns left out for sleep (in g_skipped too)
+
+int64_t ns_of(clock::Clock::time_point t) {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count();
+}
+// Whether `now` is past a gap no one has taken off yet. Every reader asks,
+// since one of them may be the first to run once the computer is awake.
+bool gap_open(int64_t now) {
+    const int64_t last = g_looked.load(std::memory_order_acquire);
+    return last && now - last > kAsleep;
+}
+// Takes the gap off, under the lock. In a pause only the look moves on: the
+// pause leaves its whole time out as it ends.
+void close_gap_locked(int64_t now) {
+    int64_t last = g_looked.load(std::memory_order_relaxed);
+    while (last && now - last > kAsleep) {
+        if (!g_looked.compare_exchange_weak(last, now, std::memory_order_acq_rel)) continue;
+        if (!g_paused.load(std::memory_order_relaxed)) {
+            g_slept.fetch_add(now - last - kKept, std::memory_order_relaxed);
+            g_skipped.fetch_add(now - last - kKept, std::memory_order_relaxed);
+        }
+        return;
+    }
+}
+void close_gap(clock::Clock::time_point now) {
+    if (!gap_open(ns_of(now))) return;
+    const std::lock_guard lock(g_lock);
+    close_gap_locked(ns_of(now));
+}
+
 clock::Clock::time_point game_time() {
     const auto as_duration = [](int64_t ns) {
         return std::chrono::duration_cast<clock::Clock::duration>(std::chrono::nanoseconds(ns));
@@ -25,11 +66,13 @@ clock::Clock::time_point game_time() {
     if (!g_paused.load(std::memory_order_acquire)) {
         const auto now = clock::now();
         // Both checks are needed: a complete pause can occur between clock reads.
-        if (!g_paused.load(std::memory_order_acquire) && skipped == g_skipped.load(std::memory_order_relaxed))
+        if (!gap_open(ns_of(now)) && !g_paused.load(std::memory_order_acquire) && skipped == g_skipped.load(std::memory_order_relaxed))
             return now - as_duration(skipped);
     }
     const std::lock_guard lock(g_lock);
-    const auto now = g_paused.load(std::memory_order_relaxed) ? g_paused_since : clock::now();
+    auto now = clock::now();
+    close_gap_locked(ns_of(now));
+    if (g_paused.load(std::memory_order_relaxed)) now = g_paused_since;
     return now - as_duration(g_skipped.load(std::memory_order_relaxed));
 }
 }  // namespace
@@ -38,12 +81,27 @@ void game_clock_pause(bool on) {
     std::lock_guard lk(g_lock);
     if (on == g_paused.load(std::memory_order_relaxed)) return;
     const auto t = clock::now();
+    close_gap_locked(ns_of(t));  // (before a pause begins: a sleep already over isn't in it)
     if (on) g_paused_since = t;
     else g_skipped.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(t - g_paused_since).count(), std::memory_order_relaxed);
     g_paused.store(on, std::memory_order_release);
 }
 
+void game_clock_look(clock::Clock::time_point now) {
+    if (clock::is_virtual()) return;
+    close_gap(now);
+    // (Another reader may have moved the look on past `now` meanwhile: kept.)
+    int64_t last = g_looked.load(std::memory_order_relaxed);
+    if (last < ns_of(now)) g_looked.compare_exchange_strong(last, ns_of(now), std::memory_order_acq_rel);
+}
+
+std::chrono::nanoseconds game_clock_slept(clock::Clock::time_point now) {
+    close_gap(now);
+    return std::chrono::nanoseconds(g_slept.load(std::memory_order_relaxed));
+}
+
 std::chrono::nanoseconds game_clock_stopped(clock::Clock::time_point now) {
+    close_gap(now);
     if (!g_paused.load(std::memory_order_acquire)) return std::chrono::nanoseconds(g_skipped.load(std::memory_order_relaxed));
     std::lock_guard lk(g_lock);
     int64_t ns = g_skipped.load(std::memory_order_relaxed);

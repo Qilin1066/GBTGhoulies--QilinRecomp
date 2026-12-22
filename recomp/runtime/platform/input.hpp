@@ -22,6 +22,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -101,15 +102,29 @@ public:
     // it's asked, so one the game set once and left (as XInput's motors run
     // until changed) is asked for again before then.
     void keep_rumbling();
-    // Every port's buttons and triggers read as let go until they are (the
+    // Every button and trigger held now reads as let go until it is (the
     // settings menu just closed by a press: Start, or A on Close, was the
-    // game's too as it resumed, and paused it or chose in its menus). The
-    // sticks are read as they are.
+    // game's too as it resumed, and paused it or chose in its menus). Each
+    // on its own: one that never rests (a worn trigger) doesn't hold the
+    // others back. The sticks are read as they are.
     void hold_until_released();
     // A controller read through Windows' XInput directly (no SDL gamepad
     // open, Windows only): its own inputs, for the settings menu, which
     // otherwise sees only SDL's controllers. False for a port without one.
     bool direct_pad(uint32_t port, PadInputs* out) const;
+    // What's in the port, by the controller's own name ("" with none, or
+    // only the keyboard; one read through Windows' XInput has no name).
+    std::string pad_name(uint32_t port) const;
+    bool uses(uint32_t id) const;  // the SDL gamepad `id` has a port (a fifth has none)
+    // The controllers' motors for a moment at the strength set, whatever
+    // the game asks and even while they rest (the settings menu's Try it);
+    // keep_rumbling ends it where the motors don't stop by themselves.
+    void test_rumble();
+    // Mappings for controllers SDL doesn't know as gamepads, from a file in
+    // the community's gamecontrollerdb.txt format; one already connected is
+    // taken up at the next events. Returns how many are for this system, or
+    // -1 with none read (a missing file is no error).
+    int add_mappings(const std::filesystem::path& file);
     // The keyboard's keys for each control (SDL's key names).
     void set_keys(const std::vector<std::string> (&names)[kControlCount]);
     // The controller's input each control reads (the settings' [controller]).
@@ -128,13 +143,19 @@ private:
     bool rumble_on_ = true;
     uint32_t rumble_paused_ = 0;  // pause_rumble(true)s not yet undone (the menu, and on iPadOS the app away, can overlap)
     mutable std::array<std::atomic<uint16_t>, kPorts> pad_held_{};  // the controller's digital buttons last read (map_pad's held)
-    mutable std::array<std::atomic<bool>, kPorts> wait_release_{};  // hold_until_released, until each port's are
+    // hold_until_released: what still waits to be let go, the buttons' bits
+    // and above them (16 up) the analog buttons' and triggers'.
+    mutable std::array<std::atomic<uint32_t>, kPorts> wait_release_{};
+    mutable std::atomic<bool> alt_enter_{false};  // the Enter down now was pressed with Alt (full screen's, not Start's)
+    uint64_t test_until_ = 0;  // test_rumble on Windows' XInput, whose motors run until told to stop (0: none)
     void apply_rumble(uint32_t port, bool again = false);  // the motors to what's asked (now resting or not)
     bool focused_ = true;  // the window has the keyboard focus (true with no window)
     uint32_t rumble_strength_ = 100, stick_deadzone_ = 0;
     std::array<std::vector<int>, kControlCount> keys_;  // SDL scancodes
     PadMap pad_ = default_pad_map();
     std::vector<uint32_t> unused_;  // controllers past the fourth, already said so in the log
+    std::vector<uint32_t> unknown_;  // joysticks SDL has no gamepad mapping for, already said so
+    void say_unknown(uint32_t id);
     void attach(uint32_t id);
     void detach(uint32_t id);
     bool any_sdl_pad() const;  // a gamepad is open through SDL (Windows' XInput is read directly only when none is)

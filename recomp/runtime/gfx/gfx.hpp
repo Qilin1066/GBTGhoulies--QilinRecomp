@@ -295,6 +295,15 @@ public:
     // one of another shape is made again under the same id (what the caller
     // does with a refusal: destroy it, make a new one).
     virtual bool update_texture(uint32_t id, const TextureData& data) = 0;
+    // The two together, the texels given away: into texture `id` where it
+    // takes them, else (another shape, or `id` 0) a new texture in its
+    // place, `id` destroyed. The texture's id now, 0 where it can't be made.
+    // Through make_threaded they are handed over without a copy.
+    virtual uint32_t give_texture(uint32_t id, TextureData&& data) {
+        if (id && update_texture(id, data)) return id;
+        if (id) destroy_texture(id);
+        return create_texture(data);
+    }
     virtual void destroy_texture(uint32_t id) = 0;
 
     // The vertex arena: GPU-visible memory for vertex data that stays the

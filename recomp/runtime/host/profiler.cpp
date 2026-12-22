@@ -198,7 +198,10 @@ void report() {
     s.stop = true;
     if (s.sampler.joinable()) s.sampler.join();
     FILE* f = std::fopen(s.path.c_str(), "w");
-    if (!f) return;
+    if (!f) {
+        std::fprintf(stderr, "qilin_run: the profile couldn't be written to %s (does its folder exist, and may it be written to?)\n", s.path.c_str());
+        return;
+    }
     const size_t all = s.frames.size();
     // The lows as the overlay counts them: the mean of the slowest 1% (0.1%),
     // of the frames not set aside.

@@ -259,10 +259,33 @@ uint64_t audio_now() {
     return uint64_t(std::chrono::duration<double>(host::clock::now() - d.epoch).count() * audio::kOutputRate);
 }
 
+// The computer slept (or the whole process was held): the audio clock takes
+// up where the mix stopped, as after a pause. Windows' steady clock runs on
+// through a sleep, and the mixer, which is never seconds behind otherwise,
+// mixed the whole of it on waking, the lock held: minutes with the game
+// standing still for a night's sleep. (The lock held.)
+void skip_sleep_locked() {
+    DirectSound& d = ds();
+    if (!d.object || d.paused || host::clock::is_virtual()) return;
+    constexpr uint64_t kSlept = 5 * audio::kOutputRate;
+    const uint64_t now = audio_now();
+    if (now <= d.mixed + kSlept) return;
+    const std::chrono::duration<double> gap(double(now - d.mixed) / audio::kOutputRate);
+    d.epoch += std::chrono::duration_cast<std::chrono::steady_clock::duration>(gap);
+    if (d.out) d.out->prime();
+    std::printf("qilin_run: sound: the computer slept or stood still for %.0f s; the sound goes on from where it was\n", gap.count());
+}
+
 // The APU's global sample counter (NV_PAPU_XGSCNT): 48 kHz frames since the
 // APU started, which XACT reads directly as its clock. Here it's the mixer's
-// clock, so XACT's timing and the sound it hears stay in step.
-uint32_t apu_global_sample_count() { return uint32_t(audio_now()); }
+// clock, so XACT's timing and the sound it hears stay in step. (Under the
+// lock: a sleep's gap must be out of it before XACT sees it, or XACT's clock
+// would leap forward and then back.)
+uint32_t apu_global_sample_count() {
+    Lock lock_(ds().m);
+    skip_sleep_locked();
+    return uint32_t(audio_now());
+}
 
 // One block of the mix: every voice into the bins (submixes' sources
 // first, into their inputs too), the reverb on its bin, the crosstalk canceller's
@@ -345,6 +368,7 @@ void notify_moved(Buffer& b) {
 void catch_up_locked() {
     DirectSound& d = ds();
     if (!d.object) return;
+    skip_sleep_locked();
     const uint64_t target = audio_now();
     if (d.out && target > d.mixed) d.out->prepare_catch_up(target - d.mixed);
     while (d.mixed < target) {
@@ -1504,6 +1528,16 @@ void pause_audio(bool paused) {
         d.paused = false;
         if (d.out) d.out->prime();
     }
+}
+
+// (Under the mixer's lock: a block is mixed whole for one layout.)
+void set_audio_device(const std::string& device) {
+    Lock lock_(ds().m);
+    if (ds().out) ds().out->select_device(device);
+}
+void set_audio_channels(uint32_t channels) {
+    Lock lock_(ds().m);
+    if (ds().out) ds().out->select_channels(channels);
 }
 
 void pump_audio(rt::Context& c) {

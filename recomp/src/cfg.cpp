@@ -413,6 +413,10 @@ Cfg::Explored Cfg::explore(uint32_t f, uint32_t bound) {
         std::vector<uint32_t> entries{f};
         for (auto it = eh_roots_.upper_bound(f); it != eh_roots_.end() && (!bound || *it < bound); ++it)
             if (r.insns.contains(*it)) entries.push_back(*it);
+        // The analysis follows no jump through a register: what it may reach
+        // starts with nothing known, like an entry.
+        for (const RegisterJump& j : r.rjmps)
+            std::ranges::copy_if(j.targets, std::back_inserter(entries), [&](uint32_t t) { return r.insns.contains(t); });
         const auto facts = index_ranges(xbe_, r.insns, entries, r.jtabs, want);
         const XbeSection* sec = xbe_.code_section_at(f);
         bool any = false;
@@ -1203,6 +1207,7 @@ void Cfg::scan_eh_tables() {
             if (n && n->is_ret() && code(cont)) eh_roots_.insert(cont);
         }
     }
+    eh_catches_ = eh_roots_.size();
 }
 
 void Cfg::run() {
@@ -1455,7 +1460,7 @@ void Cfg::validate() {
         std::vector<T> tables;
         for (auto& [s0, fn] : funcs_)
             for (auto& j : fn.jtabs) {
-                tables.push_back({j.data_lo(), j.table + 4 * uint32_t(j.entries.size()), s0});
+                tables.push_back({j.data_lo(), j.data_hi(), s0});
                 if (j.index_table) tables.push_back({j.index_table, j.index_table + j.index_count, s0});
             }
         std::ranges::sort(tables, {}, &T::lo);
@@ -1574,7 +1579,7 @@ std::vector<CoverageRegion> Cfg::coverage() {
     std::vector<std::pair<uint32_t, uint32_t>> tables;
     for (auto& [_, fn] : funcs_)
         for (auto& j : fn.jtabs) {
-            tables.emplace_back(j.data_lo(), j.table + 4 * uint32_t(j.entries.size()));
+            tables.emplace_back(j.data_lo(), j.data_hi());
             if (j.index_table) tables.emplace_back(j.index_table, j.index_table + j.index_count);
         }
     auto account = [&](CoverageRegion reg) {
@@ -1729,7 +1734,7 @@ std::string Cfg::summary() const {
     std::format_to(w, "rejected as data decoded as code: {}\n", rejected_.size());
     std::format_to(w, "fragments merged back into their parent function: {}\n", absorbed_);
     std::format_to(w, "C++ EH: {} FuncInfo tables, {} handler stubs, {} unwind funclets, {} catch/continuation entry points\n",
-                   eh_funcinfos_, eh_stubs_, eh_unwind_.size() - eh_stubs_, eh_roots_.size() - 2 * seh_excepts_);
+                   eh_funcinfos_, eh_stubs_, eh_unwind_.size() - eh_stubs_, eh_catches_);
     std::format_to(w, "SEH: {} scope tables, {} __except filter/handler pairs (entry points inside their function)\n", seh_tables_,
                    seh_excepts_);
     std::format_to(w, "suspect call targets kept (see `qilin suspects`): {}\n", suspects_.size());

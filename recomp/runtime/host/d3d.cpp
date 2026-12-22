@@ -116,6 +116,11 @@ struct Device {
     std::unique_ptr<ui::Menu> menu;  // the settings menu, once the window has shown a frame
     gfx::Picture picture;            // how frames are shown (the settings)
     bool settings_changed = false;   // by the menu, since the last frame
+    struct Sound {
+        uint32_t channels = 0;
+        std::string device;
+    };
+    std::optional<Sound> sound;      // the sound settings in effect (apply_settings)
     float aspect = 0;                // the shape the game draws for and frames are shown at (0: not yet set)
     D3dConfig config;
     uint32_t width = 0, height = 0, interval = 1;
@@ -128,6 +133,9 @@ struct Device {
     std::chrono::steady_clock::time_point next_frame{};  // the next frame's time, pacing without vsync
     std::chrono::steady_clock::time_point last_refresh{};
     std::chrono::steady_clock::time_point last_shown{};
+    std::chrono::nanoseconds slept{0};  // of the computer's sleep, what these clocks have left out (leave_out_sleep)
+    uint32_t still = 0;                 // how many reasons the game stands still for (stand_still)
+    std::chrono::steady_clock::time_point still_from{};
     // The flat draws' extents in the frame buffer (x0, x1, y0, y1, the
     // game's pixels), this frame's and the last's: a line of text the game
     // draws in pieces moves as one when the HUD is re-anchored.
@@ -281,18 +289,24 @@ struct Device {
         uint32_t dims = 2;
         bool linear = false;
         uint32_t width = 0, height = 0, depth = 1;
+        uint32_t used = 0;  // the swap it was last drawn in (stage_texture's)
+        uint32_t data = 0;  // its texels' guest address (stage_texture's)
+        bool palettized = false;
         // Texture packs (texture_packs.hpp): the packs' generation it was last
         // decoded at, its name while its replacement is being read, and
         // whether a replacement is what the GPU has.
         uint64_t pack_generation = 0;
         std::string pack_waiting;
         bool pack_replaced = false;
+        int32_t level_shift = 0;  // how many levels more than the game's texture its replacement has above the same size
         // Its texels' changes within half a second of the one before, in a
         // row (a movie's frames): from three, not dumped until it rests
         // (Billy Hatcher's rule).
         uint32_t pack_churn = 0, pack_changed = 0;
     };
     std::unordered_map<uint64_t, CachedTexture> textures;
+    size_t texture_bucket = 0;       // where sweep_textures goes on
+    uint64_t textures_dropped = 0;   // by sweep_textures: a pointer to one kept from before may be to nothing
     // A vertex buffer as the write tracking (Tracking, below) knows it.
     struct TrackedBuffer {
         uint32_t gen = 0;  // its last lock or registration
@@ -404,6 +418,7 @@ struct Device {
         uint64_t drawn = 0;   // bumped each time it's bound: what it holds may have changed
         uint64_t guest = 0;   // hash of its guest memory, which the GPU never writes
         uint32_t checked_swap = ~0u, checked_epoch = ~0u;
+        uint32_t seen = 0;  // as TargetTexture's
         // Its depth and stencil as the console's memory holds them, for draws
         // that read the surface as an A8R8G8B8 texture (depth_texture).
         CachedTexture packed;
@@ -449,6 +464,7 @@ void park_from_pump() {
 }
 #endif
 void apply_settings(Device& d, const platform::Settings& s);
+void stand_still(Device& d, bool on);
 // A trace of what the game draws, for finding rendering bugs (docs/graphics.md):
 // QILIN_TRACE_DRAWS=N[,M] logs every clear, draw and copy of frames N to M
 // (default N) on stderr, with the state that matters; QILIN_TRACE_MATCH=a|b
@@ -555,8 +571,28 @@ uint32_t add_ref(rt::Context& c, uint32_t r) {  // D3DResource_AddRef, as the or
 // takes its time step from that count.
 constexpr double kVblankHz = 60000.0 / 1001.0;
 
-uint32_t vblanks_elapsed(const Device& d) {
-    const double s = std::chrono::duration<double>(host::clock::now() - d.epoch).count();
+// Time the game stood still, taken off the clocks kept here: the vblanks', the
+// unlocked frame clock's, and the frame times shown and logged.
+void leave_out(Device& d, std::chrono::steady_clock::duration away) {
+    d.epoch += away;
+    if (d.clock_last.time_since_epoch().count()) d.clock_last += away;
+    d.last_shown = {};
+    if (d.menu) d.menu->restart_frame_times();
+    d.frame_began = {};
+}
+
+// The computer's sleep, taken off as the game's other clocks have it
+// (tsc.cpp): before these clocks are read.
+void leave_out_sleep(Device& d, std::chrono::steady_clock::time_point now) {
+    const auto slept = host::game_clock_slept(now);
+    if (slept == d.slept) return;
+    leave_out(d, std::chrono::duration_cast<std::chrono::steady_clock::duration>(slept - std::exchange(d.slept, slept)));
+}
+
+uint32_t vblanks_elapsed(Device& d) {
+    const auto now = host::clock::now();
+    leave_out_sleep(d, now);
+    const double s = std::chrono::duration<double>(now - d.epoch).count();
     return uint32_t(s * kVblankHz);
 }
 
@@ -599,6 +635,7 @@ void frame_clock(rt::Context& c) {
     const bool unlocked = dp && dp->frame_rate != platform::Settings::FrameRate::Original;
     if (unlocked) {
         const auto now = host::clock::now();
+        leave_out_sleep(*dp, now);
         const auto last = std::exchange(dp->clock_last, now);
         // The first frame: two vblanks, as the console's first.
         step = last.time_since_epoch().count() ? std::chrono::duration<float>(now - last).count() : 2.0f / float(rate);
@@ -901,6 +938,10 @@ void create_device(rt::Context& c) {
     // From here the app's going to the background waits for the drawing to park.
     if (platform::Window* w = d->config.window) w->set_park_pause(park_from_pump);
 #endif
+    // The window dragged by its frame (Windows) or the app sent away
+    // (Android) holds this thread in the window's events while the game's
+    // clocks and the mixer run on: the game stands still for it.
+    if (platform::Window* w = d->config.window) w->set_on_held([dp = d.get()](bool on) { stand_still(*dp, on); });
     for (int k = 0; k < 3; ++k)
         for (int i = 0; i < 256; ++i) d->gamma[k][i] = uint8_t(i);
     if (d->config.settings) apply_settings(*d, *d->config.settings);
@@ -1145,6 +1186,7 @@ void track_resource(rt::Context& c, Device& d, uint32_t resource, bool destroy, 
 // so its image is copied into guest memory first (cpu_frame_to_guest).
 void cpu_frame_to_guest(rt::Context& c, Device& d, uint32_t index);
 void sweep_vertex_runs(Device& d, uint32_t idle);
+void sweep_textures(const uint8_t* guest, Device& d);
 void flush_cpu_frames(rt::Context& c, Device& d);
 void hand_back_target(rt::Context& c, Device& d, uint32_t data);
 void drop_freed_target(Device& d, uint32_t data);
@@ -1469,6 +1511,13 @@ void apply_settings(Device& d, const platform::Settings& s) {
     }
     prepare_shadow_shaders(d);
     apply_volume(d, s);
+    // The sound's device and layout as they change. The first call only
+    // notes them: the runtime has opened the sound by then, with
+    // --audio-channels where it was given.
+    if (const auto was = std::exchange(d.sound, Device::Sound{s.channels, s.sound_device})) {
+        if (was->channels != s.channels) set_audio_channels(s.channels);
+        if (was->device != s.sound_device) set_audio_device(s.sound_device);
+    }
     if (platform::Input* in = d.config.input) {
         in->set_keys(s.keys);
         in->set_pad(s.pad);
@@ -1509,6 +1558,29 @@ void update_aspect(rt::Context& c, Device& d, bool settings_changed) {
         d.renderer->set_resolution_scale(sx, sy);
         for (auto& [data, target] : d.targets) target.guest_current = false;
     }
+}
+
+// The game standing still: under the settings menu, and while the system
+// keeps the window's thread or the app away. The motors rest and take up the
+// game's rumble after (stopped, it stayed off until the game set it again),
+// the sound waits, and the time is taken off every clock the game reads, so
+// nothing jumps. One reason can come within another (the menu open, then the
+// app sent away): the game goes on when the last is over.
+void stand_still(Device& d, bool on) {
+    if (on) {
+        if (d.still++) return;
+        if (d.config.input) d.config.input->pause_rumble(true);
+        pause_audio(true);
+        host::game_clock_pause(true);  // the time-stamp counter and KeTickCount
+        d.still_from = host::clock::now();
+        leave_out_sleep(d, d.still_from);  // (one before this: a sleep from here on is in the time away)
+        return;
+    }
+    if (!d.still || --d.still) return;
+    host::game_clock_pause(false);
+    pause_audio(false);
+    if (d.config.input) d.config.input->pause_rumble(false);
+    leave_out(d, host::clock::now() - d.still_from);
 }
 
 #if defined(QILIN_IOS)
@@ -1557,11 +1629,9 @@ void park_in_background(Device& d) {
     platform::Window* w = d.config.window;
     if (parked || !w || !d.renderer) return;
     parked = true;
-    const bool under_menu = d.menu && d.menu->open();
-    if (d.config.input) d.config.input->pause_rumble(true);  // (taken up again on return, as after the menu)
     const auto from = host::clock::now();
     park_drawing(d, true);
-    if (!under_menu) pause_audio(true), host::game_clock_pause(true);
+    stand_still(d, true);
     std::printf("qilin_run: parked in the background after %u frames\n", d.swaps);
     std::fflush(stdout);
     while (w->background()) {
@@ -1569,17 +1639,7 @@ void park_in_background(Device& d) {
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
     park_drawing(d, false);
-    if (d.config.input) d.config.input->pause_rumble(false);
-    if (!under_menu) {
-        host::game_clock_pause(false);
-        pause_audio(false);
-        const auto away = host::clock::now() - from;
-        d.epoch += away;
-        d.clock_last += away;  // the unlocked clock too
-        d.last_shown = {};
-        if (d.menu) d.menu->restart_frame_times();
-        d.frame_began = {};
-    }
+    stand_still(d, false);
     std::printf("qilin_run: back from the background after %.1f s\n", std::chrono::duration<double>(host::clock::now() - from).count());
     std::fflush(stdout);
     parked = false;
@@ -1821,35 +1881,21 @@ void swap(rt::Context& c) {
     // with the menu over it until it closes; the time it was open is taken off
     // the game's clock (its vblanks) and the sound's, so nothing jumps.
     if (d.menu && d.menu->open()) {
-        // The motors rest under the menu and take up the game's rumble after
-        // (stopped, it stayed off until the game set it again).
-        if (d.config.input) d.config.input->pause_rumble(true);
-        const auto paused = host::clock::now();
-        pause_audio(true);
-        host::game_clock_pause(true);  // the time-stamp counter and KeTickCount: the game's timers stand still too
+        stand_still(d, true);
         while (d.menu->open()) {
             pump_window(d);
             d.menu->tick();
             d.renderer->present_again();
             std::this_thread::sleep_for(std::chrono::milliseconds(15));
         }
-        host::game_clock_pause(false);
-        pause_audio(false);
-        if (d.config.input) {
-            d.config.input->pause_rumble(false);
-            d.config.input->hold_until_released();  // the press that closed the menu isn't also the game's
-        }
-        const auto away = host::clock::now() - paused;
-        d.epoch += away;
-        d.clock_last += away;  // the unlocked clock too
-        d.last_shown = {};
-        d.menu->restart_frame_times();
-        d.frame_began = {};
+        stand_still(d, false);
+        if (d.config.input) d.config.input->hold_until_released();  // the press that closed the menu isn't also the game's
     }
     update_aspect(c, d, std::exchange(d.settings_changed, false));
     d.flat_before.swap(d.flat_now);
     d.flat_now.clear();
     d.floor_projections = 0;
+    sweep_textures(c.mem, d);
     if (d.swaps % 64 == 0) sweep_vertex_runs(d, 120);  // runs not drawn for 4 seconds leave the vertex arena
     if (d.swaps % 16 == 0)  // a run not drawn again within 16 frames starts over as new
         std::erase_if(d.run_candidates, [&](const auto& kv) { return d.swaps - kv.second > 16; });
@@ -2226,6 +2272,10 @@ struct Vertices {
     Floats* attr = store.get();
     uint32_t arena[16];  // an attribute in the vertex arena instead of `attr`: its first vertex (gfx::DrawCmd::arena)
     uint32_t constant = 0;  // bit n: attr[n] is one vec4 for every vertex (gfx::DrawCmd::constant_inputs)
+    // The positions' guest bytes where they're in the arena (issue_draw's
+    // flat draws need where they are on screen).
+    const uint8_t* positions = nullptr;
+    uint32_t position_stride = 0, position_format = 0;
     Vertices() { std::fill_n(arena, 16, gfx::DrawCmd::kNoArena); }
 };
 
@@ -2365,6 +2415,7 @@ Vertices take_vertices() {
     Vertices v = std::move(t_spare_vertices);
     if (!v.store) v.store = std::make_unique<Floats[]>(16), v.attr = v.store.get();  // (the spare is out: a draw within a draw)
     v.count = v.mask = v.constant = 0;
+    v.positions = nullptr;
     std::fill_n(v.arena, 16, gfx::DrawCmd::kNoArena);
     return v;
 }
@@ -2586,6 +2637,7 @@ bool stream_from_arena(rt::Context& c, Device& d, const std::array<Slot, 16>& sl
         if (!sl[n].bytes || sl[n].stream != stream) continue;
         v.mask |= 1u << n;
         v.arena[n] = r.first;
+        if (n == 0) v.positions = mem(c).base + stream_at + sl[0].offset, v.position_stride = stride, v.position_format = sl[0].format;
     }
     return true;
 }
@@ -2823,17 +2875,45 @@ const gfx::TextureShape& texture_shape_of(const char* fn, uint32_t format, uint3
     return e.shape;
 }
 
-// d.textures[key] through a small cache of the keys looked up last: the map
-// never loses an entry, so its references last.
+// d.textures[key] through a small cache of the keys looked up last: its
+// references last until sweep_textures drops any.
 Device::CachedTexture& cached_texture(Device& d, uint64_t key) {
     struct Entry {
-        uint64_t device = 0, key = 0;
+        uint64_t device = 0, key = 0, dropped = 0;
         Device::CachedTexture* texture = nullptr;
     };
     thread_local std::array<Entry, 64> cache;
     Entry& e = cache[(key ^ key >> 23 ^ key >> 41) & 63];
-    if (e.device != d.serial || e.key != key) e = {d.serial, key, &d.textures[key]};
+    if (e.device != d.serial || e.key != key || e.dropped != d.textures_dropped) e = {d.serial, key, d.textures_dropped, &d.textures[key]};
     return *e.texture;
+}
+
+// Textures nothing draws any more, dropped: at each Swap a 64th of the map is
+// looked at, and those not drawn for kTextureIdleSwaps go whose memory holds
+// something else now (drawn again they'd be uploaded again anyway), and those
+// decoded through a palette (one for each palette the game gave them). The
+// map kept every texture ever drawn, its image and a copy of its texels, so
+// each scene loaded over the last one's memory at other addresses added to
+// both for as long as the game ran.
+constexpr uint32_t kTextureIdleSwaps = 1800, kTextureDropsPerSwap = 16;
+void sweep_textures(const uint8_t* guest, Device& d) {
+    if (d.textures.empty()) return;
+    const size_t buckets = d.textures.bucket_count();
+    std::vector<uint64_t> going;
+    for (size_t n = buckets / 64 + 1; n && going.size() < kTextureDropsPerSwap; --n) {
+        d.texture_bucket = (d.texture_bucket + 1) % buckets;
+        for (auto it = d.textures.cbegin(d.texture_bucket); it != d.textures.cend(d.texture_bucket); ++it) {
+            const Device::CachedTexture& e = it->second;
+            if (d.swaps - e.used < kTextureIdleSwaps) continue;
+            if (e.palettized || sample_bytes(guest + e.data, e.texels.size()) != e.sample) going.push_back(it->first);
+        }
+    }
+    for (const uint64_t key : going) {
+        const auto it = d.textures.find(key);
+        if (it->second.id) d.renderer->destroy_texture(it->second.id);
+        d.textures.erase(it);
+    }
+    if (!going.empty()) ++d.textures_dropped;
 }
 
 const Device::CachedTexture* stage_texture(rt::Context& c, Device& d, const char* fn, uint32_t tex, uint32_t stage) {
@@ -2863,6 +2943,7 @@ const Device::CachedTexture* stage_texture(rt::Context& c, Device& d, const char
     constexpr size_t kPaletteBytes = 256 * 4;
     const uint64_t key = (uint64_t(data) << 32 ^ uint64_t(format) * 0x9E3779B1u ^ size) + palette_hash * 31;
     Device::CachedTexture& e = cached_texture(d, key);
+    e.used = d.swaps;
     const uint8_t* texels = c.mem + data;
     // Compared again only after a write event over its memory (what the CPU
     // writes, above). Where the tracking can't say, once a frame, and again
@@ -2898,7 +2979,7 @@ const Device::CachedTexture* stage_texture(rt::Context& c, Device& d, const char
         // coordinates (not a cube, volume or linear one), by the hash of its
         // texels, header words and palette: drawn as its replacement once
         // that is ready, else dumped (once) if dumping is on.
-        e.pack_generation = d.packs.generation(), e.pack_waiting.clear(), e.pack_replaced = false;
+        e.pack_generation = d.packs.generation(), e.pack_waiting.clear(), e.pack_replaced = false, e.level_shift = 0;
         if (e.id && !packs_again) e.pack_churn = d.swaps - e.pack_changed <= 30 ? e.pack_churn + 1 : 0, e.pack_changed = d.swaps;
         if (d.packs.active() && t.faces == 1 && t.depth == 1 && !t.linear) {
             const std::string name =
@@ -2906,6 +2987,7 @@ const Device::CachedTexture* stage_texture(rt::Context& c, Device& d, const char
             if (d.packs.has(name)) {
                 if (const PackImage* p = d.packs.replacement(name, t.levels > 1)) {
                     // (Every level, one after the other, as TextureData lays them out.)
+                    if (p->levels > 1) e.level_shift = int32_t(std::bit_width(std::max(p->width, p->height))) - int32_t(std::bit_width(std::max(t.width, t.height)));
                     t = gfx::TextureData{};
                     t.width = p->width, t.height = p->height, t.levels = p->levels;
                     t.rgba.resize(p->pixels.size() * 4);
@@ -2922,14 +3004,12 @@ const Device::CachedTexture* stage_texture(rt::Context& c, Device& d, const char
                 d.packs.dump(name, t.width, t.height, std::move(first));
             }
         }
-        // Changed texels (a video frame, say) go into the image it has.
-        if (!e.id || !d.renderer->update_texture(e.id, t)) {
-            if (e.id) d.renderer->destroy_texture(e.id);
-            e.id = d.renderer->create_texture(t);
-        }
         e.texels.assign(texels, texels + shape.bytes);
         e.sample = sample_bytes(texels, shape.bytes);
+        e.data = data, e.palettized = shape.palettized;
         e.dims = t.dims(), e.linear = t.linear, e.width = t.width, e.height = t.height, e.depth = t.depth;
+        // Changed texels (a video frame, say) go into the image it has.
+        e.id = d.renderer->give_texture(e.id, std::move(t));
     }
     e.checked = d.swaps;
     e.checked_epoch = d.memory_epoch;
@@ -2956,6 +3036,11 @@ gfx::SamplerDesc stage_sampler(rt::Context& c, const char* fn, uint32_t stage, c
     s.mipmaps = ts(5) != 0 && levels > 1;
     s.mip = ts(5) >= 2 ? gfx::Filter::Linear : gfx::Filter::Nearest;
     s.max_level = levels ? levels - 1 : 0;
+    // A texture pack's replacement, larger: down to the size the game's own
+    // levels end at, not as many levels down from its own size (a 256x256
+    // texture of three levels ends at 64x64; its 2048x2048 replacement ended
+    // at 512x512 and shimmered in the distance).
+    if (t.level_shift) s.max_level = uint32_t(std::clamp(int32_t(s.max_level) + t.level_shift, 0, 15));
     s.min_level = s.mipmaps ? std::min(ts(7), s.max_level) : 0;
     s.lod_bias = std::bit_cast<float>(ts(6));
     s.border = ts(29);
@@ -3222,15 +3307,21 @@ uint32_t resolve_depth(rt::Context& c, Device& d, const char* fn, uint32_t depth
             // Its memory hashed as it's laid out: a linear one's rows at its pitch.
             const bool linear_depth = dfmt == kFmtLinD24S8;
             const uint32_t depth_pitch = linear_depth ? ((ld(c, depth + 16) >> 24) + 1) * 64 : dw * 4;
-            if (dt.linear != linear_depth || dt.pitch != depth_pitch) dt.checked_swap = ~0u;
+            if (dt.linear != linear_depth || dt.pitch != depth_pitch) dt.checked_swap = ~0u, dt.seen = 0;
             dt.linear = linear_depth;
             dt.pitch = depth_pitch;
             ++dt.drawn;
-            if (dt.checked_swap != d.swaps || dt.checked_epoch != d.memory_epoch) {
-                if (SurfaceMemory{dw, dh, dt.pitch, dt.linear}.fits(ddata, c.mem_size))
-                    dt.guest = surface_hash(c, ddata, dw, dh, dt.linear, dt.pitch);
-                dt.checked_swap = d.swaps, dt.checked_epoch = d.memory_epoch;
+            // Once a frame, or not even that while no write event has come
+            // over its memory (the tracking, as for texture_target).
+            const SurfaceMemory memory{dw, dh, dt.pitch, dt.linear};
+            const Since since = texture_since(d, ddata, memory.bytes(), dt.seen);
+            if (dt.checked_epoch != d.memory_epoch || (dt.checked_swap != d.swaps && since != Since::Same)) {
+                if (memory.fits(ddata, c.mem_size)) dt.guest = surface_hash(c, ddata, dw, dh, dt.linear, dt.pitch);
+                dt.checked_epoch = d.memory_epoch, dt.seen = seen_now(d, since);
+            } else if (dt.checked_swap != d.swaps && check_tracking() && surface_hash(c, ddata, dw, dh, dt.linear, dt.pitch) != dt.guest) {
+                tracking_missed(d, "a depth surface", ddata);
             }
+            dt.checked_swap = d.swaps;
             depth_id = dt.id;
         }
     }
@@ -3285,8 +3376,10 @@ const Device::CachedTexture* depth_texture(rt::Context& c, Device& d, uint32_t t
     if (!(linear || fmt == kFmtA8R8G8B8 || fmt == kFmtX8R8G8B8) || linear != dt.linear || ((format >> 16) & 0xF) > 1) return nullptr;
     const auto [w, h] = surface_size(c, tex);
     if (w > dt.width || h > dt.height) return nullptr;
-    if (dt.checked_swap != d.swaps || dt.checked_epoch != d.memory_epoch) {
-        const bool cpu_wrote = !SurfaceMemory{dt.width, dt.height, dt.pitch, dt.linear}.fits(data, c.mem_size) ||
+    const SurfaceMemory memory{dt.width, dt.height, dt.pitch, dt.linear};
+    const Since since = texture_since(d, data, memory.bytes(), dt.seen);
+    if (dt.checked_epoch != d.memory_epoch || (dt.checked_swap != d.swaps && since != Since::Same)) {
+        const bool cpu_wrote = !memory.fits(data, c.mem_size) ||
                                surface_hash(c, data, dt.width, dt.height, dt.linear, dt.pitch) != dt.guest;
         if (cpu_wrote) {  // the memory holds something else now
             if (trace_draws(d)) trace_line(strf("dropped %u depth=%08X\n", d.swaps, data));
@@ -3295,7 +3388,7 @@ const Device::CachedTexture* depth_texture(rt::Context& c, Device& d, uint32_t t
             d.depth_targets.erase(it);
             return nullptr;
         }
-        dt.checked_swap = d.swaps, dt.checked_epoch = d.memory_epoch;
+        dt.checked_swap = d.swaps, dt.checked_epoch = d.memory_epoch, dt.seen = seen_now(d, since);
     }
     if (!dt.packed.id || dt.packed.width != w || dt.packed.height != h) {
         if (dt.packed.id) d.renderer->destroy_texture(dt.packed.id);
@@ -3751,6 +3844,7 @@ typename Map::mapped_type* find_kept(const Device& d, Map& m, uint64_t key) {
 struct StageBinding {
     const Device::CachedTexture* t[4] = {};
     uint32_t levels[4] = {};
+    int32_t shift[4] = {};  // CachedTexture::level_shift
     uint32_t textures[4] = {};
     gfx::SamplerDesc samplers[4];
     uint8_t dims[4] = {};
@@ -3786,11 +3880,12 @@ StageBinding bind_stage_textures(rt::Context& c, Device& d, const char* fn, uint
         if (!tex || !(kSamples >> mode & 1)) continue;
         const Device::CachedTexture* t = stage_texture(c, d, fn, tex, stage);
         const uint32_t levels = std::max(1u, ld(c, tex + 12) >> 16 & 0xF);
-        b.t[stage] = t, b.levels[stage] = levels;
+        b.t[stage] = t, b.levels[stage] = levels, b.shift[stage] = t->level_shift;
         b.dims[stage] = uint8_t(t->dims);
         b.textures[stage] = t->id;
-        b.samplers[stage] = last && last->t[stage] == t && last->levels[stage] == levels ? last->samplers[stage]
-                                                                                        : stage_sampler(c, fn, stage, *t, levels);
+        b.samplers[stage] = last && last->t[stage] == t && last->levels[stage] == levels && last->shift[stage] == t->level_shift
+                                ? last->samplers[stage]
+                                : stage_sampler(c, fn, stage, *t, levels);
         if (t->linear) {  // the hardware addresses linear textures in texels
             b.scale[stage][0] = 1.0f / float(t->width);
             b.scale[stage][1] = 1.0f / float(t->height);
@@ -4204,6 +4299,7 @@ bool check_state_cache() {
 }
 struct StateCache {
     uint64_t device = 0;  // the Device's serial it is for
+    uint64_t dropped = 0;  // its textures_dropped when made (it points at textures)
     bool valid = false;
     StateInputs in;
     Translated tr;
@@ -4211,7 +4307,7 @@ struct StateCache {
 };
 StateCache& state_cache(const Device& d) {
     thread_local StateCache cache;
-    if (cache.device != d.serial) cache.valid = false, cache.device = d.serial;
+    if (cache.device != d.serial || cache.dropped != d.textures_dropped) cache.valid = false, cache.device = d.serial, cache.dropped = d.textures_dropped;
     return cache;
 }
 void compare_translations(const Device& d, const char* fn, StateCache& sc, const Translated& fresh) {
@@ -4419,13 +4515,24 @@ void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertic
     // menus' and pages' pictures and text), and where on screen across.
     bool flat = false;
     float flat_x0 = 0, flat_x1 = 0, flat_y0 = 0, flat_y1 = 0;
-    if (const int* at = v.attr[0].empty() ? nullptr : tr.position_at; at && *at >= 0) {
+    // (Positions in the vertex arena are converted again for it: attr[0] is
+    // then what an earlier draw left there, whose place, or memory past its
+    // end, was taken for this one's.)
+    const bool in_arena = v.arena[0] != gfx::DrawCmd::kNoArena;
+    const bool placed = in_arena ? v.positions != nullptr : (v.mask & 1) && !v.attr[0].empty();
+    if (const int* at = placed ? tr.position_at : nullptr; at && *at >= 0) {
         const float* m = &vsu[size_t(*at) * 4];  // the x row at m[0], the w row at m[12]
         if (m[12] == 0 && m[13] == 0 && m[14] == 0 && m[15] != 0) {
             const float sx = vsu[(96 - 38) * 4], ox = vsu[(96 - 37) * 4], sy = vsu[(96 - 38) * 4 + 1], oy = vsu[(96 - 37) * 4 + 1];
+            thread_local Floats converted;
+            if (in_arena) {
+                converted.resize(size_t(v.count) * 4);
+                convert_attribute_run(v.positions, v.position_stride, v.count, v.position_format, converted.data());
+            }
+            const Floats& positions = in_arena ? converted : v.attr[0];
             flat_x0 = flat_y0 = INFINITY, flat_x1 = flat_y1 = -INFINITY;
             for (uint32_t i = 0; i < v.count; ++i) {
-                const float* p = &v.attr[0][(v.constant & 1) ? 0 : size_t(i) * 4];
+                const float* p = &positions[(v.constant & 1) ? 0 : size_t(i) * 4];
                 const float x = (p[0] * m[0] + p[1] * m[1] + p[2] * m[2] + p[3] * m[3]) * sx / (p[3] * m[15]) + ox;
                 const float y = (p[0] * m[4] + p[1] * m[5] + p[2] * m[6] + p[3] * m[7]) * sy / (p[3] * m[15]) + oy;
                 flat_x0 = std::min(flat_x0, x), flat_x1 = std::max(flat_x1, x);
@@ -4733,13 +4840,17 @@ void draw_vertices_up(rt::Context& c) {
     for (uint32_t n = 0; n < 16; ++n) {
         if (!sl[n].bytes) continue;
         v.mask |= 1u << n;
-        v.attr[n].resize(size_t(count) * 4);
-        uint8_t buf[16];
-        for (uint32_t i = 0; i < count; ++i) {
-            const uint32_t at = data + stride * i + sl[n].offset;
-            for (uint32_t b = 0; b < sl[n].bytes; ++b) buf[b] = rt::ld8(mem(c), at + b, 0);
-            convert_attribute(buf, sl[n].format, &v.attr[n][size_t(i) * 4]);
+        if (!count) {
+            v.attr[n].clear();
+            continue;
         }
+        // Checked whole, then read in place (as vertex_arrays).
+        const uint32_t at = data + sl[n].offset;
+        const uint64_t span = uint64_t(stride) * (count - 1) + sl[n].bytes;
+        if (uint64_t(at) + span > 0x100000000ull) unmodelled(fn, strf("vertex attribute %u runs past 4 GB", n));
+        rt::check(mem(c), at, span, 0);
+        v.attr[n].resize(size_t(count) * 4);
+        convert_attribute_run(mem(c).base + at, stride, count, sl[n].format, v.attr[n].data());
     }
     issue_draw(c, d, fn, primitive, std::move(v), identity_sequence(count), false);
     const uint32_t flags = ld(c, g_device_storage + 8);
@@ -5193,14 +5304,8 @@ void get_projection_viewport_matrix(rt::Context& c) {
 // VOID FASTCALL D3DDevice_SetRenderState_Simple(DWORD Method, DWORD Value):
 // the GPU method and value for a render state that maps straight onto one.
 // The game's inline SetRenderState has already stored the D3D value in
-// D3D__RenderState, which the renderer reads; the method is kept for the
-// states that have no table entry.
-std::map<uint32_t, uint32_t>& simple_methods() {
-    static std::map<uint32_t, uint32_t> m;
-    return m;
-}
+// D3D__RenderState, which the renderer reads: nothing is left to do.
 void set_render_state_simple(rt::Context& c) {
-    simple_methods()[c.ecx] = c.edx;
     ret(c, c.eax, 0);
 }
 

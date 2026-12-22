@@ -264,9 +264,11 @@ void write_file(const std::filesystem::path& path, std::string_view s) {
         }
     }
     std::ofstream f(path, std::ios::binary);
-    if (!f || !f.write(s.data(), std::streamsize(s.size()))) throw Failure{"cannot write " + qilin::utf8_path(path)};
-    // The last bytes reach the file at the close: a full disk shows there,
-    // and a cut-off generated file would otherwise fail later, in the compiler.
+    if (!f) throw Failure{"cannot write " + qilin::utf8_path(path)};
+    // The last bytes reach the file at the close: a full disk shows there or
+    // in the write, and a cut-off generated file would otherwise fail later,
+    // in the compiler.
+    f.write(s.data(), std::streamsize(s.size()));
     f.close();
     if (!f) throw Failure{"cannot finish writing " + qilin::utf8_path(path) + " (is the disk full?)"};
 }
@@ -523,6 +525,26 @@ int cmd_lift(const Xbe& xbe, std::span<const uint8_t> file, const game::Selected
     if (g_supported && !g_relocated) {
         for (const uint32_t address : game::kShadowHooks) {
             if (!cfg.functions().contains(address)) throw Failure{std::format("no function starts at {:08X}, which game.hpp's kShadowHooks names", address)};
+            conv.before_entry.insert(address);
+            conv.after_return.insert(address);
+        }
+        for (const uint32_t address : game::kTimeWorldHooks) {
+            if (!cfg.functions().contains(address)) throw Failure{std::format("no function starts at {:08X}, which game.hpp's kTimeWorldHooks names", address)};
+            conv.before_entry.insert(address);
+            conv.after_return.insert(address);
+        }
+        for (const uint32_t address : game::kTimeActorHooks) {
+            if (!cfg.functions().contains(address)) throw Failure{std::format("no function starts at {:08X}, which game.hpp's kTimeActorHooks names", address)};
+            conv.before_entry.insert(address);
+            conv.after_return.insert(address);
+        }
+        for (const uint32_t address : game::kTimeUiHooks) {
+            if (!cfg.functions().contains(address)) throw Failure{std::format("no function starts at {:08X}, which game.hpp's kTimeUiHooks names", address)};
+            conv.before_entry.insert(address);
+            conv.after_return.insert(address);
+        }
+        for (const uint32_t address : game::kTimeMoreHooks) {
+            if (!cfg.functions().contains(address)) throw Failure{std::format("no function starts at {:08X}, which game.hpp's kTimeMoreHooks names", address)};
             conv.before_entry.insert(address);
             conv.after_return.insert(address);
         }

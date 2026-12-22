@@ -1,6 +1,7 @@
 #include "xiso.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <fstream>
 #include <memory>
@@ -8,6 +9,7 @@
 #include <map>
 #include <set>
 #include <system_error>
+#include <thread>
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -140,6 +142,18 @@ std::expected<fs::path, std::string> extraction_stage(const fs::path& dest) {
         if (ec && ec != std::errc::file_exists) return std::unexpected(path_error("cannot create", stage, ec));
     }
     return std::unexpected("cannot make a temporary extraction directory in " + utf8_path(parent));
+}
+
+// The finished file over its destination. On Windows a virus scanner often
+// holds a file just written for a moment: tried again for up to two seconds.
+void put_in_place(const fs::path& from, const fs::path& to, std::error_code& ec) {
+    fs::rename(from, to, ec);
+#if defined(_WIN32)
+    for (int n = 0; n < 40 && (ec.value() == ERROR_ACCESS_DENIED || ec.value() == ERROR_SHARING_VIOLATION); ++n) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        fs::rename(from, to, ec);
+    }
+#endif
 }
 
 }  // namespace
@@ -340,7 +354,7 @@ std::expected<void, std::string> Xiso::copy(const XisoFile& f, std::ostream& out
         const auto chunk = buffer.first(size_t(std::min<uint64_t>(buffer.size(), f.size - pos)));
         if (!read_(f.offset + pos, chunk)) return std::unexpected("cannot read " + f.path);
         out.write(reinterpret_cast<const char*>(chunk.data()), std::streamsize(chunk.size()));
-        if (!out) return std::unexpected("cannot write " + f.path);
+        if (!out) return std::unexpected("cannot write " + f.path + " (is the disk full?)");
         pos += chunk.size();
     }
     return {};
@@ -376,6 +390,18 @@ std::expected<XisoExtraction, std::string> extract_xiso(const Xiso& disc, const 
     if (const auto status = extraction_status(root); !status) return std::unexpected(status.error());
     const fs::path output_root = fs::canonical(root, ec);
     if (ec) return std::unexpected(path_error("cannot open", root, ec));
+    // A disc is several gigabytes: said before the copy, not when the disk is
+    // full. Files already there give their space back as they are replaced.
+    uint64_t needed = 0;
+    for (const auto& [file, relative] : entries) {
+        if (file->directory) continue;
+        const auto there = fs::file_size(output_root / relative, ec);
+        if (ec || there < file->size) needed += file->size - (ec ? 0 : there);
+    }
+    if (const auto space = fs::space(output_root, ec); !ec && space.available < needed)
+        return std::unexpected(strf("not enough free space in %s: the disc's files need %llu MB more, and %llu MB are free",
+                                    utf8_path(output_root).c_str(), static_cast<unsigned long long>((needed >> 20) + 1),
+                                    static_cast<unsigned long long>(space.available >> 20)));
     std::vector<uint8_t> buffer(1u << 20);
     XisoExtraction result;
     for (const auto& [file, relative] : entries) {
@@ -404,8 +430,8 @@ std::expected<XisoExtraction, std::string> extract_xiso(const Xiso& disc, const 
         if (!stream) return std::unexpected("cannot open a temporary output file for " + utf8_path(dest));
         if (const auto copied = disc.copy(*file, stream, buffer); !copied) return std::unexpected(copied.error());
         stream.close();
-        if (!stream) return std::unexpected("cannot finish writing " + utf8_path(dest));
-        fs::rename(staged.file, dest, ec);
+        if (!stream) return std::unexpected("cannot finish writing " + utf8_path(dest) + " (is the disk full?)");
+        put_in_place(staged.file, dest, ec);
         if (ec) return std::unexpected(path_error("cannot replace", dest, ec));
         ++result.files;
         result.bytes += file->size;

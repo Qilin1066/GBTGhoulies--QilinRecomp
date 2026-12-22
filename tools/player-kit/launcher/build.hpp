@@ -62,10 +62,11 @@ std::expected<std::string, std::string> build_identity(const Kit& kit);
 // A digest is remembered only for a file last changed more than two seconds
 // before it was read (the change time's resolution: an edit in the same tick
 // as the reading can't hide), and never where file_stamp knows nothing.
-// Builds don't use it: they read everything.
+// A build reads everything once (reuse = false: nothing remembered from
+// before is believed), then only what changed during it.
 class FileDigests {
 public:
-    explicit FileDigests(std::filesystem::path file);
+    explicit FileDigests(std::filesystem::path file, bool reuse = true);
     std::expected<std::string, std::string> digest(const std::filesystem::path& path, const std::atomic<bool>* cancel = nullptr);
     // Writes the entries used since loading, and those loaded for other
     // files that are still there, if that differs from what was loaded.
@@ -73,6 +74,7 @@ public:
 
 private:
     std::filesystem::path file_;
+    bool reuse_;
     std::map<std::string, std::string, std::less<>> known_, used_;  // "path|stamp" -> digest
 };
 

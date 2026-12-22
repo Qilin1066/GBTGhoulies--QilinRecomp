@@ -234,6 +234,12 @@ What changes for a game of several:
 
 ## Changes that need the projects
 
+- Launcher 22: **nothing for projects to do**; copy the folder again.
+  - A first build reads the disc once: a build remembers the digests it reads (`input-hashes.txt`, believing none from before), so its own check at the end and the next start read only what changed since, and an image just unpacked isn't read again unless its stamp changed.
+  - A compiler that runs out of memory beside the others no longer fails the build: its file is compiled again on its own after them. One that does so alone says to close other programs.
+  - Windows: putting the finished game in place, and its record, is tried again for up to two seconds while a virus scanner holds the new program.
+  - An update without room for it is said before the download, and one that fails with the disk full says so.
+  - Linux and macOS crash reports write the player's home folder as `$HOME`, as Windows' do `%USERPROFILE%`.
 - Launcher 21: for projects with `dolphin_images`, **add a Dolphin row to `recomplauncher.json`** (below), and **`native_images = rvz;wia`** once the recompiler has `extract` (exit 4 for an image it can't read); everyone else copies the folder again, nothing to do. On Windows `launcher.cmake` now fetches the 7-Zip 25.01 source (pinned) for its public-domain 7z decoder.
   - `input_inside` (game.txt, optional, above): a game folder chosen by something inside it, the disc's `sys` folder or its `sys/main.dol`, is taken for the folder (Wii projects: `input_inside = sys/main.dol`). Nothing changes for a project that doesn't set it, nor in the identify contract.
   - `build_time` (game.txt, optional): the first build's length as the README gives it; the launcher said "a few minutes, up to 15" for every game, though some take half an hour or more. A compile, link or recompiler step that fails because the drive filled up now says so ("The disk is full: drive C: has 12 MB free. ..."), from the tool's log or the space left, not only "failed (exit code 1)".

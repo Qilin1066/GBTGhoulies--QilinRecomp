@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cstdlib>
 #include <filesystem>
 #include <string>
 #include <string_view>
@@ -35,6 +36,11 @@ public:
         std::ranges::transform(profile_, profile_.begin(), normalized);
         while (profile_.ends_with('/')) profile_.pop_back();
         if (profile_.size() <= 2) profile_.clear();
+#else
+        const char* const home = std::getenv("HOME");
+        if (!home || *home != '/') return;
+        profile_ = home;
+        while (profile_.ends_with('/')) profile_.pop_back();
 #endif
     }
 
@@ -46,7 +52,11 @@ public:
 
     void redact(std::string& text) const {
         if (!active()) return;
+#ifdef _WIN32
         constexpr std::string_view marker = "%USERPROFILE%";
+#else
+        constexpr std::string_view marker = "$HOME";
+#endif
         std::string redacted;
         std::size_t copied = 0;
         for (std::size_t at = 0; at + profile_.size() <= text.size();) {
@@ -71,8 +81,10 @@ public:
 
 private:
     static char normalized(char c) {
+#ifdef _WIN32
         if (c == '\\') return '/';
         if (c >= 'A' && c <= 'Z') return static_cast<char>(c + ('a' - 'A'));
+#endif
         return c;
     }
 

@@ -14,6 +14,7 @@
 #include <set>
 #include <system_error>
 #include <thread>
+#include <utility>
 #include <vector>
 #if defined(_WIN32)
 #include <process.h>
@@ -87,7 +88,7 @@ std::expected<FileList, std::string> files_under(const fs::path& root, bool opti
 
 }  // namespace
 
-FileDigests::FileDigests(fs::path file) : file_(std::move(file)) {
+FileDigests::FileDigests(fs::path file, bool reuse) : file_(std::move(file)), reuse_(reuse) {
     const auto text = read_file(file_, 16 * 1024 * 1024);
     if (!text) return;
     for (std::string_view rest = *text; !rest.empty();) {
@@ -109,7 +110,7 @@ std::expected<std::string, std::string> FileDigests::digest(const fs::path& path
     const std::string key = before ? show(absolute) + "|" + before->key : std::string();
     if (!key.empty() && key.find('\n') == std::string::npos) {
         if (const auto it = used_.find(key); it != used_.end()) return it->second;
-        if (const auto it = known_.find(key); it != known_.end()) {
+        if (const auto it = known_.find(key); reuse_ && it != known_.end()) {
             used_.emplace(key, it->second);
             return it->second;
         }
@@ -441,6 +442,22 @@ std::string disk_full_note(const fs::path& work, const fs::path& tool_log) {
            make_room_advice();
 }
 
+// Whether a compiler that failed ran out of memory: its log says so (Clang's
+// and GCC's words, or their report of the system killing a part of them), or
+// how it ended does (SIGKILL; Windows: no quota or commit left).
+bool out_of_memory(const fs::path& tool_log, unsigned long code) {
+#if defined(_WIN32)
+    if (code == 0xC0000017ul || code == 0xC000012Dul) return true;
+#else
+    if (code == 128 + 9) return true;
+#endif
+    std::string said = tail(tool_log, 40);
+    for (char& c : said) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return std::ranges::any_of(std::array{"out of memory", "outofmemory", "bad_alloc", "cannot allocate memory", "not enough memory",
+                                          "paging file is too small", "execute command: killed", "killed signal terminated"},
+                               [&](const char* words) { return said.contains(words); });
+}
+
 std::expected<std::string, std::string> build_identity(const Kit& kit) {
     // What the link reads (the library, the flags), what decides the lifted
     // code (qilin.exe), the compiler and headers, game.txt and this launcher.
@@ -724,12 +741,17 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
         std::atomic<bool> broken{false};
         std::mutex error_mutex;
         std::string error;
+        // Files whose compiler ran out of memory beside the others: compiled
+        // again after them, one at a time, with the memory to itself.
+        std::vector<const Source*> starved;
+        std::atomic<bool> alone{jobs == 1};
         const auto worker = [&] {
             for (;;) {
                 if (broken || cancel) return;
                 const std::size_t i = next++;
                 if (i >= misses.size()) return;
                 const Source& s = *misses[i];
+                bool no_memory = false;
                 const fs::path object = obj / from_utf8(s.stem + ".o");
                 std::error_code rm;
                 std::string disk_full;  // read from the compiler's output before the log takes it
@@ -745,15 +767,22 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
                     cc.args.insert(cc.args.end(), {"-c", job.gen + "/" + s.name, "-o", job.obj + "/" + s.stem + ".o"});
                     const auto result = run(cc);
                     if (!result || *result != 0) disk_full = disk_full_note(work, cc.out);
+                    no_memory = result && *result != 0 && disk_full.empty() && out_of_memory(cc.out, *result);
                     log.tool(cc, cc.out, result ? describe_exit(*result) : result.error());
                     return result;
                 }();
                 if (!code || *code != 0 || !nonempty_file(object)) {
                     if (cancel) return;
                     const std::lock_guard lock(error_mutex);
+                    if (no_memory && !alone) {
+                        log.line("Out of memory: " + s.name + " is compiled again on its own after the others.");
+                        starved.push_back(&s);
+                        continue;
+                    }
                     if (!broken.exchange(true)) {
                         const std::string reason = !code ? code.error() : *code != 0 ? describe_exit(*code) : "the compiler produced no object";
-                        error = "Compiling " + s.name + " failed (" + reason + ")." + disk_full + job.see_log;
+                        error = "Compiling " + s.name + " failed (" + reason + ")." + disk_full +
+                                (no_memory ? " This computer ran out of memory: close other programs, then try again." : "") + job.see_log;
                     }
                     return;
                 }
@@ -796,6 +825,12 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
         if (worker_error)
             log.line("Could not start all compiler workers (" + worker_error.message() + "). Used " +
                      std::to_string(std::max<std::size_t>(1, pool.size())) + " instead.");
+        if (!starved.empty() && !broken && !cancel) {
+            misses = std::exchange(starved, {});
+            next = 0;
+            alone = true;
+            worker();
+        }
         if (cancel) return std::unexpected(std::string("The build was stopped."));
         if (broken) return std::unexpected(error);
     }
@@ -938,7 +973,8 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
     const auto identity = build_identity(kit);
     if (!identity) return failed(identity.error());
     log.line("Kit: " + *identity);
-    const auto input_identity = build_input_identity(input, &cancel);
+    FileDigests digests(kit.user / "input-hashes.txt", false);
+    const auto input_identity = build_input_identity(input, &cancel, &digests);
     if (cancel) return stopped();
     if (!input_identity) return failed(input_identity.error());
 
@@ -1047,7 +1083,11 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
     // Link.
     progress.stage = Stage::Linking;
     const fs::path linked = work / "obj" / from_utf8(kit.exe);  // moved to work/<exe> below
-    fs::remove(long_path(linked), ec);
+    settled([&] {
+        ec.clear();
+        fs::remove(long_path(linked), ec);
+        return !ec;
+    }, cancel);
     if (ec) return failed("Can't remove the previous linker output " + show(linked) + ": " + ec.message() + ".");
     {
         Command link = compiler_tool(ldflags, work / "logs" / "link.log");
@@ -1066,7 +1106,8 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
         }
     }
 
-    const auto final_input_identity = build_input_identity(input, &cancel);
+    // (what hasn't changed since it was read above, by its stamp, isn't read again)
+    const auto final_input_identity = build_input_identity(input, &cancel, &digests);
     if (cancel) return stopped();
     if (!final_input_identity) return failed(final_input_identity.error());
     if (*final_input_identity != *input_identity)
@@ -1083,19 +1124,34 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
     staged += ".new";
     fs::path previous = game;
     previous += ".previous";
-    fs::remove(long_path(staged), ec);
-    fs::rename(long_path(linked), long_path(staged), ec);
+    // Each step tried again for a moment (settled): a virus scanner reads the
+    // new program as soon as it is there.
+    settled([&] {
+        fs::remove(long_path(staged), ec);
+        fs::rename(long_path(linked), long_path(staged), ec);
+        return !ec;
+    }, cancel);
     if (ec) return failed("Can't move the game into " + show(work) + ": " + ec.message() + ".");
     if (cancel) {
         fs::remove(long_path(staged), ec);
         return stopped();
     }
-    if (const auto replaced = swap_in(game, staged, previous); !replaced) {
+    std::expected<void, std::string> replaced;
+    settled([&] {
+        replaced = swap_in(game, staged, previous);
+        return replaced.has_value();
+    }, cancel);
+    if (!replaced) {
         fs::remove(long_path(staged), ec);
         return failed("Can't replace " + kit.exe + " (" + replaced.error() + "). If the game is still running, close it and try again.");
     }
     const auto record = *identity + "\n" + *input_identity + "\n" + *executable_identity + "\n";
-    if (const auto stamp = write_file(work / "built-with.txt", record); !stamp) {
+    std::expected<void, std::string> stamp;
+    settled([&] {
+        stamp = write_file(work / "built-with.txt", record);
+        return stamp.has_value();
+    }, cancel);
+    if (!stamp) {
         if (had_game) {
             const auto restored = rename_over(long_path(previous), long_path(game));
             if (!restored)
@@ -1106,6 +1162,7 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
         }
         return failed(stamp.error());
     }
+    digests.save();  // the next start needn't read the disc again
     trim_cache(kit.cache(), options.cache_bytes.value_or(kit.cache_mb << 20));
     log.line("Built " + kit.exe + ": " + std::to_string(progress.cached.load()) + " of " + std::to_string(progress.total.load()) +
              " files from the cache.");

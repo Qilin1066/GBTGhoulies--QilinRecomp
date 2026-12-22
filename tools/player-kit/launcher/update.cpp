@@ -10,6 +10,7 @@
 #include <thread>
 #include <vector>
 
+#include "build.hpp"
 #include "kit_text.hpp"
 #include "platform.hpp"
 #include "process.hpp"
@@ -134,6 +135,14 @@ std::expected<void, std::string> check_download_version(const fs::path& folder, 
     return {};
 }
 
+// " The disk is full..." after a step that failed with almost nothing left where it wrote, else "".
+std::string full_note(const fs::path& staging) {
+    std::error_code ec;
+    const auto space = fs::space(long_path(staging), ec);
+    if (ec || space.available >= (std::uintmax_t{64} << 20)) return {};
+    return " The disk is full: free some space on it, then try again.";
+}
+
 }  // namespace
 
 std::expected<UpdateCheck, std::string> check_for_update(const Kit& kit) {
@@ -212,10 +221,14 @@ std::expected<fs::path, std::string> install_update(const Kit& kit, const Releas
 
     // Download.
     progress.total = release.asset_size > 0 ? static_cast<std::uint64_t>(release.asset_size) : 0;
+    // The download and at least as much again unpacked: less than that can't work.
+    if (const auto space = fs::space(long_path(staging), ec); !ec && space.available / 2 < progress.total)
+        return give_up("The update needs over " + show_bytes(progress.total * 2) + " free beside this folder, and there are " +
+                       show_bytes(space.available) + ". Free some space, then try again.");
     const fs::path archive = staging / from_utf8(release.asset_name);
     if (const auto got = download(release.asset_url, archive, progress.received, cancel); !got) {
         if (cancel) return give_up("The update was stopped.");
-        return give_up("The download failed: " + got.error() + ".");
+        return give_up("The download failed: " + got.error() + "." + full_note(staging));
     }
     if (cancel) return give_up("The update was stopped.");
     const auto stored_size = fs::file_size(long_path(archive), ec);
@@ -245,7 +258,7 @@ std::expected<fs::path, std::string> install_update(const Kit& kit, const Releas
     if (!unpacked) {
         const std::string detail = tail(unpack_log, 20);
         note_update(kit, release, "Unpacking failed: " + unpacked.error() + "\n" + detail);
-        return give_up("Unpacking the download failed (" + unpacked.error() + ").");
+        return give_up("Unpacking the download failed (" + unpacked.error() + ")." + full_note(staging));
     }
 
     // A move that fails while undoing one leaves a state the player must be

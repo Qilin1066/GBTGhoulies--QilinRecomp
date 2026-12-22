@@ -67,10 +67,18 @@ wide screens and where its corners sit, the render resolution, SMAA, AMD
 FSR 1, AMD FSR 3 and its frame generation, a CRT look, vsync, the frame
 rate, frame times on F3, the characters' shadows, texture filtering,
 texture packs and saving the game's textures, the graphics card in use;
-"Original" shows the console's picture for comparison), the controls (rumble and its strength, the
-sticks' dead zone, the keyboard's keys and the controller's buttons, each
-set by pressing it) and the game (volume, muting while another window is
-in front, stereo or 5.1, the sound device, the language).
+the menu's text size, pausing when another window takes the focus;
+"Original" shows the console's picture for comparison), the controls
+(rumble and its strength, the sticks' dead zone, pausing when a controller
+is disconnected, the keyboard's keys and the controller's buttons, each set
+by pressing it) and the game (volume, muting while another window is in
+front, stereo or 5.1, the sound device, the language). A controller's
+shoulder buttons turn the menu's pages.
+Back and Start are View and Menu on newer Xbox controllers, Create (or
+Share) and Options on PlayStation's, - and + on Nintendo's.
+A controller the menu lists as not known: put a gamecontrollerdb.txt with
+its mapping (SDL's community list on GitHub has thousands) in the folder of
+the settings, below, and start the game again.
 If shadows slow the game down, lower Shadow resolution, Shadow softness,
 Shadow distance or Most shadows at once on the Display page.
 F11 or Alt+Enter: full screen. The window can be resized: the picture keeps

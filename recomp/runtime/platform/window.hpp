@@ -8,10 +8,13 @@
 #pragma once
 
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <string>
 #include <vector>
+
+#include "window_place.hpp"
 
 struct SDL_Window;
 union SDL_Event;
@@ -26,8 +29,10 @@ public:
     // main display, ready for a Vulkan surface. Returns null on failure.
     // `hidden`: never shown (nor focused), for checks run without a person:
     // it is drawn and presented to all the same.
+    // `place_file`: where the window's place and size are kept between runs
+    // (window_place.hpp); empty: it opens in the middle of the main display.
     static std::unique_ptr<Window> create(const std::string& title, uint32_t width, uint32_t height, bool fullscreen,
-                                          std::string* error, bool hidden = false);
+                                          std::string* error, bool hidden = false, const std::filesystem::path& place_file = {});
     ~Window();
     Window(const Window&) = delete;
     Window& operator=(const Window&) = delete;
@@ -51,12 +56,21 @@ public:
     // this window or quitting the process always requests runtime shutdown.
     // On desktop, F11 and Alt+Enter toggle fullscreen.
     void pump(Input* input = nullptr, const std::function<bool(const SDL_Event&)>& hook = {});
+    // The mouse pointer is hidden over the window once the mouse has rested
+    // a few seconds (it lay over the picture for the whole game, in full
+    // screen too), and is back as it moves. `on`: kept, for the settings menu.
+    void keep_pointer(bool on) { keep_pointer_ = on; }
     bool fullscreen() const;
     bool set_fullscreen(bool on);  // false if the system refused (logged)
     // F11 or Alt+Enter switched full screen since the last call: true once,
     // with *on what was asked for (the window may still be on its way), so
     // the setting can follow it.
     bool take_fullscreen_switch(bool* on);
+    // `on_held` is told (inside pump, on its thread) when the system keeps
+    // that thread from returning, true, and when it's over, false: a drag of
+    // the window's frame on Windows, the app out of the front on Android.
+    void set_on_held(std::function<void(bool)> on_held) { on_held_ = std::move(on_held); }
+    void held(bool on);  // (the system's callbacks')
     ::SDL_Window* sdl() const { return window_; }
     bool quit_requested() const { return quit_; }
 #if defined(QILIN_IOS)
@@ -80,7 +94,22 @@ private:
     Window() = default;
     ::SDL_Window* window_ = nullptr;
     bool quit_ = false;
+    bool keep_pointer_ = false;
+    uint64_t pointer_until_ = 0;  // SDL's milliseconds: the pointer shows until then
     bool fullscreen_switched_ = false, fullscreen_asked_ = false;  // (take_fullscreen_switch)
+    std::function<void(bool)> on_held_;
+    bool held_ = false;
+    bool focus_checked_ = false;
+    // The window's place as kept (note_place), and whether it's the player's
+    // (from the file, or moved since) or only where the window opened by
+    // itself. seen_: the last look's, and since when it's so.
+    void note_place();
+    std::filesystem::path place_file_;
+    WindowPlace place_, seen_;
+    bool place_kept_ = false;
+    uint64_t seen_at_ = 0;
+    uint32_t place_display_ = 0;  // SDL's display id, maximised or full screen
+    bool place_failed_ = false;
 #if defined(QILIN_IOS)
     void* metal_view_ = nullptr;  // SDL_MetalView, its layer the surface's (create_surface)
 #endif

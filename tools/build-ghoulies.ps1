@@ -66,6 +66,43 @@ function Test-DiscImage([string]$path) {
     (Test-Path -LiteralPath $path -PathType Leaf) -and ([IO.Path]::GetExtension($path) -in @(".iso", ".xiso"))
 }
 
+# One file by two paths: the same path, or (a project folder reached through
+# a link) a file with the same times.
+function Test-SameFile([string]$a, [string]$b) {
+    if ($a.Replace('\', '/') -eq $b.Replace('\', '/')) { return $true }
+    if (-not (Test-Path -LiteralPath $a -PathType Leaf) -or -not (Test-Path -LiteralPath $b -PathType Leaf)) { return $false }
+    $x = Get-Item -LiteralPath $a -Force
+    $y = Get-Item -LiteralPath $b -Force
+    return $x.CreationTimeUtc -eq $y.CreationTimeUtc -and $x.LastWriteTimeUtc -eq $y.LastWriteTimeUtc
+}
+
+# Why a build folder's CMakeCache.txt can't be used any more, or nothing:
+# CMake refuses one whose project folder was moved or renamed, or whose
+# Visual Studio was removed since.
+function Get-StaleCacheReason([string]$build, [string]$root) {
+    $cache = Join-Path $build "CMakeCache.txt"
+    if (-not (Test-Path -LiteralPath $cache -PathType Leaf)) { return "" }
+    $said = @{}
+    foreach ($line in (Get-Content -LiteralPath $cache -Encoding UTF8)) {
+        if ($line -match '^(CMAKE_HOME_DIRECTORY|CMAKE_CACHEFILE_DIR|CMAKE_GENERATOR_INSTANCE):INTERNAL=(.+)$') { $said[$Matches[1]] = $Matches[2] }
+    }
+    foreach ($place in @(@("CMAKE_HOME_DIRECTORY", $root, "CMakeLists.txt"), @("CMAKE_CACHEFILE_DIR", $build, "CMakeCache.txt"))) {
+        $was = $said[$place[0]]
+        if ($was -and -not (Test-SameFile "$was/$($place[2])" "$($place[1])/$($place[2])")) { return "the project folder was moved (it was built at $was)" }
+    }
+    $instance = $said["CMAKE_GENERATOR_INSTANCE"]
+    if ($instance -and -not (Test-Path -LiteralPath $instance)) { return "the Visual Studio it was made with ($instance) isn't there any more" }
+    return ""
+}
+
+# Runs a program for its exit code ($LASTEXITCODE) and returns what it said.
+# Windows PowerShell makes an error of each line written to a redirected
+# error stream, which "Stop" would end the script with.
+function Invoke-Quietly([string]$program, [string[]]$arguments) {
+    $ErrorActionPreference = "Continue"
+    return ((& $program @arguments 2>&1 | ForEach-Object { "$_" }) -join "`n").Trim()
+}
+
 $log = Join-Path $build "run.log"
 $errors = Join-Path $build "run-errors.log"
 $onWindows = ($PSVersionTable.PSEdition -eq "Desktop") -or $IsWindows   # Windows PowerShell 5.1 has no $IsWindows
@@ -128,6 +165,10 @@ function Select-DiscFolder {
 # Until it is a folder holding default.xbe: says what's wrong with the one
 # given, then asks for another.
 function Resolve-DiscFolder([string]$folder) {
+    # default.xbe itself, given for its folder.
+    if ($folder -and [IO.Path]::GetFileName($folder) -eq "default.xbe" -and (Test-Path -LiteralPath $folder -PathType Leaf)) {
+        $folder = [IO.Path]::GetDirectoryName((Resolve-Path -LiteralPath $folder).ProviderPath)
+    }
     while (-not $folder -or -not (Test-Path -LiteralPath (Join-Path $folder "default.xbe") -PathType Leaf)) {
         if ($folder -and (Test-DiscImage $folder)) {
             Write-Host "$folder is an Xbox disc image: the source build takes the extracted disc. Extract it (extract-xiso, xdvdfs, or this project's 'qilin extract <image> --out <folder>') and choose that folder." -ForegroundColor Yellow
@@ -177,6 +218,17 @@ function Add-Tool([string]$name, [string[]]$folders) {
     }
     return $false
 }
+$stale = Get-StaleCacheReason $build $root
+if ($stale) {
+    Write-Host "Setting the build up again: $stale." -ForegroundColor Yellow
+    # CMake's own files only: the recompiled code and the chosen disc stay.
+    $old = @((Join-Path $build "CMakeCache.txt"), (Join-Path $build "CMakeFiles"))
+    $old += @(Get-ChildItem -LiteralPath (Join-Path $build "_deps") -Directory -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -like "*-subbuild" } | ForEach-Object { $_.FullName })
+    foreach ($path in $old) {
+        if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Recurse -Force }
+    }
+}
 $generator = ""
 if ($onWindows) {
     $vs = ""
@@ -221,9 +273,12 @@ if ($Pull) {
     Write-Host "== Getting the latest code" -ForegroundColor Cyan
     if (-not (Get-Command git -ErrorAction SilentlyContinue)) { throw "Git isn't installed, so the code can't be updated." }
     # Each reason a pull can't be done, said as it is.
-    & git -C $root rev-parse --is-inside-work-tree 2>$null | Out-Null
+    $said = Invoke-Quietly "git" @("-C", $root, "rev-parse", "--is-inside-work-tree")
+    if ($LASTEXITCODE -ne 0 -and $said -match "dubious ownership") {
+        throw "Git won't use this folder, because another Windows account owns it. To allow it, run: git config --global --add safe.directory `"$($root.Replace('\', '/'))`""
+    }
     if ($LASTEXITCODE -ne 0) { throw "this folder isn't a git clone (a downloaded .zip, say), so it can't update itself: get the project with 'git clone https://github.com/Qilin1066/GBTGhoulies--QilinRecomp', or download the latest again." }
-    & git -C $root rev-parse --abbrev-ref --symbolic-full-name "@{u}" 2>$null | Out-Null
+    Invoke-Quietly "git" @("-C", $root, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}") | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "this clone's branch follows no branch on GitHub, so there's nothing to pull: 'git checkout main' first." }
     $before = & git -C $root rev-parse HEAD
     & git -C $root pull --ff-only
@@ -252,7 +307,11 @@ if ($onWindows -and -not (Test-Path -LiteralPath (Join-Path $build "CMakeCache.t
 }
 if (-not $onWindows) { $configure += "-DCMAKE_BUILD_TYPE=Release" }
 New-Item -ItemType Directory -Force -Path $gen | Out-Null
-Invoke-Step "Configuring" "cmake" $configure
+try {
+    Invoke-Step "Configuring" "cmake" $configure
+} catch {
+    throw "$_. The first build downloads SDL and other parts from GitHub: if the messages above speak of a download, check the internet connection, then start this again."
+}
 Invoke-Step "Building the recompiler" "cmake" @("--build", $build, "--config", "Release", "--target", "qilin", "--parallel")
 $qilin = Find-Built "qilin"
 if (-not $qilin) { throw "built, but qilin$exe isn't where it should be" }

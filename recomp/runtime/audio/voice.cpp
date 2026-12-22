@@ -91,8 +91,15 @@ float hrtf_tap(uint8_t t) {
 }
 
 namespace {
+// std::floor for |x| below 2^62, by the processor's truncation: baseline
+// x86-64 has no rounding instruction, and std::floor is a library call there,
+// three for every filtered sample.
+inline double floor_small(double x) {
+    const double t = double(int64_t(x));
+    return t > x ? t - 1.0 : t;
+}
 // 1/16 of a 24-bit sample (full scale 1.0 = 2^23 units), halves up.
-inline double round_step(double x) { return std::floor(x * 134217728.0 + 0.5) / 134217728.0; }
+inline double round_step(double x) { return floor_small(x * 134217728.0 + 0.5) / 134217728.0; }
 }  // namespace
 
 double Svf::frequency(uint32_t fc) {
@@ -188,7 +195,23 @@ void Voice::play(bool looping) {
     const bool was = playing_;
     if (!playing_ && (pos_ < double(play_start_) || pos_ >= double(region_end()))) pos_ = double(play_start_);
     playing_ = bytes_ != 0 || submix_;
-    if (playing_ && !was) start_envelope(), fresh_ = true;
+    if (playing_ && !was) begin();
+}
+
+// A voice starting: its envelope, its fade-in, and nothing of what it played
+// before left in its filters. (The head-related filter's last 93 samples and
+// the others' states were kept from the sound before, whose end was then
+// heard again as the next one began.)
+void Voice::begin() {
+    start_envelope();
+    fresh_ = true;
+    clear_filters();
+    hrtf_live_ = false;
+}
+
+void Voice::clear_filters() {
+    for (Svf* v : {&dls2_[0], &dls2_[1], &peq_[0], &peq_[1]}) *v = Svf{};
+    i3dl2_[0] = i3dl2_[1] = 0;
 }
 
 void Voice::stop() { playing_ = false; }
@@ -270,10 +293,7 @@ float Voice::envelope_step() {
 }
 
 void Voice::set_filter(const Filter& f) {
-    if (f.mode != filter_.mode) {
-        for (Svf* v : {&dls2_[0], &dls2_[1], &peq_[0], &peq_[1]}) *v = Svf{};
-        i3dl2_[0] = i3dl2_[1] = 0;
-    }
+    if (f.mode != filter_.mode) clear_filters();
     filter_ = f;
 }
 
@@ -439,9 +459,10 @@ bool Voice::process(const uint8_t* mem, size_t mem_size, uint32_t frames) {
     // minifloats applied as written (hrtf_tap), the far ear delayed by the
     // interaural delay.
     if (three_d.active && three_d.hrtf && ch == 1) {
-        const uint32_t itd = uint32_t(std::abs(std::clamp(three_d.itd, -63, 63)));
-        const size_t hist = 30 + 63;
-        if (hrtf_history_.size() != hist) hrtf_history_.assign(hist, 0.0f);
+        const int32_t signed_itd = std::clamp(three_d.itd, -63, 63);
+        const uint32_t itd = uint32_t(std::abs(signed_itd));
+        const size_t hist = kHrtfReach - 1;
+        if (!hrtf_live_) hrtf_history_.assign(hist, 0.0f);
         std::vector<float>& ext = hrtf_ext_;
         ext.resize(hist + frames);
         std::copy(hrtf_history_.begin(), hrtf_history_.end(), ext.begin());
@@ -455,18 +476,52 @@ bool Voice::process(const uint8_t* mem, size_t mem_size, uint32_t frames) {
         // filters over five minutes of play: in 7.96 million blocks with a
         // delay, the delayed ear's filter was the quieter one every time.)
         const int far_ear = three_d.itd > 0 ? 0 : 1;
+        // The filter changed (the sound or the listener turned): it moves from
+        // the last one over a frame, as the gains do. Switched at once, the
+        // delay's and the taps' step was a click at each change, about 30 a
+        // second for a sound moving round the listener.
+        if (hrtf_live_ && (signed_itd != hrtf_itd_ || std::memcmp(hrtf_taps_, three_d.taps, sizeof hrtf_taps_) != 0)) {
+            // What sounds now, as one filter an ear (its delay in it), a
+            // fade not yet over taken as far as it got.
+            const float w = float(hrtf_faded_) / float(kGainRampFrames);
+            for (int e = 0; e < 2; ++e) {
+                float now[kHrtfReach] = {};
+                const int delay = e == (hrtf_itd_ > 0 ? 0 : 1) ? std::abs(hrtf_itd_) : 0;
+                for (int k = 0; k < 31; ++k) now[delay + k] = hrtf_tap(hrtf_taps_[e][k]);
+                for (uint32_t k = 0; k < kHrtfReach; ++k)
+                    hrtf_from_[e][k] = hrtf_faded_ < kGainRampFrames ? hrtf_from_[e][k] + (now[k] - hrtf_from_[e][k]) * w : now[k];
+            }
+            hrtf_faded_ = 0;
+        } else if (!hrtf_live_) {
+            hrtf_faded_ = kGainRampFrames;
+        }
+        std::memcpy(hrtf_taps_, three_d.taps, sizeof hrtf_taps_);
+        hrtf_itd_ = signed_itd;
+        hrtf_live_ = true;
+        const uint32_t fade = std::min(frames, kGainRampFrames - hrtf_faded_);
         hrtf_out_.assign(size_t(frames) * 2, 0.0f);
         for (int e = 0; e < 2; ++e) {
             const uint32_t delay = e == far_ear ? itd : 0;
             float* o = &hrtf_out_[size_t(e) * frames];
-            for (uint32_t i = 0; i < frames; ++i) {
-                float acc = 0.0f;
-                const float* x = &ext[hist + i - delay];
-                for (int k = 0; k < 31; ++k) acc += taps[e][k] * x[-k];
-                o[i] = acc;
+            // Tap by tap over the block, which compilers vectorise: each
+            // output still adds its 31 products in the taps' order, so its
+            // bits are those of the sum taken frame by frame.
+            for (int k = 0; k < 31; ++k) {
+                const float t = taps[e][k];
+                const float* x = &ext[hist - delay - size_t(k)];
+                for (uint32_t i = 0; i < frames; ++i) o[i] += t * x[i];
+            }
+            for (uint32_t i = 0; i < fade; ++i) {
+                float was = 0.0f;
+                const float* x = &ext[hist + i];
+                for (int k = 0; k < int(kHrtfReach); ++k) was += hrtf_from_[e][k] * x[-k];
+                o[i] = was + (o[i] - was) * (float(hrtf_faded_ + i) / float(kGainRampFrames));
             }
         }
+        hrtf_faded_ += fade;
         std::copy(ext.end() - long(hist), ext.end(), hrtf_history_.begin());
+    } else {
+        hrtf_live_ = false;
     }
     return true;
 }
@@ -496,13 +551,7 @@ void Voice::mix(const uint8_t* mem, size_t mem_size, Bins& out, uint32_t frames,
         const int64_t mb = int64_t(volume) - headroom + bins[k].volume + (three_d.active ? three_d.bin_offset[bin] : 0);
         const float g = float(attenuation_gain(attenuation_for(mb))) / 16384.0f;
         RouteGain& gain = route_gain_[k];
-        if (fresh_ || gain.target != g) {
-            float start = gain.target;
-            if (fresh_) start = 0.0f;
-            else if (gain.target < 0.0f) start = g;
-            else if (gain.elapsed < kGainRampFrames) start = gain.at(gain.elapsed);
-            gain = {start, g, start == g ? kGainRampFrames : 0};
-        }
+        gain.aim(g, fresh_);
         if (!frames) {
             gain.elapsed = kGainRampFrames;  // a zero-frame mix explicitly settles the gain
             continue;
@@ -539,24 +588,43 @@ void Voice::mix_into(const uint8_t* mem, size_t mem_size, Voice& submix, uint32_
     if (bytes_ == 0 && !stream_) return;
     if (!process(mem, mem_size, frames)) return;
     feed(&submix, frames);
+    fresh_ = false;
 }
 
+// The gain ramps as a route's does (mix): to the hardware the submix is
+// another of the voice's bins. It was applied at once, so a 3D sound (which
+// plays through its source's submix) started, and changed volume, with a step.
 void Voice::feed(Voice* target, uint32_t frames) {
-    if (!frames) return;
-    Voice& submix = *target;
     const float g = float(attenuation_gain(attenuation_for(int64_t(volume) - headroom))) / 16384.0f;
+    RouteGain& gain = feed_gain_;
+    gain.aim(g, fresh_);
+    if (!frames) {
+        gain.elapsed = kGainRampFrames;  // settled, as in mix
+        return;
+    }
+    const uint32_t ramp = std::min(frames, kGainRampFrames - gain.elapsed);
+    Voice& submix = *target;
     const uint32_t dst = submix.format_.channels, ch = format_.channels;
     if (submix.input_.size() < size_t(frames) * dst) submix.input_.resize(size_t(frames) * dst, 0.0f);
     for (uint32_t c = 0; c < ch; ++c) {
         const float* row = &scratch_[size_t(c) * frames];
         for (uint32_t d = 0; d < dst; ++d) {
             if (dst != 1 && ch != 1 && c != d) continue;  // stereo into stereo: channel for channel
-            for (uint32_t i = 0; i < frames; ++i) submix.input_[size_t(i) * dst + d] += row[i] * g;
+            for (uint32_t i = 0; i < ramp; ++i) submix.input_[size_t(i) * dst + d] += row[i] * gain.at(gain.elapsed + i);
+            for (uint32_t i = ramp; i < frames; ++i) submix.input_[size_t(i) * dst + d] += row[i] * g;
         }
     }
+    gain.elapsed += ramp;
 }
 
 namespace {
+// std::round (halves away from zero) for |x| below 2^62 without its library
+// call, eight for every output frame: x less its whole part is exact.
+inline double round_small(double x) {
+    const int64_t whole = int64_t(x);
+    const double part = x - double(whole);
+    return double(whole + (part >= 0.5 ? 1 : 0) - (part <= -0.5 ? 1 : 0));
+}
 // The hardware's resampler (measured on a retail console, xemu pull request
 // 3105): 8-point Lagrange interpolation over the frames at −3 … +4 around
 // the cursor, the weights rounded to 1/65536; the cursor 16.16 fixed point,
@@ -567,7 +635,7 @@ void lagrange8(double t, float w[8]) {
     prefix[0] = 1, suffix[8] = 1;
     for (int j = 0; j < 8; ++j) prefix[j + 1] = prefix[j] * (t - double(j - 3));
     for (int j = 7; j >= 0; --j) suffix[j] = suffix[j + 1] * (t - double(j - 3));
-    for (int j = 0; j < 8; ++j) w[j] = float(std::round(prefix[j] * suffix[j + 1] / kDenominator[j] * 65536.0) / 65536.0);
+    for (int j = 0; j < 8; ++j) w[j] = float(round_small(prefix[j] * suffix[j + 1] / kDenominator[j] * 65536.0) / 65536.0);
 }
 double cursor_step(int32_t pitch) { return std::round(math::exp2(double(pitch) / 4096.0) * 65536.0) / 65536.0; }
 // One output frame at frame f0 + t (t in [0, 1)): frame_at(n, lr) gives frame n.
@@ -720,8 +788,7 @@ void Voice::queue_packet(uint32_t guest_addr, uint32_t bytes, uint32_t id, bool 
     if (!playing_) {
         reset_stream_cache();
         pos_ = double(queued_end_);
-        start_envelope();
-        fresh_ = true;
+        begin();
     }
     queued_end_ += frames;
     playing_ = true;

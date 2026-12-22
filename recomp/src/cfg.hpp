@@ -270,6 +270,7 @@ private:
     std::set<uint32_t> eh_unwind_;
     size_t seh_tables_ = 0, seh_excepts_ = 0;
     std::set<uint32_t> eh_roots_;
+    size_t eh_catches_ = 0;            // the C++ ones among them
     size_t eh_funcinfos_ = 0;
     size_t eh_stubs_ = 0;
     std::vector<SectionGaps> gaps_;
