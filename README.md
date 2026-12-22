@@ -8,6 +8,8 @@ A static recompilation of **Grabbed by the Ghoulies** (Rare / Microsoft Game Stu
 
 ## Your disc
 
+**Expanded support.** The launcher builds the USA, Europe/Australia (PAL), and Japan/Asia retail releases. Japan/Asia has its own runtime layout and language list.
+
 **Releases** (`recomp/src/build.hpp`, `kBuilds`):
 
 | Release | Title ID | Certificate regions | `default.xbe` | This port |
