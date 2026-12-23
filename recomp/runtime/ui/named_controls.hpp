@@ -37,7 +37,7 @@ inline std::vector<NamedControl> controls_named(std::string_view message) {
         {kCtlB, "B Button", "B"}, {kCtlB, "Drücken von B", "B"}, {kCtlB, "touche B", "B"}, {kCtlB, "botón B", "B"}, {kCtlB, "pulsante B", "B"},
         {kCtlStart, "START", ""}};
     // (A whole word: not the A of "touche Appuyez", nor START in STARTED.)
-    const auto letter = [&](size_t at) { return at < message.size() && ((uint8_t(message[at]) | 32) - 'a' < 26u || uint8_t(message[at]) >= 0x80); };
+    const auto letter = [&](size_t at) { return at < message.size() && (uint32_t(uint8_t(message[at]) | 32) - 'a' < 26u || uint8_t(message[at]) >= 0x80); };
     std::vector<std::pair<size_t, NamedControl>> found;
     for (const Name& n : kNames)
         for (size_t at = message.find(n.in); at != std::string_view::npos; at = message.find(n.in, at + 1)) {
