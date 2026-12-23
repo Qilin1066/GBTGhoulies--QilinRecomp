@@ -3,6 +3,7 @@
 // disc serves for the cache partition, a movie's pending read, a save that
 // couldn't be written) is tested on made-up folders.
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -325,6 +326,54 @@ void opening() {
     CHECK(pressed() == 1);
     CHECK(!pressed());  // once a run
 }
+
+// The book's three functions with quick_transitions: the game's speed while
+// each runs, and that it is as before after.
+void book() {
+    constexpr uint32_t kScreen = 0x546328, kBook = 0x9000, kSpeed = 0x4312C4, kUnderText = 0x546348;
+    const auto value = [](float v) { return std::bit_cast<uint32_t>(v); };
+    const auto speed = [&](uint32_t fn) {
+        float during = 0;
+        run(fn, [&] { during = std::bit_cast<float>(word(kSpeed)); });
+        CHECK(word(kSpeed) == value(0.5f));
+        return during;
+    };
+    clear();
+    set(kSpeed, value(0.5f)), set(0x5096C0, value(1.0f / 60));
+    set(g_c.esp + 4, kScreen), set(kScreen + 0x1034, kBook), set(kScreen + 4, 1), set(kUnderText, 15);
+    CHECK(speed(0x12B370) == 0.5f && word(kUnderText) == 15);  // the console's
+    g_s.quick_transitions = true;
+    // Closing: the count goes with it, its last one left to the game.
+    CHECK(speed(0x12B370) == 1.5f && word(kUnderText) == 14);
+    for (int k = 0; k < 30; ++k) speed(0x12B370);
+    CHECK(word(kUnderText) == 1);
+    set(kBook + 0xCC, 1);  // a page is read
+    CHECK(speed(0x12B370) == 0.5f);
+    set(kBook + 0xCC, 2);  // and goes
+    CHECK(speed(0x12B370) == 1.5f);
+    set(kBook + 0x10, 1);  // closed: a chapter's title waits for a button
+    CHECK(speed(0x12B370) == 0.5f);
+    set(kScreen + 4, 2);
+    CHECK(speed(0x12B370) == 0.5f);
+    set(kScreen + 4, 3);
+    CHECK(speed(0x12B370) == 1.5f);
+    // A page turned in the menus: only while there is a book that moves.
+    g_c.esi = 0xA000;
+    CHECK(speed(0x83D90) == 0.5f);
+    set(0xA000 + 0x120, kBook);
+    CHECK(speed(0x83D90) == 0.5f);
+    set(kBook + 0x10, 0);
+    CHECK(speed(0x83D90) == 1.5f);
+    // The pause menu: not while a choice is awaited.
+    for (uint32_t state = 0; state < 10; ++state) {
+        set(0x510CF4, state);
+        CHECK(speed(0x11CFB0) == (state == 2 || state == 6 || state == 7 || state == 9 ? 1.5f : 0.5f));
+    }
+    // The speed the game sets meanwhile stays.
+    set(0x510CF4, 2);
+    run(0x11CFB0, [&] { set(kSpeed, value(1.0f)); });
+    CHECK(word(kSpeed) == value(1.0f));
+}
 }  // namespace
 
 namespace qilin::host {
@@ -343,6 +392,7 @@ int main() {
     reads();
     movies();
     opening();
+    book();
     std::random_device random;
     const fs::path root = fs::temp_directory_path() / strf("qilin_loading_tests-%08x%08x", unsigned(random()), unsigned(random()));
     copies(root);

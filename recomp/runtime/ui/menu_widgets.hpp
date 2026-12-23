@@ -214,6 +214,10 @@ inline void aloud(std::string words, std::string value, const char* label) {
     g.default_value.clear();
 }
 
+// Whether a controller works the menu now. Its keys come to ImGui even while
+// another window has the focus, or an input is being set (Menu::tick).
+inline bool pad_works() { return (::ImGui::GetIO().BackendFlags & ImGuiBackendFlags_HasGamepad) != 0; }
+
 // The dot before the last item where its setting isn't at its default, and
 // the ways to put it back.
 inline void mark(const char* label, const std::string& default_value) {
@@ -231,7 +235,7 @@ inline void mark(const char* label, const std::string& default_value) {
     const bool dot = ::ImGui::IsMouseReleased(ImGuiMouseButton_Left) && ::ImGui::IsWindowHovered() && on_dot(io.MousePos) &&
                      on_dot(io.MouseClickedPos[ImGuiMouseButton_Left]);
     const bool keys = ::ImGui::IsItemFocused() && !::ImGui::IsAnyItemActive() &&
-                      (::ImGui::IsKeyPressed(ImGuiKey_Delete, false) || ::ImGui::IsKeyPressed(ImGuiKey_GamepadFaceUp, false));
+                      (::ImGui::IsKeyPressed(ImGuiKey_Delete, false) || (pad_works() && ::ImGui::IsKeyPressed(ImGuiKey_GamepadFaceUp, false)));
     if (dot || keys || ::ImGui::IsItemClicked(ImGuiMouseButton_Right)) g.reset = label;
 }
 inline void about(const char* label, std::string value = {}, const std::string& default_value = {}) {
@@ -249,7 +253,8 @@ inline int side_step() {
     int step = 0;
     for (const auto& [key, way] : {std::pair{ImGuiKey_LeftArrow, -1}, {ImGuiKey_RightArrow, 1}, {ImGuiKey_GamepadDpadLeft, -1}, {ImGuiKey_GamepadDpadRight, 1}}) {
         ::ImGui::SetKeyOwner(key, item, ImGuiInputFlags_None);  // (else it looks for an item beside this one)
-        if (::ImGui::IsKeyPressed(key, ImGuiInputFlags_Repeat, item)) step = way;
+        const bool pad = key == ImGuiKey_GamepadDpadLeft || key == ImGuiKey_GamepadDpadRight;
+        if ((!pad || pad_works()) && ::ImGui::IsKeyPressed(key, ImGuiInputFlags_Repeat, item)) step = way;
     }
     if (step) g_state.stepped_at = ::ImGui::GetTime();
     return step;

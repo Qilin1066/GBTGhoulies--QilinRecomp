@@ -591,6 +591,36 @@ int main() {
         button(0, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, true);
         CHECK(input.state(0).thumbs[0] == 0 && input.state(0).thumbs[2] == 10000 && input.state(0).analog[kPadWhite] == 0);
         button(0, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, false);
+        // One button that keeps the push and is the gyroscope's does both; and
+        // pressed for another window, it keeps nothing.
+        set = default_settings();
+        set.stick_keep = set.gyro_button = kCtlWhite, set.gyro = Settings::Gyro::Right;
+        input.configure(set);
+        const auto focus = [&](bool on) {
+            SDL_Event e{};
+            e.type = on ? SDL_EVENT_WINDOW_FOCUS_GAINED : SDL_EVENT_WINDOW_FOCUS_LOST;
+            input.on_event(e);
+        };
+        axis(0, SDL_GAMEPAD_AXIS_LEFTX, 0);
+        focus(false);
+        button(0, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, true);
+        (void)input.state(0);
+        button(0, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, false);
+        (void)input.state(0);
+        focus(true);
+        CHECK(input.state(0).thumbs[1] == 0);
+        button(0, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, true);
+        for (const Uint64 before : {Uint64(40'000'000), Uint64(0)}) {
+            SDL_Event e{};
+            e.type = SDL_EVENT_GAMEPAD_SENSOR_UPDATE;
+            e.gsensor.which = ids[0], e.gsensor.sensor = SDL_SENSOR_GYRO;
+            e.gsensor.timestamp = SDL_GetTicksNS() - before;
+            e.gsensor.data[1] = -2.0f;
+            input.on_event(e);
+        }
+        const PadState both = input.state(0);
+        CHECK(both.thumbs[1] == 32767 && both.thumbs[2] > 9800 && both.analog[kPadWhite] == 0);
+        button(0, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, false);
         // Without the game's own dead zone: a slanting push keeps its slant.
         set = default_settings();
         set.stick_direct = true;

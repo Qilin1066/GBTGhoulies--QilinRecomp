@@ -982,6 +982,43 @@ int main() {
         CHECK(rhash == expected);
     }
 
+    // And while its parameters change: delays, levels and decay in blocks of
+    // odd lengths, turned off and on again, a change during a change; each
+    // frame that isn't in a change worked out four at a time.
+    {
+        audio::I3dl2Reverb rv;
+        audio::I3dl2Params p;
+        p.room = -800, p.room_hf = -200, p.reverb_delay = 0.02f, p.diffusion = 70;
+        rv.set(p);
+        uint64_t hash = 0xCBF29CE484222325ull;
+        uint32_t seed = 4242;
+        const auto next = [&] { return seed = seed * 1103515245u + 12345u; };
+        for (uint32_t b = 0; b < 300; ++b) {
+            const uint32_t n = 1 + (next() >> 9) % 700;
+            audio::Bins bins;
+            bins.clear(n);
+            if (b % 60 < 35)
+                for (uint32_t i = 0; i < n; ++i) bins.bin(audio::kI3dl2)[i] = float(int32_t(next() >> 8) - (1 << 23)) / 16777216.0f;
+            if (b % 13 == 5 || b % 26 == 6) {
+                p.reflections_delay = float(next() >> 8 & 255) / 1000, p.reverb_delay = float(next() >> 9 & 63) / 1000;
+                p.density = float(next() >> 16 & 63), p.decay_time = 0.1f + float(next() >> 20 & 31) * 0.125f;
+                p.decay_hf_ratio = 0.125f + float(next() >> 12 & 15) * 0.125f;
+                p.room = b % 39 == 5 ? audio::kVolumeMin : -500, p.room_hf = -int32_t(next() >> 18 & 1023);
+                rv.set(p);
+            }
+            rv.process(bins);
+            for (uint32_t k : {audio::kFrontLeft, audio::kFrontRight, audio::kBackLeft, audio::kBackRight})
+                for (uint32_t i = 0; i < n; ++i) {
+                    uint32_t u;
+                    std::memcpy(&u, &bins.bin(k)[i], 4);
+                    for (int byte = 0; byte < 4; ++byte) hash = (hash ^ (u >> (8 * byte) & 0xFF)) * 0x100000001B3ull;
+                }
+        }
+        const uint64_t expected = 0xf40a1e23c45f2d1dull;
+        if (hash != expected) std::printf("changing reverb hash %016llx\n", (unsigned long long)hash);
+        CHECK(hash == expected);
+    }
+
     // The voices' output, bit for bit across platforms (macOS's maths
     // library gave other bits until audio_math.hpp replaced it): every
     // bin of every block of a battery of

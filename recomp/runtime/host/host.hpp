@@ -367,6 +367,13 @@ bool a_held_anywhere();
 // a second on a story page shows the prompt, once more skips the story.
 // True while the prompt shows.
 bool story_skip_frame(rt::Context& c, bool a_held);
+// Visiting scenes (scene_tour.cpp, --visit): the list, as "SCENE[/FRAMES],…"
+// (a scene's name or how it starts, or "all"), from the disc's folder; false
+// says why not. Then once a frame: false when the last one is done.
+bool set_scene_tour(std::string_view list, const std::filesystem::path& disc, std::string* why);
+bool scene_tour_frame(rt::Context& c);
+uint64_t scene_tour_frame_number();  // frames the scene visited has run, UINT64_MAX between two
+platform::PadState scene_tour_presses(platform::PadState s);  // with what the tour presses itself on controller 1
 // The calling thread's CPU time in ms (its work, not its waits).
 double thread_cpu_ms();
 // The kernel replacements, registered at kernel_addr(ordinal) (kernel.cpp).

@@ -5,7 +5,7 @@
 //
 // Four more act where their functions are hooked already: camera_shake on the
 // button scenes' jolt (time_world.cpp), hold_to_shake and steady_lights
-// (time_ui.cpp), quick_transitions (game_fixes.cpp).
+// (time_ui.cpp), quick_transitions (game_fixes.cpp, loading.cpp).
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -45,11 +45,15 @@ constexpr uint32_t kFrameStart = 0x33C80, kSpeed = 0x4312C4;
 constexpr uint32_t kSceneMode = 0x51248C, kModeInPlay = 0x30F144, kHeld = 0x50E768, kMessage = 0x4EE1EC;
 thread_local bool t_slowed = false;
 
+// Whether the player is in control, as above.
+bool in_play(const rt::Mem& m) {
+    return !rt::ld32(m, kHeld, 0) && !rt::ld32(m, kMessage, 0) && rt::ld8(m, kModeInPlay + rt::ld32(m, kSceneMode, 0), 0);
+}
+
 void game_speed(const rt::Mem& m) {
     const uint32_t percent = chosen().game_speed;
     if (percent == 100 && !t_slowed) return;
-    const bool play = !rt::ld32(m, kHeld, 0) && !rt::ld32(m, kMessage, 0) && rt::ld8(m, kModeInPlay + rt::ld32(m, kSceneMode, 0), 0);
-    t_slowed = play && percent != 100;
+    t_slowed = in_play(m) && percent != 100;
     stf(m, kSpeed, t_slowed ? float(percent) / 100 : 1.0f);
 }
 
@@ -140,6 +144,18 @@ void message_end(const rt::Mem& m) {
     t_opens.pop_back();
     if (opens && chosen().message_time > 100 && rt::ld32(m, kMessage, 0) == 2)
         stf(m, kMessageTime, ldf(m, kMessageTime) * float(chosen().message_time) / 100);
+}
+
+// It fades in and out, in states 1 and 3, for the 0.3 s it puts there. With
+// quick_transitions two more steps than the game's own are taken off at each
+// frame; the last bit is left to the game, which acts when it runs out.
+constexpr uint32_t kTimeStep = 0x5096C0, kStandstill = 0x4312DC;
+
+void quick_message(const rt::Mem& m) {
+    if (!chosen().quick_transitions) return;
+    const uint32_t state = rt::ld32(m, kMessage, 0);
+    const float left = ldf(m, kMessageTime), step = ldf(m, kTimeStep);
+    if ((state == 1 || state == 3) && left > 0.001f && step > 0 && !(ldf(m, kStandstill) > 0)) stf(m, kMessageTime, std::max(left - 2 * step, 0.001f));
 }
 
 // The text of the page that opens (state 1, set by the same function once it
@@ -271,7 +287,9 @@ constexpr uint32_t kDrawHud = 0x132290, kHudOff = 4, kRoulette = 0x433BE8;
 // Marks over the ghouls (mark_ghouls), worked out where the game draws its
 // own things over the picture, and for as long as it would: a level going
 // (0x5493E0), no message up, no cutscene (0x4E1C34 is -1), no page of the
-// book (0x4DE9AC) and not hidden by a script. The actors are a list from
+// book (0x4DE9AC) and not hidden by a script; nor before the player is in
+// control (in_play): a room's opening shot isn't a cutscene to the game, and
+// the marks stood over it, where the ghouls would be. The actors are a list from
 // 0x511B38, each one's node 0x934 into it with the next at +4. Of an actor:
 // +0x197 not 0, not drawn; +0x95C its body, with its health (+0x94, of +0x96
 // at most) and its height (+0x34 of the data at +8, times +0x884). Its place
@@ -302,7 +320,7 @@ Point actor_place(const rt::Mem& m, uint32_t actor) {
 
 void mark_ghouls(const rt::Mem& m) {
     t_marks.clear();
-    if (!chosen().mark_ghouls || !rt::ld32(m, kLevelOn, 0) || rt::ld32(m, kMessage, 0) || rt::ld32(m, kCutscene, 0) != ~0u ||
+    if (!chosen().mark_ghouls || !rt::ld32(m, kLevelOn, 0) || !in_play(m) || rt::ld32(m, kCutscene, 0) != ~0u ||
         rt::ld32(m, kBookPage, 0) || (rt::ld32(m, kFlags, 0) & kHudOff))
         return;
     const uint32_t camera = rt::ld32(m, kCamera, 0);
@@ -352,7 +370,7 @@ std::vector<GhoulMark> take_ghoul_marks() { return std::exchange(t_marks, {}); }
 bool comfort_begin(rt::Context& c, uint32_t fn) {
     const rt::Mem m{c.mem, c.mem_size};
     switch (fn) {
-        case kFrameStart: game_speed(m); return false;  // time_actors.cpp's too
+        case kFrameStart: game_speed(m), quick_message(m); return false;  // time_actors.cpp's too
         case kShake:
             if (chosen().camera_shake < 100) stf(m, c.esp + 4, ldf(m, c.esp + 4) * float(chosen().camera_shake) / 100);
             return true;

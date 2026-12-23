@@ -83,8 +83,11 @@ std::optional<std::vector<fs::path>> remembered_discs(const std::vector<Kit>& ki
         return fs::status(long_path(record), ec).type() != fs::file_type::not_found && !read_file(record, 64 * 1024);
     };
     for (const Kit& kit : kits) {
-        if (const auto disc = read_remembered_disc(kit)) out.push_back(*disc);
-        else if (unreadable(kit.disc_file())) return std::nullopt;
+        if (const auto disc = read_remembered_disc(kit)) {
+            out.push_back(*disc);
+            // Where it is played from after the download's folder was moved with the disc in it.
+            if (const auto found = find_remembered_disc(kit); found && *found != *disc) out.push_back(*found);
+        } else if (unreadable(kit.disc_file())) return std::nullopt;
     }
     {
         const std::lock_guard hold(g_unwritten_lock);
@@ -132,13 +135,23 @@ fs::path build_time_file(const Kit& kit) { return kit.user / "launcher-build-tim
 
 // An unpacked disc's folder and the notes beside it.
 void remove_disc(const fs::path& disc, std::string& problem) {
-    // Its marker first: a folder half removed is never taken for a whole disc again.
+    // Out of its place first, in one rename (as disc_image.cpp's forget_folder): half removed under
+    // its own name and without its notes it would be taken for a whole disc when the image is chosen
+    // again. What a cut leaves of it goes at a later unpacking (remove_stale_stages, by this name).
+    const auto tick = std::chrono::steady_clock::now().time_since_epoch().count();
+    const fs::path aside = disc.parent_path() / (".extract-" + std::to_string(tick) + "-removed");
+    std::error_code ec;
+    fs::rename(long_path(disc), long_path(aside), ec);
+    if (ec && ec != std::errc::no_such_file_or_directory) {  // (gone already: its notes go)
+        if (problem.empty()) problem = show(disc) + ": " + ec.message();
+        return;
+    }
     for (const char* suffix : {".source.txt", ".image.txt", ".files.txt"}) {
         fs::path note = disc;
         note += suffix;
         remove_all_of(note, problem);
     }
-    remove_all_of(disc, problem);
+    remove_all_of(aside, problem);
 }
 
 // The folder the launcher unpacked `disc` to beside its image, the data
@@ -338,7 +351,7 @@ std::string remove_unused_discs(const std::vector<Kit>& kits) {
 
 std::string remove_build(const Kit& kit, const std::vector<Kit>& kits) {
     std::string problem;
-    const auto disc = read_remembered_disc(kit);
+    const auto disc = find_remembered_disc(kit);
     // The player's own disc kept in a folder that goes with the build (the download's work folder looks like a place
     // for it): deleted with it, it would be gone for good. Another game's of the download too.
     const auto in_use = remembered_discs(kits);

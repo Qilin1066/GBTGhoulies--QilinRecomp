@@ -37,7 +37,7 @@ void stf(const rt::Mem& m, uint32_t a, float v) { rt::st32(m, a, std::bit_cast<u
 // starts at 1/60, so a first step of 1/60 left the game on its loading
 // screen). Landing on zero counts as just past it here, which is what a step
 // a hair larger would give; nothing else changes. With quick_transitions it
-// runs down three times as fast.
+// runs down three times as fast (the book's screen: loading.cpp).
 float count_down(const rt::Mem& m, uint32_t obj) {
     float t = ldf(m, obj + 8);
     if (t > 0.0f) {

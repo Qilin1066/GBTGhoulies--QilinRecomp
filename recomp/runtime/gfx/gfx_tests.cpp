@@ -535,6 +535,35 @@ void graphics_regressions(gfx::Renderer& r, const gfx::Config& cfg) {
             check(cs, int(colours[i][0] * 255), 0, int(colours[i][2] * 255), 255);
         }
         std::fill_n(&vsu[96 * 4], 8, 0.0f);
+        // By their numbers (DrawCmd::vs_uniforms_id), in one frame, a column
+        // each: another program with the same number that reads what the
+        // first didn't; a new number for a change the program doesn't read,
+        // then one that reads it; and none.
+        auto cp2 = cp;
+        cp2.code[1].constant = 101;
+        const auto cvs2 = gfx::nv2a::vertex_program(cp2, inputs);
+        cs = {}; cs.final_abcd = 4; cs.final_efgh = 0x1400;
+        struct Step {
+            uint64_t id;
+            bool second;  // reads c5 (vec4 101), not c4
+            float c4[4], c5[4];
+        };
+        const Step steps[] = {{1, false, {1, 0, 0, 1}, {0, 1, 0, 1}}, {1, true, {1, 0, 0, 1}, {0, 1, 0, 1}}, {2, false, {1, 0, 0, 1}, {0, 0, 1, 1}},
+                              {3, false, {0, 0, 1, 1}, {0, 0, 1, 1}}, {4, false, {0, 0, 1, 1}, {1, 1, 0, 1}}, {4, true, {0, 0, 1, 1}, {1, 1, 0, 1}},
+                              {4, false, {0, 0, 1, 1}, {1, 1, 0, 1}}, {0, false, {0, 1, 0, 1}, {1, 1, 0, 1}}};
+        r.clear(nullptr, 0, gfx::kClearColor, black, 1, 0);
+        for (uint32_t i = 0; i < std::size(steps); ++i) {
+            const Step& s = steps[i];
+            std::copy_n(s.c4, 4, &vsu[100 * 4]), std::copy_n(s.c5, 4, &vsu[101 * 4]);
+            d.vs_uniforms_id = s.id;
+            d.vs_key = s.second ? 10000 - 2 : 10000 - 1, d.vs_code = s.second ? &cvs2 : &cvs, d.vs_program = s.second ? &cp2 : &cp;
+            d.scissor = {int32_t(i * 4), 0, 4, 8};
+            draw(cs);
+        }
+        const auto columns = r.read_back_buffer();
+        for (uint32_t i = 0; i < std::size(steps); ++i)
+            for (uint32_t k = 0; k < 3; ++k) CHECK(columns.rgba[(5 * columns.width + i * 4 + 2) * 4 + k] == (steps[i].second ? steps[i].c5 : steps[i].c4)[k] * 255);
+        std::fill_n(&vsu[100 * 4], 8, 0.0f);
         d = saved;
     }
 

@@ -1520,7 +1520,7 @@ private:
         }
         Command c = std::move(*command);
 #if defined(__APPLE__)
-        c.environment = apple_game_environment(g.kit);
+        for (auto& variable : apple_game_environment(g.kit)) c.environment.push_back(std::move(variable));  // (beside the saves' folder)
 #endif
         // The player's options for the game, before its own arguments.
         const auto chosen = settings_.run_options.find(g.kit.game);
@@ -2224,7 +2224,9 @@ void App::draw_update() {
             if (ImGui::Button(label.c_str())) install();
             same_line_if_fits("Not now");
             if (ImGui::Button("Not now")) {
-                if (settings_.look_for_updates && release_) {
+                // (Not of the version before or this one again: the newer one declined earlier stays declined.)
+                const auto here = parse_version(games_.front().kit.version);
+                if (settings_.look_for_updates && release_ && (!here || release_->version > *here)) {
                     settings_.skip_update = to_string(release_->version);
                     save_window_settings();
                 }

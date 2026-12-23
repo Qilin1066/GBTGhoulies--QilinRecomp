@@ -253,15 +253,24 @@ struct Device {
     uint32_t heap = 0, heap_used = 0, heap_size = 0;  // guest memory for resource headers
     uint32_t push_sink = 0;  // where D3D's own code (lifted helpers) writes GPU methods; never read
     // The vertex program constants as the GPU holds them (D3D's registers
-    // -96..95, biased by 96): what the push buffer would have loaded.
-    uint32_t vs_constants[192][4] = {};
-    // The registers written since issue_draw last copied them, [lo, hi):
-    // only those are copied for the next draw (3 KB a draw was copied whole).
-    uint32_t vs_dirty_lo = 0, vs_dirty_hi = 192;
-    const void* vs_copied_by = nullptr;  // the thread's copy (issue_draw's vsu) those were last copied into
-    void vs_written(uint32_t reg, uint32_t count) {
-        vs_dirty_lo = std::min(vs_dirty_lo, reg), vs_dirty_hi = std::max(vs_dirty_hi, reg + count);
+    // -96..95, biased by 96), four floats each: what the push buffer would
+    // have loaded. The renderer's own vec4s follow them (kVsScreen,
+    // kVsPixels): issue_draw gives the renderer the block as it stands here.
+    float vs_constants[size_t(gfx::nv2a::kVsUniformVec4s) * 4] = {};
+    // `count` floats at the guest's `from` into the constants from float
+    // `at`. What is there already, bit for bit, isn't a change.
+    void load_constants(uint32_t at, const void* from, uint32_t count) {
+        if (std::memcmp(&vs_constants[at], from, size_t(count) * 4) == 0) return;
+        std::memcpy(&vs_constants[at], from, size_t(count) * 4);
+        vs_changed = true;
     }
+    // The block's number (gfx::DrawCmd::vs_uniforms_id) at the last draw, the
+    // renderer's own values in it then (name_vertex_uniforms), and whether a
+    // constant has changed since.
+    bool vs_changed = true;
+    uint64_t vs_uniforms_id = 0;
+    float vs_own[4][4] = {};
+    std::vector<float> vs_checked;  // QILIN_CHECK_UNIFORMS: the block that number was given to
     uint32_t vs_program[136][4] = {};  // the GPU's vertex program memory, as Load(Vertex)Shader fills it
     uint32_t vs_program_writes = 0;     // counts the loads that changed it
     // A program's words hashed, by its start slot, as of vs_program_writes
@@ -984,6 +993,11 @@ void deliver_frame(Device& d) {
         }
         const std::string path = (g_capture.log ? qilin::utf8_path(g_capture.dir) : d.config.dump_dir.empty() ? std::string(trace_dir) : d.config.dump_dir) +
                                  strf("/frame_%05llu.png", (unsigned long long)n);
+        // Without a window there's no menu to draw mark_ghouls' marks: where they would be, for a look at a scene (--visit).
+        if (!d.menu && host::scene_tour_frame_number() != UINT64_MAX)
+            for (const GhoulMark& mark : take_ghoul_marks())
+                std::printf("qilin_run: visit: frame %llu has a mark at %.3f %.3f%s\n", (unsigned long long)n, double(mark.x), double(mark.y),
+                            mark.reaper ? " (the Reaper)" : "");
         gfx::write_png_later(path, std::move(im));  // compressing takes longer than a frame at high resolutions
         // A capture's first four frames at the render resolution too (full_NNNNN.png): what the
         // reduction to the game's size averages away (thin stripes, edges) shows there.
@@ -1668,9 +1682,8 @@ void tell_troubles(Device& d) {
     }
     if (!d.menu) return;  // (kept until there is one)
     if (const uint64_t failed = gfx::png_failures(); failed != g_images_failed && !g_capture.log) {
-        g_images_failed = failed;
-        host::Notice none = host::Notice::None;  // (a save that failed is said first)
-        host::g_notice.compare_exchange_strong(none, host::Notice::ImageFailed);
+        host::Notice none = host::Notice::None;  // (a save that failed is said first, this at the next frame)
+        if (host::g_notice.compare_exchange_strong(none, host::Notice::ImageFailed)) g_images_failed = failed;
     }
     switch (host::g_notice.exchange(host::Notice::None)) {
         case host::Notice::None: break;
@@ -2154,6 +2167,7 @@ void swap(rt::Context& c) {
         ret(c, d.swaps, 4);
         return;
     }
+    if (!host::scene_tour_frame(c) && !g_stop_asked) stop_run(d);  // (--visit's scenes are done)
     const uint32_t old_back = d.frame_buffers[d.renderer->back_index()];
     if (!d.cpu_frames.empty()) flush_cpu_frames(c, d);
     d.cpu_frames.clear();  // a lock lasts until the next Swap
@@ -4169,11 +4183,8 @@ void passthrough_constants(rt::Context& c, Device& d) {
     const float c96[4] = {f(dev + host::device_offset(0x958)), f(dev + host::device_offset(0x95C)), f(dev + host::device_offset(0x944)), wscale};
     const float cut = half + kPositionCut;  // (as viewport_constants)
     const float c95[4] = {f(dev + host::device_offset(0xEE8)) - cut, f(dev + host::device_offset(0xEEC)) - cut, 0.0f, 0.0f};
-    for (int k = 0; k < 4; ++k) {
-        d.vs_constants[0][k] = std::bit_cast<uint32_t>(c96[k]);
-        d.vs_constants[1][k] = std::bit_cast<uint32_t>(c95[k]);
-    }
-    d.vs_written(0, 2);
+    d.load_constants(0, c96, 4);
+    d.load_constants(4, c95, 4);
 }
 
 // The composite the fixed-function program reads in c0-c3: the columns of
@@ -4448,7 +4459,8 @@ ShadowSettings shadow_settings(const Device& d) {
     const platform::Settings* set = d.config.settings;
     if (!set) return s;
     s.softness = std::min(set->shadow_softness, 100u);
-    const uint32_t* tint = d.vs_constants[96 + 4];
+    uint32_t tint[3];
+    std::memcpy(tint, &d.vs_constants[(96 + 4) * 4], sizeof tint);
     if (!tint[0] && !tint[1] && !tint[2]) s.strength = std::min(set->shadow_strength, 100u);
     return s;
 }
@@ -4552,6 +4564,13 @@ uint64_t program_hash(Device& d, uint32_t start) {
     }
     at.hash = known.hash, at.writes = d.vs_program_writes;
     return at.hash;
+}
+
+// The next number for a uniform block's contents (gfx::DrawCmd::
+// vs_uniforms_id): never one given before, whichever the device or thread.
+uint64_t next_uniforms_id() {
+    static std::atomic<uint64_t> last{0};
+    return last.fetch_add(1, std::memory_order_relaxed) + 1;
 }
 
 void translate_state(rt::Context& c, Device& d, const char* fn, uint32_t prim, const Vertices& v, Translated& o) {
@@ -4791,6 +4810,7 @@ void translate_state(rt::Context& c, Device& d, const char* fn, uint32_t prim, c
     o.passthrough = passthrough, o.fixed_function = fixed_function;
     o.position_at = passthrough ? nullptr : find_kept(d, d.position_matrix, vs_key);
     o.camera_at = passthrough ? nullptr : find_kept(d, d.camera_matrix, vs_key);
+    cmd.fs_uniforms_id = next_uniforms_id();
 }
 
 // Everything translate_state reads, compared whole: the dirty flags, the
@@ -4945,6 +4965,45 @@ void next_fsr3_frame(Device& d) {
     d.scene.drawn = d.scene.ended = false;
 }
 
+// The vec4s of the vertex constants a draw writes its own values over, put
+// back as the game's when it's done, however it ends: the screen's scale and
+// offset (c-38, c-37), and for the fixed-function pipeline c0-c9 too.
+class BorrowedConstants {
+public:
+    BorrowedConstants(Device& d, bool fixed_function) : at_(d.vs_constants), first_(fixed_function ? 10 : 0) {
+        std::memcpy(screen_, at_ + 58 * 4, sizeof screen_);
+        std::memcpy(first_ten_, at_, first_ * 16);
+    }
+    ~BorrowedConstants() {
+        std::memcpy(at_ + 58 * 4, screen_, sizeof screen_);
+        std::memcpy(at_, first_ten_, first_ * 16);
+    }
+    BorrowedConstants(const BorrowedConstants&) = delete;
+    BorrowedConstants& operator=(const BorrowedConstants&) = delete;
+
+private:
+    float* at_;
+    size_t first_;
+    float screen_[2 * 4], first_ten_[10 * 4];
+};
+// The vertex uniforms' number, the draw's own values in them: the last
+// draw's where the game changed no constant since and those are the same.
+// (A fixed-function draw's c0-c9 are its own: it and the next have new ones.)
+uint64_t name_vertex_uniforms(Device& d, bool fixed_function) {
+    float own[4][4];
+    std::memcpy(own[0], &d.vs_constants[58 * 4], 2 * 16);
+    std::memcpy(own[2], &d.vs_constants[size_t(gfx::nv2a::kVsConstants) * 4], 2 * 16);
+    const bool same = !d.vs_changed && !fixed_function && std::memcmp(own, d.vs_own, sizeof own) == 0;
+    if (!same) d.vs_uniforms_id = next_uniforms_id(), std::memcpy(d.vs_own, own, sizeof own);
+    d.vs_changed = fixed_function;
+    if (gfx::check_uniforms()) {
+        if (!same) d.vs_checked.assign(std::begin(d.vs_constants), std::end(d.vs_constants));
+        else if (std::memcmp(d.vs_checked.data(), d.vs_constants, sizeof d.vs_constants) != 0)
+            unmodelled("QILIN_CHECK_UNIFORMS", strf("the vertex constants of a draw in frame %u changed with no write seen", d.swaps));
+    }
+    return d.vs_uniforms_id;
+}
+
 void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertices&& v, std::vector<uint32_t> seq, bool indexed,
                 const RawIndices& raw = {}) {
     st(c, g_device_storage + 8, ld(c, g_device_storage + 8) | 0x800u);
@@ -5014,37 +5073,23 @@ void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertic
         std::fprintf(stderr, "qilin: state cache: %llu draws, %.1f%% translated as the one before, %.1f%% as one a little earlier%s\n", (unsigned long long)(sc.hits + sc.misses),
                      100.0 * double(sc.hits - sc.earlier) / double(sc.hits + sc.misses), 100.0 * double(sc.earlier) / double(sc.hits + sc.misses),
                      check_state_cache() ? strf(" (%llu checked, %llu differed)", (unsigned long long)sc.checked, (unsigned long long)sc.differed).c_str() : "");
+    // The command is the translation's own, what's the draw's filled in
+    // below: all of it, as the last draw's is still there.
     const Translated& tr = state.tr;
-    gfx::DrawCmd cmd = tr.cmd;
+    gfx::DrawCmd& cmd = state.tr.cmd;
     for (uint32_t stage = 0; stage < 4; ++stage) cmd.textures[stage] = tr.binding.textures[stage], cmd.samplers[stage] = tr.binding.samplers[stage];
     const bool passthrough = tr.passthrough, fixed_function = tr.fixed_function;
     const gfx::nv2a::CombinerSetup& cs = tr.cs;
 
-    // Vertex constants, with the viewport's and the renderer's own.
-    thread_local std::vector<float> vsu;
+    // Vertex constants, with the viewport's and the renderer's own, where
+    // the game's are kept: the renderer copies from there what the program
+    // reads, and the game's values are put back after the draw.
     if (passthrough) passthrough_constants(c, d);
-    // The game's constants, then the renderer's own vec4s (kVsScreen,
-    // kVsPixels) from zeros: every float written, without clearing the whole
-    // block first at every draw.
-    static_assert(sizeof d.vs_constants == gfx::nv2a::kVsConstants * 16 && gfx::nv2a::kVsUniformVec4s == gfx::nv2a::kVsConstants + 2);
-    // Of the game's, only the registers written since the last draw are
-    // copied, and those the draw before changed here (c0-c9, c-38, c-37):
-    // the others are as they were (the whole 3 KB at every draw was a
-    // twentieth of the Grand Hallway's game thread).
-    thread_local const Device* vsu_device = nullptr;
-    // (All of them where another thread's draw took the last registers
-    // written: the range is the device's, the copy each thread's own, which
-    // kept old ones otherwise, a shadow's matrix among them.)
-    if (vsu_device != &d || vsu.size() != size_t(gfx::nv2a::kVsUniformVec4s) * 4 || d.vs_copied_by != &vsu) {
-        vsu.resize(gfx::nv2a::kVsUniformVec4s * 4);
-        vsu_device = &d, d.vs_copied_by = &vsu, d.vs_dirty_lo = 0, d.vs_dirty_hi = 192;
-    }
-    std::memcpy(vsu.data(), d.vs_constants, 10 * 16);
-    std::memcpy(&vsu[58 * 4], d.vs_constants[58], 2 * 16);
-    if (d.vs_dirty_lo < d.vs_dirty_hi)
-        std::memcpy(&vsu[size_t(d.vs_dirty_lo) * 4], d.vs_constants[d.vs_dirty_lo], size_t(d.vs_dirty_hi - d.vs_dirty_lo) * 16);
-    d.vs_dirty_lo = 192, d.vs_dirty_hi = 0;
-    std::fill_n(&vsu[gfx::nv2a::kVsConstants * 4], 8, 0.0f);
+    static_assert(gfx::nv2a::kVsUniformVec4s == gfx::nv2a::kVsConstants + 2);
+    const BorrowedConstants borrowed(d, fixed_function);
+    float* const vsu = d.vs_constants;
+    constexpr size_t kVsFloats = sizeof d.vs_constants / sizeof(float);
+    std::fill_n(&vsu[size_t(gfx::nv2a::kVsConstants) * 4], 8, 0.0f);
     viewport_constants(c, &vsu[58 * 4], &vsu[59 * 4]);  // c-38, c-37
     if (fixed_function && (ld(c, g_dirty_flags) & 0x80000000u)) {
         // The title's composite (SetModelView), already to the screen: the
@@ -5057,7 +5102,7 @@ void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertic
         std::copy_n(one, 4, &vsu[58 * 4]);
         std::copy_n(zero, 4, &vsu[59 * 4]);
     } else if (fixed_function) {
-        composite_constants(c, vsu.data());  // c0-c3, and the model view in c4-c7 (the program's own constants aren't used)
+        composite_constants(c, vsu);  // c0-c3, and the model view in c4-c7 (the program's own constants aren't used)
     }
     if (prim == 1) {
         // The point size's constants (fixed_function_program): c8 the
@@ -5188,6 +5233,10 @@ void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertic
     }
 
     cmd.primitive = convert_primitive(fn, prim, seq, indexed);
+    for (uint32_t gone = cmd.inputs & ~v.mask; gone; gone &= gone - 1) {
+        const uint32_t n = uint32_t(std::countr_zero(gone));
+        cmd.attributes[n] = nullptr, cmd.arena[n] = gfx::DrawCmd::kNoArena;
+    }
     cmd.inputs = v.mask;
     cmd.vertex_count = v.count;
     for (uint32_t bits = v.mask & 0xFFFFu; bits; bits &= bits - 1) {
@@ -5196,9 +5245,11 @@ void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertic
         cmd.arena[n] = v.arena[n];
     }
     cmd.constant_inputs = v.constant & v.mask;
+    cmd.indices = nullptr, cmd.indices_u16 = nullptr, cmd.index_count = 0, cmd.base_vertex = 0;
     if (raw.at) cmd.indices_u16 = raw.at, cmd.index_count = raw.count, cmd.base_vertex = raw.base_vertex;
     else if (indexed) cmd.indices = seq.data(), cmd.index_count = uint32_t(seq.size());
-    cmd.vs_uniforms = vsu.data();
+    cmd.vs_uniforms = vsu, cmd.vs_uniforms_before = nullptr;
+    cmd.vs_uniforms_id = name_vertex_uniforms(d, fixed_function);
     cmd.fs_uniforms = tr.fsu.data();
     if (trace_draws(d)) {
         const uint32_t zenable = rs(kRsZEnable), cw = rs(kRsColorWriteEnable), cull = rs(kRsCullMode);
@@ -5330,7 +5381,7 @@ void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertic
                         for (uint64_t bits = mask[w]; bits;) {
                             const uint32_t lo = uint32_t(std::countr_zero(bits)), n = uint32_t(std::countr_one(bits >> lo));
                             bits = lo + n >= 64 ? 0 : bits & ~((uint64_t(1) << (lo + n)) - 1);
-                            const size_t from = (size_t(w) * 64 + lo) * 4, to = std::min(vsu.size(), from + size_t(n) * 4);
+                            const size_t from = (size_t(w) * 64 + lo) * 4, to = std::min(kVsFloats, from + size_t(n) * 4);
                             if (from < to && !each(from, to)) return;
                         }
                 };
@@ -5339,7 +5390,7 @@ void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertic
                     if (o.swap + 1 == d.swaps) std::swap(o.now, o.before);
                     else o.before.clear();
                     // Only what the program reads (the renderer looks at no more).
-                    o.now.resize(vsu.size());
+                    o.now.resize(kVsFloats);
                     runs(masks.read, [&](size_t from, size_t to) {
                         std::memcpy(&o.now[from], &vsu[from], (to - from) * sizeof(float));
                         return true;
@@ -5349,7 +5400,7 @@ void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertic
                     // the same), then each float's change against its size
                     // (rows the game builds again each frame differ in the last bits).
                     bool moved = false;
-                    if (o.before.size() == vsu.size())
+                    if (o.before.size() == kVsFloats)
                         runs(masks.compared, [&](size_t from, size_t to) {
                             if (std::memcmp(&o.before[from], &vsu[from], (to - from) * sizeof(float)) == 0) return true;
                             for (size_t k = from; k < to; ++k) {
@@ -5376,7 +5427,12 @@ void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertic
     if (character_shadow) note_shadow_draw(d, cmd, cs);
     // At strength 0 nothing of it would be seen, and it writes no depth.
     if (!no_draw && !(character_shadow && words.shadow_strength == 0)) {
-        if (!cmd.floor_projection || show_floor_projection(cmd)) d.renderer->draw(cmd);
+        if (!cmd.floor_projection || floor_projections_shown().empty()) {
+            d.renderer->draw(cmd);
+        } else {
+            gfx::DrawCmd shown = cmd;  // (the translation's stays as it is)
+            if (show_floor_projection(shown)) d.renderer->draw(shown);
+        }
         if (cmd.write_mask && !d.targets.empty()) {
             const uint32_t data = ld(c, ld(c, dev + host::device_offset(kDevRenderTarget)) + 4);
             if (auto target = d.targets.find(data); target != d.targets.end()) target->second.guest_current = false;
@@ -6047,8 +6103,7 @@ void load_vs_constants(rt::Context& c, const char* fn, uint32_t reg, uint32_t da
     // (One run of words each side: copied whole.)
     const uint64_t bytes = uint64_t(dwords) * 4;
     rt::check(mem(c), data, bytes, 0);
-    std::memcpy(&d.vs_constants[reg][0], mem(c).base + data, size_t(bytes));
-    d.vs_written(reg, (dwords + 3) / 4);
+    d.load_constants(reg * 4, mem(c).base + data, dwords);
     if (shadow) {
         rt::check(mem(c), host::layout_address(kVsConstantShadow) + 16 * reg, bytes, 0);
         rt::traced(host::layout_address(kVsConstantShadow) + 16 * reg, bytes);
@@ -6217,8 +6272,8 @@ void load_vertex_shader_impl(rt::Context& c, const char* fn, uint32_t handle, ui
         } else if (method == 0x0B80) {
             for (uint32_t k = 0; k < count; ++k, ++constant) {
                 if (constant >= 192 * 4) unmodelled(fn, "constants past the GPU's 192");
-                d.vs_constants[constant / 4][constant % 4] = ld(c, at + 4 * k);
-                d.vs_written(constant / 4, 1);
+                const uint32_t word = ld(c, at + 4 * k);
+                d.load_constants(constant, &word, 1);
             }
         } else {
             unmodelled(fn, strf("shader object method %04X x%u", method, count));

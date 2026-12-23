@@ -291,6 +291,8 @@ private:
     std::vector<float> window_;        // render(): the source frames around the cursor, left and right
 
     void decode_frame(const uint8_t* mem, size_t mem_size, uint64_t frame, float* lr);
+    // The same, the data of the frame's buffer or packet (at `base`) and its index there known.
+    void decode_at(const uint8_t* mem, size_t mem_size, uint64_t base, uint64_t local, uint64_t frame, float* lr);
     // The last frames decoded, by index (direct-mapped): the resampler
     // reads 8 around each position, and a stream's are still wanted after
     // their packet has been retired. The history is cleared at a restart.
@@ -299,7 +301,6 @@ private:
         float lr[2] = {};
     };
     std::array<RecentFrame, 16> recent_;
-    void recent_frame(const uint8_t* mem, size_t mem_size, uint64_t frame, float* lr);
     void reset_stream_cache();
     uint64_t region_end() const;
     double resample_step();
@@ -361,6 +362,8 @@ public:
     void process(Bins& bins);
 
 private:
+    // process with no change of parameters coming in: frames i to n.
+    void steady(const float* in, float* const out[4], uint32_t i, uint32_t n);
     static constexpr uint32_t kLines = 8, kFade = 1024;  // (21 ms)
     void apply(const I3dl2Params& p);
     void clear();

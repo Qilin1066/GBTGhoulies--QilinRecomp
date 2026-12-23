@@ -91,7 +91,7 @@ std::filesystem::path default_data_dir() {
 
 using host::call_guest;
 
-constexpr const char* kValued[] = {"--ram-mb", "--game-dir", "--game-image-fd", "--data-dir", "--dump-frames", "--dump-every", "--dump-audio", "--frames", "--press",
+constexpr const char* kValued[] = {"--ram-mb", "--game-dir", "--game-image-fd", "--data-dir", "--dump-frames", "--dump-every", "--dump-audio", "--frames", "--visit", "--press",
                                    "--press-port", "--audio-channels", "--gpu", "--export-saves", "--import-saves", "--restore-saves"};
 constexpr const char* kSwitches[] = {"--headless", "--mute", "--fullscreen", "--windowed", "--virtual-time", "--any-build", "--reset-settings",
                                      "--list-saves", "--help", "--version"};
@@ -122,8 +122,11 @@ void usage(std::FILE* to) {
                  "  --dump-every N   with --dump-frames, only every Nth frame\n"
                  "  --dump-audio FILE.wav  write everything the mixer plays there\n"
                  "  --frames N       stop after N frames\n"
+                 "  --visit SCENE[/FRAMES],...  start these scenes of an extracted disc one after another, each for FRAMES (300) of 30 a second,\n"
+                 "                   then stop; a scene as its file in bundles/aid_script (chapter1_scene2_1viewcam), how several start\n"
+                 "                   (chapter2a_) or all. On an empty hard disk of its own: no save is read or written\n"
                  "  --press SCRIPT   controller presses on port 1 by frame: FRAME:BUTTONS[/FRAMES],... (e.g. 2100:start/8,2400:lu/60);\n"
-                 "                   \"ms:\" before the script times it in milliseconds instead\n"
+                 "                   \"ms:\" before the script times it in milliseconds instead, \"scene:\" in frames of each scene of --visit\n"
                  "  --press-port N SCRIPT  the same for controller port N (1 to 4)\n"
                  "  --virtual-time   time moves as the game runs, not by the host's clock: a run goes the same way every\n"
                  "                   time, however fast the host (for --press scripts and frame comparisons; implies --mute)\n"
@@ -260,6 +263,7 @@ int main(int argc, char** argv) {
     int image_fd = -1;
     host::D3dConfig d3d;
     std::string dump_audio;
+    const char* visit = nullptr;  // --visit
     bool headless = false, fullscreen = false, windowed = false, mute = false, any_build = false, reset = false;
     host::SavesCommand saves_command;
     uint32_t audio_channels = 0;  // the device's own
@@ -345,6 +349,8 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "qilin_run: --frames takes a positive whole number\n");
                 return 2;
             }
+        } else if (a == "--visit") {
+            visit = argv[++k];
         } else if (a == "--press" || a == "--press-port") {
             uint32_t port = 0;
             if (a == "--press-port") {
@@ -737,6 +743,14 @@ int main(int argc, char** argv) {
         data /= "selftest-disk";
         std::filesystem::remove_all(data, ec);
         std::filesystem::create_directories(data, ec);
+    } else if (visit) {  // so do the scenes visited (--visit)
+        data /= "visit-disk";
+        std::filesystem::remove_all(data, ec);
+        std::filesystem::create_directories(data, ec);
+    }
+    if (std::string why; visit && !host::set_scene_tour(visit, disc, &why)) {
+        std::fprintf(stderr, "qilin_run: --visit: %s\n", why.c_str());
+        return 2;
     }
     // Played from the image: its files as if they were in a folder of its name,
     // or in default.xbe's.

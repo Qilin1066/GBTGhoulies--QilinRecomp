@@ -1241,13 +1241,14 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
         link.args.insert(link.args.end(), libs.begin(), libs.end());
         const auto code = run(link);
         const std::string disk_full = !code || *code != 0 || !nonempty_file(linked) ? disk_full_note(work, link.out) : std::string();
+        const bool memory_out = code && *code != 0 && out_of_memory(link.out, *code);  // (log.tool takes the output away)
         log.tool(link, link.out, code ? describe_exit(*code) : code.error());
         if (cancel) return stopped();
         if (!code || *code != 0 || !nonempty_file(linked)) {
             if (code && *code == 0 && disk_full.empty()) return failed("The game was put together, but its program is gone again." + std::string(kTaken) + kSeeLog);
             const std::string reason = !code ? code.error() : *code != 0 ? describe_exit(*code) : "the linker produced no executable";
             return failed("Linking the game failed (" + reason + ")." + disk_full +
-                          (code && disk_full.empty() && out_of_memory(link.out, *code) ? kNoMemory : "") + kSeeLog);
+                          (disk_full.empty() && memory_out ? kNoMemory : "") + kSeeLog);
         }
         log.line("Linked in " + took(link_start) + ".");
     }

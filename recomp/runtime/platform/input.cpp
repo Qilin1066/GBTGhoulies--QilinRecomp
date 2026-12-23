@@ -789,14 +789,18 @@ PadState Input::pad_state(uint32_t port) const {
                 halves(in, Control(up + 1), up, whole(y));
             }
         }
-        if (shift_stays_ && stick_shift_ != kControlCount) in[stick_shift_] = hands.shift.apply(in[stick_shift_] >= 16384) ? 32767 : 0;
-        // (The button that keeps the push isn't also the control it would press.)
-        const bool keep = stick_keep_ != kControlCount && std::exchange(in[stick_keep_], 0) >= 16384;
+        // (Read before either is taken out of the inputs: one button can be both, or the gyroscope's too.)
+        const bool keep = stick_keep_ != kControlCount && in[stick_keep_] >= 16384;
+        // (Without the focus a press is another program's: what stays on isn't changed by it.)
+        if (shift_stays_ && stick_shift_ != kControlCount && focused_) in[stick_shift_] = hands.shift.apply(in[stick_shift_] >= 16384) ? 32767 : 0;
+        const bool turning = gyro_button_ == kControlCount || in[gyro_button_] >= 16384;
+        // (The button that keeps the push isn't also the control it would press; respond does the same for the other.)
+        if (stick_keep_ != kControlCount && stick_keep_ != stick_shift_) in[stick_keep_] = 0;
         s = respond(in, pad_held_[port].load(std::memory_order_relaxed), layout(port));
         s.connected = true;
         pad_held_[port].store(s.buttons, std::memory_order_relaxed);
-        if (stick_keep_ != kControlCount) hands.push.apply(keep, &s.thumbs[0], &s.thumbs[1]);
-        if (gyro_ != Settings::Gyro::Off) add_turning(port, gyro_button_ == kControlCount || in[gyro_button_] >= 16384, s);
+        if (stick_keep_ != kControlCount && focused_) hands.push.apply(keep, &s.thumbs[0], &s.thumbs[1]);
+        if (gyro_ != Settings::Gyro::Off) add_turning(port, turning, s);
     } else {
         pad_held_[port].store(0, std::memory_order_relaxed);
     }

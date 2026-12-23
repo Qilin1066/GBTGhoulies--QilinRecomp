@@ -118,7 +118,8 @@ struct ClearArgs {
 struct DrawRec {
     explicit DrawRec(const DrawCmd& c) : cmd(c) {}
     DrawCmd cmd;
-    size_t attributes[16];
+    uint32_t copied = 0;    // bit n: attributes[n] is set
+    size_t attributes[16];  // (only those written)
     size_t indices = kNone, indices_u16 = kNone, vs_uniforms = kNone, vs_uniforms_before = kNone, fs_uniforms = kNone;
 };
 
@@ -132,10 +133,13 @@ struct Batch {
     std::vector<std::function<void(const OverlayPass&)>> overlays;
     uint32_t presents = 0, draw_count = 0;
     size_t texels = 0;       // bytes in textures and images
-    size_t last_fs = kNone;  // the last draw's pixel uniforms in bytes (a draw with the same takes them)
-    size_t last_vs = kNone;  // the last vertex uniforms copied, likewise
-    uint64_t last_vs_key = 0;  // the program they were copied for: what of them is there
-    bool last_vs_whole = false;  // all of them are
+    // The last uniforms copied, in bytes (a draw with the same takes them),
+    // their numbers (DrawCmd::vs_uniforms_id), and that of the last draw
+    // found by comparing to have the same bytes.
+    size_t last_fs = kNone, last_vs = kNone;
+    uint64_t last_fs_id = 0, last_vs_id = 0, same_fs_id = 0, same_vs_id = 0;
+    std::array<uint64_t, 4> last_vs_held{};  // the vec4s copied (a bit each)
+    std::array<uint64_t, 4> same_vs_held{};  // and of them, those compared for same_vs_id
     void clear() {
         cmds.clear(), bytes.clear(), draws.clear(), textures.clear(), images.clear(), regions.clear(), overlays.clear();
         presents = draw_count = 0;
@@ -322,11 +326,13 @@ public:
         rec.cmd.fs_code = codes_[1].keep(c.fs_key, c.fs_code);
         rec.cmd.vs_program = programs_.keep(c.vs_key, c.vs_program);
         rec.cmd.fs_setup = setups_.keep(c.fs_key, c.fs_setup);
-        for (uint32_t n = 0; n < 16; ++n) {
-            rec.attributes[n] = kNone;
-            if (!(c.inputs >> n & 1) || !c.attributes[n]) continue;
-            if (c.constant_inputs >> n & 1) rec.attributes[n] = b.bytes.put(c.attributes[n], 16);
-            else if (c.arena[n] == DrawCmd::kNoArena) rec.attributes[n] = b.bytes.put(c.attributes[n], size_t(c.vertex_count) * 16);
+        for (uint32_t bits = c.inputs & 0xFFFFu; bits; bits &= bits - 1) {
+            const uint32_t n = uint32_t(std::countr_zero(bits));
+            if (!c.attributes[n]) continue;
+            const bool constant = c.constant_inputs >> n & 1;
+            if (!constant && c.arena[n] != DrawCmd::kNoArena) continue;
+            rec.attributes[n] = b.bytes.put(c.attributes[n], constant ? 16 : size_t(c.vertex_count) * 16);
+            rec.copied |= 1u << n;
         }
         if (c.indices) rec.indices = b.bytes.put(c.indices, size_t(c.index_count) * 4);
         else if (c.indices_u16) rec.indices_u16 = b.bytes.put(c.indices_u16, size_t(c.index_count) * 2);
@@ -335,8 +341,7 @@ public:
             // renderer looks at no others (put_vertex_uniforms).
             Read& read = read_[(c.vs_key ^ c.vs_key >> 29 ^ c.vs_key >> 47) & 63];
             if (!read.valid || read.key != c.vs_key) read.set(c.vs_key, vs_uniforms_read(rec.cmd.vs_program));
-            auto keep = [&](const float* uniforms, size_t* at_bytes) {
-                std::byte* to = b.bytes.take(size_t(nv2a::kVsUniformVec4s) * 16, at_bytes);
+            const auto copy = [&](const float* uniforms, std::byte* to) {
                 const auto* from = reinterpret_cast<const std::byte*>(uniforms);
                 for (uint32_t k = 0; k < read.runs; ++k) {
                     const size_t at = size_t(read.run[k].first) * 16, end = at + size_t(read.run[k].count) * 16;
@@ -348,33 +353,51 @@ public:
                     for (size_t vec = at; vec < end; vec += 16) std::memcpy(to + vec, from + vec, 16);
                 }
             };
+            constexpr size_t kVsBytes = size_t(nv2a::kVsUniformVec4s) * 16;
             // The copy before's when the vec4s it reads are the same there
             // (three draws in four of the Grand Hallway's, with a character's
-            // 2 KB of matrices).
-            const auto same_as_last = [&] {
-                if (b.last_vs == kNone || (b.last_vs_key != c.vs_key && !b.last_vs_whole)) return false;
+            // 2 KB of matrices): by their number, else by comparing them.
+            const auto all_in = [&](const std::array<uint64_t, 4>& held) {
+                return !(read.mask[0] & ~held[0]) && !(read.mask[1] & ~held[1]) && !(read.mask[2] & ~held[2]) && !(read.mask[3] & ~held[3]);
+            };
+            const auto compare = [&] {
                 const std::byte* last = b.bytes.at(b.last_vs);
                 const auto* now = reinterpret_cast<const std::byte*>(c.vs_uniforms);
                 for (uint32_t k = 0; k < read.runs; ++k)
                     if (std::memcmp(last + size_t(read.run[k].first) * 16, now + size_t(read.run[k].first) * 16, size_t(read.run[k].count) * 16) != 0) return false;
                 return true;
             };
-            if (same_as_last()) {
-                rec.vs_uniforms = b.last_vs;
+            const uint64_t id = c.vs_uniforms_id;
+            const bool there = b.last_vs != kNone && all_in(b.last_vs_held);
+            const bool named = there && id && (id == b.last_vs_id || (id == b.same_vs_id && all_in(b.same_vs_held)));
+            if (named && check_uniforms() && !compare()) stop_run("QILIN_CHECK_UNIFORMS: a draw's vertex uniforms have the number of others");
+            if (named) {
+                rec.vs_uniforms = b.last_vs, rec.cmd.vs_uniforms_id = b.last_vs_id;
+            } else if (there && compare()) {
+                rec.vs_uniforms = b.last_vs, rec.cmd.vs_uniforms_id = b.last_vs_id;
+                b.same_vs_id = id, b.same_vs_held = read.mask;
             } else {
-                keep(c.vs_uniforms, &rec.vs_uniforms);
-                b.last_vs = rec.vs_uniforms, b.last_vs_key = c.vs_key;
-                b.last_vs_whole = read.runs == 1 && read.run[0].count == nv2a::kVsUniformVec4s;
+                copy(c.vs_uniforms, b.bytes.take(kVsBytes, &rec.vs_uniforms));
+                b.last_vs = rec.vs_uniforms, b.last_vs_id = id, b.last_vs_held = read.mask, b.same_vs_id = 0;
             }
-            if (c.vs_uniforms_before) keep(c.vs_uniforms_before, &rec.vs_uniforms_before);
+            if (c.vs_uniforms_before) copy(c.vs_uniforms_before, b.bytes.take(kVsBytes, &rec.vs_uniforms_before));
         }
         if (c.fs_uniforms) {
             // The draw before's when the same (most are: their state is the
             // same, issue_draw's translation kept): read, never written, by
             // the render thread.
             constexpr size_t kFsBytes = size_t(nv2a::kFsUniformVec4s) * 16;
-            if (b.last_fs != kNone && std::memcmp(b.bytes.at(b.last_fs), c.fs_uniforms, kFsBytes) == 0) rec.fs_uniforms = b.last_fs;
-            else rec.fs_uniforms = b.last_fs = b.bytes.put(c.fs_uniforms, kFsBytes);
+            const uint64_t id = c.fs_uniforms_id;
+            const auto compare = [&] { return std::memcmp(b.bytes.at(b.last_fs), c.fs_uniforms, kFsBytes) == 0; };
+            const bool named = b.last_fs != kNone && id && (id == b.last_fs_id || id == b.same_fs_id);
+            if (named && check_uniforms() && !compare()) stop_run("QILIN_CHECK_UNIFORMS: a draw's pixel uniforms have the number of others");
+            if (named || (b.last_fs != kNone && compare())) {
+                rec.fs_uniforms = b.last_fs, rec.cmd.fs_uniforms_id = b.last_fs_id;
+                if (!named) b.same_fs_id = id;
+            } else {
+                rec.fs_uniforms = b.last_fs = b.bytes.put(c.fs_uniforms, kFsBytes);
+                b.last_fs_id = id, b.same_fs_id = 0;
+            }
         }
         b.cmds.push_back({Op::Draw, 0, 0, 0, 0, b.draws.size() - 1});
         if (++b.draw_count >= (waiting_.load(std::memory_order_relaxed) ? kWakingDraws : kBatchDraws)) submit();
@@ -492,8 +515,9 @@ private:
         uint64_t key = 0;
         uint32_t runs = 0;
         std::array<Run, (nv2a::kVsUniformVec4s + 1) / 2> run;
+        std::array<uint64_t, 4> mask{};  // the same, a bit each
         void set(uint64_t k, const std::array<uint64_t, 4>& bits) {
-            valid = true, key = k, runs = 0;
+            valid = true, key = k, runs = 0, mask = bits;
             for (uint32_t n = 0; n < nv2a::kVsUniformVec4s; ++n) {
                 if (!(bits[n / 64] >> (n % 64) & 1)) continue;
                 if (runs && uint32_t(run[runs - 1].first) + run[runs - 1].count == n) ++run[runs - 1].count;
@@ -660,8 +684,10 @@ private:
             case Op::Draw: {
                 DrawRec& rec = b.draws[k.at];
                 DrawCmd& c = rec.cmd;
-                for (uint32_t n = 0; n < 16; ++n)
-                    if (rec.attributes[n] != kNone) c.attributes[n] = reinterpret_cast<const float*>(b.bytes.at(rec.attributes[n]));
+                for (uint32_t bits = rec.copied; bits; bits &= bits - 1) {
+                    const uint32_t n = uint32_t(std::countr_zero(bits));
+                    c.attributes[n] = reinterpret_cast<const float*>(b.bytes.at(rec.attributes[n]));
+                }
                 if (rec.indices != kNone) c.indices = reinterpret_cast<const uint32_t*>(b.bytes.at(rec.indices));
                 if (rec.indices_u16 != kNone) c.indices_u16 = b.bytes.at(rec.indices_u16);
                 if (rec.vs_uniforms != kNone) c.vs_uniforms = reinterpret_cast<const float*>(b.bytes.at(rec.vs_uniforms));

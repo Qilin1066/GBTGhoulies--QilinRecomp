@@ -105,6 +105,14 @@ int main() {
     fs::remove(save / "progress.xsv", ec);
     fs::create_directories(save / "progress.xsv" / "in the way", ec);
     CHECK(!saves::restore(disk, files, &why) && read(save / "SaveMeta.xbx") == "mine");
+    {   // Nor is a folder made for a save before it left behind, empty.
+        std::vector<saves::File> two(1, files[0]);
+        const std::string under = two[0].name.substr(0, two[0].name.find('/', two[0].name.find('/') + 1));  // UDATA/<title>
+        two[0].name = under + "/0000AAAA0000/deeper/progress.xsv";
+        for (const saves::File& f : files)
+            if (f.name.ends_with("progress.xsv")) two.push_back(f);
+        CHECK(two.size() > 1 && !saves::restore(disk, two, &why) && !fs::exists(title / "0000AAAA0000") && fs::exists(title / "00000000FFFF"));
+    }
     fs::remove_all(save / "progress.xsv", ec);
     CHECK(saves::restore(disk, files, &why));
 

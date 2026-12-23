@@ -154,7 +154,8 @@ std::string vk_result_text(VkResult r) {
     return text;
 }
 
-[[noreturn]] void stop_run(const std::string& text) {
+}  // namespace
+void stop_run(const std::string& text) {
     std::fflush(stdout);
     qilin::say_build_line(stderr);
     std::fprintf(stderr, "qilin: %s\n", text.c_str());
@@ -167,6 +168,11 @@ std::string vk_result_text(VkResult r) {
     const int leaving = qilin::g_leaving.load();
     std::_Exit(leaving >= 0 ? leaving : 3);
 }
+bool check_uniforms() {
+    static const bool on = [] { const char* e = std::getenv("QILIN_CHECK_UNIFORMS"); return e && *e == '1'; }();
+    return on;
+}
+namespace {
 std::string running_state(VkResult r);  // what the renderer was doing, for the message (below the class)
 [[noreturn]] void fatal(const char* what, VkResult r) {
     stop_run(std::string("Vulkan: ") + what + " failed: " + vk_result_text(r) + running_state(r));
@@ -739,8 +745,9 @@ private:
         uint32_t at = 0;
         bool valid = false;
         std::array<uint64_t, 4> held{};  // block 0: the vec4s copied in (the rest are whatever the ring held)
+        uint64_t id = 0;  // DrawCmd's number for what is held, 0 if none
     } last_uniforms_[2];
-    uint32_t put_uniforms(uint32_t block, const float* data, VkDeviceSize bytes);
+    uint32_t put_uniforms(uint32_t block, const float* data, VkDeviceSize bytes, uint64_t id);
     uint32_t store_uniforms(uint32_t block, const float* data, VkDeviceSize bytes);  // copied in, whatever was there
     // Which of the vertex block's vec4s a vertex program reads (bit n: vec4
     // n): the constants its instructions name (all of them if it indexes by
@@ -932,6 +939,7 @@ private:
     VkPipelineLayout motion_layout_ = VK_NULL_HANDLE;
     VkDescriptorPool motion_pool_ = VK_NULL_HANDLE;
     std::vector<VkDescriptorSet> motion_sets_;  // one a slot
+    void point_motion_set(uint32_t slot);       // at that slot's ring
     VkShaderModule motion_fs_ = VK_NULL_HANDLE;
     std::unordered_map<uint64_t, Later> motion_pipelines_;
     VkPipeline make_motion_pipeline(const vsh::Program& program, uint32_t inputs, uint32_t constant_inputs) const;
@@ -2039,7 +2047,11 @@ void VulkanRenderer::transition(Target& t, VkImageLayout to, bool discard) {
     // the first pass's writes before the second's.
     if (t.layout == to && to != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL &&
         to != VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL && to != VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL &&
-        to != VK_IMAGE_LAYOUT_GENERAL) return;
+        to != VK_IMAGE_LAYOUT_GENERAL) {
+        // Read as it is, but read here: not to be cleared and drawn ahead of these commands (begin_early).
+        if (!early_) t.touched = submissions_;
+        return;
+    }
     VkImageMemoryBarrier2 b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
     layout_use(t.layout, b.srcStageMask, b.srcAccessMask);
     layout_use(to, b.dstStageMask, b.dstAccessMask);
@@ -3591,6 +3603,10 @@ Target& VulkanRenderer::run_fsr(Target& frame) {
     return fsr_images_[1];
 }
 
+// The result's format, whatever the frame's: a frame made by frame generation
+// has another than the game's, and the pipeline, made once, serves both.
+constexpr VkFormat kSmaaResult = VK_FORMAT_B8G8R8A8_UNORM;
+
 void VulkanRenderer::smaa_objects(const Target& frame) {
     if (!smaa_layout_) {
         VkDescriptorSetLayoutBinding b[3]{};
@@ -3647,8 +3663,8 @@ void VulkanRenderer::smaa_objects(const Target& frame) {
             VkPipelineDynamicStateCreateInfo dyn{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
             dyn.dynamicStateCount = 2;
             dyn.pDynamicStates = dynamic;
-            // The edges in two channels (all SMAA reads of them), the weights in four, the result as the frame.
-            const VkFormat format = pass == 0 ? VK_FORMAT_R8G8_UNORM : pass == 1 ? VK_FORMAT_R8G8B8A8_UNORM : frame.format;
+            // The edges in two channels (all SMAA reads of them), the weights in four, the result.
+            const VkFormat format = pass == 0 ? VK_FORMAT_R8G8_UNORM : pass == 1 ? VK_FORMAT_R8G8B8A8_UNORM : kSmaaResult;
             VkPipelineRenderingCreateInfo ri{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
             ri.colorAttachmentCount = 1;
             ri.pColorAttachmentFormats = &format;
@@ -3690,7 +3706,7 @@ void VulkanRenderer::smaa_objects(const Target& frame) {
             vkDestroyImage(device_, t.image, nullptr);
             vkFreeMemory(device_, t.memory, nullptr);
         }
-        t = create_image(i == 0 ? VK_FORMAT_R8G8_UNORM : i == 1 ? VK_FORMAT_R8G8B8A8_UNORM : frame.format,
+        t = create_image(i == 0 ? VK_FORMAT_R8G8_UNORM : i == 1 ? VK_FORMAT_R8G8B8A8_UNORM : kSmaaResult,
                          VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
                          VK_IMAGE_ASPECT_COLOR_BIT, frame.width,
                          frame.height);
@@ -3871,6 +3887,19 @@ void VulkanRenderer::make_frame_between() {
     if (!in.reset) show(fg_out_), ++fg_made_;
 }
 
+// A slot's object motion set at the slot's ring (both ends' uniforms are in it).
+void VulkanRenderer::point_motion_set(uint32_t i) {
+    const VkDescriptorBufferInfo ub{slots_[i].ring, 0, nv2a::kVsUniformVec4s * 16};
+    VkWriteDescriptorSet w[2]{};
+    for (uint32_t k = 0; k < 2; ++k) {
+        w[k].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        w[k].dstSet = motion_sets_[i], w[k].dstBinding = k, w[k].descriptorCount = 1;
+        w[k].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+        w[k].pBufferInfo = &ub;
+    }
+    vkUpdateDescriptorSets(device_, 2, w, 0, nullptr);
+}
+
 // FSR 3's object motion: the set over each slot's ring (this frame's
 // vertex uniforms and last frame's, both the vertex block's size), the
 // fragment shader, the layout with its push constant (half the viewport).
@@ -3906,15 +3935,7 @@ bool VulkanRenderer::make_object_motion() {
         ai.descriptorSetCount = 1;
         ai.pSetLayouts = &motion_set_layout_;
         if (vkAllocateDescriptorSets(device_, &ai, &motion_sets_[i]) != VK_SUCCESS) return false;
-        const VkDescriptorBufferInfo ub{slots_[i].ring, 0, nv2a::kVsUniformVec4s * 16};
-        VkWriteDescriptorSet w[2]{};
-        for (uint32_t k = 0; k < 2; ++k) {
-            w[k].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-            w[k].dstSet = motion_sets_[i], w[k].dstBinding = k, w[k].descriptorCount = 1;
-            w[k].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
-            w[k].pBufferInfo = &ub;
-        }
-        vkUpdateDescriptorSets(device_, 2, w, 0, nullptr);
+        point_motion_set(i);
     }
     size_t bytes = 0;
     VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
@@ -4853,6 +4874,10 @@ void VulkanRenderer::make_ring(Slot& slot, VkDeviceSize bytes) {
         writes[i].pBufferInfo = &ub[i];
     }
     vkUpdateDescriptorSets(device_, 2, writes, 0, nullptr);
+    // FSR 3's object motion reads the ring through a set of its own: left
+    // with the old ring, its draws read freed memory once a busy scene had
+    // made the ring larger, and the GPU was lost.
+    if (const size_t i = size_t(&slot - &slots_[0]); i < motion_sets_.size() && motion_sets_[i]) point_motion_set(uint32_t(i));
 }
 
 // An attribute's vertices of one segment, made when first wanted: device-local memory the
@@ -5211,11 +5236,20 @@ uint32_t VulkanRenderer::put_vertex_uniforms(const DrawCmd& c) {
     constexpr size_t n = size_t(nv2a::kVsUniformVec4s) * 4;
     const ConstantsRead& read = constants_read(c);
     const auto& m = read.mask;
-    if (u.valid && u.data.size() == n && !(m[0] & ~u.held[0]) && !(m[1] & ~u.held[1]) && !(m[2] & ~u.held[2]) &&
-        !(m[3] & ~u.held[3]) && std::ranges::all_of(read.runs, [&](const ConstantsRead::Run& run) {
-            return same_vec4s(u.data.data() + run.first * 4, c.vs_uniforms + run.first * 4, run.count);
-        }))
-        return u.at;
+    if (u.valid && u.data.size() == n && !(m[0] & ~u.held[0]) && !(m[1] & ~u.held[1]) && !(m[2] & ~u.held[2]) && !(m[3] & ~u.held[3])) {
+        const auto same = [&] {
+            return std::ranges::all_of(read.runs, [&](const ConstantsRead::Run& run) {
+                return same_vec4s(u.data.data() + run.first * 4, c.vs_uniforms + run.first * 4, run.count);
+            });
+        };
+        // (Named the same: not compared.)
+        const bool named = c.vs_uniforms_id && c.vs_uniforms_id == u.id;
+        if (named && check_uniforms() && !same()) stop_run("QILIN_CHECK_UNIFORMS: a draw's vertex uniforms have the number of others (the renderer)");
+        if (named || same()) {
+            if (m == u.held) u.id = c.vs_uniforms_id;  // (all that is held is this number's too)
+            return u.at;
+        }
+    }
     // Only the vec4s read go in (a program reads a few dozen of the 194);
     // the shader never looks at the rest.
     const uint32_t at = uint32_t(ring_alloc(VkDeviceSize(n) * sizeof(float), uniform_align_, nullptr));
@@ -5224,16 +5258,20 @@ uint32_t VulkanRenderer::put_vertex_uniforms(const DrawCmd& c) {
         std::memcpy(ring_mapped_ + at + size_t(first) * 16, c.vs_uniforms + size_t(first) * 4, size_t(count) * 16);
         std::memcpy(u.data.data() + size_t(first) * 4, c.vs_uniforms + size_t(first) * 4, size_t(count) * 16);
     }
-    u.at = at, u.valid = true, u.held = m;
+    u.at = at, u.valid = true, u.held = m, u.id = c.vs_uniforms_id;
     return at;
 }
 
 // A uniform block into the ring, or where the same bytes already are.
-uint32_t VulkanRenderer::put_uniforms(uint32_t block, const float* data, VkDeviceSize bytes) {
+uint32_t VulkanRenderer::put_uniforms(uint32_t block, const float* data, VkDeviceSize bytes, uint64_t id) {
     UniformCopy& u = last_uniforms_[block];
     const size_t n = size_t(bytes / sizeof(float));
-    if (u.valid && u.data.size() == n && same_vec4s(u.data.data(), data, n / 4)) return u.at;
-    return store_uniforms(block, data, bytes);
+    const bool named = u.valid && id && id == u.id;
+    if (named && !check_uniforms()) return u.at;
+    const bool same = u.valid && u.data.size() == n && same_vec4s(u.data.data(), data, n / 4);
+    if (named && !same) stop_run("QILIN_CHECK_UNIFORMS: a draw's pixel uniforms have the number of others (the renderer)");
+    u.id = id;
+    return same ? u.at : store_uniforms(block, data, bytes);
 }
 
 uint32_t VulkanRenderer::store_uniforms(uint32_t block, const float* data, VkDeviceSize bytes) {
@@ -6707,7 +6745,7 @@ void VulkanRenderer::draw(const DrawCmd& c) {
     // The two uniform blocks (set 0), each copied only when it differs from
     // the last draw's where it matters: the vertex block (3 KB) in a vec4
     // its program reads, the combiners' (half a kilobyte) in any byte.
-    const uint32_t uniform_offsets[2] = {put_vertex_uniforms(c), put_uniforms(1, c.fs_uniforms, fs_bytes)};
+    const uint32_t uniform_offsets[2] = {put_vertex_uniforms(c), put_uniforms(1, c.fs_uniforms, fs_bytes, c.fs_uniforms_id)};
     // FSR 3: last frame's uniforms of a thing that moved on its own (the vec4s its program reads).
     const bool moved = c.vs_uniforms_before && c.vs_program && in_scene() && fsr3_ready_ == 1 && !motion_off_ && c.depth_test &&
                        target_has_depth() && topology_class(c.primitive) == uint8_t(Primitive::Triangles);

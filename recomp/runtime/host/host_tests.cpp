@@ -152,6 +152,15 @@ int main() {
     CHECK(host::device_offset(0x790) == 0x794 && host::device_offset(0xED0) == 0xEE0);
     host::use_test_build_tables();
     CHECK(host::layout_address(0x5096C0) == 0x5096C0 && host::device_offset(0x790) == 0x790);
+    {   // --list-saves with a save whose file is dated before 1970: on Windows the listing ended the program.
+        const std::filesystem::path data = scratch() / "old-save", save = data / "partition1" / "UDATA" / "4d530053" / "000000000001";
+        std::filesystem::create_directories(save);
+        std::ofstream(save / "progress.xsv", std::ios::binary) << "x";
+        std::error_code ec;
+        std::filesystem::last_write_time(save / "progress.xsv", std::filesystem::file_time_type::clock::now() - std::chrono::hours(24 * 365 * 70), ec);
+        CHECK(!ec);
+        CHECK(host::run_saves_command({host::SavesCommand::What::List, {}}, data) == 0);
+    }
     // A texture's level let go leaves the texture's memory (a dying imp's
     // shadow stays on the GPU); a texture, a depth surface with memory of its
     // own and a vertex buffer free theirs.
@@ -383,6 +392,27 @@ int main() {
         s = host::with_script(0, pad);  // its third
         CHECK(s.analog[platform::kPadA] == 0 && !(s.buttons & platform::kPadUp) && s.thumbs[1] == 32767);
         CHECK(host::set_input_script("", &why) && host::scripted_ports() == 0);  // none: no scripted controller
+        // "scene:": in frames of a scene visited (--visit), so nothing is pressed while none runs.
+        CHECK(host::set_input_script("scene:0:a/4000000000", &why) && host::scripted_ports() == 1);
+        s = host::with_script(0, pad);
+        CHECK(s.connected && s.analog[platform::kPadA] == 0 && host::scene_tour_frame_number() == UINT64_MAX);
+        CHECK(!host::set_input_script("scene:start", &why));
+        CHECK(host::set_input_script("", &why));
+        // --visit's list, from the scripts of an extracted disc.
+        const std::filesystem::path disc = scratch() / "visit-disc";
+        std::filesystem::create_directories(disc / "bundles" / "aid_script");
+        CHECK(!host::set_scene_tour("all", disc, &why) && why.find("extracted") != std::string::npos);
+        for (const char* n : {"ghoulies_chapter1_scene1.bnl", "ghoulies_chapter1_scene10.bnl", "test_dialogs.bnl"})
+            std::ofstream(disc / "bundles" / "aid_script" / n) << "x";
+        CHECK(!host::set_scene_tour("", disc, &why) && !why.empty());
+        CHECK(!host::set_scene_tour("chapter9", disc, &why) && why.find("chapter9") != std::string::npos);
+        for (const char* bad : {"chapter1/", "chapter1/0", "chapter1/-5", "chapter1/9x", "chapter1,,test"})
+            CHECK(!host::set_scene_tour(bad, disc, &why));
+        CHECK(host::scripted_ports() == 0);  // (a list refused leaves no controller)
+        CHECK(host::set_scene_tour("chapter1_scene10/60,test,all", disc, &why) && host::scripted_ports() == 1);
+        CHECK(host::set_input_script("", &why) && host::scripted_ports() == 0);
+        std::error_code gone;
+        std::filesystem::remove_all(disc, gone);
     }
     host::set_regions({{0x11000, 0x14A840, "game"}});
     CHECK(host::describe(0x12345) == "game code at 00012345");
@@ -855,6 +885,10 @@ int main() {
         CHECK(saved == "abcabcabc");
         CHECK(g.call("NtQueryFullAttributesFile", {g.attributes("\\Device\\Harddisk0\\Partition1\\SAVE.DAT"), buf}) == 0);
         CHECK(g.u32(buf + 40) == 9 && g.u32(buf + 48) == 0x80);  // EndOfFile; FILE_ATTRIBUTE_NORMAL
+        CHECK(g.u32(buf + 32) == 0x1000 && g.u32(buf + 4) > 0x01D00000 && g.u32(buf + 20) == g.u32(buf + 4));  // the times: of these years
+        fs::create_directories(root / "hdd" / "partition1" / "saves");
+        CHECK(g.call("NtQueryFullAttributesFile", {g.attributes("\\Device\\Harddisk0\\Partition1\\saves"), buf}) == 0);
+        CHECK(g.u32(buf + 40) == 0 && g.u32(buf + 48) == 0x10 && g.u32(buf + 4) > 0x01D00000);
         // A folder on the way that isn't there is the path not found (XAPI's
         // GetFileAttributes: ERROR_PATH_NOT_FOUND), as NtCreateFile answers;
         // a file on the way isn't a folder; only a missing last name is the name.
@@ -870,6 +904,8 @@ int main() {
         // handle however many writes it makes, the newest 1.bin.
         const uint32_t save_name = g.attributes("\\Device\\Harddisk0\\Partition1\\save.dat");
         const fs::path history = root / "hdd" / "save-history" / "partition1" / "save.dat";
+        host::finish_file_work();
+        CHECK(fs::is_directory(history) && fs::is_empty(history));  // made as the save was, not at its first change
         for (uint32_t version = 1; version <= 6; ++version) {
             CHECK(g.call("NtCreateFile", {handle, 0xC0100000, save_name, iosb, 0, 0x80, 0, 5, 0x60}) == 0);
             const uint32_t out = g.u32(handle);

@@ -238,7 +238,22 @@ std::map<fs::path, std::map<std::string, fs::path>>& disc_names() {
 // as the game's disc-error screen. The first one says what to do about it.
 void note_missing(const Resolved& r) {
     static std::set<std::string> said;
-    if (r.device && !r.device->writable && said.insert(r.object).second)
+    if (!r.device || r.device->writable) return;
+    // The files of \demand, named by a hash, the game looks for by what a
+    // scene could have (a door's own camera, say) and does without: no disc
+    // has them all. Every room listed some, with the advice to extract the
+    // disc again. Said once, unless the folder itself is missing.
+    if (const std::string name = lower(r.object); name.find("\\demand\\") != std::string::npos) {
+        std::error_code ec;
+        if (fs::is_directory(r.host.parent_path(), ec)) {
+            static bool told = false;
+            if (!std::exchange(told, true))
+                std::printf("qilin_run: %s isn't in the game folder: the game looks for some files its disc may not have "
+                            "(said once for that folder)\n", r.object.c_str());
+            return;
+        }
+    }
+    if (said.insert(r.object).second)
         std::printf("qilin_run: %s isn't in the game folder%s\n", r.object.c_str(),
                     said.size() == 1 ? " (if the game shows a disc error, extract the whole disc again: every file and folder, "
                                        "not only default.xbe)"
@@ -716,9 +731,10 @@ Closer& closer() {
 // copies of single files, not of a whole save at once.
 //
 // On the game thread the save's bytes are read (before the game writes over
-// them) and the history's folder made; if either fails, the change is
-// refused (STATUS_ACCESS_DENIED) and the save is left as it was. The copy
-// is then published on the closer's thread (GBTGhoulies': writing and
+// them) and the history's folder made, if it wasn't as the save was (on the
+// closer's thread); if either fails, the change is refused
+// (STATUS_ACCESS_DENIED) and the save is left as it was. The copy is then
+// published on the closer's thread (GBTGhoulies': writing and
 // syncing it on the game thread stood it still for 100 to 200 ms at each
 // save, longer where the antivirus scans the new file): the new 1.bin is
 // written whole and synced in a staging folder first, and only then do the
@@ -731,6 +747,27 @@ Closer& closer() {
 constexpr int kSaveHistory = 5;
 constexpr uint64_t kTightRoom = 8u << 20;
 std::atomic<bool> g_history_failed{false};  // the closer's last publication failed
+// Whose newest copy that is: that save's 1.bin is older than what it replaced,
+// and isn't put back (put_back_save). Another save's copy says nothing of it.
+class StaleHistories {
+public:
+    void set(const fs::path& folder, bool stale) {
+        std::lock_guard lock(mutex_);
+        if (stale) folders_.insert(folder);
+        else folders_.erase(folder);
+    }
+    bool has(const fs::path& folder) {
+        std::lock_guard lock(mutex_);
+        return folders_.contains(folder);
+    }
+private:
+    std::mutex mutex_;
+    std::set<fs::path> folders_;
+};
+StaleHistories& stale_histories() {
+    static StaleHistories* const s = new StaleHistories;  // (never destroyed: the closer's thread may outlast the statics)
+    return *s;
+}
 
 bool publish_history(const fs::path& folder, const std::string& bytes);
 
@@ -829,10 +866,21 @@ bool preserve_save(const Device& device, const fs::path& path) {
     std::error_code ec;
     const bool exists = fs::exists(path, ec);
     if (ec) return false;
-    if (!exists) return true;
     const fs::path folder = device.root.parent_path() / "save-history" / "partition1" / path.lexically_relative(device.root);
-    fs::create_directories(folder, ec);
-    if (ec) return false;
+    if (!exists) {
+        // A new save: its folder is made now, off this thread, for the first change to it.
+        closer().later(folder, [folder] {
+            std::error_code made;
+            fs::create_directories(folder, made);  // (one that can't be is made, or refused, at that change)
+        });
+        return true;
+    }
+    // (Asked first: create_directories tries to make every folder on the way
+    // again, 25 ms of the frame a save was opened in.)
+    if (!fs::is_directory(folder, ec)) {
+        fs::create_directories(folder, ec);
+        if (ec) return false;
+    }
     std::string bytes;
     bool read = false;
     while_held(path, [&] { return read = platform::read_file(path, bytes); });
@@ -851,10 +899,13 @@ bool preserve_save(const Device& device, const fs::path& path) {
             return false;
         }
         g_history_failed.store(false);
+        stale_histories().set(folder, false);
         return true;
     }
     closer().later(folder, [folder, path, bytes = std::move(bytes)] {
-        if (publish_history(folder, bytes)) return;
+        const bool kept = publish_history(folder, bytes);
+        stale_histories().set(folder, !kept);
+        if (kept) return;
         g_history_failed.store(true);
         std::fprintf(stderr,
                      "qilin: the save history's copy of %s couldn't be written; the save changed without it "
@@ -881,7 +932,7 @@ void put_back_save(const Handle& h) {
     const fs::path folder = h.device->root.parent_path() / "save-history" / "partition1" / h.host.lexically_relative(h.device->root);
     closer().wait_closed(folder);
     std::string bytes;
-    if (g_history_failed.load() || !platform::read_file(folder / "1.bin", bytes) || bytes.empty()) return;
+    if (stale_histories().has(folder) || !platform::read_file(folder / "1.bin", bytes) || bytes.empty()) return;
     bool back = platform::atomic_write(h.host, bytes);
     if (!back) {  // no room beside what was written of the new one, which is of no use
         std::error_code ec;
@@ -927,11 +978,7 @@ using FileTime = fs::file_time_type;
 using FileTicks = std::chrono::duration<int64_t, std::ratio<1, 10'000'000>>;
 constexpr int64_t kFileTimeUnixEpoch = 116444736000000000LL;
 
-uint64_t filetime(const fs::path& p) {  // 100 ns since 1601
-    if (disc_image::covers(p)) return 126'000'000'000'000'000ull;  // the disc's files carry no times of their own: one day in 2000
-    std::error_code ec;
-    const auto t = fs::last_write_time(p, ec);
-    if (ec) return 0;
+uint64_t guest_time(FileTime t) {  // 100 ns since 1601
 #ifdef _MSVC_STL_VERSION
     // MSVC's file clock uses the FILETIME epoch and unit.
     const int64_t ticks = t.time_since_epoch().count();
@@ -957,18 +1004,40 @@ std::optional<FileTime> host_filetime(int64_t stamp) {
     return std::chrono::time_point_cast<FileTime::duration>(t);
 #endif
 }
-uint32_t attributes(const fs::path& p, bool device_writable) {
+// What the game asks of a file by its name: its time, size and kind, 0 and
+// false for what can't be told. One question to the system on Windows, where
+// a directory_entry keeps the whole answer (four were 80% of a frame of
+// 21 ms); elsewhere it asks for the time and the size apart.
+struct FileFacts {
+    bool exists = false, directory = false;
+    uint64_t time = 0, size = 0;
+};
+FileFacts file_facts(const fs::path& p) {
+    FileFacts f;
     std::error_code ec;
-    if (disc_image::is_directory(p, ec)) return 0x10;  // FILE_ATTRIBUTE_DIRECTORY
-    return device_writable ? 0x80 : 0x01;      // NORMAL, or READONLY on the disc
+    if (disc_image::covers(p)) {
+        const auto status = disc_image::status(p, ec);
+        f.exists = fs::exists(status), f.directory = fs::is_directory(status);
+        f.time = 126'000'000'000'000'000ull;  // the disc's files carry no times of their own: one day in 2000
+        f.size = disc_image::size(p);
+        return f;
+    }
+    const fs::directory_entry entry(p, ec);
+    f.exists = entry.exists(ec);
+    if (!f.exists) return f;
+    f.directory = entry.is_directory(ec);
+    const auto time = entry.last_write_time(ec);
+    if (!ec) f.time = guest_time(time);
+    if (f.directory) return f;
+    const auto size = entry.file_size(ec);
+    if (!ec) f.size = uint64_t(size);
+    return f;
 }
-uint64_t host_size(const fs::path& p) {
-    if (disc_image::covers(p)) return disc_image::size(p);
-    std::error_code ec;
-    if (fs::is_directory(p, ec)) return 0;
-    const auto n = fs::file_size(p, ec);
-    return ec ? 0 : uint64_t(n);
+uint32_t attributes(const FileFacts& f, bool device_writable) {
+    if (f.directory) return 0x10;          // FILE_ATTRIBUTE_DIRECTORY
+    return device_writable ? 0x80 : 0x01;  // NORMAL, or READONLY on the disc
 }
+uint64_t host_size(const fs::path& p) { return file_facts(p).size; }
 // Measure the open stream so a host rename cannot substitute the size of
 // another file. A disc stream retains its initial size across later reads.
 uint64_t open_size(Handle& h) {
@@ -982,12 +1051,11 @@ uint64_t open_size(Handle& h) {
 }
 // FILE_NETWORK_OPEN_INFORMATION: Creation, LastAccess, LastWrite, Change
 // times, AllocationSize, EndOfFile, FileAttributes (56 bytes).
-void network_open_info(const rt::Context& c, uint32_t out, const fs::path& p, bool writable) {
-    const uint64_t t = filetime(p), n = host_size(p);
-    for (uint32_t k = 0; k < 4; ++k) st64(c, out + 8 * k, t);
-    st64(c, out + 32, (n + 0xFFF) & ~uint64_t(0xFFF));
-    st64(c, out + 40, n);
-    st(c, out + 48, attributes(p, writable));
+void network_open_info(const rt::Context& c, uint32_t out, const FileFacts& f, bool writable) {
+    for (uint32_t k = 0; k < 4; ++k) st64(c, out + 8 * k, f.time);
+    st64(c, out + 32, (f.size + 0xFFF) & ~uint64_t(0xFFF));
+    st64(c, out + 40, f.size);
+    st(c, out + 48, attributes(f, writable));
     st(c, out + 52, 0);
 }
 
@@ -1649,9 +1717,9 @@ void nt_query_information_file(rt::Context& c) {
     const bool dir = h->kind == Handle::Kind::Directory;
     switch (cls) {
         case 4: {  // Creation, LastAccess, LastWrite, Change times; FileAttributes
-            const uint64_t t = filetime(h->host);
-            for (uint32_t k = 0; k < 4; ++k) st64(c, out + 8 * k, t);
-            st(c, out + 32, attributes(h->host, h->device->writable));
+            const FileFacts f = file_facts(h->host);
+            for (uint32_t k = 0; k < 4; ++k) st64(c, out + 8 * k, f.time);
+            st(c, out + 32, attributes(f, h->device->writable));
             st(c, out + 36, 0);
             break;
         }
@@ -1682,7 +1750,7 @@ void nt_query_information_file(rt::Context& c) {
         case 14: st64(c, out, h->position); break;
         case 16: st(c, out, h->mode | (h->delete_on_close ? kDeleteOnClose : 0)); break;
         case 17: st(c, out, 0); break;  // Folder-backed transfers accept byte alignment.
-        case 34: network_open_info(c, out, h->host, h->device->writable); break;
+        case 34: network_open_info(c, out, file_facts(h->host), h->device->writable); break;
     }
     io_status(c, iosb, kSuccess, need);
     ret(c, kSuccess, 20);
@@ -1780,11 +1848,11 @@ void nt_query_full_attributes_file(rt::Context& c) {
     auto r = resolve_attributes(c, arg(c, 0), &status);
     if (r)
         if (auto twin = disc_twin(*r)) r = std::move(twin);
-    std::error_code ec;
-    if (r && !r->device->writable && !r->host.empty() && !disc_image::exists(r->host, ec) && !folder_there(*r->device) &&
+    const FileFacts facts = r && !r->host.empty() ? file_facts(r->host) : FileFacts{};
+    if (r && !r->device->writable && !r->host.empty() && !facts.exists && !folder_there(*r->device) &&
         when_disc_is_back(r->object, true, [&] { return folder_there(*r->device); }))
         return nt_query_full_attributes_file(c);
-    if (r && (r->host.empty() || !disc_image::exists(r->host, ec))) {
+    if (r && !facts.exists) {
         // As NtCreateFile answers it: a folder on the way that isn't there
         // is the path not found (XAPI's GetFileAttributes: ERROR_PATH_NOT_FOUND),
         // or not a folder; only a missing last name is the name not found.
@@ -1796,7 +1864,7 @@ void nt_query_full_attributes_file(rt::Context& c) {
                                              : kNameNotFound;
         if (!r->host.empty() && folder_there(*r->device)) note_missing(*r);  // (with the folder gone, extracting the disc again isn't the answer)
     }
-    if (r && !status) network_open_info(c, arg(c, 1), r->host, r->device->writable);
+    if (r && !status) network_open_info(c, arg(c, 1), facts, r->device->writable);
     ret(c, status, 8);
 }
 
@@ -2025,13 +2093,13 @@ void nt_query_directory_file(rt::Context& c) {
     const fs::path p = h->entries[h->cursor];
     const std::string name = qilin::utf8_path(p.filename());
     const uint32_t need = 64 + uint32_t(name.size());
-    const uint64_t t = filetime(p), n = host_size(p);
+    const FileFacts facts = file_facts(p);
     st(c, out, 0);
     st(c, out + 4, uint32_t(h->cursor));
-    for (uint32_t k = 0; k < 4; ++k) st64(c, out + 8 + 8 * k, t);
-    st64(c, out + 40, n);
-    st64(c, out + 48, (n + 0xFFF) & ~uint64_t(0xFFF));
-    st(c, out + 56, attributes(p, h->device->writable));
+    for (uint32_t k = 0; k < 4; ++k) st64(c, out + 8 + 8 * k, facts.time);
+    st64(c, out + 40, facts.size);
+    st64(c, out + 48, (facts.size + 0xFFF) & ~uint64_t(0xFFF));
+    st(c, out + 56, attributes(facts, h->device->writable));
     // The name's length as written: on a short buffer, what fitted (FastFat's),
     // so a caller reading FileNameLength bytes stays within what it was given.
     const uint32_t fit = std::min<uint32_t>(uint32_t(name.size()), len - 64);

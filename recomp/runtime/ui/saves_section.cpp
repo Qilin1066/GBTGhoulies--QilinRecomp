@@ -27,7 +27,7 @@ void Menu::saves_section() {
         std::vector<saves::File> files;
         std::string why;
         std::filesystem::path made;
-        if (!saves::collect(folder_ / "partition1", files, &why) || !saves::back_up(where, files, saves::kKeepBackups, &made, &why))
+        if (!saves::collect(folder_ / "partition1", files, &why) || !saves::back_up(where, files, saves::kKeepBackups, &made, &why, restore_asked_.value_or(std::filesystem::path())))
             saves_note_ = fill(T("No copy was made: {0}."), {translated_message(menu_imgui::g_state.lang, why)});
         else if (saves::list(files).empty()) saves_note_ = T("There are no saves yet.");
         else if (made.empty()) saves_note_ = T("The newest copy already has the saves as they are now.");

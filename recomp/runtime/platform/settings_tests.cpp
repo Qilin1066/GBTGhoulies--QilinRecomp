@@ -151,6 +151,13 @@ int main() {
         CHECK(e.camera_shake == 0 && e.steady_lights && !e.scare_flash && e.camera_turn_speed == 60);
         warnings.clear();
         CHECK(settings_text(parse_settings(settings_text(e), warnings)) == settings_text(e) && warnings.empty());
+        // With Original ticked, what it sets of the picture is the player's own, there as it is unticked.
+        Settings shown = default_settings();
+        set_original_display(shown, true);
+        apply_ease(shown, Ease::See);
+        CHECK(shown.enhanced_display && shown.gamma == 100 && shown.hud_placement == Settings::HudPlacement::Original && shown.menu_contrast);
+        set_original_display(shown, false);
+        CHECK(shown.gamma == 130 && shown.hud_placement == Settings::HudPlacement::Custom && shown.hud_size == 150);
     }
     // Hands: what counts as pressed, a tremble evened out, a push kept, a hold made a press.
     {

@@ -238,6 +238,7 @@ What changes for a game of several:
 
 ## Changes that need the projects
 
+- Launcher 28: **nothing for projects to do**; copy the folder again. Faults only: a disc being removed leaves its place in one rename, a disc moved with its download is known when the build is removed, and the room for a build is asked of its own drive only.
 - Launcher 27: **nothing for projects to do**; copy the folder again. New, optional: `SPEECH <speech.cpp>` for `qilin_launcher_program` (launcher.cmake), the project's own voice: `qilin::platform::say`, `stop_saying`, `can_say` and `screen_reader_runs` in a `speech.hpp` beside it. With it the More page offers "Read this window aloud" (F2, off by default; `read_aloud` in `launcher-settings.txt`), and `read_aloud.hpp` finds what is new in the window. A window's text that isn't shown through `launcher_widgets.hpp` or main.cpp's `wrapped` needs `g_reading.line`.
   - A disc's unpacked folder has its files' sizes beside it (`<folder>.files.txt`): one with files gone or cut short is said at the start, and choosing the image unpacks it anew instead of finding the damaged one. Folders of earlier launchers have no such note and are used as before.
   - A built game whose program an antivirus took is put together again from the cache, and the window says so. A compiler that crashes or can't start is tried once more after the others.

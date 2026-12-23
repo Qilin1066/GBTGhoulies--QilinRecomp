@@ -114,6 +114,7 @@ void ghouls() {
     clear();
     g_s.mark_ghouls = true;
     set(0x5493E0, 1), set(0x4E1C34, ~0u), set(0x5077A8, camera);
+    rt::st8(mem(), 0x30F144, 1, 0);  // mode 0: in play; mode 1, a room's opening shot: not
     set(camera + 0x60, 640), set(camera + 0x64, 480);
     put(camera + 0x40, 0.75f), put(camera + 0x44, 480);
     put(camera + 0x68, 1), put(camera + 0x7C, 1), put(camera + 0x90, 1);
@@ -154,7 +155,7 @@ void ghouls() {
     set(first + 0x88, 0);
     g_s.show_hud = false;  // the marks are their own setting
     CHECK(marks().size() == 3);
-    for (const uint32_t off : {0x4EE1ECu, 0x4DE9ACu, 0x4E1C34u}) {  // a message, a page, a cutscene
+    for (const uint32_t off : {0x4EE1ECu, 0x4DE9ACu, 0x4E1C34u, 0x51248Cu, 0x50E768u}) {  // a message, a page, a cutscene, the opening shot, held
         const uint32_t was = word(off);
         set(off, 0 + (off != 0x4E1C34));
         CHECK(marks().empty());
@@ -419,6 +420,28 @@ void pages() {
     CHECK(word(0x4EE1EC) == 1);
 }
 
+// A message's fades with quick_transitions: a third of the frames, the last
+// of each left to the game; shown, it stays as long as before.
+void fades() {
+    const auto frames = [](uint32_t state, float seconds) {
+        set(0x4EE1EC, state), put(0x4EE1F0, seconds);
+        int n = 0;
+        for (; get(0x4EE1F0) > 0; ++n) {
+            CHECK(!host::comfort_begin(g_c, 0x33C80));
+            CHECK(get(0x4EE1F0) > 0);
+            put(0x4EE1F0, std::max(get(0x4EE1F0) - get(0x5096C0), 0.0f));
+        }
+        return n;
+    };
+    clear();
+    put(0x5096C0, 1.0f / 64);
+    CHECK(frames(1, 0.5f) == 32 && frames(3, 0.5f) == 32);
+    g_s.quick_transitions = true;
+    CHECK(frames(1, 0.5f) == 11 && frames(3, 0.5f) == 11 && frames(2, 0.5f) == 32);
+    set(0x4EE1EC, 1), put(0x4EE1F0, 0.3f), put(0x4312DC, 0.1f);  // the game stands still
+    CHECK(!host::comfort_begin(g_c, 0x33C80) && get(0x4EE1F0) == 0.3f);
+}
+
 int main() {
     host::use_test_build_tables();
     g_ram = std::make_unique<uint8_t[]>(kRam);
@@ -441,6 +464,7 @@ int main() {
     lights();
     words();
     pages();
+    fades();
     CHECK(!host::comfort_begin(g_c, 0x1234) && !host::comfort_end(g_c, 0x1234));
 
     if (failures) std::fprintf(stderr, "%d check(s) failed\n", failures);

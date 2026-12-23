@@ -236,13 +236,16 @@ inline const std::vector<uint32_t> kComfortHooks = {
     0x03DF40,  // an effect started by its name: a scare's red flash
     0x132290,  // the health, score and countdowns drawn
 };
-// The functions loading.cpp acts at: the reads, the disc-error screen, movies
-// and the opening, in this layout only too.
+// The functions loading.cpp acts at: the reads, the disc-error screen, movies,
+// the opening and the book's pages, in this layout only too.
 inline const std::vector<uint32_t> kLoadingHooks = {
     0x0E9E60,  // which file reads are done, once a frame
     0x032700,  // the disc-error screen, which never ends
     0x1071A0,  // a movie opened
     0x1431B0,  // whether Start was pressed in the opening sequence
+    0x12B370,  // the book between scenes, closing and opening again
+    0x083D90,  // a page of the book turned, in its menus
+    0x11CFB0,  // the pause menu's book, opening and closing
 };
 // A library's own data section holding tables of its functions: Bink's
 // blitter tables in BINKDATA point into the BINK… sections.

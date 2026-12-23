@@ -59,10 +59,15 @@ std::filesystem::path boot_file(const std::filesystem::path& folder) {
 }
 
 // The later part of an image split into several files (NAME.2.iso): its first
-// one stands for them all.
+// one stands for them all. ("Ghoulies v1.2.iso", with no first one, is itself.)
 bool later_part(const std::filesystem::path& file) {
     const std::string number = qilin::utf8_path(file.stem().extension());
-    return number.size() == 2 && number[1] >= '2' && number[1] <= '9';
+    if (number.size() != 2 || number[1] < '2' || number[1] > '9') return false;
+    std::filesystem::path first = file.stem().stem();
+    first += ".1";
+    first += file.extension();
+    std::error_code ec;
+    return std::filesystem::exists(file.parent_path() / first, ec);
 }
 
 // The game's disc: the one folder in Documents holding default.xbe (or

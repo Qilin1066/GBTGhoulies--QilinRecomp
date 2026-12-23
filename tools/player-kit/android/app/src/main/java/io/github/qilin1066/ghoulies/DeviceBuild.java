@@ -215,6 +215,11 @@ final class DeviceBuild {
         writeText(marker, version);
     }
 
+    // A program that ran and said no, not one that memory or room ran out for.
+    private static final class StepFailed extends IOException {
+        StepFailed(String message) { super(message); }
+    }
+
     static void run(Context context, Path directory, String stage, List<String> args)
             throws IOException, InterruptedException {
         // The self-test APK runs each program under its tracer (selftest-trace.c): a call the system
@@ -249,7 +254,7 @@ final class DeviceBuild {
             // (137: ended by the system, which does so when memory runs out.)
             if (code == 137) throw new IOException(context.getString(R.string.memory_out));
             if (context.getFilesDir().getUsableSpace() < 32 << 20) throw new IOException(context.getString(R.string.storage_full));
-            throw new IOException(context.getString(R.string.step_failed, stage, code));
+            throw new StepFailed(context.getString(R.string.step_failed, stage, code));
         } catch (InterruptedException e) {
             child.destroyForcibly();
             // Keep the job directory and lock until the native process has actually stopped.
@@ -379,7 +384,8 @@ final class DeviceBuild {
         try {
             withBuildLock(context, () -> {
                 Path root = work(context);
-                Path active = imagePath(original, imageSelection(context));
+                String selection = imageSelection(context);
+                Path active = imagePath(original, selection);
                 Set<File> places = new HashSet<>(List.of(original));  // on every storage there is
                 for (File folder : context.getExternalFilesDirs(null))
                     if (folder != null) places.add(new File(folder, original.getName()));
@@ -387,7 +393,8 @@ final class DeviceBuild {
                     for (String slot : new String[] { "0:", "1:" }) {
                         Path copy = imagePath(place, slot);
                         clearTree(copy.resolveSibling(stagingName));
-                        if (!copy.equals(active)) clearTree(copy);
+                        // (Nothing imported yet: a "disc" beside the app's own folders is one the player put there.)
+                        if (!copy.equals(active) && !(selection.isEmpty() && slot.equals("0:"))) clearTree(copy);
                     }
                 }
                 clearTree(root.resolve("job"));
@@ -526,12 +533,16 @@ final class DeviceBuild {
         }
     }
 
-    private static void compileUnit(Context context, Path stage, Unit unit) throws IOException, InterruptedException {
-        run(context, stage, "Native compilation", unit.command);
-        // On the storage itself before it gets its name: a phone that switches off leaves no half object.
-        try (FileChannel written = FileChannel.open(unit.object, StandardOpenOption.WRITE)) {
+    // On the storage itself before it gets its name: a phone that switches off leaves no half file.
+    private static void toStorage(Path file) throws IOException {
+        try (FileChannel written = FileChannel.open(file, StandardOpenOption.WRITE)) {
             written.force(true);
         }
+    }
+
+    private static void compileUnit(Context context, Path stage, Unit unit) throws IOException, InterruptedException {
+        run(context, stage, "Native compilation", unit.command);
+        toStorage(unit.object);
         Files.move(unit.object, unit.kept, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
     }
 
@@ -699,11 +710,11 @@ final class DeviceBuild {
             "-l:libc++abi.a", "-l:libunwind.a", kit.resolve("builtins.a").toString(),
             "--end-group", "-ldl", "-lm", "-lc", apiLib.resolve("crtend_so.o").toString()));
         // A kept object that is damaged after all would fail every build from now on: linking that
-        // fails twice running starts from nothing.
+        // fails twice running starts from nothing. (Not one that ran out of memory or room: they are good.)
         Path failedBefore = work(context).resolve("link-failed");
         try {
             run(context, stage, "Native linker", link);
-        } catch (IOException e) {
+        } catch (StepFailed e) {
             if (Files.deleteIfExists(failedBefore)) clearTree(cache);
             else writeText(failedBefore, "");
             throw e;
@@ -779,10 +790,12 @@ final class DeviceBuild {
             if (sources.size() < 2) throw new IOException("The recompiler did not generate game code.");
             Path output = compileAndLink(context, kit, stage, generated, sources, progress);
             if (!input.equals(inputId(context))) throw new IOException("The game image changed during compilation.");
+            toStorage(output);  // (before it is read-only)
             if (Files.size(output) == 0 || !output.toFile().setReadOnly())
                 throw new IOException("Could not make the game runtime read-only.");
             Path receipt = stage.resolve("complete");
             writeText(receipt, input);
+            toStorage(receipt);
             Files.deleteIfExists(done);
             Files.move(output, library(context).toPath(), StandardCopyOption.REPLACE_EXISTING,
                 StandardCopyOption.ATOMIC_MOVE);

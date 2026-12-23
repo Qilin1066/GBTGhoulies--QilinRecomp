@@ -1,7 +1,10 @@
 // What the game waits for between the pieces of play: a scene's file read a
-// little at each frame, the opening before the first menu, and the disc-error
-// screen. Beside the lifted functions (rt::before_entry, rt::after_return),
-// which qilin lift hooks from game.hpp's kLoadingHooks.
+// little at each frame, the opening before the first menu, the book's pages
+// turned on the way, and the disc-error screen. Beside the lifted functions
+// (rt::before_entry, rt::after_return), which qilin lift hooks from game.hpp's
+// kLoadingHooks.
+#include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -128,6 +131,66 @@ void opening(rt::Context& c, const rt::Mem& m) {
     c.eax = 1;
 }
 
+// ---- The book's animations, with quick_transitions
+
+// Between most scenes a book closes over the last picture and opens on the
+// next; nothing but its animation holds the screen once the scene is read.
+// The same model turns the pages of the menus, and the pause menu opens and
+// closes one. Their steps are the time step times the game's speed at
+// 0x4312C4, which is three times as much for these calls, while the book
+// moves: where it waits for a button or for the scene, and where a page is
+// read, everything goes at its own speed. (A step of 1/30 s becomes one of
+// 1/10 s: the animation acts on all it passed.)
+constexpr uint32_t kBetweenScenes = 0x12B370, kPageTurn = 0x83D90, kPauseMenu = 0x11CFB0;
+constexpr uint32_t kSpeed = 0x4312C4, kStep = 0x5096C0, kPauseState = 0x510CF4;
+// A book (0x48260 makes it): not 0 when it has come to its end or its stop;
+// 1 while a page of it is read.
+constexpr uint32_t kStopped = 0x10, kReading = 0xCC;
+// The frames (30 a second) left until the picture goes under the text, of 15.
+constexpr uint32_t kUnderText = 0x546348;
+constexpr float kQuick = 3;
+thread_local uint32_t t_speed = 0, t_quick_speed = 0;  // as it was, and as set here (0: not)
+thread_local float t_under_text = 0;
+
+bool book_moves(const rt::Mem& m, uint32_t book) { return book && !rt::ld32(m, book + kStopped, 0) && rt::ld32(m, book + kReading, 0) != 1; }
+
+// 0x12B370 ([esp + 4] the screen: its state at +4, 1 closing, 2 waiting for
+// the scene, 3 opening; its book at +0x1034).
+bool screen_moves(const rt::Mem& m, uint32_t screen) {
+    const uint32_t state = rt::ld32(m, screen + 4, 0);
+    return state == 3 || (state == 1 && book_moves(m, rt::ld32(m, screen + 0x1034, 0)));
+}
+// The pause menu's state: 2 opening, 6 closing, 7 and 9 to another page and back.
+bool pause_moves(uint32_t state) { return state == 2 || state == 6 || state == 7 || state == 9; }
+
+void quick_begin(const rt::Context& c, const rt::Mem& m, uint32_t fn) {
+    const auto* settings = d3d_config().settings;
+    if (!settings || !settings->quick_transitions || t_quick_speed) return;
+    const uint32_t screen = fn == kBetweenScenes ? rt::ld32(m, c.esp + 4, 0) : 0;
+    const bool moves = fn == kBetweenScenes ? screen_moves(m, screen)
+                       : fn == kPageTurn    ? book_moves(m, rt::ld32(m, c.esi + 0x120, 0))
+                                            : pause_moves(rt::ld32(m, kPauseState, 0));
+    if (!moves) return;
+    t_speed = rt::ld32(m, kSpeed, 0);
+    const float speed = std::bit_cast<float>(t_speed);
+    if (!(speed > 0)) return;
+    t_quick_speed = std::bit_cast<uint32_t>(speed * kQuick);
+    rt::st32(m, kSpeed, t_quick_speed, 0);
+    // The count too, or the book would have closed before it is done. (The
+    // game takes the last one off itself: that is when it acts.)
+    if (const uint32_t count = rt::ld32(m, kUnderText, 0); fn == kBetweenScenes && rt::ld32(m, screen + 4, 0) == 1 && count > 1) {
+        t_under_text += std::clamp(std::bit_cast<float>(rt::ld32(m, kStep, 0)), 0.0f, 0.1f) * 30 * (kQuick - 1);
+        const auto more = uint32_t(t_under_text);
+        t_under_text -= float(more);
+        rt::st32(m, kUnderText, count - std::min(more, count - 1), 0);
+    }
+}
+
+void quick_end(const rt::Mem& m) {
+    const uint32_t set = std::exchange(t_quick_speed, 0);
+    if (set && rt::ld32(m, kSpeed, 0) == set) rt::st32(m, kSpeed, t_speed, 0);
+}
+
 }  // namespace
 
 bool loading_begin(rt::Context& c, uint32_t fn) {
@@ -135,6 +198,7 @@ bool loading_begin(rt::Context& c, uint32_t fn) {
     switch (fn) {
         case kDiscError: disc_error(c, m); return true;
         case kOpenMovie: movie_begin(c, m); return true;
+        case kBetweenScenes: case kPageTurn: case kPauseMenu: quick_begin(c, m, fn); return true;
         case kReadsDone: case kStartPressed: return true;
         default: return false;
     }
@@ -146,6 +210,7 @@ bool loading_end(rt::Context& c, uint32_t fn) {
         case kReadsDone: read_on(c, m); return true;
         case kOpenMovie: movie_end(c, m); return true;
         case kStartPressed: opening(c, m); return true;
+        case kBetweenScenes: case kPageTurn: case kPauseMenu: quick_end(m); return true;
         case kDiscError: return true;
         default: return false;
     }

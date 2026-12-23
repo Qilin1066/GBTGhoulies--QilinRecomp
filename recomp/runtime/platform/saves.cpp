@@ -343,17 +343,26 @@ bool restore(const fs::path& partition, const std::vector<File>& files, std::str
         int64_t time = 0;
     };
     std::vector<Before> done;
+    std::vector<fs::path> made;  // folders, the outer ones first
     const auto undo = [&] {
         for (const Before& b : done) {
             std::error_code ec;
             if (!b.bytes) fs::remove(b.path, ec);
             else if (atomic_write(b.path, *b.bytes)) set_unix_time(b.path, b.time);
         }
+        // (An empty folder is a save to the game. One with something in it stays.)
+        for (auto it = made.rbegin(); it != made.rend(); ++it) {
+            std::error_code ec;
+            fs::remove(*it, ec);
+        }
     };
     for (const File& f : files) {
         Before b;
         b.path = place(partition, f.name);
         std::error_code ec;
+        const size_t before = made.size();
+        for (fs::path folder = b.path.parent_path(); folder.has_relative_path() && !fs::exists(folder, ec); folder = folder.parent_path()) made.push_back(folder);
+        std::reverse(made.begin() + std::ptrdiff_t(before), made.end());
         fs::create_directories(b.path.parent_path(), ec);
         if (fs::exists(b.path, ec)) {
             std::string bytes;

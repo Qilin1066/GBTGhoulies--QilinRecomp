@@ -179,7 +179,7 @@
 {"Start skips every cutscene, new ones too",
  "The game lets you skip only those you have seen. You may miss what the next room asks of you."},
 {"Quicker screens between scenes",
- "They come and go three times as fast. Loading itself takes as long as before."},
+ "They come and go three times as fast, and so do the book's pages, the pause menu and the messages. Loading itself takes as long as before."},
 {"Keep a copy of the saves at each start",
  "Only when they have changed since the last copy; the newest 30 are kept. It takes hardly any room."},
 {"At the next start",

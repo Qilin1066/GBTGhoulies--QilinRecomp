@@ -37,7 +37,7 @@ THEIRS = ["third_party/volk", "third_party/vulkan-headers/include", "third_party
 TESTS = [
     (r"recomp/src/|recomp/tests/|tools/difftest/harness", ["qilin_tests", "qilin_lifted_tests"]),
     (r"recomp/runtime/(guest\.hpp|dispatch\.cpp)", ["qilin_lifted_tests", "qilin_tests"]),
-    (r"recomp/src/(game\.hpp|main\.cpp)|recomp/runtime/host/(aspect|comfort|game_fixes|time_\w+|story_skip)\.", ["qilin_hooks_check"]),
+    (r"recomp/src/(game\.hpp|main\.cpp)|recomp/runtime/host/(aspect|comfort|game_fixes|time_\w+|story_skip|scene_tour)\.", ["qilin_hooks_check"]),
     (r"recomp/runtime/host/comfort", ["qilin_comfort_tests"]),
     (r"recomp/runtime/host/time_(world|actors|ui|more)", ["qilin_time_world_tests", "qilin_time_actors_tests", "qilin_time_ui_tests", "qilin_time_more_tests"]),
     (r"recomp/runtime/host/trouble", ["qilin_trouble_tests"]),

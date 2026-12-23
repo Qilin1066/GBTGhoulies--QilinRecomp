@@ -79,7 +79,12 @@ final class PlayedImage {
     // The right to read a document again after a restart is kept for the one played from and no
     // other: Android keeps a limited number of them. Not while a copy reads another.
     static void dropOthers(Context context) {
-        Uri used = of(LauncherActivity.gameFolder(context));
+        File folder = LauncherActivity.gameFolder(context);
+        // The card the disc's folder is on isn't there (it is found some seconds after a restart): which
+        // image it is played from isn't known now, and a right let go never comes back by itself.
+        if (!folder.isDirectory()) return;
+        Uri used = of(folder);
+        if (Uri.EMPTY.equals(used)) return;  // (nor when it can't be read)
         ContentResolver resolver = context.getContentResolver();
         for (UriPermission kept : resolver.getPersistedUriPermissions()) {
             if (kept.getUri().equals(used)) continue;

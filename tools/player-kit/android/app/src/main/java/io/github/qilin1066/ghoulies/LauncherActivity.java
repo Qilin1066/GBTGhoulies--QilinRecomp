@@ -38,6 +38,7 @@ import android.widget.TextView;
 import android.widget.Toast;
 import java.io.File;
 import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -689,11 +690,14 @@ public final class LauncherActivity extends Activity {
             break;
         case BACK_UP:
             work(R.string.saving, R.string.saved, R.string.back_up, progress -> {
-                try (OutputStream output = output(app, uri)) {
-                    Saves.backUp(app, output);
+                // (In the app's own folder it has the name of the backup before it, which stays until this one is whole.)
+                File whole = own ? new File(uri.getPath()) : null, part = own ? new File(uri.getPath() + ".part") : null;
+                try {
+                    try (OutputStream output = own ? new FileOutputStream(part) : output(app, uri)) { Saves.backUp(app, output); }
+                    if (own && !part.renameTo(whole)) throw new IOException(app.getString(R.string.cannot_write));
                 } catch (IOException | RuntimeException e) {  // half a backup would be taken for one
                     try {
-                        if (own) new File(uri.getPath()).delete();
+                        if (own) part.delete();
                         else DocumentsContract.deleteDocument(app.getContentResolver(), uri);
                     } catch (IOException | RuntimeException left) {
                         e.addSuppressed(left);

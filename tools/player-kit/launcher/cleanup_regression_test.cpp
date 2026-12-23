@@ -263,6 +263,15 @@ int main(int argc, char** argv) {
         fs::create_directories(game.user / "saves");
         write(game.user / "saves" / "one.bin", "saved");
         check(remember_disc(game, used / "disc").has_value() && find_remembered_disc(game) == used / "disc", "the disc isn't remembered");
+#if defined(_WIN32)
+        {   // One with a file open stays whole and known, never half gone without its notes.
+            write(unused / "a.bin", "a");
+            const std::ifstream held(unused / "disc" / "default.xbe");
+            check(!remove_unused_discs({game}).empty() && fs::exists(unused / "a.bin") && fs::exists(game.discs() / "unused.source.txt"),
+                  "a disc with a file open was half removed");
+        }
+        fs::remove(unused / "a.bin");
+#endif
         const Storage storage = measure_storage({game});
         check(storage.cache == 6 && storage.unused_discs == 3, "the disk use is wrong");
         check(remove_unused_discs({game}).empty() && fs::exists(used) && !fs::exists(unused) && fs::exists(mine), "the wrong unpacked discs went");
@@ -369,6 +378,19 @@ int main(int argc, char** argv) {
         fs::create_directories(moved.top);
         fs::rename(game.top / "My Disc", moved.top / "My Disc");
         check(find_remembered_disc(moved) == moved.top / "My Disc", "a disc moved with the download isn't found");
+
+        // The same inside the work folder, which goes with the build: not with the player's disc in it.
+        {
+            fs::create_directories(game.work / "Mine");
+            write(game.work / "Mine" / "default.xbe", "xbe");
+            check(remember_disc(game, game.work / "Mine").has_value(), "the disc in the work folder isn't remembered");
+            Kit away = moved;
+            away.work = moved.top / "built";
+            fs::rename(game.work, away.work);
+            check(!remove_build(away, {away}).empty() && fs::exists(away.work / "Mine" / "default.xbe"), "a disc moved with the download went with the build");
+            fs::remove_all(away.work);
+            check(remember_disc(game, moved.top / "My Disc").has_value(), "the disc isn't remembered");
+        }
 
         // The folder around the game stands for it; an archive says to unpack it; two images ask which.
         check(prepare_input(moved, moved.top).input == moved.top / "My Disc", "the game one folder down isn't taken");

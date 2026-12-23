@@ -27,6 +27,7 @@ struct Press {
 struct Script {
     std::vector<Press> presses;
     bool milliseconds = false;
+    bool scene = false;  // frames of each scene visited (--visit)
     std::optional<clock::Clock::time_point> epoch;
     uint64_t generation = 0;
 };
@@ -40,13 +41,14 @@ platform::PadState with_script(uint32_t port, platform::PadState s) {
     if (port >= g_scripts.size() || g_scripts[port].presses.empty()) return s;
     Script& script = g_scripts[port];
     s.connected = true;
-    uint64_t now = frames_shown();
+    uint64_t now = script.scene ? scene_tour_frame_number() : frames_shown();
     if (script.milliseconds) {
         const auto tick = clock::now();
         auto& epoch = script.epoch;
         if (!epoch) epoch = tick;
         now = uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(tick - *epoch).count());
     }
+    if (!port) s = scene_tour_presses(s);
     for (const Press& p : script.presses)
         if (now >= p.from && now < p.until) {
             s.buttons |= p.buttons;
@@ -102,6 +104,8 @@ bool set_input_script(std::string_view script, std::string* why, uint32_t port) 
         script.remove_prefix(3);
         if (script.empty()) return fail("the millisecond script contains no controller presses");
     }
+    const bool scene = script.starts_with("scene:");
+    if (scene) script.remove_prefix(6);
     std::vector<Press> out;
     while (!script.empty()) {
         const size_t comma = script.find(',');
@@ -142,7 +146,7 @@ bool set_input_script(std::string_view script, std::string* why, uint32_t port) 
     const std::lock_guard lock(g_scripts_mutex);
     const Script& previous = g_scripts[port];
     const uint64_t generation = previous.generation + uint64_t(previous.presses.empty() && !out.empty());
-    g_scripts[port] = {std::move(out), milliseconds, std::nullopt, generation};
+    g_scripts[port] = {std::move(out), milliseconds, scene, std::nullopt, generation};
     if (why) why->clear();
     return true;
 }

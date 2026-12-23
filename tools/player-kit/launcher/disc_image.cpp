@@ -330,28 +330,42 @@ std::vector<fs::path> disc_places(const Kit& kit, const fs::path& image) {
     return out;
 }
 
+// `p`, or the nearest folder around it that is there.
+fs::path existing_parent(const fs::path& p, std::error_code& ec) {
+    fs::path probe = p;
+    while (!probe.empty() && !fs::exists(long_path(probe), ec) && !ec && probe.has_parent_path() &&
+           probe.parent_path() != probe) probe = probe.parent_path();
+    return probe;
+}
+
 // The first of `places` with room for `need` bytes, made; or why there is none.
-std::expected<fs::path, std::string> place_with_room(const std::vector<fs::path>& places, std::uint64_t need, const std::string& what) {
+// `build`: what the build that follows takes in `work`, needed too on its drive only.
+std::expected<fs::path, std::string> place_with_room(const std::vector<fs::path>& places, std::uint64_t need, std::string what,
+                                                     std::uint64_t build = 0, const fs::path& work = {}) {
+    std::error_code work_error;
+    const fs::path work_probe = build ? existing_parent(work, work_error) : fs::path{};
+    std::uint64_t least = UINT64_MAX;  // of the places' needs, for the message
     std::string blocked;
     for (const fs::path& place : places) {
         std::error_code ec;
-        fs::path probe = place;
         // Check the nearest existing parent before making anything.
-        while (!probe.empty() && !fs::exists(long_path(probe), ec) && !ec && probe.has_parent_path() &&
-               probe.parent_path() != probe) probe = probe.parent_path();
+        const fs::path probe = existing_parent(place, ec);
         if (ec || !fs::is_directory(long_path(probe), ec)) {
             blocked = "Can't use the folder " + show(place) + (ec ? ": " + ec.message() : ": it isn't a directory") + ".";
             continue;
         }
-        if (free_space(long_path(probe)) < need) continue;
+        const std::uint64_t wanted = build && need <= UINT64_MAX - build && same_drive(probe, work_probe) ? need + build : need;
+        least = std::min(least, wanted);
+        if (free_space(long_path(probe)) < wanted) continue;
         fs::create_directories(long_path(place), ec);
         if (!ec) return place;
         blocked = "Can't make the folder " + show(place) + ": " + ec.message() + ".";
     }
     if (!blocked.empty()) return std::unexpected(blocked);
+    if (least > need) what += " and building the game";
     std::string where;
     for (const fs::path& place : places) where += (where.empty() ? "" : " or ") + show(place.root_name().empty() ? place : place.root_name());
-    return std::unexpected(what + " needs about " + gigabytes(need) + " free on " + where + ". Make room and choose it again.");
+    return std::unexpected(what + " needs about " + gigabytes(least) + " free on " + where + ". Make room and choose it again.");
 }
 
 bool nonempty_folder(const fs::path& path) {
@@ -542,18 +556,9 @@ std::expected<fs::path, std::string> extract_disc_image(const Kit& kit, const fs
     if (const auto cached = cached_disc(places, from, whole_folder); cached && unchanged(*info)) return *cached;
     // The build comes after it, on the download's drive: where that is the same
     // one, room for both, or the build would stop after minutes of unpacking.
-    std::uint64_t need = space_needed(info->whole_size(), false);
-    std::string what = "Extracting " + name;
-    std::error_code ec;
-    fs::create_directories(long_path(kit.shared_user()), ec);
-    if (std::error_code built; !fs::exists(long_path(kit.game_exe()), built) && same_drive(kit.shared_user(), kit.work)) {
-        const std::uint64_t build = kit.build_space_mb * kMB;
-        if (need <= UINT64_MAX - build && free_space(long_path(kit.shared_user())) < need + build) {
-            need += build;
-            what += " and building the game";
-        }
-    }
-    const auto discs = place_with_room(places, need, what);
+    std::error_code built;
+    const std::uint64_t build = fs::exists(long_path(kit.game_exe()), built) ? 0 : kit.build_space_mb * kMB;
+    const auto discs = place_with_room(places, space_needed(info->whole_size(), false), "Extracting " + name, build, kit.work);
     if (!discs) return std::unexpected(discs.error());
     const auto stage = extraction_stage(*discs);
     if (!stage) return std::unexpected(stage.error());

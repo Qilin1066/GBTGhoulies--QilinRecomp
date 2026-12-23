@@ -62,10 +62,13 @@ std::string date(int64_t time) {
     const std::time_t t = std::time_t(time);
     std::tm when{};
 #if defined(_WIN32)
-    localtime_s(&when, &t);
+    const bool dated = localtime_s(&when, &t) == 0;
 #else
-    localtime_r(&t, &when);
+    const bool dated = localtime_r(&t, &when) != nullptr;
 #endif
+    // (Windows has no local time before 1970, a file's time some copiers
+    // leave, and its strftime ends the program given what comes back.)
+    if (!dated) return "(no date)";
     char text[32];
     std::strftime(text, sizeof text, "%Y-%m-%d %H:%M", &when);
     return text;

@@ -227,7 +227,7 @@ struct Settings {
     bool read_messages = false;        // the game's messages read aloud
     uint32_t reading_speed = 100;      // 50-300 percent of the voice's own
     bool skip_cutscenes = false;       // Start skips a cutscene the first time too
-    bool quick_transitions = false;    // the screens between scenes come and go three times as fast
+    bool quick_transitions = false;    // the screens between scenes, the book's pages, the pause menu and messages come and go three times as fast
     bool skip_intro = false;           // the game starts at its book, without the opening
     // [sound]
     uint32_t volume = 100;             // 0-200: over 100 louder than the console's, the peaks held by a limiter

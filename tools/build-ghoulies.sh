@@ -90,6 +90,18 @@ else
     fail "$disc isn't there (moved or deleted): give the disc's new place."
 fi
 
+# CMake refuses a build folder that was made somewhere else (the project's
+# folder moved, renamed or copied): its own files go, what was recompiled and
+# the disc stay. (Before the compiler is looked for, which a new build folder needs.)
+if [ -f "$build/CMakeCache.txt" ]; then
+    was=$(sed -n 's/^CMAKE_HOME_DIRECTORY:INTERNAL=//p' "$build/CMakeCache.txt")
+    made=$(sed -n 's/^CMAKE_CACHEFILE_DIR:INTERNAL=//p' "$build/CMakeCache.txt")
+    if ! [ "$was/CMakeLists.txt" -ef "$root/CMakeLists.txt" ] || ! [ "$made/CMakeCache.txt" -ef "$build/CMakeCache.txt" ]; then
+        say "Setting the build up again: the project folder was moved (it was built at $was)."
+        rm -rf "$build/CMakeCache.txt" "$build/CMakeFiles" "$build"/_deps/*-subbuild
+    fi
+fi
+
 # Compiler: the one named, or a system's versioned one where its default is too old for C++23's library.
 if [ -z "${CXX:-}" ] && [ "$(uname)" = Linux ] && [ ! -f "$build/CMakeCache.txt" ]; then
     major=$(g++ -dumpversion 2> /dev/null | sed 's/\..*//')
@@ -114,18 +126,6 @@ if [ -z "$jobs" ]; then
     [ "$jobs" -ge 1 ] || jobs=1
 fi
 
-# CMake refuses a build folder that was made somewhere else (the project's
-# folder moved, renamed or copied): its own files go, what was recompiled and
-# the disc stay.
-if [ -f "$build/CMakeCache.txt" ]; then
-    was=$(sed -n 's/^CMAKE_HOME_DIRECTORY:INTERNAL=//p' "$build/CMakeCache.txt")
-    made=$(sed -n 's/^CMAKE_CACHEFILE_DIR:INTERNAL=//p' "$build/CMakeCache.txt")
-    if ! [ "$was/CMakeLists.txt" -ef "$root/CMakeLists.txt" ] || ! [ "$made/CMakeCache.txt" -ef "$build/CMakeCache.txt" ]; then
-        say "Setting the build up again: the project folder was moved (it was built at $was)."
-        rm -rf "$build/CMakeCache.txt" "$build/CMakeFiles" "$build"/_deps/*-subbuild
-    fi
-fi
-
 mkdir -p "$build/gen"
 say "== Configuring"
 cmake -S "$root" -B "$build" -DCMAKE_BUILD_TYPE=Release -DQILIN_GEN_DIR="$build/gen" ||
@@ -141,8 +141,9 @@ message=$(printf '%s\n' "$answer" | sed -n 's/.*"message": *"\([^"]*\)".*/\1/p')
 say "$message"
 if [ -n "$image" ]; then
     say "== Extracting the disc image (once; about 3 GB)"
-    case $image in
-        "$build/disc/"* | "$build/disc.partial/"*) fail "$image is in a folder this replaces with the extracted disc, which would delete it: move it somewhere else first." ;;
+    # (By their real paths: one of the two may go through a link.)
+    case $(cd "$(dirname "$image")" && pwd -P)/ in
+        "$(cd "$build" && pwd -P)/disc/"* | "$(cd "$build" && pwd -P)/disc.partial/"*) fail "$image is in a folder this replaces with the extracted disc, which would delete it: move it somewhere else first." ;;
     esac
     # Beside its place first: one stopped half way isn't taken for the disc.
     rm -rf "$build/disc.partial"

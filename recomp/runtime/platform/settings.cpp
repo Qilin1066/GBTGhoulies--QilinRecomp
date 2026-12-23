@@ -522,6 +522,10 @@ void default_comfort(Settings& s) { reset_sections(s, {"comfort"}, {"read_menu",
 void apply_ease(Settings& s, Ease e) {
     const auto at_least = [](uint32_t& v, uint32_t least) { v = std::max(v, least); };
     const auto at_most = [](uint32_t& v, uint32_t most) { v = std::min(v, most); };
+    // While Original is ticked, to the player's own picture under it: the
+    // gamma and the HUD's place set on the console's were gone as it was unticked.
+    const bool original = bool(s.enhanced_display);
+    set_original_display(s, false);
     switch (e) {
         case Ease::See:
             at_least(s.menu_text_size, 150);
@@ -552,6 +556,7 @@ void apply_ease(Settings& s, Ease e) {
             s.scare_flash = false;
             break;
     }
+    set_original_display(s, original);
 }
 
 void apply_setup(Settings& s, Setup setup) {
@@ -944,7 +949,8 @@ std::string settings_text(const Settings& s) {
          "reading_speed = " << s.reading_speed << "\n"
          "# on: Start skips a cutscene the first time it plays too.\n"
          "skip_cutscenes = " << on(s.skip_cutscenes) << "\n"
-         "# on: the screens between scenes come and go three times as fast.\n"
+         "# on: the screens between scenes come and go three times as fast, and so do\n"
+         "# the book's pages, the pause menu and the messages.\n"
          "quick_transitions = " << on(s.quick_transitions) << "\n"
          "# on: the game starts at the book where you pick a save, without the opening.\n"
          "skip_intro = " << on(s.skip_intro) << "\n";

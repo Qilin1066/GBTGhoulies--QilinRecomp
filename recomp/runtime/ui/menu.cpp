@@ -17,7 +17,6 @@
 #include <iterator>
 #include <memory>
 #include <optional>
-#include <sstream>
 #include <string_view>
 #include <utility>
 
@@ -491,11 +490,12 @@ bool Menu::handle(const SDL_Event& e) {
     if (e.type == SDL_EVENT_GAMEPAD_REMOVED && s_.pause_controller_lost) pause_for(T("Paused: a controller was disconnected."));
 
     bool pad_shortcut = false;
+    const bool here = !input_ || input_->focused();  // (a controller's buttons come while another program is played with it too)
     if ((e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || e.type == SDL_EVENT_GAMEPAD_BUTTON_UP) &&
         (e.gbutton.button == SDL_GAMEPAD_BUTTON_BACK || e.gbutton.button == SDL_GAMEPAD_BUTTON_START)) {
         pad_shortcut = menu_shortcut_.button(e.gbutton.which, e.gbutton.button == SDL_GAMEPAD_BUTTON_START,
                                              e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN, open_,
-                                             !peek_ && !preview_input_.waiting() && capture_ < 0 && capture_pad_ < 0);
+                                             here && !peek_ && !preview_input_.waiting() && capture_ < 0 && capture_pad_ < 0);
     }
     if ((capture_ >= 0 || capture_pad_ >= 0) && lost_focus) {
         capture_ = capture_pad_ = -1;
@@ -1538,7 +1538,11 @@ void Menu::find_page() {
         same_line_if_fits(small_button_width("Space"));
         if (ImGui::Button("Space") && length && length + 1 < sizeof find_) find_[length] = ' ', find_[length + 1] = 0;
         same_line_if_fits(small_button_width("Delete"));
-        if (ImGui::Button("Delete") && length) find_[length - 1] = 0;
+        if (ImGui::Button("Delete") && length) {  // (a whole letter: one typed on a keyboard can be two bytes)
+            size_t at = length - 1;
+            while (at && (uint8_t(find_[at]) & 0xC0) == 0x80) --at;
+            find_[at] = 0;
+        }
         ImGui::PopID();
     }
     auto& state = menu_imgui::g_state;
@@ -2408,9 +2412,10 @@ void Menu::about_section() {
         shown.sound_device.clear();
         shown.backup_folder.clear();
         shown.unknown.clear();
-        std::istringstream mine(platform::settings_text(shown)), defaults(platform::settings_text(platform::default_settings()));
-        for (std::string a, b; std::getline(mine, a) && std::getline(defaults, b);)
-            if (a != b) text += "  " + a + "\n";
+        // (By name: line against line, one kind of controller's own buttons made every line after them another.)
+        const platform::SettingLines& defaults = platform::default_lines();
+        for (const auto& [name, value] : platform::setting_lines(shown))
+            if (const auto usual = defaults.find(name); usual == defaults.end() || usual->second != value) text += "  " + name + " = " + value + "\n";
         note_ = SDL_SetClipboardText(text.c_str()) ? T("Copied: paste it into your report.") : T("The system refused the copy.");
     }
 }
@@ -2521,7 +2526,7 @@ void Menu::comfort_page() {
 void Menu::play_page() {
     const auto name = [&](platform::Control c) {
         std::string words;
-        if (c < platform::kControlCount && uint32_t(pad_map()[c]) < uint32_t(platform::kPadInputCount)) words = pad_word(pad_map()[c]);
+        if (c < platform::kControlCount && pad_map()[c] != platform::kControlCount) words = pad_word(pad_map()[c]);
         if (!s_.keys[c].empty()) words += (words.empty() ? "" : " / ") + key_label(s_.keys[c].front());
         return words.empty() ? std::string(T("None")) : words;
     };

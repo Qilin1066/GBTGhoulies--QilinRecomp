@@ -11,6 +11,14 @@
 #include "audio_math.hpp"
 #include "path.hpp"
 
+#if defined(__x86_64__) || defined(_M_X64)
+#include <emmintrin.h>
+#define QILIN_AUDIO_SSE2 1
+#elif defined(__aarch64__) || defined(_M_ARM64)
+#include <arm_neon.h>
+#define QILIN_AUDIO_NEON 1
+#endif
+
 // The mix is the same sample for sample on every platform: no maths
 // library function reaches a sample (audio_math.hpp), and no multiply-add
 // contraction (Clang contracts within a statement by default, and on AArch64
@@ -301,7 +309,6 @@ void Voice::set_filter(const Filter& f) {
 
 // One frame as left/right floats (mono: the same in both).
 void Voice::decode_frame(const uint8_t* mem, size_t mem_size, uint64_t frame, float* lr) {
-    const uint32_t ch = format_.channels;
     uint64_t base = data_, local = frame;  // where the frame's data starts, and its index there
     if (stream_) {
         const Packet* p = nullptr;
@@ -313,6 +320,11 @@ void Voice::decode_frame(const uint8_t* mem, size_t mem_size, uint64_t frame, fl
         }
         base = p->addr, local = frame - p->first;
     }
+    decode_at(mem, mem_size, base, local, frame, lr);
+}
+
+inline void Voice::decode_at(const uint8_t* mem, size_t mem_size, uint64_t base, uint64_t local, uint64_t frame, float* lr) {
+    const uint32_t ch = format_.channels;
     if (format_.codec == Format::Codec::XboxAdpcm) {
         // A stream can switch to ADPCM after any number of PCM frames.
         // Index the sample within its packet and key the cache by the block's first stream frame.
@@ -676,10 +688,10 @@ namespace {
 // are multiplied in, so the whole is plain sums and products a compiler can
 // do two at a time. For every t the cursor can have (65,536) the weights are
 // those of the division and std::round (compared one by one).
+constexpr double kScale[8] = {65536.0 / -5040, 65536.0 / 720, 65536.0 / -240, 65536.0 / 144,  // 65536 / Π (j − k), k ≠ j, nodes −3 … 4
+                              65536.0 / -144,  65536.0 / 240, 65536.0 / -720, 65536.0 / 5040};
+constexpr double kWhole = 0x1.8p52;
 void lagrange8(double t, float w[8]) {
-    static constexpr double kScale[8] = {65536.0 / -5040, 65536.0 / 720, 65536.0 / -240, 65536.0 / 144,  // 65536 / Π (j − k), k ≠ j, nodes −3 … 4
-                                         65536.0 / -144,  65536.0 / 240, 65536.0 / -720, 65536.0 / 5040};
-    constexpr double kWhole = 0x1.8p52;
     double prefix[8], suffix[8];
     prefix[0] = 1, suffix[7] = 1;
     for (int j = 0; j < 7; ++j) prefix[j + 1] = prefix[j] * (t - double(j - 3));
@@ -697,6 +709,82 @@ inline void interpolate(const float* x, double t, float s[2]) {
     s[0] = s[1] = 0;
     for (int j = 0; j < 8; ++j) s[0] += w[j] * x[2 * j], s[1] += w[j] * x[2 * j + 1];
 }
+// Two frames at once, a and b: the same sums and products in the same order
+// for each, so the same samples (compared for every t the cursor can have).
+inline void interpolate_two(const float* a, double ta, const float* b, double tb, float sa[2], float sb[2]) {
+#if defined(QILIN_AUDIO_SSE2)
+    const __m128d t = _mm_set_pd(tb, ta), whole = _mm_set1_pd(kWhole), part = _mm_set1_pd(1 / 65536.0);
+    __m128d from[8], suffix[8];
+    for (int j = 0; j < 8; ++j) from[j] = _mm_sub_pd(t, _mm_set1_pd(double(j - 3)));
+    suffix[7] = _mm_set1_pd(1.0);
+    for (int j = 7; j > 0; --j) suffix[j - 1] = _mm_mul_pd(suffix[j], from[j]);
+    __m128d prefix = _mm_set1_pd(1.0);
+    __m128 sum = _mm_setzero_ps();  // a's left and right, b's
+    for (int j = 0; j < 8; ++j) {
+        const __m128d w = _mm_mul_pd(_mm_mul_pd(prefix, suffix[j]), _mm_set1_pd(kScale[j]));
+        const __m128 weight = _mm_cvtpd_ps(_mm_mul_pd(_mm_sub_pd(_mm_add_pd(w, whole), whole), part));
+        const __m128 x = _mm_castpd_ps(_mm_loadh_pd(_mm_load_sd(reinterpret_cast<const double*>(a + 2 * j)), reinterpret_cast<const double*>(b + 2 * j)));
+        sum = _mm_add_ps(sum, _mm_mul_ps(_mm_unpacklo_ps(weight, weight), x));
+        prefix = _mm_mul_pd(prefix, from[j]);
+    }
+    float s[4];
+    _mm_storeu_ps(s, sum);
+    sa[0] = s[0], sa[1] = s[1], sb[0] = s[2], sb[1] = s[3];
+#elif defined(QILIN_AUDIO_NEON)
+    const float64x2_t t = vsetq_lane_f64(tb, vdupq_n_f64(ta), 1), whole = vdupq_n_f64(kWhole), part = vdupq_n_f64(1 / 65536.0);
+    float64x2_t from[8], suffix[8];
+    for (int j = 0; j < 8; ++j) from[j] = vsubq_f64(t, vdupq_n_f64(double(j - 3)));
+    suffix[7] = vdupq_n_f64(1.0);
+    for (int j = 7; j > 0; --j) suffix[j - 1] = vmulq_f64(suffix[j], from[j]);
+    float64x2_t prefix = vdupq_n_f64(1.0);
+    float32x4_t sum = vdupq_n_f32(0.0f);  // a's left and right, b's
+    for (int j = 0; j < 8; ++j) {
+        const float64x2_t w = vmulq_f64(vmulq_f64(prefix, suffix[j]), vdupq_n_f64(kScale[j]));
+        const float64x2_t rounded = vsubq_f64(vaddq_f64(w, whole), whole);
+        const float32x2_t weight = vcvt_f32_f64(vmulq_f64(rounded, part));
+        const float32x4_t each = vcombine_f32(vdup_lane_f32(weight, 0), vdup_lane_f32(weight, 1));
+        const float32x4_t term = vmulq_f32(each, vcombine_f32(vld1_f32(a + 2 * j), vld1_f32(b + 2 * j)));
+        sum = vaddq_f32(sum, term);
+        prefix = vmulq_f64(prefix, from[j]);
+    }
+    vst1_f32(sa, vget_low_f32(sum)), vst1_f32(sb, vget_high_f32(sum));
+#else
+    interpolate(a, ta, sa), interpolate(b, tb, sb);
+#endif
+}
+// A block's interpolated frames, worked out two at a time: the first of two
+// waits for the second. Kept by where its eight begin in the window, so
+// flush() goes before the window is started again, and at the block's end.
+template <class Put>
+class Pairs {
+public:
+    Pairs(const std::vector<float>& window, const Put& put) : window_(window), put_(put) {}
+    void add(uint32_t i, size_t at, double t) {
+        if (!waiting_) {
+            waiting_ = true, i_ = i, at_ = at, t_ = t;
+            return;
+        }
+        float a[2], b[2];
+        interpolate_two(&window_[at_], t_, &window_[at], t, a, b);
+        put_(i_, a), put_(i, b);
+        waiting_ = false;
+    }
+    void flush() {
+        if (!waiting_) return;
+        float s[2];
+        interpolate(&window_[at_], t_, s);
+        put_(i_, s);
+        waiting_ = false;
+    }
+
+private:
+    const std::vector<float>& window_;
+    const Put& put_;
+    bool waiting_ = false;
+    uint32_t i_ = 0;
+    size_t at_ = 0;
+    double t_ = 0;
+};
 }  // namespace
 
 double Voice::resample_step() {
@@ -709,15 +797,6 @@ double Voice::resample_step() {
         resample_pitch_ = effective_pitch;
     }
     return resample_step_;
-}
-
-void Voice::recent_frame(const uint8_t* mem, size_t mem_size, uint64_t frame, float* lr) {
-    RecentFrame& r = recent_[frame & 15];
-    if (r.frame != frame) {
-        decode_frame(mem, mem_size, frame, r.lr);
-        r.frame = frame;
-    }
-    lr[0] = r.lr[0], lr[1] = r.lr[1];
 }
 
 void Voice::render(const uint8_t* mem, size_t mem_size, float* out, uint32_t dst, const float to[2][2], uint32_t frames) {
@@ -761,8 +840,13 @@ void Voice::render(const uint8_t* mem, size_t mem_size, float* out, uint32_t dst
     int64_t wlo = 0, whi = 0;
     bool started = false;
     window_.clear();
+    const auto put = [&](uint32_t i, const float s[2]) {
+        for (uint32_t c = 0; c < ch; ++c)
+            for (uint32_t d = 0; d < dst; ++d) out[dst * i + d] += s[c] * to[c][d];
+    };
+    Pairs pairs(window_, put);
     for (uint32_t i = 0; i < frames; ++i) {
-        if (!advance_boundary()) return;
+        if (!advance_boundary()) return pairs.flush();
         const uint64_t f0 = uint64_t(pos_);
         const double t = pos_ - double(f0);
         if (native_rate) {
@@ -770,31 +854,25 @@ void Voice::render(const uint8_t* mem, size_t mem_size, float* out, uint32_t dst
             // frame, without staging eight samples or decoding lookahead.
             float s[2];
             frame_at(int64_t(f0), s);
-            for (uint32_t c = 0; c < ch; ++c)
-                for (uint32_t d = 0; d < dst; ++d) out[dst * i + d] += s[c] * to[c][d];
+            put(i, s);
             pos_ += 1.0;
             continue;
         }
         const int64_t from = int64_t(f0) - 3;
         // Large pitch steps can leave a gap between successive windows. Only
         // decode frames that the current interpolation window can actually use.
-        if (!started || from < wlo || from >= whi) wlo = whi = from, window_.clear(), started = true;
+        if (!started || from < wlo || from >= whi) pairs.flush(), wlo = whi = from, window_.clear(), started = true;
         for (; whi < from + 8; ++whi) {
             float lr[2];
             frame_at(whi, lr);
             window_.push_back(lr[0]), window_.push_back(lr[1]);
         }
-        const float* x = &window_[size_t(from - wlo) * 2];  // frames f0 - 3 … f0 + 4
-        float s[2];
-        if (t == 0.0) {
-            s[0] = x[6], s[1] = x[7];
-        } else {
-            interpolate(x, t, s);
-        }
-        for (uint32_t c = 0; c < ch; ++c)
-            for (uint32_t d = 0; d < dst; ++d) out[dst * i + d] += s[c] * to[c][d];
+        const size_t at = size_t(from - wlo) * 2;  // frames f0 - 3 … f0 + 4
+        if (t == 0.0) put(i, &window_[at + 6]);
+        else pairs.add(i, at, t);
         pos_ += step;
     }
+    pairs.flush();
     (void)advance_boundary();
 }
 
@@ -868,43 +946,71 @@ void Voice::render_stream(const uint8_t* mem, size_t mem_size, float* out, uint3
     if (paused_) return;
     const uint32_t ch = format_.channels;
     const double step = resample_step();
+    // The packet last read from (none: no frames), looked for again only past
+    // its end, or once a packet has gone.
+    Packet from_packet{};
     auto frame_at = [&](int64_t n, float* lr) {
-        if (n < 0 || n >= int64_t(queued_end_)) lr[0] = lr[1] = 0;
-        else recent_frame(mem, mem_size, uint64_t(n), lr);
+        if (n < 0 || n >= int64_t(queued_end_)) {
+            lr[0] = lr[1] = 0;
+            return;
+        }
+        const uint64_t frame = uint64_t(n);
+        RecentFrame& kept = recent_[frame & 15];
+        if (kept.frame != frame) {
+            if (frame - from_packet.first >= from_packet.frames) {
+                from_packet = {};
+                for (const Packet& q : packets_)
+                    if (frame >= q.first && frame < q.first + q.frames) from_packet = q;
+            }
+            if (from_packet.frames) decode_at(mem, mem_size, from_packet.addr, frame - from_packet.first, frame, kept.lr);
+            else kept.lr[0] = kept.lr[1] = 0;
+            kept.frame = frame;
+        }
+        lr[0] = kept.lr[0], lr[1] = kept.lr[1];
     };
     // The source frames in a window that follows the cursor, as render has
     // them. (Each output frame looked its eight up one by one in recent_.)
     int64_t wlo = 0, whi = 0;
     bool started = false;
     window_.clear();
+    const auto put = [&](uint32_t i, const float s[2]) {
+        for (uint32_t c = 0; c < ch; ++c)
+            for (uint32_t d = 0; d < dst; ++d) out[dst * i + d] += s[c] * to[c][d];
+    };
+    Pairs pairs(window_, put);
+    uint64_t retire_at = 0;  // where the first packet ends: before it there's nothing to retire
     for (uint32_t i = 0; i < frames; ++i) {
-        retire_played();
+        if (uint64_t(pos_) >= retire_at) {
+            retire_played();
+            from_packet = {};
+            retire_at = packets_.empty() ? 0 : packets_.front().first + packets_.front().frames;
+        }
         if (packets_.empty() || pos_ >= double(queued_end_)) {
             // Out of data: stopped after a discontinuity, else starved (waiting, silent).
             if (discontinuity_) playing_ = false, discontinuity_ = false;
-            return;
+            return pairs.flush();
         }
         const uint64_t f0 = uint64_t(pos_);
         const double t = pos_ - double(f0);
-        float s[2];
         if (t == 0.0) {
+            float s[2];
             frame_at(int64_t(f0), s);
+            put(i, s);
         } else {
             const int64_t from = int64_t(f0) - 3;
-            if (!started || from < wlo || from >= whi) wlo = whi = from, window_.clear(), started = true;
+            if (!started || from < wlo || from >= whi) pairs.flush(), wlo = whi = from, window_.clear(), started = true;
             for (; whi < from + 8; ++whi) {
                 float lr[2];
                 frame_at(whi, lr);
                 window_.push_back(lr[0]), window_.push_back(lr[1]);
             }
-            interpolate(&window_[size_t(from - wlo) * 2], t, s);
+            pairs.add(i, size_t(from - wlo) * 2, t);
         }
-        for (uint32_t c = 0; c < ch; ++c)
-            for (uint32_t d = 0; d < dst; ++d) out[dst * i + d] += s[c] * to[c][d];
         // The stream waits at the end of available data. A large pitch step must not consume
         // the beginning of a packet that only arrives after this one has run out.
         pos_ = std::min(pos_ + step, double(queued_end_));
     }
+    pairs.flush();
     retire_played();
 }
 

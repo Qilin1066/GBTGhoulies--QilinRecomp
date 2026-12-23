@@ -217,6 +217,12 @@ struct DrawCmd {
     // the same draw last frame (Renderer::end_scene; its motion is drawn).
     const float* vs_uniforms_before = nullptr;
     const float* fs_uniforms = nullptr;
+    // What the two uniform blocks hold, named by whoever fills them: draws
+    // with one number have the same bytes in all of the block, and nobody
+    // compares them to find that out. 0: not known, compared.
+    // QILIN_CHECK_UNIFORMS=1 compares them all the same, and stops at a
+    // number that names two things.
+    uint64_t vs_uniforms_id = 0, fs_uniforms_id = 0;
     uint32_t textures[4] = {};  // from create_texture; 0 none
     SamplerDesc samplers[4];
 };
@@ -495,6 +501,10 @@ std::unique_ptr<Renderer> make_threaded(std::unique_ptr<Renderer> inner);
 // none, or one that addresses them relatively), the renderer's own two
 // (nv2a::kVsScreen, kVsPixels) always: only these need be copied.
 std::array<uint64_t, 4> vs_uniforms_read(const vsh::Program* program);
+// QILIN_CHECK_UNIFORMS=1 (DrawCmd::vs_uniforms_id), and the end of the
+// program with a message, as the renderer ends it for a lost device.
+bool check_uniforms();
+[[noreturn]] void stop_run(const std::string& text);
 // The newest render thread's native handle (a HANDLE on Windows), or null:
 // for QILIN_PROFILE_THREAD=render.
 void* render_thread_handle();
