@@ -641,7 +641,7 @@ public:
     void wait_closed(const fs::path& path, bool deleting = false) {
         std::unique_lock lock(mutex_);
         done_.wait(lock, [&] {
-            if (path.empty()) return queue_.empty() && closing_.empty() && syncs_.empty() && syncing_.empty();
+            if (path.empty()) return queue_.empty() && !working_ && syncs_.empty() && syncing_.empty();
             if (deleting) {
                 if (const int dropped = int(std::erase_if(syncs_, [&](const fs::path& p) { return same_host_path(p, path); }))) {
                     g_file_work -= dropped;
@@ -683,12 +683,12 @@ private:
             }
             auto [path, work] = std::move(queue_.front());
             queue_.pop_front();
-            closing_ = path;
+            closing_ = path, working_ = true;
             lock.unlock();
             work();
             work = nullptr;
             lock.lock();
-            closing_.clear();
+            closing_.clear(), working_ = false;
             --g_file_work;
             done_.notify_all();
         }
@@ -696,7 +696,8 @@ private:
     std::mutex mutex_;
     std::condition_variable wake_, done_;
     std::deque<std::pair<fs::path, std::function<void()>>> queue_;
-    fs::path closing_;
+    fs::path closing_;      // the file of the work being done, where it has one
+    bool working_ = false;
     std::deque<fs::path> syncs_;  // saves closed and not yet synced
     fs::path syncing_;
     bool stop_ = false;
@@ -2233,7 +2234,8 @@ void remove_disc_copies(const fs::path& disc, const fs::path& data) {
     std::error_code ec;
     for (int p = 3; p <= 5; ++p)
         for (const char* folder : {"bundles", "demand", "xwavebank", "font", "loctext"})
-            if (const fs::path root = data / strf("partition%d", p) / folder; fs::is_directory(root, ec) && !fs::is_empty(root, ec)) roots.push_back(root);
+            // (By any case, as the game named it: elsewhere than on Windows "Bundles" isn't "bundles".)
+            if (const fs::path root = child(data / strf("partition%d", p), folder); fs::is_directory(root, ec) && !fs::is_empty(root, ec)) roots.push_back(root);
     if (roots.empty()) return;
     closer().later({}, [roots, disc] {
         uint64_t bytes = 0;
@@ -2244,8 +2246,9 @@ void remove_disc_copies(const fs::path& disc, const fs::path& data) {
                 if (std::error_code entry; it->is_regular_file(entry)) copies.push_back(it->path());
             for (const fs::path& copy : copies) {
                 std::error_code entry;
-                const fs::path own = disc / copy.lexically_relative(root.parent_path());
-                if (!fs::is_regular_file(disc_image::covers(own) ? disc_image::status(own, entry) : fs::status(existing_any_case(own), entry))) continue;
+                fs::path own = disc;
+                for (const fs::path& part : copy.lexically_relative(root.parent_path())) own = child(own, qilin::utf8_path(part));
+                if (!fs::is_regular_file(disc_image::status(own, entry))) continue;
                 const uint64_t size = fs::file_size(copy, entry);
                 if (fs::remove(copy, entry) && !entry) bytes += size;
             }

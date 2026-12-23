@@ -948,9 +948,18 @@ QILIN_HOT uint32_t u32(float f) { return std::bit_cast<uint32_t>(f); }
 
 // cvttss2si: truncate; NaN or out of range gives the "integer indefinite" 0x80000000.
 // (On x86-64 the host's own instruction, which has the same rule; elsewhere
-// the range is tested first.)
+// the range is tested first. GCC 14 works a constant's conversion out itself,
+// by C++'s rule and not the instruction's: it is given the instruction.)
 #if defined(QILIN_MMX_SSE2)
+#if defined(__GNUC__) && !defined(__clang__)
+QILIN_HOT uint32_t cvtt_f32_i32(float f) {
+    uint32_t r;
+    __asm__("%vcvttss2si %1, %0" : "=r"(r) : "x"(f));
+    return r;
+}
+#else
 QILIN_HOT uint32_t cvtt_f32_i32(float f) { return uint32_t(_mm_cvttss_si32(_mm_set_ss(f))); }
+#endif
 QILIN_HOT uint32_t cvt_f32_i32(float f) { return uint32_t(_mm_cvtss_si32(_mm_set_ss(f))); }  // the host's mode is nearest
 #else
 inline uint32_t cvtt_f32_i32(float f) {
@@ -1372,9 +1381,22 @@ QILIN_COLD inline uint32_t fist32_directed(uint32_t cw, double a) {
     return uint32_t(int32_t(r));
 }
 #if defined(QILIN_MMX_SSE2)
+#if defined(__GNUC__) && !defined(__clang__)  // (as cvtt_f32_i32)
+QILIN_HOT uint32_t cvtt_f64_i32(double a) {
+    uint32_t r;
+    __asm__("%vcvttsd2si %1, %0" : "=r"(r) : "x"(a));
+    return r;
+}
+QILIN_HOT uint64_t cvtt_f64_i64(double a) {
+    uint64_t r;
+    __asm__("%vcvttsd2si %1, %0" : "=r"(r) : "x"(a));
+    return r;
+}
+#else
 QILIN_HOT uint32_t cvtt_f64_i32(double a) { return uint32_t(_mm_cvttsd_si32(_mm_set_sd(a))); }
-QILIN_HOT uint32_t cvt_f64_i32(double a) { return uint32_t(_mm_cvtsd_si32(_mm_set_sd(a))); }
 QILIN_HOT uint64_t cvtt_f64_i64(double a) { return uint64_t(_mm_cvttsd_si64(_mm_set_sd(a))); }
+#endif
+QILIN_HOT uint32_t cvt_f64_i32(double a) { return uint32_t(_mm_cvtsd_si32(_mm_set_sd(a))); }
 QILIN_HOT uint64_t cvt_f64_i64(double a) { return uint64_t(_mm_cvtsd_si64(_mm_set_sd(a))); }
 #else
 QILIN_HOT uint32_t cvtt_f64_i32(double a) { return a > -2147483649.0 && a < 2147483648.0 ? uint32_t(int32_t(a)) : 0x80000000u; }

@@ -161,6 +161,20 @@ def program(name: str):
     return (shutil.which(name, path=str(Path(home) / "bin")) if home else None) or shutil.which(name)
 
 
+def runs(tool) -> bool:
+    """The SDK's tools are x86-64 programs: a Linux on ARM64 has them and can't start them."""
+    try:
+        return run(tool, "version").returncode == 0
+    except OSError:
+        return False
+
+
+def java_version(javac: str) -> int:
+    said = run(javac, "-version")
+    number = re.search(r"javac (?:1\.)?(\d+)", said.stdout + said.stderr)
+    return int(number.group(1)) if number else 0
+
+
 def run(*command) -> subprocess.CompletedProcess:
     return subprocess.run([str(part) for part in command], capture_output=True, text=True, encoding="utf-8", errors="replace")
 
@@ -177,14 +191,18 @@ def main() -> int:
     platform = re.search(r"compileSdk (\d+)", (APP / "build.gradle").read_text(encoding="utf-8")).group(1)
     android = sdk / f"platforms/android-{platform}/android.jar"
     aapt2 = newest(sdk / "build-tools", "aapt2.exe" if os.name == "nt" else "aapt2")
+    if aapt2 and not runs(aapt2):
+        aapt2 = None
     javac, java = program("javac"), program("java")
+    if javac and java_version(javac) < 17:  # what the app is built with
+        javac = None
     with tempfile.TemporaryDirectory(prefix="qilin-android-") as temporary:
         work = Path(temporary)
         generated = work / "generated"
         generated.mkdir()
         java_files = MAIN / "java"
         if not javac or not java:
-            skipped.append("no JDK: the Java isn't compiled")
+            skipped.append("no JDK 17 or later: the Java isn't compiled")
         else:
             package = java_files / PACKAGE.replace(".", "/")
             (generated / "XboxDiscCheck.java").write_text(DISC_TEST, encoding="utf-8")
@@ -212,7 +230,7 @@ def main() -> int:
             if said.returncode != 0:
                 errors.append("TouchLayout: " + said.stdout + said.stderr)
         if not android.is_file() or not aapt2:
-            skipped.append(f"no Android SDK with platform {platform} (ANDROID_HOME): resources and app not compiled")
+            skipped.append(f"no Android SDK with platform {platform} that runs here (ANDROID_HOME): resources and app not compiled")
         else:
             values = generated / "res/values"
             values.mkdir(parents=True)

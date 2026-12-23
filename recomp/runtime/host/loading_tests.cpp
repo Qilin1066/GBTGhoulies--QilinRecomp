@@ -173,7 +173,7 @@ void copies(const fs::path& root) {
         g_next = 0x10000;
         g_s.frame_rate = rate;
         write_text(copy, "copy");
-        write_text(hdd / "partition5" / "bundles" / "mine.bnl", "mine");
+        write_text(hdd / "partition5" / "Bundles" / "mine.bnl", "mine");
         write_text(hdd / "partition5" / "other.dat", "other");
         host::register_kernel_io({disc, hdd});
         host::finish_file_work();
@@ -182,7 +182,7 @@ void copies(const fs::path& root) {
     write_text(disc / "other.dat", "x");
     start(platform::Settings::FrameRate::Sixty);
     // An earlier run's copy goes; what the disc hasn't, or isn't a copy the game makes, stays.
-    CHECK(!fs::exists(copy) && fs::exists(hdd / "partition5" / "bundles" / "mine.bnl") && fs::exists(hdd / "partition5" / "other.dat"));
+    CHECK(!fs::exists(copy) && fs::exists(hdd / "partition5" / "Bundles" / "mine.bnl") && fs::exists(hdd / "partition5" / "other.dat"));
     // The two compare as the same file, and the copy is the disc's own.
     CHECK(nt("NtQueryFullAttributesFile", {named("\\Device\\CdRom0\\bundles\\a.bnl"), kTimes}) == 0);
     const std::string there(reinterpret_cast<const char*>(g_ram.get() + kTimes), 48);

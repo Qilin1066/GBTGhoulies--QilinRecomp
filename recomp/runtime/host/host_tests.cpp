@@ -698,7 +698,7 @@ int main() {
         CHECK(h != 0 && g.u32(iosb) == 0 && g.u32(iosb + 4) == 1);  // FILE_OPENED
         CHECK(std::string_view(host::last_disc_file()).starts_with("bundles/"));  // for a crash's report: under the disc, no more
         {   // The same name again, found from the first time (disc_names); gone since, it's missing, not opened.
-            const fs::path extra = root / "disc" / "bundles" / "extra.bin";
+            const fs::path extra = root / "disc" / "Bundles" / "extra.bin";
             std::ofstream(extra) << "x";
             CHECK(g.call("NtOpenFile", {handle, 0x80100000, g.attributes("D:\\Bundles\\EXTRA.bin", kDos), iosb, 1, 0x60}) == 0);
             CHECK(g.call("NtClose", {g.u32(handle)}) == 0);
