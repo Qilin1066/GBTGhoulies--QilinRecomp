@@ -199,7 +199,7 @@ void jolt() {
 
 void health() {
     clear();
-    constexpr uint32_t brain = 0x20000, actor = 0x21000;
+    static constexpr uint32_t brain = 0x20000, actor = 0x21000;
     set(brain + 8, actor);
     const auto hit = [](uint32_t damage, uint32_t from = 0x223DA) {
         set(g_c.esp, from);
