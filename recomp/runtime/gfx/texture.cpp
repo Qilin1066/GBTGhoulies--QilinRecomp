@@ -366,7 +366,9 @@ bool texture_shape(uint32_t format, uint32_t size, TextureShape* out, std::strin
     return true;
 }
 
-TextureData texture_blocks(const TextureShape& s, const uint8_t* data) {
+TextureData texture_blocks(const TextureShape& s, const uint8_t* data) { return texture_blocks(s, data, nullptr); }
+
+TextureData texture_blocks(const TextureShape& s, const uint8_t* data, std::shared_ptr<const void> owner) {
     const FormatInfo info = format_info(s.color_format);
     if (!data || (info.kind != Kind::Dxt1 && info.kind != Kind::Dxt3 && info.kind != Kind::Dxt5)) return {};
     TextureData t;
@@ -376,6 +378,10 @@ TextureData texture_blocks(const TextureShape& s, const uint8_t* data) {
     // here: a level under 4×4 is one block), padded to 128 bytes in a cube.
     size_t face_bytes = 0;
     for (uint32_t l = 0; l < t.levels; ++l) face_bytes += t.level_bytes(l);
+    if (owner && !s.cube) {
+        t.owner = std::move(owner), t.borrowed = {data, face_bytes};
+        return t;
+    }
     t.rgba.resize(face_bytes * t.faces);
     const size_t guest_face = s.cube ? (face_bytes + 127) & ~size_t(127) : face_bytes;
     for (uint32_t f = 0; f < t.faces; ++f) std::memcpy(t.rgba.data() + face_bytes * f, data + guest_face * f, face_bytes);

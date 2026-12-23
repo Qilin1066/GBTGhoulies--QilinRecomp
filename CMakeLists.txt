@@ -345,7 +345,7 @@ else()
     target_include_directories(qilin_volk PUBLIC ${qilin_ios_volk_SOURCE_DIR} ${qilin_ios_vulkan_headers_SOURCE_DIR}/include)
     target_compile_definitions(qilin_volk PUBLIC VK_NO_PROTOTYPES VOLK_NAMESPACE VK_USE_PLATFORM_METAL_EXT)
 endif()
-add_library(qilin_gfx STATIC recomp/runtime/gfx/renderer.cpp recomp/runtime/gfx/threaded_renderer.cpp recomp/runtime/gfx/fsr/fsr_constants.cpp recomp/runtime/gfx/fsr3/fsr3_inputs.cpp recomp/runtime/gfx/fsr3/fsr3_upscale.cpp recomp/runtime/gfx/fsr3/fsr3_fg.cpp recomp/runtime/gfx/png.cpp recomp/runtime/gfx/vsh.cpp
+add_library(qilin_gfx STATIC recomp/runtime/gfx/renderer.cpp recomp/runtime/gfx/driver_ahead.cpp recomp/runtime/gfx/threaded_renderer.cpp recomp/runtime/gfx/effects/scene_effects.cpp recomp/runtime/gfx/fsr/fsr_constants.cpp recomp/runtime/gfx/fsr3/fsr3_inputs.cpp recomp/runtime/gfx/fsr3/fsr3_upscale.cpp recomp/runtime/gfx/fsr3/fsr3_fg.cpp recomp/runtime/gfx/png.cpp recomp/runtime/gfx/vsh.cpp recomp/runtime/gfx/pipeline_recipe.cpp
     recomp/runtime/gfx/spirv.cpp recomp/runtime/gfx/nv2a_vs.cpp recomp/runtime/gfx/nv2a_ps.cpp recomp/runtime/gfx/texture.cpp)
 target_include_directories(qilin_gfx PUBLIC recomp/runtime/gfx PRIVATE recomp/runtime)
 target_link_libraries(qilin_gfx PUBLIC qilin_volk qilin_file_store PRIVATE qilin_warnings)
@@ -428,12 +428,12 @@ if(NOT TARGET SDL3::SDL3)
     endif()
 endif()
 find_package(Threads REQUIRED)
-add_library(qilin_platform STATIC recomp/runtime/platform/window.cpp recomp/runtime/platform/input.cpp recomp/runtime/platform/settings.cpp
+add_library(qilin_platform STATIC recomp/runtime/platform/window.cpp recomp/runtime/platform/window_sight.cpp recomp/runtime/platform/input.cpp recomp/runtime/platform/settings.cpp
     recomp/runtime/platform/audio_out.cpp recomp/runtime/platform/phone.cpp recomp/runtime/platform/speech.cpp)
 target_include_directories(qilin_platform PUBLIC recomp/runtime/platform)
 target_link_libraries(qilin_platform PUBLIC SDL3::SDL3 qilin_file_store PRIVATE qilin_warnings)
 if(WIN32)
-    target_link_libraries(qilin_platform PRIVATE ole32)  # speech.cpp
+    target_link_libraries(qilin_platform PRIVATE ole32 user32 gdi32 shell32)  # speech.cpp, window_sight.cpp
 endif()
 if(QILIN_IOS)
     # iPadOS and iOS (ios.hpp): start-up, messages, the big stack, the Metal
@@ -458,7 +458,7 @@ if(MSVC)
 else()
     target_compile_options(qilin_imgui PRIVATE -w)
 endif()
-add_library(qilin_ui STATIC recomp/runtime/ui/menu.cpp recomp/runtime/ui/saves_section.cpp recomp/runtime/ui/touch_controls.cpp)
+add_library(qilin_ui STATIC recomp/runtime/ui/menu.cpp recomp/runtime/ui/saves_section.cpp recomp/runtime/ui/touch_controls.cpp recomp/runtime/ui/button_pictures.cpp)
 target_include_directories(qilin_ui PUBLIC recomp/runtime/ui PRIVATE recomp/runtime)  # recomp/runtime: path.hpp
 target_link_libraries(qilin_ui PUBLIC qilin_gfx qilin_platform qilin_imgui PRIVATE qilin_warnings)
 target_compile_definitions(qilin_ui PRIVATE QILIN_VERSION="${PROJECT_VERSION}")
@@ -490,19 +490,29 @@ if(WIN32)
 endif()
 
 # ---- Runtime host side: native replacements (HLE) for code that isn't lifted ----
-add_library(qilin_host STATIC recomp/runtime/host/host.cpp recomp/runtime/host/disc_image.cpp recomp/runtime/host/xapi.cpp recomp/runtime/host/game_fixes.cpp recomp/runtime/host/time_world.cpp recomp/runtime/host/time_actors.cpp recomp/runtime/host/time_ui.cpp recomp/runtime/host/time_more.cpp recomp/runtime/host/comfort.cpp recomp/runtime/host/story_skip.cpp recomp/runtime/host/scene_tour.cpp recomp/runtime/host/loading.cpp recomp/runtime/host/kernel.cpp recomp/runtime/host/kernel_crypto.cpp recomp/runtime/host/sched.cpp
+add_library(qilin_host STATIC recomp/runtime/host/host.cpp recomp/runtime/host/disc_image.cpp recomp/runtime/host/xapi.cpp recomp/runtime/host/game_fixes.cpp recomp/runtime/host/time_world.cpp recomp/runtime/host/time_actors.cpp recomp/runtime/host/time_ui.cpp recomp/runtime/host/time_more.cpp recomp/runtime/host/comfort.cpp recomp/runtime/host/story_skip.cpp recomp/runtime/host/scene_tour.cpp recomp/runtime/host/self_play.cpp recomp/runtime/host/play_tools.cpp recomp/runtime/host/fight_nearest.cpp recomp/runtime/host/loading.cpp recomp/runtime/host/scene_start.cpp recomp/runtime/host/scene_setup.cpp recomp/runtime/host/cloth.cpp recomp/runtime/host/kept_files.cpp recomp/runtime/host/kernel.cpp recomp/runtime/host/kernel_crypto.cpp recomp/runtime/host/unpack.cpp recomp/runtime/host/game_words.cpp recomp/runtime/host/way.cpp recomp/runtime/host/sched.cpp
                               recomp/runtime/host/clock.cpp recomp/runtime/host/tsc.cpp
                               recomp/runtime/host/kernel_io.cpp recomp/runtime/host/xinput.cpp recomp/runtime/host/input_script.cpp
                               recomp/runtime/host/call_guest.cpp recomp/runtime/host/d3d.cpp
-                              recomp/runtime/host/dsound.cpp recomp/runtime/host/guest_ram.cpp recomp/runtime/host/crash.cpp recomp/runtime/host/aspect.cpp recomp/runtime/host/texture_packs.cpp
+                              recomp/runtime/host/dsound.cpp recomp/runtime/host/sound_log.cpp recomp/runtime/host/guest_ram.cpp recomp/runtime/host/crash.cpp recomp/runtime/host/aspect.cpp recomp/runtime/host/texture_packs.cpp
                               recomp/runtime/host/profiler.cpp recomp/runtime/host/precise_wait.cpp
-                              recomp/runtime/host/start_up.cpp recomp/runtime/host/threads.cpp recomp/runtime/host/trouble.cpp)
+                              recomp/runtime/host/start_up.cpp recomp/runtime/host/threads.cpp recomp/runtime/host/trouble.cpp
+                              recomp/runtime/host/ready_pipelines.cpp
+                              recomp/runtime/host/log_thread.cpp)
 target_compile_definitions(qilin_host PRIVATE QILIN_VERSION="${PROJECT_VERSION}")
 target_include_directories(qilin_host PUBLIC recomp/runtime/host)
 target_link_libraries(qilin_host PUBLIC qilin_runtime qilin_gfx qilin_audio qilin_platform qilin_ui qilin_xbe PRIVATE qilin_warnings)
 if(WIN32)
     target_link_libraries(qilin_host PRIVATE dbghelp)  # QILIN_PROFILE's names (host/profiler.cpp)
 endif()
+# A developer's tool: the list of the game's pipelines (docs/graphics.md).
+add_executable(qilin_pipeline_list EXCLUDE_FROM_ALL recomp/runtime/host/pipeline_list.cpp
+    recomp/runtime/dispatch.cpp tools/player-kit/link_check.cpp)
+target_link_libraries(qilin_pipeline_list PRIVATE qilin_host qilin_warnings)
+add_executable(qilin_ready_pipelines_tests recomp/runtime/host/ready_pipelines_tests.cpp
+    recomp/runtime/dispatch.cpp tools/player-kit/link_check.cpp)
+target_link_libraries(qilin_ready_pipelines_tests PRIVATE qilin_host qilin_warnings)
+add_test(NAME qilin_ready_pipelines_tests COMMAND qilin_ready_pipelines_tests)
 add_executable(qilin_file_io_tests recomp/runtime/host/file_io_tests.cpp)
 target_link_libraries(qilin_file_io_tests PRIVATE qilin_warnings)
 add_test(NAME qilin_file_io_tests COMMAND qilin_file_io_tests)
@@ -515,6 +525,15 @@ add_executable(qilin_leaving_test recomp/runtime/host/leaving_test.cpp recomp/ru
 target_include_directories(qilin_leaving_test PRIVATE recomp/runtime recomp/runtime/platform)
 target_compile_definitions(qilin_leaving_test PRIVATE QILIN_VERSION="${PROJECT_VERSION}")
 target_link_libraries(qilin_leaving_test PRIVATE qilin_warnings Threads::Threads)
+add_executable(qilin_log_thread_test recomp/runtime/host/log_thread_test.cpp recomp/runtime/host/log_thread.cpp
+                                     recomp/runtime/host/threads.cpp recomp/runtime/host/crash.cpp)
+target_include_directories(qilin_log_thread_test PRIVATE recomp/runtime recomp/runtime/platform)
+target_compile_definitions(qilin_log_thread_test PRIVATE QILIN_VERSION="${PROJECT_VERSION}")
+target_link_libraries(qilin_log_thread_test PRIVATE qilin_warnings Threads::Threads)
+foreach(ending order files exit terminate abort crash stop stuck)
+    add_test(NAME qilin_log_thread_${ending}_test COMMAND qilin_log_thread_test ${ending})
+    set_tests_properties(qilin_log_thread_${ending}_test PROPERTIES TIMEOUT 20)
+endforeach()
 add_test(NAME qilin_leaving_test COMMAND qilin_leaving_test)
 add_test(NAME qilin_leaving_exception_test COMMAND qilin_leaving_test exception)
 set_tests_properties(qilin_leaving_test qilin_leaving_exception_test PROPERTIES TIMEOUT 10)
@@ -564,13 +583,40 @@ add_executable(qilin_loading_tests recomp/runtime/host/loading_tests.cpp
     recomp/runtime/dispatch.cpp
     tools/player-kit/link_check.cpp)
 target_link_libraries(qilin_loading_tests PRIVATE qilin_host qilin_warnings)
-add_test(NAME qilin_loading_tests COMMAND qilin_loading_tests)
-set_tests_properties(qilin_loading_tests PROPERTIES TIMEOUT 10)
+foreach(part reads kept saves held)  # each waits for real, as long as the game would
+    add_test(NAME qilin_loading_tests_${part} COMMAND qilin_loading_tests ${part})
+    set_tests_properties(qilin_loading_tests_${part} PROPERTIES TIMEOUT 10)
+endforeach()
+add_executable(qilin_scene_start_tests recomp/runtime/host/scene_start_tests.cpp
+    recomp/runtime/dispatch.cpp tools/player-kit/link_check.cpp)
+target_link_libraries(qilin_scene_start_tests PRIVATE qilin_host qilin_warnings)
+add_test(NAME qilin_scene_start_tests COMMAND qilin_scene_start_tests)
+set_tests_properties(qilin_scene_start_tests PROPERTIES TIMEOUT 10)
+add_executable(qilin_scene_setup_tests recomp/runtime/host/scene_setup_tests.cpp
+    recomp/runtime/dispatch.cpp tools/player-kit/link_check.cpp)
+target_link_libraries(qilin_scene_setup_tests PRIVATE qilin_host qilin_warnings)
+add_test(NAME qilin_scene_setup_tests COMMAND qilin_scene_setup_tests)
+set_tests_properties(qilin_scene_setup_tests PROPERTIES TIMEOUT 10)
+add_executable(qilin_unpack_tests recomp/runtime/host/unpack_tests.cpp
+    recomp/runtime/dispatch.cpp tools/player-kit/link_check.cpp)
+target_link_libraries(qilin_unpack_tests PRIVATE qilin_host qilin_warnings)
+add_test(NAME qilin_unpack_tests COMMAND qilin_unpack_tests)
+set_tests_properties(qilin_unpack_tests PROPERTIES TIMEOUT 10)
+add_executable(qilin_cloth_tests recomp/runtime/host/cloth_tests.cpp
+    recomp/runtime/dispatch.cpp tools/player-kit/link_check.cpp)
+target_link_libraries(qilin_cloth_tests PRIVATE qilin_host qilin_warnings)
+add_test(NAME qilin_cloth_tests COMMAND qilin_cloth_tests)
+set_tests_properties(qilin_cloth_tests PROPERTIES TIMEOUT 10)
 add_executable(qilin_comfort_tests recomp/runtime/host/comfort_tests.cpp
     recomp/runtime/dispatch.cpp tools/player-kit/link_check.cpp)
 target_link_libraries(qilin_comfort_tests PRIVATE qilin_host qilin_warnings)
 add_test(NAME qilin_comfort_tests COMMAND qilin_comfort_tests)
 set_tests_properties(qilin_comfort_tests PROPERTIES TIMEOUT 10)
+add_executable(qilin_play_tests recomp/runtime/host/play_tools_tests.cpp
+    recomp/runtime/dispatch.cpp tools/player-kit/link_check.cpp)
+target_link_libraries(qilin_play_tests PRIVATE qilin_host qilin_warnings)
+add_test(NAME qilin_play_tests COMMAND qilin_play_tests)
+set_tests_properties(qilin_play_tests PROPERTIES TIMEOUT 10)
 
 add_executable(qilin_d3d_lifetime_tests recomp/runtime/host/d3d_lifetime_tests.cpp
     recomp/runtime/dispatch.cpp tools/player-kit/link_check.cpp)

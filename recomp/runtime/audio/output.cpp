@@ -38,6 +38,15 @@ void NightMode::process(float* io, uint32_t channels, uint32_t frames) {
     }
 }
 
+std::vector<MixBinVolume> movie_bins(const std::vector<MixBinVolume>& bins, uint32_t speakers) {
+    std::vector<MixBinVolume> to = bins;
+    if (speakers < 6)
+        std::erase_if(to, [&](const MixBinVolume& m) {
+            return m.bin == kFrontCenter || m.bin == kLowFrequency || (speakers < 4 && (m.bin == kBackLeft || m.bin == kBackRight));
+        });
+    return to;
+}
+
 void HeadphoneRoom::process(const float* const speakers[5], float* stereo, uint32_t frames) {
     // The delay between the ears for a head's width at 30 and 110 degrees,
     // and one-pole low-passes: 1.1 kHz and 700 Hz to the far ear, 5 kHz for

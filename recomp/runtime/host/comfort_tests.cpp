@@ -133,6 +133,7 @@ void ghouls() {
         const uint32_t a = first + k * apart;
         rt::st16(mem(), a + 0xCDC, all[k].kind, 0);
         set(a + 0x95C, all[k].flesh);
+        set(a + 0x124 + 0xC * (k % 8), 0x511AA8 + 8 * (k % 8));  // in one of the lists of what is drawn
         put(a + 8, all[k].x), put(a + 0xC, all[k].y), put(a + 0x10, all[k].z);
         set(a + 0x938, k + 1 < std::size(all) ? a + apart + 0x934 : 0);
     }
@@ -147,6 +148,10 @@ void ghouls() {
     CHECK(host::take_ghoul_marks().empty());  // given once
     rt::st8(mem(), first + 0x197, 1, 0);  // not drawn
     CHECK(marks().size() == 2);
+    rt::st8(mem(), first + 0x197, 0, 0), set(first + 0x124, 0);  // in none of the lists: a giant hand waiting under the ground
+    CHECK(marks().size() == 2);
+    set(first + 0x124, 0x511AA8);
+    CHECK(marks().size() == 3);
     // Held by something: its place is a point of its own by the matrix.
     set(first + 0x197, 0), set(first + 0x88, held), set(held + 8, 1);
     put(first + 0x2B8, 0), put(first + 0x2C8, -34), put(first + 0x2D8, -100);
@@ -205,7 +210,48 @@ void health() {
     g_s.damage_taken = 25;
     CHECK(hit(10) == 10);  // a ghoul's
     rt::st16(mem(), actor + 0xCDC, 2, 0);
-    CHECK(hit(10) == 3 && hit(1) == 1 && hit(0) == 0);
+    CHECK(hit(12) == 3 && hit(0) == 0);
+    // A quarter of small hits as well: each still counts as one, and every fourth takes 1.
+    const auto taken = [&](uint32_t damage, int hits, uint16_t health) {
+        rt::st16(mem(), brain + 0x94, health, 0);
+        for (int k = 0; k < hits; ++k) {
+            set(g_c.esp, 0x223DA);
+            g_c.esi = brain, g_c.eax = damage;
+            run(0x21120, [] { rt::st16(mem(), brain + 0x94, uint16_t(std::max(int(rt::ld16(mem(), brain + 0x94, 0)) - int(g_c.eax), 0)), 0); });
+            CHECK(g_c.eax >= 1);
+        }
+        return health - rt::ld16(mem(), brain + 0x94, 0);
+    };
+    CHECK(taken(1, 3, 1) == 0 && taken(1, 1, 1) == 1 && taken(1, 40, 50) == 10 && taken(2, 40, 50) == 20 && taken(10, 4, 50) == 10);
+    // What a ghoul drains while it holds him, and what a lost button scene takes.
+    constexpr uint32_t hold = 0x2C000, said = 0x2C100;
+    const auto drained = [&](int calls, uint16_t health, bool takes = true) {
+        set(actor + 0x95C, brain), set(hold + 0x20, actor);
+        rt::st16(mem(), brain + 0x94, health, 0);
+        for (int k = 0; k < calls; ++k) {
+            g_c.eax = hold;
+            run(0x8BE60, [&] {
+                if (takes) rt::st16(mem(), brain + 0x94, uint16_t(rt::ld16(mem(), brain + 0x94, 0) - 1), 0);
+                CHECK(!takes || rt::ld16(mem(), brain + 0x94, 0) || health == 1);  // (0 beats him)
+            });
+        }
+        return health - rt::ld16(mem(), brain + 0x94, 0);
+    };
+    const auto lost = [&](uint32_t damage, uint16_t health) {
+        rt::st16(mem(), brain + 0x94, health, 0);
+        set(said + 8, damage), set(g_c.esp + 4, said);
+        g_c.ebx = brain;
+        run(0x23740, [&] { rt::st16(mem(), brain + 0x94, uint16_t(std::max(int(rt::ld16(mem(), brain + 0x94, 0)) - int(word(said + 8)), 0)), 0); });
+        CHECK(word(said + 8) == damage);
+        return health - rt::ld16(mem(), brain + 0x94, 0);
+    };
+    CHECK(drained(3, 1) == 0 && drained(1, 1) == 1 && drained(40, 50) == 10 && drained(40, 50, false) == 0);
+    CHECK(lost(12, 50) == 3 && lost(1, 1) == 0 && lost(3, 5) == 1 && lost(0, 5) == 0);
+    g_s.damage_taken = 0;
+    CHECK(taken(30, 5, 1) == 0 && hit(100, 0x22089) == 100 && drained(5, 1) == 0 && lost(10, 5) == 0);
+    g_s.damage_taken = 100;
+    CHECK(drained(5, 50) == 5 && lost(10, 50) == 10);
+    g_s.damage_taken = 25;
     CHECK(hit(100, 0x22089) == 100);  // killed outright
     rt::st16(mem(), actor + 0xCDC, 0, 0), set(actor + 0x93C, 1);
     CHECK(hit(8) == 2);
@@ -237,6 +283,25 @@ void waiting() {
     CHECK(std::fabs(countdown() - 59) < 0.01f);
     g_s.reaper_time = 400;
     CHECK(std::fabs(countdown() - 59.75f) < 0.01f);
+
+    // A room's time limit (a rule of the room's, told on the stack): it is
+    // broken (3) when its seconds are over, and not before.
+    const auto limit = [](float seconds) {
+        constexpr uint32_t rule = 0x21000;
+        put(rule + 0x18, seconds);
+        int frames = 0;
+        do {
+            set(g_c.esp + 4, rule);
+            run(0xCFE50, [&] {
+                put(rule + 0x18, get(rule + 0x18) - get(0x5096C0));
+                g_c.eax = get(rule + 0x18) <= 0 ? 3 : 2;
+            });
+        } while (++frames < 10000 && g_c.eax != 3);
+        return float(frames) * get(0x5096C0);
+    };
+    CHECK(std::fabs(limit(25) - 100) < 0.2f);
+    g_s.reaper_time = 100;
+    CHECK(std::fabs(limit(25) - 25) < 0.1f);
 
     const auto message = [](uint32_t state) {
         set(g_c.esp + 4, state);
@@ -396,7 +461,54 @@ void words() {
     CHECK(spoken_message(u"{centre}{who}{sfx X_Y}One  line{linek}and \u00E9 {score} points{end}", value) == "Someone: One line and \xC3\xA9 120 points");
     CHECK(spoken_message(u"No tags\r\nhere ", nullptr) == "No tags here" && spoken_message(u"cut {off", nullptr) == "cut" && spoken_message(u"{end}", value).empty());
     CHECK(spoken_time(65) == "1:05" && spoken_time(600) == "10:00");
-    CHECK(std::string_view(sound_of("Ggrimreaper").name) == "Grim Reaper" && sound_of("Ggrimreaper").foe && !*sound_of("Gfootstepwood").name);
+    // A bank's name, wherever it stands in memory (the game's are seldom at a
+    // multiple of four), none for what isn't a bank or runs out of memory.
+    {
+        std::vector<uint8_t> ram(0x10100);
+        for (const uint32_t at : {0x10000u, 0x10001u, 0x1000Bu, 0x100C8u}) {
+            std::fill(ram.begin(), ram.end(), uint8_t(0));
+            std::copy_n("SDBK", 4, ram.begin() + at);
+            CHECK(sound_bank_name(ram.data(), ram.size(), at).empty());
+            std::copy_n("Gzombie", 7, ram.begin() + at + 0x28);
+            CHECK(sound_bank_name(ram.data(), ram.size(), at) == "Gzombie" && sound_of(sound_bank_name(ram.data(), ram.size(), at), 0).foe);
+            CHECK(sound_bank_name(ram.data(), ram.size(), at + 1).empty() && sound_bank_name(ram.data(), at + 0x30, at).empty());
+        }
+        CHECK(sound_bank_name(ram.data(), ram.size(), 0).empty());
+    }
+    const auto is = [](std::string_view bank, uint32_t cue, std::string_view name, bool foe) {
+        const SoundOf of = sound_of(bank, cue);
+        return of.name == name && of.foe == foe && of.marked;
+    };
+    CHECK(is("Ggrimreaper", 3, "Grim Reaper", true) && is("Gprops", 7, "Door", false) && is("Gprops", 0, "", false) && is("Gscares", 0, "Telephone", false) && is("Gscares", 5, "Scare", true));
+    // Steps are of who takes them, whatever the floor (stone has one cue more); a fall likewise.
+    CHECK(is("Gfootstepspider", 14, "Zombie", true) && is("Gfootstepwood", 8, "Imp", true) && is("Gfootstepwood", 16, "Clyde and Jessie", true) && is("Gfootstepstone", 17, "Clyde and Jessie", true));
+    CHECK(is("Gbodyimpactwoo", 5, "Spider", true) && is("Gbodyimpactston", 4, "Spider", true) && is("Gfloorimpactsto", 0, "", false));
+    // The player's own, the weather, the music and what drips all the while: no mark.
+    CHECK(!sound_of("Gfootstepspider", 0).marked && !sound_of("Gfootstepstone", 16).marked && !sound_of("Gfootstepwood", 999).marked && !sound_of("Gboy", 1).marked);
+    CHECK(!sound_of("Genvironment", 4).marked && !sound_of("Gprops", 60).marked && !sound_of("Gstreamsditties", 14).marked);
+    {
+        const SoundOf imp = sound_of("Gimp", 0), door = sound_of("Gprops", 7);
+        SoundsShown shown;
+        // A third of a second's sound stays a second and a half, turning with the camera, and fades.
+        CHECK(shown.next({{1, 90, 0.8f, imp}}, 0, true, 1000).size() == 1);
+        auto s = shown.next({}, 30, true, 1400);
+        CHECK(s.size() == 1 && near(s[0].azimuth, 60) && s[0].strength < 0.8f && s[0].strength > 0.2f);
+        CHECK(shown.next({}, 60, true, 1500).empty() && shown.next({}, 0, true, 2400).size() == 1 && shown.next({}, 0, true, 2500).empty());
+        // Ended in view (or where the listener is), it isn't shown for the camera's turning away.
+        CHECK(shown.next({{1, 0, 1, door}}, 0, true, 3000).empty() && shown.next({}, 135, true, 3100).empty());
+        // Too faint to begin with, not to go on; in view; the player's own.
+        CHECK(shown.next({{1, 90, 0.05f, imp}, {2, 20, 1, imp}, {3, 90, 1, sound_of("Gboy", 0)}}, 0, true, 5000).empty());
+        CHECK(shown.next({{1, 90, 0.5f, imp}}, 0, true, 5100).size() == 1 && shown.next({{1, 90, 0.01f, imp}}, 0, true, 9000).size() == 1);
+        // On a page of the book nothing outlasts its sound.
+        CHECK(shown.next({}, 0, false, 9010).empty());
+        // One side's imps are one mark, the loudest's; a door comes after foes; no more than kMost.
+        s = shown.next({{1, 90, 0.5f, imp}, {2, 100, 0.9f, imp}, {3, -90, 0.4f, imp}, {4, 95, 1, door}}, 0, true, 20000);
+        CHECK(s.size() == 3 && s[0].source == 2 && s[1].source == 3 && s[2].source == 4);
+        CHECK(shown.next({{1, 170, 0.5f, imp}, {2, -175, 0.9f, imp}}, 0, false, 30000).size() == 1);
+        std::vector<SoundHeard> many;
+        for (uint32_t k = 0; k < 7; ++k) many.push_back({k + 1, 50.0f + 37.0f * float(k), 0.5f, k % 2 ? imp : door});
+        CHECK(shown.next(many, 0, false, 40000).size() == SoundsShown::kMost);
+    }
     SoundPulses p;
     CHECK(!p.next(0.0f, 90, 10000).left && !p.next(1.0f, 20, 10000).right);  // nothing, or in view
     const auto left = p.next(1.0f, -90, 10000);
@@ -418,6 +530,20 @@ void pages() {
     set(0x4EE1EC, 0);
     run(0x584D0, [] { set(0x4EE1EC, 1); });
     CHECK(word(0x4EE1EC) == 1);
+    // Kept in words whatever is read aloud: the last ones, each once.
+    g_s.read_messages = false;
+    const auto page = [](std::u16string_view text) {
+        for (uint32_t k = 0; k < text.size(); ++k) rt::st16(mem(), 0x4E61D0 + 2 * k, text[k], 0);
+        set(0x4EE20C, 0x4E61D0 + 2 * uint32_t(text.size())), set(0x4EE1EC, 0);
+        run(0x584D0, [] { set(0x4EE1EC, 1); });
+    };
+    CHECK(host::last_messages().empty());
+    page(u"{centre}One  line");
+    page(u"Another");
+    page(u"One line");
+    CHECK(host::last_messages() == std::vector<std::string>({"One line", "Another"}));
+    for (char16_t k = u'a'; k < u'a' + 20; ++k) page(std::u16string(1, k));
+    CHECK(host::last_messages().size() == 12 && host::last_messages()[0] == "t");
 }
 
 // A message's fades with quick_transitions: a third of the frames, the last
@@ -440,6 +566,34 @@ void fades() {
     CHECK(frames(1, 0.5f) == 11 && frames(3, 0.5f) == 11 && frames(2, 0.5f) == 32);
     set(0x4EE1EC, 1), put(0x4EE1F0, 0.3f), put(0x4312DC, 0.1f);  // the game stands still
     CHECK(!host::comfort_begin(g_c, 0x33C80) && get(0x4EE1F0) == 0.3f);
+}
+
+// The second after a room's icons are in their places, with quick_transitions:
+// a third of the frames; as long as the game counts nothing, nothing is taken.
+void icons() {
+    const auto frame = [](bool counts) {
+        CHECK(!host::comfort_begin(g_c, 0x33C80));
+        if (counts) put(0x506534, std::max(get(0x506534) - get(0x5096C0), 0.0f));
+    };
+    const auto frames = [&] {
+        put(0x506534, 1.0f);
+        for (int k = 0; k < 5; ++k) frame(false);  // the icons still fly
+        CHECK(get(0x506534) == 1.0f);
+        int n = 0;
+        for (; get(0x506534) > 0 && n < 100; ++n) frame(true);
+        return n;
+    };
+    clear();
+    put(0x5096C0, 1.0f / 64);
+    CHECK(frames() == 64);
+    g_s.quick_transitions = true;
+    CHECK(frames() == 22 && frames() == 22);
+    put(0x506534, 0.5f);  // another room's start, or a count that stands still
+    for (int k = 0; k < 3; ++k) frame(false);
+    CHECK(get(0x506534) > 0.4f);
+    const float stood = get(0x506534);
+    frame(false);
+    CHECK(get(0x506534) == stood);
 }
 
 int main() {
@@ -465,6 +619,7 @@ int main() {
     words();
     pages();
     fades();
+    icons();
     CHECK(!host::comfort_begin(g_c, 0x1234) && !host::comfort_end(g_c, 0x1234));
 
     if (failures) std::fprintf(stderr, "%d check(s) failed\n", failures);

@@ -68,6 +68,9 @@ TextureData decode_texture(const TextureShape& shape, const uint8_t* data, const
 // A DXT texture's blocks as they are, for a GPU that decodes BC1-3 (2D
 // and cube textures; the guest stores the blocks in rows, unswizzled).
 TextureData texture_blocks(const TextureShape& shape, const uint8_t* data);
+// The same without a copy of them where they lie as they are to be handed
+// over (all but a cube's): `data` is `owner`'s, which isn't written again.
+TextureData texture_blocks(const TextureShape& shape, const uint8_t* data, std::shared_ptr<const void> owner);
 
 // BC7 blocks of a w x h picture (whole blocks at its edges) as RGBA8 rows.
 void decode_bc7(const uint8_t* blocks, uint32_t w, uint32_t h, uint8_t* rgba);

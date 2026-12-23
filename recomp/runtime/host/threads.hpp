@@ -8,6 +8,10 @@ void name_thread(const char* name);  // (kept, not copied: a constant)
 // The calling thread's work can wait: after everything else, and on a hybrid
 // processor on its efficiency cores.
 void background_thread();
+// The calling thread's work can wait too, but holds what others may want
+// meanwhile (a graphics driver's locks): a little behind them, never so far
+// that it stands still with one.
+void helper_thread();
 // The calling thread runs the game: macOS and iPadOS keep it on the
 // performance cores (elsewhere they are what a busy thread gets).
 void game_thread();

@@ -52,6 +52,7 @@ The game's messages are in two files beside each other, `run.log` and `run-error
 
 Tick **Original** in the settings menu. If the fault goes, one of the display settings causes it: untick it and change them one by one. If it stays, press **F9** while it shows: the next 12 frames are saved to a file in the data folder's `captures` folder. Send that file with your report.
 
+- **Full screen shows nothing, but the game runs** (its sound is heard, or its small picture is in the taskbar): press F11 for a window. On Windows, untick **The graphics driver may take over the whole screen** in the settings menu's Display page (`exclusive_fullscreen = off`), then try full screen again. In a report, send the log's lines that begin with "qilin_run: window:", "qilin: window:" and "qilin_run: full screen:": they say which screen the window was on, how its images were made, and whether the picture was on the screen.
 - "FSR 3 is off: this device has …": this graphics card can't run it. SMAA and FSR 1 don't need what it lacks.
 - "Texture packs: no replacements in …": the files have to be in `textures/load`, unpacked, with their names unchanged: [the guide](texture-packs.md).
 
@@ -75,6 +76,7 @@ Tick **Original** in the settings menu. If the fault goes, one of the display se
 
 - "the saves are backed up in …": all is well. The newest 30 copies are kept. **Game** page, **At the next start**, goes back to one.
 - "no backup of the saves: …", "the hard disk's folder … can't be made", "the save history's copy of … couldn't be written": the disk is full, or the folder can't be written to. Make room, and check that no antivirus guards the data folder.
+- "opening for writing …progress.xsv failed" or "writing …progress.xsv failed": the disk is full, its drive is gone, or another program holds the file. The save is kept in memory and tried again while the game runs; "… is written now" says that it is on the disk. Don't end the game before that.
 - "… was left empty (the game was stopped as it saved): its last state is back": repaired. Nothing to do.
 
 ## Reporting a problem

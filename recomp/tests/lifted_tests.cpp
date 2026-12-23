@@ -145,6 +145,21 @@ int main(int argc, char** argv) {
         CHECK((g.c.ftag & 0xFF) == 1 && g.c.st[g.c.ftop & 7] == result);
     }
 
+    // A sum whose loop leaves TOP one lower each round, past the stack's eight
+    // registers: every one holds what the CPU's would, and only the last is valid.
+    for (const uint32_t rounds : {1u, 3u, 8u, 21u}) {
+        Guest g(*xbe);
+        const uint32_t top = g.c.ftop = 5;
+        g.c.ftag = 1;
+        double want[8];
+        for (uint32_t k = 0; k < 8; ++k) want[k] = g.c.st[k] = 1000.0 + k;
+        for (uint32_t k = 1; k <= rounds; ++k) want[(top - k) & 7] = 0.5 + want[(top - k + 1) & 7];
+        g.c.ecx = rounds;
+        CHECK(g.call(0x112C0, {std::bit_cast<uint32_t>(0.5f)}) == 0 && g.returned() && g.c.ecx == 0);
+        CHECK(g.c.ftop == ((top - rounds) & 7) && g.c.ftag == 1);
+        for (uint32_t k = 0; k < 8; ++k) CHECK(g.c.st[k] == want[k]);
+    }
+
     // An exception frame linked into the thread's chain and taken out again.
     {
         Guest g(*xbe);

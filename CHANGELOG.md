@@ -11,6 +11,37 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+New options that change how the game looks or plays are off, or neutral, until you turn them on.
+
+### Added
+
+- Display page: shade in corners, glow around lights, smoother HUD and text, and soft colours beside the storybook's pages in place of black.
+- Controls page: the game's button pictures can show your own keys or your controller's buttons, and a button or key can fight the nearest ghoul for you.
+- Comfort page: an arrow to what the scene waits for, the game's last messages to read again, a clock with best times for each scene, and the medal in reach in challenges.
+- This scene again (F6 twice, or the menu), and a photo mode (F8, or the menu).
+- For developers: `--virtual-time`, `--dump-scene`, `--log-sounds`, `--dump-heard`, and `--play SECONDS`, with which visited scenes play themselves.
+
+### Fixed
+
+- Saves: a save the disk doesn't take is kept and tried again, and said on the screen; closing the game no longer loses one still waiting, nor what a medal had just unlocked.
+- Sound: distance now lowers sounds in the world, films in stereo are no longer lopsided, and looping sounds no longer tick.
+- Wide screens: the pause menu, the room behind it, the HUD and long lines of text keep their shape and place, and "21:9" fills a 3440x1440 screen.
+- A short stop every ten seconds, and stops while sounds and films were read from the disc.
+- Full screen: a monitor that sleeps or drops out no longer leaves the game on another screen.
+- "Reaper's time" reaches every room he comes to, and "Damage taken" every kind of harm.
+- Plainly wrong words in the disc's German, French, Spanish and Italian texts (and a few English ones) are mended as they are read, but for `frame_rate = original`; the settings menu uses the game's own words.
+- With `frame_rate = original`, nearly every effect was silent for the first half minute.
+
+### Changed
+
+- The game's shaders and pipelines are made ahead of their first use, so rooms and effects seen for the first time stutter less.
+- Scenes begin with a shorter stop, the game starts sooner, and the largest rooms take about half the processor time.
+
+### Known
+
+- A scene's first frame can still take longer than the rest.
+- Not played on phones, Macs, or AMD and Intel graphics. The translations haven't been read by native speakers.
+
 ## [0.54.0] - 2026-12-23
 
 New options that change how the game looks or plays are off, or neutral, until you turn them on.

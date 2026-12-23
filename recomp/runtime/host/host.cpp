@@ -109,7 +109,7 @@ void VirtualMemory::init(uint8_t* ram, uint32_t lo, uint32_t hi, bool host_backe
     lo_ = lo;
     hi_ = hi;
     host_backed_ = host_backed;
-    committed_ = 0;
+    committed_ = reserved_ = 0;
     regions_.clear();
 }
 
@@ -137,27 +137,32 @@ uint32_t VirtualMemory::reserve(uint32_t base, uint32_t size, uint32_t protect, 
         at = first;
         if (!free_at(at)) return 0;
     } else {
-        // Candidate starts: the range's ends and the edges of each reservation.
-        std::vector<uint64_t> cands;
+        // Candidate starts: the range's end and the edges of each reservation,
+        // the first that is free. A scene's start asks many times over, among
+        // many reservations: next to one, only its neighbour can be in the way
+        // (or gives the same candidate itself).
         auto up = [&](uint64_t v) { return (v + align - 1) & ~uint64_t(align - 1); };
         auto down = [&](uint64_t v) { return v & ~uint64_t(align - 1); };
+        at = top_down ? down(lim_hi - bytes) : up(lim_lo);
+        bool found = free_at(at);
         if (!top_down) {
-            cands.push_back(up(lim_lo));
-            for (const auto& [b, r] : regions_) cands.push_back(up(uint64_t(b) + r.size));
-        } else {
-            if (lim_hi >= bytes) cands.push_back(down(lim_hi - bytes));
-            for (auto it = regions_.rbegin(); it != regions_.rend(); ++it)
-                if (it->first >= bytes) cands.push_back(down(it->first - bytes));
-        }
-        bool found = false;
-        for (uint64_t c : cands)
-            if (free_at(c)) {
-                at = c;
-                found = true;
-                break;
+            for (auto it = regions_.begin(); !found && it != regions_.end();) {
+                at = up(uint64_t(it->first) + it->second.size);
+                ++it;
+                found = at >= lim_lo && at + bytes <= lim_hi && (it == regions_.end() || it->first >= at + bytes);
             }
+        } else {
+            for (auto it = regions_.rbegin(); !found && it != regions_.rend();) {
+                const uint64_t below = it->first;
+                ++it;
+                if (below < bytes) break;  // (nor below any lower one)
+                at = down(below - bytes);
+                found = at >= lim_lo && at + bytes <= lim_hi && (it == regions_.rend() || uint64_t(it->first) + it->second.size <= at);
+            }
+        }
         if (!found) return 0;
     }
+    reserved_ += bytes;
     regions_[uint32_t(at)] = Region{uint32_t(bytes), protect, std::vector<uint32_t>(size_t(bytes / kPage), 0)};
     return uint32_t(at);
 }
@@ -206,6 +211,7 @@ bool VirtualMemory::release(uint32_t base) {
     if (it == regions_.end()) return false;
     if (host_backed_) free_guest_pages(base, it->second.size);
     for (const uint32_t p : it->second.page_protect) committed_ -= p ? kPage : 0;
+    reserved_ -= it->second.size;
     regions_.erase(it);
     return true;
 }
@@ -242,11 +248,6 @@ std::optional<VirtualMemory::Info> VirtualMemory::query(uint32_t addr) const {
     return Info{page, 0, 0, end - page, kMemFree, 1, 0};  // PAGE_NOACCESS
 }
 
-uint64_t VirtualMemory::reserved_bytes() const {
-    uint64_t n = 0;
-    for (const auto& [b, r] : regions_) n += r.size;
-    return n;
-}
 VirtualMemory& vm() {
     static VirtualMemory v;
     return v;
@@ -435,6 +436,20 @@ void call_unlifted(Context& c, uint32_t target) {
     trap(target, why.c_str());
 }
 
+void call_unlifted(Context& c, UnliftedSite& site) {
+    if (const auto* hle = static_cast<const host::Hle*>(site.known.load(std::memory_order_relaxed))) [[likely]] {
+        host::g_last_call.store(hle->name, std::memory_order_relaxed);
+        hle->fn(c);
+        return;
+    }
+    // Found once and kept, as its node stays put; not with QILIN_TRACE_HLE,
+    // whose lines the call by address writes.
+    if (!trace_hle())
+        if (const auto it = host::registry().find(site.target); it != host::registry().end())
+            site.known.store(&it->second, std::memory_order_relaxed);
+    call_unlifted(c, site.target);
+}
+
 uint32_t mmio_read32(uint32_t addr, uint32_t at) {
     const auto it = host::mmio().find(addr);
     if (it == host::mmio().end() || !it->second.read) {
@@ -453,7 +468,7 @@ void mmio_write32(uint32_t addr, uint32_t value, uint32_t at) {
 }
 
 [[noreturn]] void trap(uint32_t guest_addr, const char* why) {
-    std::fflush(stdout);
+    qilin::finish_log();
     say_build_line(stderr);
     std::fprintf(stderr, "qilin: stopped at %08X: %s\n", guest_addr, why);
     if (const Context* c = host::g_current) {

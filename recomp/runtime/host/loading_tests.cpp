@@ -15,8 +15,10 @@
 #include <iterator>
 #include <memory>
 #include <random>
+#include <set>
 #include <string>
 #include <thread>
+#include <vector>
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -24,7 +26,11 @@
 #include <windows.h>
 #endif
 
+#include "clock.hpp"
+#include "game_words.hpp"
 #include "host.hpp"
+#include "kept_files.hpp"
+#include "sched.hpp"
 #include "settings.hpp"
 #include "strf.hpp"
 
@@ -166,7 +172,7 @@ std::string read_now(uint32_t handle, uint32_t length) {
 }
 
 // The cache partition's copies of the disc's files.
-void copies(const fs::path& root) {
+void copies(const fs::path& root, bool console) {
     const fs::path disc = root / "disc", hdd = root / "hdd", copy = hdd / "partition5" / "Bundles" / "a.bnl";
     const std::string z = "\\Device\\Harddisk0\\Partition5\\";
     const auto start = [&](platform::Settings::FrameRate rate) {
@@ -202,7 +208,13 @@ void copies(const fs::path& root) {
     CHECK(created(z + "bundles\\a.bnl") == 0 && nt("NtClose", {word(kHandle)}) == 0);
     host::finish_file_work();
     CHECK(fs::exists(copy) && text_of(disc / "bundles" / "A.bnl") == "from the disc");
-    // The console's own way: the copy stays and is what's read.
+    // At the console's frame rate too: the game keeps nearly every sound back until its copies are whole.
+    start(platform::Settings::FrameRate::Original);
+    CHECK(!fs::exists(copy) && opened(z + "bundles\\a.bnl") == 0 && read_now(word(kHandle), 64) == "from the disc");
+    CHECK(nt("NtClose", {word(kHandle)}) == 0);
+    // The console's own way, for --virtual-time (`console`: the clock stays so): the copy stays and is what's read.
+    if (!console) return;
+    host::clock::use_virtual();
     start(platform::Settings::FrameRate::Original);
     CHECK(fs::exists(copy) && opened(z + "bundles\\a.bnl") == 0 && read_now(word(kHandle), 64) == "copy");
     CHECK(nt("NtClose", {word(kHandle)}) == 0);
@@ -259,6 +271,217 @@ void movie_reads(const fs::path& root) {
 #endif
 }
 
+// A sound bank streamed from: pending, then there, in the order asked for; the
+// next piece in order given at once; the errors and the end as before.
+void streams(const fs::path& root) {
+    static constexpr uint32_t kPiece = 0x20000;
+    host::sched::register_kernel_sched();  // the waits
+    const fs::path disc = root / "disc";
+    std::string bank(size_t(kPiece) * 7 + 5000, 0);
+    for (size_t k = 0; k < bank.size(); ++k) bank[k] = char(k * 31 + (k >> 9));
+    write_text(disc / "xwavebank" / "bank", bank);
+    write_text(disc / "movie" / "one", std::string(300'000, 'm'));
+    fs::remove(disc / "movie" / "two");
+    const auto start = [&](platform::Settings::FrameRate rate, bool know) {
+        clear();
+        g_next = 0x10000;
+        g_s.frame_rate = rate;
+        host::register_kernel_io({disc, root / "hdd", false, UINT64_MAX, know});
+        for (int k = 0; know && !host::disc_names_known() && k < 5000; ++k) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        CHECK(host::disc_names_known() == know);
+        CHECK(opened("\\Device\\CdRom0\\XWaveBank\\BANK") == 0);
+        return word(kHandle);
+    };
+    const uint32_t offset = 0x9040;  // a LARGE_INTEGER
+    const auto read = [&](uint32_t h, uint32_t at, uint32_t to, uint32_t iosb, uint32_t n = kPiece) {
+        set(offset, at), set(offset + 4, 0);
+        return nt("NtReadFile", {h, 0, 0, 0, iosb, to, n, offset});
+    };
+    const auto there = [&](uint32_t at, uint32_t to, uint32_t n) { return std::memcmp(g_ram.get() + to, bank.data() + at, n) == 0; };
+    const uint32_t one = kBuffer, two = kBuffer + kPiece, iosb2 = kIosb + 8;
+    for (const bool know : {false, true}) {
+        uint32_t h = start(platform::Settings::FrameRate::Sixty, know);
+        // Two at once, as XACT begins a sound: the wait on the file ends when both are there.
+        CHECK(read(h, 4096, one, kIosb) == kPendingStatus && read(h, 4096 + kPiece, two, iosb2) == kPendingStatus);
+        CHECK(nt("NtWaitForSingleObject", {h, 0, 0}) == 0);
+        CHECK(word(kIosb) == 0 && word(kIosb + 4) == kPiece && there(4096, one, kPiece));
+        CHECK(word(iosb2) == 0 && word(iosb2 + 4) == kPiece && there(4096 + kPiece, two, kPiece));
+        // The next ones are in order: read ahead by now (a busy computer may be late with some).
+        bool given = false;
+        for (uint32_t k = 2; k < 6; ++k) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50 * k));
+            const uint32_t status = read(h, 4096 + k * kPiece, one, kIosb);
+            CHECK(status == 0 || status == kPendingStatus);
+            given |= status == 0;
+            CHECK(nt("NtWaitForSingleObject", {h, 0, 0}) == 0);
+            CHECK(word(kIosb) == 0 && word(kIosb + 4) == kPiece && there(4096 + k * kPiece, one, kPiece));
+        }
+        CHECK(given);
+        // Somewhere else, with one in order asked for at once after it: none overtakes another.
+        CHECK(read(h, 50'000, one, kIosb) == kPendingStatus && read(h, 4096 + 3 * kPiece, two, iosb2) == kPendingStatus);
+        CHECK(nt("NtWaitForSingleObject", {h, 0, 0}) == 0 && there(50'000, one, kPiece) && there(4096 + 3 * kPiece, two, kPiece));
+        // The bank's end: the bytes there are, then none. A few bytes are read as they are asked for.
+        const uint32_t last = uint32_t(bank.size()) - 5000;
+        CHECK(read(h, last, one, kIosb) == kPendingStatus && nt("NtWaitForSingleObject", {h, 0, 0}) == 0);
+        CHECK(word(kIosb) == 0 && word(kIosb + 4) == 5000 && there(last, one, 5000));
+        CHECK(read(h, uint32_t(bank.size()), one, kIosb) == 0xC0000011);
+        CHECK(read(h, 100, one, kIosb, 256) == 0 && there(100, one, 256));
+        // Closed while one is under way: it is there first.
+        CHECK(read(h, 9000, one, kIosb) == kPendingStatus && nt("NtClose", {h}) == 0);
+        CHECK(word(kIosb) == 0 && word(kIosb + 4) == kPiece && there(9000, one, kPiece));
+        if (know) {
+            // A movie opened without the disk, and its size known; its bytes come when they're read, by either way.
+            CHECK(opened("\\Device\\CdRom0\\movie\\ONE") == 0);
+            h = word(kHandle);
+            CHECK(nt("NtQueryInformationFile", {h, kIosb, one, 24, 5}) == 0 && word(one + 8) == 300'000);
+            CHECK(nt("NtReadFile", {h, 0, 0, 0, kIosb, one, 1000, 0}) == 0 && g_ram[one + 999] == 'm');
+            CHECK(nt("NtClose", {h}) == 0 && opened("\\Device\\CdRom0\\movie\\one") == 0);
+            h = word(kHandle);
+            CHECK(nt("NtReadFile", {h, 0, 0, 0, kIosb, one, 300'000, 0}) == kPendingStatus && nt("NtClose", {h}) == 0);
+            CHECK(word(kIosb) == 0 && word(kIosb + 4) == 300'000 && g_ram[one + 299'999] == 'm');
+            CHECK(opened("\\Device\\CdRom0\\movie\\two") == 0xC0000034 && opened("\\Device\\CdRom0\\nowhere\\two") != 0);
+        }
+    }
+#ifdef _WIN32
+    // Bytes the disk won't give: the read has the error, and silence.
+    uint32_t h = start(platform::Settings::FrameRate::Sixty, true);
+    std::memset(g_ram.get() + one, 0xEE, kPiece);
+    const HANDLE hold = CreateFileW((disc / "xwavebank" / "bank").c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    CHECK(hold != INVALID_HANDLE_VALUE && LockFile(hold, 0, 0, 200'000, 0));
+    CHECK(read(h, 0, one, kIosb) == kPendingStatus && nt("NtWaitForSingleObject", {h, 0, 0}) == 0);
+    CHECK(word(kIosb) == 0xC0000022 && word(kIosb + 4) == 0 && g_ram[one] == 0 && g_ram[one + kPiece - 1] == 0);
+    CloseHandle(hold);
+    CHECK(nt("NtClose", {h}) == 0);
+#endif
+    // The console's own pace: read as they are asked for.
+    const uint32_t slow = start(platform::Settings::FrameRate::Original, true);
+    CHECK(read(slow, 4096, one, kIosb) == 0 && there(4096, one, kPiece));
+    CHECK(nt("NtClose", {slow}) == 0);
+}
+
+// The small files the warm-up keeps, and a disc file opened by its first read.
+void kept(const fs::path& root) {
+    const fs::path disc = root / "disc";
+    const std::string text = "a text of the game's", large(300'000, 'L');
+    write_text(disc / "loctext" / "Words", text);
+    write_text(disc / "demand" / "small", "small");
+    write_text(disc / "demand" / "large", large);
+    write_text(disc / "bundles" / "b.bnl", "a bundle");
+    const auto start = [&](platform::Settings::FrameRate rate, bool warm) {
+        clear();
+        g_next = 0x10000;
+        g_s.frame_rate = rate;
+        host::register_kernel_io({disc, root / "hdd", warm, UINT64_MAX, true});
+        for (int k = 0; (!host::disc_names_known() || (warm && host::kept_files::bytes_kept() < text.size() + 5)) && k < 5000; ++k)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    };
+    const std::string d = "\\Device\\CdRom0\\";
+    // Read in full, in parts, over and over; then with the disc's own gone.
+    start(platform::Settings::FrameRate::Sixty, true);
+    CHECK(host::kept_files::bytes_kept() == text.size() + 5);  // not the large one, nor the bundle
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));  // (the warm-up's last file closed)
+    fs::remove(disc / "loctext" / "Words");
+    for (int k = 0; k < 2; ++k) {
+        CHECK(opened(d + "loctext\\WORDS") == 0);
+        const uint32_t h = word(kHandle);
+        CHECK(nt("NtQueryInformationFile", {h, kIosb, kBuffer, 24, 5}) == 0 && word(kBuffer + 8) == text.size());
+        CHECK(read_now(h, 4) == text.substr(0, 4) && read_now(h, 12) == text.substr(4, 12) && read_now(h, 100) == text.substr(16));
+        CHECK(nt("NtReadFile", {h, 0, 0, 0, kIosb, kBuffer, 4, 0}) == 0xC0000011);
+        CHECK(nt("NtClose", {h}) == 0);
+    }
+    write_text(disc / "loctext" / "Words", text);
+    // One of another size isn't it.
+    CHECK(host::kept_files::open("demand/small", 5) && !host::kept_files::open("demand/small", 6) && !host::kept_files::open("demand/large", {}));
+    // Not kept: opened by its first read, its size known before; one that isn't there is told at once.
+    CHECK(opened(d + "demand\\large") == 0);
+    const uint32_t h = word(kHandle);
+    CHECK(nt("NtQueryInformationFile", {h, kIosb, kBuffer, 24, 5}) == 0 && word(kBuffer + 8) == large.size());
+    CHECK(read_now(h, 300'000) == large && nt("NtClose", {h}) == 0);
+    CHECK(opened(d + "demand\\none") == 0xC0000034);
+    // The console's own pace: from the disc.
+    fs::remove(disc / "demand" / "small");
+    g_s.frame_rate = platform::Settings::FrameRate::Original;
+    CHECK(opened(d + "demand\\small") != 0);
+    // The drive gone with the names known: the first read waits for it to be back, those of other files don't.
+    write_text(disc / "demand" / "small", "small");
+    start(platform::Settings::FrameRate::Sixty, false);
+    std::error_code ec;
+    fs::rename(disc, root / "away", ec);
+    CHECK(!ec);
+    for (const char* name : {"demand\\large", "demand\\small", "loctext\\words"}) {
+        const auto from = std::chrono::steady_clock::now();
+        CHECK(opened(d + name) == 0 && nt("NtReadFile", {word(kHandle), 0, 0, 0, kIosb, kBuffer, 4, 0}) == 0xC0000022);
+        CHECK((std::chrono::steady_clock::now() - from > std::chrono::seconds(2)) == (name == std::string_view("demand\\large")));
+        CHECK(nt("NtClose", {word(kHandle)}) == 0);
+    }
+    fs::rename(root / "away", disc, ec);
+    CHECK(!ec && opened(d + "demand\\small") == 0 && read_now(word(kHandle), 5) == "small" && nt("NtClose", {word(kHandle)}) == 0);
+    // Another start has none of them.
+    start(platform::Settings::FrameRate::Sixty, false);
+    CHECK(host::kept_files::bytes_kept() == 0);
+    // No more than kMost in all.
+    for (int k = 0; k < 100; ++k) host::kept_files::keep(strf("demand/%d", k), std::string(host::kept_files::kLargest, 'x'));
+    CHECK(host::kept_files::bytes_kept() == host::kept_files::kMost);
+    host::kept_files::keep("demand/larger", std::string(host::kept_files::kLargest + 1, 'x'));
+    CHECK(!host::kept_files::open("demand/larger", {}));
+    host::kept_files::clear();
+}
+
+// The disc's wrong words mended as a file of texts is read (made-up ones here).
+void words() {
+    using host::game_words::Change;
+    const auto le = [](std::string& s, uint32_t v, int bytes) {
+        for (int k = 0; k < bytes; ++k) s += char(v >> (8 * k));
+    };
+    // As the disc's: `tail` is the tables after the texts.
+    const auto file = [&](const std::vector<std::u16string>& texts, const std::string& tail) {
+        std::string list, letters;
+        for (size_t k = 0; k < texts.size(); ++k) {
+            le(list, uint32_t(k * 3), 2), le(list, uint32_t(letters.size() / 2), 4);
+            for (const char16_t c : texts[k]) le(letters, c, 2);
+            le(letters, 0, 2);
+        }
+        le(list, 0xFFFF, 2), le(list, uint32_t(letters.size() / 2), 4), le(letters, 0, 2);
+        const uint32_t tables = uint32_t(0x24 + list.size() + letters.size());
+        std::string s = "a name", all;
+        s += "LSBL";
+        for (const uint32_t v : {0x1Cu, 4u, 0x1Cu, tables, 0u, tables + 2, tables - 0x1C, uint32_t(texts.size())}) le(s, v, 4);
+        s += list + letters + tail;
+        for (const uint32_t v : {16u, 1u, 2u, 2u, 32u, uint32_t(s.size()), 0u, 0u}) le(all, v, 4);
+        return all + s;
+    };
+    const std::u16string one = u"No, it is not so", two = u"left alone", three = u"a wrod in the midle";
+    const Change changes[] = {{host::game_words::known_by(one), 0, 9, u"It is"},
+                              {host::game_words::known_by(one), 9, 4, u""},
+                              {host::game_words::known_by(three), 0, 0, u"\u00A1"},
+                              {host::game_words::known_by(three), 2, 4, u"word"},
+                              {host::game_words::known_by(three), 16, 0, u"d"},
+                              {host::game_words::known_by(u"another"), 0, 1, u"A"}};
+    std::string s = file({one, two, three, one}, "tables");
+    CHECK(host::game_words::mend(s, changes) == 3);
+    CHECK(s == file({u"It is so", two, u"\u00A1a word in the middle", u"It is so"}, "tables"));
+    CHECK(host::game_words::mend(s, changes) == 0);  // (none of them known now)
+    // Laid out otherwise, or cut short: as it was.
+    const std::string whole = file({one, two}, "tables");
+    for (const size_t cut : {size_t(0), size_t(20), size_t(40), size_t(80), whole.size() - 1}) {
+        s = whole.substr(0, cut);
+        CHECK(host::game_words::mend(s, changes) == 0 && s == whole.substr(0, cut));
+    }
+    for (size_t at = 0x14; at < 0x5E; ++at) {  // each byte of the header and the list wrong
+        s = whole, s[at] = char(s[at] ^ 0x81);
+        const size_t size = s.size();
+        if (!host::game_words::mend(s, changes)) CHECK(s.size() == size);
+    }
+    // The table: a text's changes together, one after the other.
+    const auto disc = host::game_words::disc_changes();
+    std::set<uint64_t> seen;
+    for (size_t k = 0; k < disc.size(); ++k) {
+        CHECK(disc[k].cut || !disc[k].put.empty());
+        if (k && disc[k].text == disc[k - 1].text) CHECK(disc[k].at >= disc[k - 1].at + disc[k - 1].cut);
+        else CHECK(seen.insert(disc[k].text).second);
+    }
+}
+
 // A save the system refuses the new bytes of is, once closed, the old one.
 void failed_save(const fs::path& root) {
 #ifdef _WIN32
@@ -284,6 +507,75 @@ void failed_save(const fs::path& root) {
     CHECK(text_of(save) == "new");
 #else
     (void)root;  // (no way to make one write fail without a full disk)
+#endif
+}
+
+// The player's progress the disk doesn't take: the game is told it's written,
+// reads it back, and it is on the disk as soon as that lets it.
+// `held`: only what a program that holds the file does; else the rest.
+void late_save(const fs::path& root, bool held) {
+    clear();
+    g_next = 0x10000;
+    const std::string name = "\\Device\\Harddisk0\\Partition1\\UDATA\\one\\progress.xsv";
+    const fs::path hdd = root / "late", folder = hdd / "partition1" / "UDATA" / "one", save = folder / "progress.xsv";
+    write_text(save, "the old save");
+    host::register_kernel_io({root / "disc", hdd});
+    const uint32_t bytes = put("new", 3), again = put("newer", 5);
+    const auto saved = [&](uint32_t from, uint32_t n) {
+        return created(name) == 0 && nt("NtWriteFile", {word(kHandle), 0, 0, 0, kIosb, from, n, 0}) == 0 && word(kIosb + 4) == n &&
+               nt("NtFlushBuffersFile", {word(kHandle), kIosb}) == 0 && nt("NtClose", {word(kHandle)}) == 0;
+    };
+    const auto written = [&](const std::string& what) {
+        for (int k = 0; k < 60 && host::save_waits_for_disk(); ++k) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        return !host::save_waits_for_disk() && text_of(save) == what;
+    };
+    const auto read_back = [&] {
+        CHECK(opened(name) == 0);
+        const uint32_t h = word(kHandle);
+        const std::string text = read_now(h, 64);
+        CHECK(nt("NtClose", {h}) == 0);
+        return text;
+    };
+    if (!held) {
+        // Marked read-only: no longer, and saved at once.
+        fs::permissions(save, fs::perms::owner_write | fs::perms::group_write | fs::perms::others_write, fs::perm_options::remove);
+        CHECK(saved(bytes, 3) && !host::save_waits_for_disk());
+        host::finish_file_work();
+        CHECK(text_of(save) == "new");
+        // Its folder gone, and back (a drive): twice saved meanwhile, the newer kept.
+        fs::rename(hdd / "partition1", hdd / "away");
+        // (The sector size the game divides by before each save, asked of the save's own folder.)
+        CHECK(opened("\\Device\\Harddisk0\\Partition1\\UDATA\\", 0x100001, 0x800021) == 0);
+        CHECK(nt("NtQueryVolumeInformationFile", {word(kHandle), kIosb, kBuffer, 24, 3}) == 0 && word(kBuffer + 20) == 512 && nt("NtClose", {word(kHandle)}) == 0);
+        CHECK(opened("\\Device\\Harddisk0\\Partition1\\UDATA\\one\\", 0x100001, 0x21) != 0);
+        // (It looks for the save's folder before each save; another's isn't there.)
+        const auto there = [](const std::string& dir) { return nt("NtQueryFullAttributesFile", {named("\\Device\\Harddisk0\\Partition1\\UDATA\\" + dir), kTimes}); };
+        CHECK(there("two") != 0 && there("one") == 0 && word(kTimes + 48) == 0x10);
+        CHECK(saved(bytes, 3) && saved(again, 5) && host::save_waits_for_disk() && read_back() == "newer");
+        CHECK(!fs::exists(hdd / "partition1"));  // (not made on whatever disk is there now)
+        fs::rename(hdd / "away", hdd / "partition1");
+        CHECK(written("newer") && read_back() == "newer");
+        // One never seen in this run isn't taken for a save.
+        CHECK(created("\\Device\\Harddisk0\\Partition1\\nowhere\\progress.xsv") != 0);
+        return;
+    }
+#ifdef _WIN32
+    CHECK(saved(again, 5));
+    host::finish_file_work();
+    // Refused at the write, then at the open, by a program that holds it.
+    CHECK(created(name) == 0);
+    const uint32_t h = word(kHandle);
+    HANDLE hold = CreateFileW(save.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    CHECK(hold != INVALID_HANDLE_VALUE && LockFile(hold, 0, 0, 100, 0));
+    CHECK(nt("NtWriteFile", {h, 0, 0, 0, kIosb, bytes, 3, 0}) == 0 && word(kIosb + 4) == 3);
+    CloseHandle(hold);
+    CHECK(host::save_being_written() && nt("NtClose", {h}) == 0 && written("new"));
+    hold = CreateFileW(save.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    CHECK(hold != INVALID_HANDLE_VALUE && saved(again, 5) && host::save_waits_for_disk() && read_back() == "newer");
+    // The run ends meanwhile: the last tries are made, and the old save stays.
+    host::finish_file_work();
+    CHECK(!host::save_waits_for_disk() && text_of(save) == "new");
+    CloseHandle(hold);
 #endif
 }
 
@@ -380,7 +672,14 @@ namespace qilin::host {
 void call_guest(rt::Context&, uint32_t fn, std::initializer_list<uint32_t> args) { g_called(fn, args.size() ? *args.begin() : 0); }
 }  // namespace qilin::host
 
-int main() {
+// The part named is run (its real waits for a drive or a held file add up), or all of them.
+int main(int argc, char** argv) {
+    const std::string part = argc > 1 ? argv[1] : "";
+    const bool all = part.empty();
+    if (!all && part != "reads" && part != "kept" && part != "saves" && part != "held") {
+        std::fprintf(stderr, "no part is called %s\n", part.c_str());
+        return 1;
+    }
     host::use_test_build_tables();
     g_ram = std::make_unique<uint8_t[]>(kRam);
     g_c.mem = g_ram.get();
@@ -389,15 +688,13 @@ int main() {
     config.settings = &g_s;
     host::register_d3d(config);
 
-    reads();
-    movies();
-    opening();
-    book();
+    if (all || part == "reads") reads(), movies(), opening(), book();
     std::random_device random;
     const fs::path root = fs::temp_directory_path() / strf("qilin_loading_tests-%08x%08x", unsigned(random()), unsigned(random()));
-    copies(root);
-    movie_reads(root);
-    failed_save(root);
+    if (all || part == "reads") copies(root, false), movie_reads(root), streams(root);
+    if (all || part == "kept") kept(root), words();
+    if (all || part == "saves") failed_save(root), late_save(root, false), copies(root, true);
+    if (all || part == "held") late_save(root, true);
     host::finish_file_work();
     std::error_code ec;
     fs::remove_all(root, ec);

@@ -4,7 +4,8 @@ A hook is an address in three places: a k...Hooks list in recomp/src/game.hpp,
 which `qilin lift` has the lifted function call the runtime for; the loop in
 recomp/src/main.cpp that reads the list; and the ..._begin and ..._end in
 recomp/runtime/host/ that know the address (rt::before_entry and
-rt::after_return in aspect.cpp ask them in turn). One left out was found only
+rt::after_return in aspect.cpp ask them in turn; for a function done whole, the
+..._instead that rt::instead_of asks). One left out was found only
 in the game: "unknown game entry hook" the first time the function ran, or
 nothing at all where only the list lacked it.
 """
@@ -41,37 +42,44 @@ for name, body in lists:
 
 handled = {}  # address: where a ..._begin or ..._end names it
 literals = set()
-begins, ends = [], []
+begins, ends, insteads = [], [], []
+whole = set()  # addresses an ..._instead names
 for path in sorted((root / "recomp/runtime/host").glob("*.cpp")):
     if path.stem.endswith(("_test", "_tests")):
         continue
     text = code(path)
-    bodies = re.findall(r"^bool (\w+)_(begin|end)\(rt::Context& \w+, uint32_t fn\) \{\n(.*?)^\}", text, re.S | re.M)
+    bodies = re.findall(r"^bool (\w+)_(begin|end|instead)\(rt::Context& \w+, uint32_t fn\) \{\n(.*?)^\}", text, re.S | re.M)
     if not bodies:
         continue
     literals |= {int(x, 16) for x in re.findall(r"\b0x[0-9A-Fa-f]+\b", text)}
     constants = {name: int(value, 16) for name, value in re.findall(r"\b(k\w+)\s*=\s*(0x[0-9A-Fa-f]+)\b", text)}
     for name, kind, body in bodies:
-        (begins if kind == "begin" else ends).append(name)
+        {"begin": begins, "end": ends, "instead": insteads}[kind].append(name)
         for constant in re.findall(r"\bcase (k\w+)\s*:|\bfn [!=]= (k\w+)\b", body):
             constant = constant[0] or constant[1]
             if constant in constants:
                 handled.setdefault(constants[constant], f"{path.name}, {name}_{kind} ({constant})")
+                if kind == "instead":
+                    whole.add(constants[constant])
 
 for address, name in listed.items():
     if address not in literals:
         problems.append(f"0x{address:05X} is in game.hpp's {name}, but no file with a ..._begin in recomp/runtime/host/ names it: "
                         "the game would stop with \"unknown game entry hook\"")
+for address, name in listed.items():
+    if (name == "kInsteadHooks") != (address in whole):
+        problems.append(f"0x{address:05X} is in {name}, " + ("but no ..._instead names it: the lifted function would always run" if name == "kInsteadHooks" else
+                        "but an ..._instead names it: only kInsteadHooks has the lifted function ask"))
 for address, where in handled.items():
     if address not in listed:
         problems.append(f"0x{address:05X} is handled in {where}, but is in no k...Hooks list of game.hpp: it would never run")
 
 asks = code(root / "recomp/runtime/host/aspect.cpp")
-called = {kind: re.findall(rf"\bhost::(\w+)_{kind}\(c, fn\)", asks) for kind in ("begin", "end")}
-for kind, names in (("begin", begins), ("end", ends)):
+called = {kind: re.findall(rf"\bhost::(\w+)_{kind}\(c, fn\)", asks) for kind in ("begin", "end", "instead")}
+for kind, names in (("begin", begins), ("end", ends), ("instead", insteads)):
     for name in names:
         if name not in called[kind]:
-            problems.append(f"{name}_{kind} isn't asked in aspect.cpp's {'before_entry' if kind == 'begin' else 'after_return'}")
+            problems.append(f"{name}_{kind} isn't asked in aspect.cpp's {dict(begin='before_entry', end='after_return', instead='instead_of')[kind]}")
 if sorted(called["begin"]) != sorted(called["end"]):
     problems.append("aspect.cpp's before_entry and after_return don't ask the same files: " +
                     ", ".join(sorted(set(called["begin"]) ^ set(called["end"]))))

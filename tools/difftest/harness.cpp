@@ -61,6 +61,7 @@ void preempt() {}
 // is, so the hooks do nothing and the constants are what memory holds.
 void before_entry(Context& c, uint32_t fn) { (void)c; (void)fn; }
 void after_return(Context& c, uint32_t fn) { (void)c; (void)fn; }
+bool instead_of(Context& c, uint32_t fn) { (void)c; (void)fn; return false; }
 uint32_t camera_far_limit(const Mem& m, uint32_t address, uint32_t pc) { return ld32(m, address, pc); }
 uint32_t shadow_cell_edge(const Mem& m, uint32_t address, uint32_t pc) { return ld32(m, address, pc); }
 // Device registers aren't mapped in the emulator either, so the original
@@ -105,6 +106,7 @@ void call_unlifted(Context& c, uint32_t target) {
         default: trap(target, "the original code of an unlifted callee faulted");
     }
 }
+void call_unlifted(Context& c, UnliftedSite& site) { call_unlifted(c, site.target); }
 }  // namespace qilin::rt
 
 #if defined(_WIN32)

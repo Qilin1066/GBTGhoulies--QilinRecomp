@@ -12,6 +12,7 @@
 #include <limits>
 // Tests for the runtime's host side; no game files needed.
 #include <algorithm>
+#include <map>
 #include <array>
 #include <cstring>
 #include <filesystem>
@@ -31,9 +32,11 @@
 #include "crypto.hpp"
 #include "strf.hpp"
 #include "build_line.hpp"
+#include "button_pictures.hpp"
 #include "host.hpp"
 #include "hud_placement.hpp"
 #include "scene_motion.hpp"
+#include "sound_log.hpp"
 #include "surface_memory.hpp"
 #include "input.hpp"
 #include "texture_packs.hpp"
@@ -430,6 +433,21 @@ int main() {
     CHECK(host::hle_count() == 1);
     rt::call_unlifted(c, host::kernel_addr(190));
     CHECK(g_seen == 42 && c.eax == 42 && c.ret_to == 0x1234u && c.esp == 0x8000);
+    // The same from a stub, which keeps what it found: the second call too,
+    // and one after the replacement was registered again (its node is the same).
+    {
+        rt::UnliftedSite site{host::kernel_addr(190)};
+        for (int k = 0; k < 3; ++k) {
+            if (k == 2) host::register_hle(host::kernel_addr(190), "NtCreateFile", [](rt::Context& x) { x.eax = 7; });
+            c.eax = 0;
+            c.esp = 0x8000 - 12;
+            rt::call_unlifted(c, site);
+            CHECK(k == 2 ? c.eax == 7 : c.eax == 42 && c.ret_to == 0x1234u && c.esp == 0x8000);
+            CHECK(site.known.load() != nullptr);
+        }
+        host::register_hle(host::kernel_addr(190), "NtCreateFile", fake_create_file);
+        c.esp = 0x8000;
+    }
 
     // Bink caches the probe and applies its disable flag at the lifted build's addresses.
     {
@@ -470,6 +488,47 @@ int main() {
     vram[r1 + 0x1000] = 7;
     CHECK(v.decommit(r1 + 0x1000, 0x1000) && v.commit(r1 + 0x1000, 1, 4) && vram[r1 + 0x1000] == 0);  // recommitted: zero again
     CHECK(v.release(r1) && !v.release(r1) && v.reserve(0, 0x1000, 4, false) == 0x10000);
+
+    // Which place a reservation gets, among others of many sizes: the highest
+    // (or lowest) candidate free of them all, by looking at every one.
+    {
+        host::VirtualMemory places;
+        places.init(vram.get(), 0x10000, 0x100000);
+        std::map<uint32_t, uint32_t> taken;
+        uint32_t random = 1;
+        const auto next = [&] { return (random = random * 1103515245 + 12345) >> 16; };
+        for (int k = 0; k < 4000; ++k) {
+            if (taken.size() > 3 && next() % 2) {
+                auto it = std::next(taken.begin(), next() % taken.size());
+                CHECK(places.release(it->first));
+                taken.erase(it);
+                continue;
+            }
+            const uint32_t size = (next() % 12 + 1) << 12, align = 0x1000u << (next() % 5), low = (next() % 64) << 12, high = 0x80000 + (next() % 160 << 12) - 1;
+            const bool down = next() % 2;
+            const uint32_t from = std::max(0x10000u, low), to = std::min(0x100000u, high + 1);
+            std::vector<uint32_t> candidates;
+            if (down) {
+                candidates.push_back((to - size) & ~(align - 1));
+                for (auto it = taken.rbegin(); it != taken.rend(); ++it)
+                    if (it->first >= size) candidates.push_back((it->first - size) & ~(align - 1));
+            } else {
+                candidates.push_back((from + align - 1) & ~(align - 1));
+                for (const auto& [at, n] : taken) candidates.push_back((at + n + align - 1) & ~(align - 1));
+            }
+            uint32_t expected = 0;
+            for (const uint32_t at : candidates) {
+                bool free = at >= from && at + size <= to;
+                for (const auto& [b, n] : taken) free = free && (at + size <= b || b + n <= at);
+                if (free) { expected = at; break; }
+            }
+            CHECK(places.reserve(0, size, 4, down, align, low, high) == expected);
+            if (expected) taken[expected] = size;
+        }
+        uint64_t sum = 0;
+        for (const auto& [at, n] : taken) sum += n;
+        CHECK(places.reserved_bytes() == sum);
+    }
 
     // Reserve the full original range, not just size bytes after rounding
     // a fixed base down. Validate before changing reservation/page state.
@@ -797,6 +856,13 @@ int main() {
             CHECK(std::memcmp(g.ram.get() + buf, archive.data() + 0x4000, 200) == 0);
             CHECK(g.call("NtClose", {cut}) == 0);
         }
+
+        // The disc's demos are another program of its own, which can't be started here: the game
+        // is told their list isn't there, and doesn't offer them. The folder's other files are.
+        fs::create_directories(root / "disc" / "CdxMedia");
+        for (const char* name : {"cdx.inx", "cdx_1.inx"}) std::ofstream(root / "disc" / "CdxMedia" / name, std::ios::binary) << "list";
+        CHECK(g.call("NtQueryFullAttributesFile", {g.attributes("D:\\cdxmedia\\cdx.inx", kDos), buf}) == 0xC0000034);
+        CHECK(g.call("NtQueryFullAttributesFile", {g.attributes("D:\\cdxmedia\\cdx_1.inx", kDos), buf}) == 0);
 
         // The disc is read-only; names can't climb out of a device.
         CHECK(g.call("NtOpenFile", {handle, 0x40100000, g.attributes("D:\\bundles\\common.dat", kDos), iosb, 0, 0x60}) == 0xC00000A2);
@@ -1235,13 +1301,45 @@ int main() {
         }
     }
 
+    // The sound log's lines: a stream out of data for a while, its name found
+    // late, and what is still playing when the file is closed.
+    {
+        const auto path = scratch() / "ghoulies-log.tsv";
+        {
+            host::SoundLog log(utf8_path(path));
+            CHECK(log.ok());
+            host::SoundLog::State s;
+            log.start(48000, {0x100, "stream", "", -1, 2, 44100, 0x5000, 64, "0:0"}, s);
+            log.name(0x100, "Gbank:1/2", 4);
+            s.loudest = 0.5f, s.last = 0.1f;
+            log.block(0x100, 24000, s);
+            s.waiting = true, s.volume = -600;
+            log.block(0x100, 4800, s), log.block(0x100, 4800, s);
+            log.end(81600, 0x100, "stopped");
+            log.end(81600, 0x100, "stopped");  // (it isn't playing any more)
+            log.start(96000, {0x200, "buffer", "Gbank:3/4", 2, 1, 22050, 0x6000, 32, "0:0"}, {});
+            log.close(144000);
+        }
+        std::ifstream in(path);
+        std::string head, first, second, more;
+        std::getline(in, head), std::getline(in, first), std::getline(in, second);
+        CHECK(first.starts_with("sound\t1.0000\t1.7000\t00000100\tstream\tGbank:1/2\t4\t2\t44100\t") && first.find("\t-600..0\t") != std::string::npos);
+        CHECK(first.ends_with("\t-6.0\t0.5000\t0.2000\t1\t0.0000\tstopped\t-20.0"));
+        CHECK(second.starts_with("sound\t2.0000\t3.0000\t00000200\t") && second.find("\tstill playing\t") != std::string::npos);
+        CHECK(!std::getline(in, more));
+        in.close();
+        std::filesystem::remove(path);
+    }
+
     // A real DirectSound mixer starts on another thread and must be joined
     // before its guest RAM goes away. Shutdown finalises the capture, twice safely.
     {
         const auto wav_path = scratch() / std::filesystem::path(u8"ghoulies-mixer-é.wav");
         Guest guest;
         host::vm().init(guest.ram.get(), 0x10000, 0x80000);
+        const auto log_path = scratch() / "ghoulies-sounds.tsv", heard_path = scratch() / "ghoulies-heard.wav";
         host::register_dsound(utf8_path(wav_path), nullptr);
+        host::follow_sounds(utf8_path(log_path), utf8_path(heard_path), 6);
         const auto* create = host::xdk_symbol("DirectSoundCreate");
         CHECK(create != nullptr);
         if (create) {
@@ -1305,6 +1403,28 @@ int main() {
         CHECK(std::memcmp(riff, "RIFF", 4) == 0);
         wave.close();
         std::filesystem::remove(wav_path);
+        // The sound log has the buffer played and stopped above, and nothing
+        // twice; the speakers' own capture has their channels, and as much sound.
+        if (create) {
+            std::ifstream lines(log_path);
+            int sounds = 0;
+            for (std::string line; std::getline(lines, line);)
+                if (line.starts_with("sound\t")) {
+                    ++sounds;
+                    CHECK(line.find("\tbuffer\t?\t") != std::string::npos && line.find("\t22050\t") != std::string::npos);
+                    CHECK(line.find("\tstopped\t") != std::string::npos);
+                }
+            CHECK(sounds == 1);
+            lines.close();
+            std::ifstream heard(heard_path, std::ios::binary);
+            char head[44]{};
+            heard.read(head, 44);
+            CHECK(std::memcmp(head, "RIFF", 4) == 0 && head[22] == 6 && head[32] == 12);
+            heard.close();
+            CHECK((std::filesystem::file_size(heard_path) - 44) % 12 == 0 && std::filesystem::file_size(heard_path) > 44);
+            std::filesystem::remove(log_path);
+            std::filesystem::remove(heard_path);
+        }
     }
 
 #if !defined(_WIN32)
@@ -1427,6 +1547,41 @@ int main() {
         CHECK(px.size() == 8 + 2 + 1);
         CHECK(px[8] == 0x00004040u && px[9] == 0x40400000u && px[10] == 0x20202020u);
 
+        // The game's button pictures as the player's own: what each is, and that something is drawn for it.
+        {
+            using ui::ButtonFace;
+            platform::Settings s = platform::default_settings();
+            const auto faces = [&](ui::PlayedWith with, const ui::PadNames& names, const platform::PadMap& map) { return ui::button_faces(s, map, with, names, ui::Lang::English); };
+            const platform::PadMap plain = platform::default_pad_map();
+            s.keys[platform::kCtlA] = {"Left Shift"}, s.keys[platform::kCtlB] = {"Mouse Right"}, s.keys[platform::kCtlX].clear();
+            for (uint32_t d = 0; d < 4; ++d) s.keys[platform::kCtlUp + d].clear();
+            s.keys[platform::kCtlLeftStickUp] = {"Up"};
+            const ui::ButtonFaces keys = faces(ui::PlayedWith::Keyboard, {}, plain);
+            CHECK(keys[0].kind == ButtonFace::Key && keys[0].words[0] == "Shift" && keys[1].kind == ButtonFace::Mouse && keys[1].words[0] == "3");
+            CHECK(keys[2].kind == ButtonFace::Original && keys[7].kind == ButtonFace::Keys && keys[7].words[0] == "\x01");
+            // An Xbox controller: only what the first Xbox's hadn't, or what was exchanged.
+            ui::ButtonFaces pad = faces(ui::PlayedWith::Controller, {}, plain);
+            CHECK(pad[0].kind == ButtonFace::Original && pad[4].words[0] == "RB" && pad[5].words[0] == "LB" && pad[6].kind == ButtonFace::Original);
+            platform::PadMap other = plain;
+            std::swap(other[platform::kCtlA], other[platform::kCtlB]);
+            pad = faces(ui::PlayedWith::Controller, {}, other);
+            CHECK(pad[0].kind == ButtonFace::Round && pad[0].words[0] == "B" && pad[1].words[0] == "A" && pad[3].kind == ButtonFace::Original);
+            ui::PadNames sony;
+            sony.faces = {ui::PadNames::kCross, ui::PadNames::kCircle, ui::PadNames::kSquare, ui::PadNames::kTriangle};
+            sony.shoulders = {"R1", "L1", "L2", "R2"}, sony.xbox = false;
+            pad = faces(ui::PlayedWith::Controller, sony, plain);
+            CHECK(pad[0].words[0] == "x" && pad[6].kind == ButtonFace::Shoulders && pad[6].words[1] == "R2" && pad[7].kind == ButtonFace::Original);
+            for (const ButtonFace& f : faces(ui::PlayedWith::Touch, sony, plain)) CHECK(f.kind == ButtonFace::Original && ui::draw_button(f, 64).empty());
+            for (const auto& all : {keys, pad})
+                for (const ButtonFace& f : all) {
+                    if (f.kind == ButtonFace::Original) continue;
+                    const std::vector<uint32_t> drawn = ui::draw_button(f, 128);
+                    CHECK(drawn.size() == 128 * 128 && drawn[0] == 0 && std::ranges::any_of(drawn, [](uint32_t p) { return p >> 24 == 255; }));
+                }
+            // The letters are drawn: another word is another picture.
+            CHECK(ui::draw_button({ButtonFace::Key, {"Q"}}, 128) != ui::draw_button({ButtonFace::Key, {"W"}}, 128));
+        }
+
         const std::filesystem::path dir = scratch() / "qilin_texture_packs_test";
         std::error_code ec;
         std::filesystem::remove_all(dir, ec);
@@ -1452,9 +1607,24 @@ int main() {
             const auto p = packs.replacement(name, true);
             CHECK(p && p->width == 4 && p->height == 2 && p->levels == 3 && p->pixels == px);
             CHECK(packs.replaced() == 1);
+            // Pictures made here come before the folder's; one with none leaves it.
+            {
+                const std::string other = host::pack_name(8, 8, 1);
+                const uint64_t was = packs.generation();
+                auto mine = std::make_shared<host::PackImage>();
+                mine->width = mine->height = 1, mine->pixels = {5};
+                packs.set_own({{name, mine}, {other, nullptr}});
+                const uint64_t first = packs.own_generation();
+                CHECK(first && packs.generation() == was + 1 && packs.own(name) && packs.own(other) && packs.has(name) && !packs.has(other));
+                CHECK(packs.ready(name) && packs.replacement(name, false) == mine && packs.replaced() == 1);
+                packs.set_own({{name, nullptr}, {other, mine}});
+                CHECK(packs.own_generation() != first && packs.generation() == was + 1 && packs.replacement(name, true) == p && packs.has(other));
+                packs.set_own({});
+                CHECK(!packs.own_generation() && packs.generation() == was + 2 && !packs.own(name) && packs.has(name) && !packs.has(other));
+            }
             // Reload: what was read is dropped, the folder read again.
             packs.reload();
-            CHECK(packs.update() && packs.has(name) && !packs.ready(name) && packs.generation() == 3);
+            CHECK(packs.update() && packs.has(name) && !packs.ready(name) && packs.generation() == 5);
             // A file that isn't a PNG: said in the log, the game's own texture stays.
             std::filesystem::remove(dir / "load" / "sub" / name, ec);
             std::ofstream(dir / "load" / name, std::ios::binary) << "not a picture";
@@ -1503,6 +1673,15 @@ int main() {
         CHECK(sm::carry(cam.reproject, x1, y1, z1, &rx, &ry));
         CHECK(std::abs(rx - x0) < 0.01 && std::abs(ry - y0) < 0.01 && std::abs(x1 - x0) > 5);
         CHECK(sm::find_camera(screen(before), screen(camera(0, 0.8)), before, 640, 480).cut);
+        // The same screen as a pinhole's, for the ambient occlusion: the
+        // point's place before the lens from its pixel and its depth.
+        float across = 0, down = 0, mx = 0, my = 0, a = 0, b = 0;
+        CHECK(sm::pinhole(screen(now), &across, &down, &mx, &my, &a, &b));
+        const double far_off = double(b) / (z1 - double(a)), cy = std::cos(0.05), sy = std::sin(0.05);
+        CHECK(std::abs(far_off - (sy * (world[0] - 0.3) + cy * world[2])) < 0.01);
+        CHECK(std::abs((x1 - double(mx)) / double(across) * far_off - (cy * (world[0] - 0.3) - sy * world[2])) < 0.01);
+        CHECK(std::abs(double(down) - 240 * cot) < 0.1 && std::abs(my - 240) < 0.1f);
+        CHECK(!sm::pinhole(sm::Mat{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}, &across, &down, &mx, &my, &a, &b));  // (flat)
         // Straight ahead: a step is none, a cut in or out is one, and so are another lens and a camera on its side.
         const auto ahead = [&](double z) { return sm::mul(before, sm::Mat{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, -z, 0, 0, 0, 1}); };
         const auto cut_to = [&](const sm::Mat& to) { return sm::find_camera(screen(before), screen(to), to, 640, 480).cut; };
@@ -1555,6 +1734,60 @@ int main() {
         for (const host::hud::Cover& k : {past, small, inside}) CHECK(k.scale == 1 && k.offset == 0);
         CHECK(host::hud::spans(0.5f, 640.5f, 0, 640) && host::hud::spans(-0.5f, 639.5f, 0, 640) && !host::hud::spans(0.5f, 620, 0, 640));
     }
+    // A panel's lines as their rows' quads (hud::rows_of_lines): from the line's
+    // own height a row down; lines that aren't level are left as lines.
+    {
+        const float two[16] = {48, 299, 0, 1, 592, 299, 0, 1, 48, 300, 0, 1, 592, 300, 0, 1}, slanted[8] = {0, 0, 0, 1, 9, 1, 0, 1};
+        CHECK(host::hud::lines_across(two, 4) && !host::hud::lines_across(slanted, 2) && !host::hud::lines_across(two, 3) && !host::hud::lines_across(two, 0));
+        float quads[32] = {}, colours[32] = {};
+        host::hud::rows_of_lines(two, 4, 1, quads), host::hud::rows_of_lines(two, 4, 0, colours);
+        const float first[16] = {48, 299, 0, 1, 592, 299, 0, 1, 592, 300, 0, 1, 48, 300, 0, 1};
+        CHECK(std::equal(first, first + 16, quads) && quads[17] == 300 && quads[25] == 301);  // the next starts where the first ends
+        CHECK(colours[9] == 299 && colours[13] == 299 && colours[8] == 592 && colours[12] == 48);
+    }
+    // A rounded panel's lines (0x61360) as slices whose ends follow its
+    // corners' circle: no row's end is over a step from the next, the rows
+    // keep their places, and lines that aren't such a panel's stay rows.
+    {
+        constexpr size_t kRows = 10, kLines = 2 * kRows, kSteps = host::hud::kRoundSteps;
+        std::array<float, kLines * 8> lines{};
+        for (size_t i = 0; i < kRows; ++i) {
+            const float in = 10.0f - std::sqrt(100.0f - float(i * i));
+            const float down[8] = {100 + in, 200 + float(i), 0, 1, 300 - in, 200 + float(i), 0, 1}, up[8] = {100 + in, 150 - float(i), 0, 1, 300 - in, 150 - float(i), 0, 1};
+            std::copy_n(down, 8, &lines[i * 16]), std::copy_n(up, 8, &lines[i * 16 + 8]);
+        }
+        CHECK(host::hud::rounded_ends(lines.data(), kLines * 2));
+        CHECK(!host::hud::rounded_ends(lines.data(), kLines * 2 - 4));
+        std::array<float, kLines * 8 * 2 * kSteps> slices{};
+        host::hud::round_rows(lines.data(), kLines * 2, true, slices.data());
+        bool level = true, meets = true, circle = true;
+        for (size_t line = 0; line < kLines; ++line)
+            for (size_t k = 0; k < kSteps; ++k) {
+                const float* slice = &slices[(line * kSteps + k) * 16];
+                level = level && slice[1] == lines[line * 8 + 1] + float(k) / kSteps && std::fabs(slice[9] - slice[1] - 1.0f / kSteps) < 1e-4f && slice[1] == slice[5] && slice[9] == slice[13];
+                if (k + 1 < kSteps) meets = meets && slice[12] == slice[16] && slice[8] == slice[20];  // a slice begins where the one above ends
+                // On the circle round (110, 150.5) or (110, 200.5), or straight between the two.
+                const float out = std::max({150.5f - slice[1], slice[1] - 200.5f, 0.0f});
+                circle = circle && std::fabs(std::hypot(110 - slice[0], out) - 10) < 1e-2f && std::fabs(slice[0] - 100 - (300 - slice[4])) < 1e-3f;
+            }
+        CHECK(level && meets && circle);
+        std::array<float, kLines * 8 * 2 * kSteps> colours{};
+        host::hud::round_rows(lines.data(), kLines * 2, false, colours.data());
+        CHECK(colours[0] == lines[0] && colours[12] == lines[0] && colours[8] == lines[4]);  // other attributes as they are
+        lines[16 * 5] += 0.5f;
+        CHECK(!host::hud::rounded_ends(lines.data(), kLines * 2));
+    }
+    // Where the HUD is in the frame's corners: what is in the middle is in none.
+    {
+        std::array<host::hud::Rect, 4> corners{};
+        for (const host::hud::Rect& r : {host::hud::Rect{0.80f, 0.86f, 0.1f, 0.2f}, {0.9f, 0.95f, 0.05f, 0.15f}, {0.4f, 0.6f, 0.1f, 0.2f}, {0.02f, 0.1f, 0.45f, 0.55f}, {0.03f, 0.1f, 0.8f, 0.9f}})
+            host::hud::add_to_corner(r, &corners);
+        CHECK((corners[1] == host::hud::Rect{0.80f, 0.95f, 0.05f, 0.2f}) && corners[0][1] == 0 && corners[3][1] == 0 && corners[2][3] == 0.9f);
+    }
+    // The pause menu's page is 4:3: a room's camera has the page's shape on
+    // it, a cut scene's its own share of it.
+    CHECK(std::fabs(host::pause_page_aspect(43.0f / 18, 43.0f / 18) - 4.0f / 3) < 1e-5f && std::fabs(host::pause_page_aspect(2.35f, 16.0f / 9) - 1.7625f) < 1e-4f);
+    CHECK(host::pause_page_aspect(4.0f / 3, 4.0f / 3) == 4.0f / 3);
     // A screen a little wider than the cut scenes takes them whole; the
     // others keep the game's 2.35. The comic pages' widening is the image's
     // own at 16:9, and the picture's shape over 4:3 at any other.
@@ -1602,8 +1835,44 @@ int main() {
         CHECK(std::fabs(40 * 1.5f + placed.offset.x - 32) < 1e-4f && std::fabs(30 * 2 + placed.offset.y - 48) < 1e-4f);
         CHECK(host::hud::corner_placement({560, 620, 420, 450}, {}, 640, 480, 0.5f, 0, 0, &placed, 0.5f));
         CHECK(std::fabs(640 + (620 - 640) * 0.5f + placed.offset.x - 638) < 1e-4f && std::fabs(450 * 0.5f + placed.offset.y - 478) < 1e-4f);
+        // A head coming in over the top, beside a heart that is there: only what
+        // is in the frame counts, so the heart isn't pushed down by the rest.
+        const std::array<Rect, 2> slide = {{{470, 520, -70, 30}, {530, 610, 48, 100}}};
+        CHECK(host::hud::corner_placement(slide[1], slide, 640, 480, 1, 5, 5, &placed));
+        CHECK(placed.offset.y == 24 && 610 + placed.offset.x == 608);
+        CHECK(host::hud::corner_placement({600, 700, 20, 60}, {}, 640, 480, 1, 5, 5, &placed));  // over the side
+        CHECK(placed.offset.x == -32 && 20 + placed.offset.y == 24);
         const auto edge = host::hud::corner_inset({486, 586, 320, 440}, {}, 720, 480, 1, 0, 0);
         CHECK(586 + edge.x == 718 && 440 + edge.y == 478);
+    }
+
+    // The side a line belongs to: its middle's third, or the one it begins at if
+    // it is long. The two lines at a challenge's end, in English and in Spanish
+    // (the second reaches past the middle), stay together, custom placement too.
+    {
+        using host::hud::Rect, host::hud::side_of;
+        CHECK(side_of(40, 80, 640) == -1 && side_of(560, 620, 640) == 1 && side_of(280, 360, 640) == 0);
+        CHECK(side_of(45, 290, 640) == -1 && side_of(45, 433, 640) == -1 && side_of(207, 595, 640) == 1);
+        CHECK(side_of(45, 595, 640) == 0 && side_of(135.5f, 503.5f, 640) == 0 && side_of(0, 640, 640) == 0);
+        const std::array<Rect, 2> lines = {{{45, 268, 366, 396}, {45, 433, 398, 428}}};
+        host::hud::Placement one, two;
+        CHECK(host::hud::corner_placement(lines[0], lines, 640, 480, 0.75f, 5, 5, &one) && host::hud::corner_placement(lines[1], lines, 640, 480, 0.75f, 5, 5, &two));
+        CHECK(one.about == 0 && two.about == 0 && one.offset.x == two.offset.x && one.offset.y == two.offset.y);
+    }
+
+    // The clock beside the pause menu's title (a challenge's, as the game places
+    // them): in play its line is its own, with the title's letters it reaches the
+    // middle, and as one of the pieces that were there before it stays on the left.
+    {
+        using host::hud::Rect;
+        const std::array<Rect, 3> play = {{{40.5f, 104.5f, 112, 176}, {125.3f, 150.9f, 131.2f, 156.8f}, {142.1f, 167.7f, 131.2f, 156.8f}}};
+        const std::array<Rect, 3> title = {{{135.5f, 503.5f, 109.5f, 146.5f}, {159.4f, 183.4f, 116.5f, 140.5f}, {382.9f, 406.9f, 116.6f, 140.6f}}};  // its panel, two letters
+        const Rect alone = host::hud::line_of(play[2], {play}, 640), joined = host::hud::line_of(play[2], {play, title}, 640);
+        CHECK(alone[0] == 125.3f && alone[1] == 167.7f && alone[2] == play[2][2] && alone[3] == play[2][3]);
+        CHECK(joined[0] == 125.3f && joined[1] == 503.5f);
+        CHECK(host::hud::one_of({140, 170, 129, 159}, play, 640));  // its digit, larger as it changes
+        for (const Rect& r : title) CHECK(!host::hud::one_of(r, play, 640));
+        CHECK(!host::hud::one_of(play[0], {}, 640));
     }
 
     // The frame-time counter's summary, which puts only the slowest 1% in

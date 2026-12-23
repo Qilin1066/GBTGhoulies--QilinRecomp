@@ -567,6 +567,7 @@ private:
     bool inline_mode_;      // emitting il_XXXXXXXX (Lifter::lift_inline): byref() are the caller's locals
     bool fstatic_ = false;  // does: fd_ holds each instruction's depth
     std::vector<int> fd_;   // the x87 depth at each instruction, relative to fb
+    std::vector<bool> fturn_;  // per instruction: an edge from it changes the base (plan_x87)
     int fd_now_ = 0;        // the depth as the current instruction is emitted
     size_t cur_ = 0;        // the current instruction's index
     uint8_t fused_ = 0, fwritten_ = 0;  // locals fr0..fr7 referenced / written
@@ -1675,8 +1676,7 @@ void FnEmitter::emit(const Insn& i, uint8_t live_out, uint8_t check_out) {
         case ZYDIS_MNEMONIC_SHUFPS: {
             const int x = xmm_dst(i, d);
             const uint32_t imm = uint32_t(i.op[2].imm & 0xFF);
-            line(std::format("{{ const rt::Xmm d_ = xmm{0}, s_ = {1}; xmm{0} = rt::Xmm{{{{d_.u[{2}], d_.u[{3}], s_.u[{4}], s_.u[{5}]}}}}; }}", x,
-                             xmm128(i, s, true), imm & 3, (imm >> 2) & 3, (imm >> 4) & 3, (imm >> 6) & 3));
+            line(std::format("xmm{0} = rt::shufps<0x{2:02X}u>(xmm{0}, {1});", x, xmm128(i, s, true), imm));
             return;
         }
         case ZYDIS_MNEMONIC_UNPCKLPS: case ZYDIS_MNEMONIC_UNPCKHPS: {
@@ -2221,9 +2221,12 @@ std::optional<int> x87_depth_change(const Insn& i) {
 // base is entry, or the last call before the instruction: a call is a new
 // base, whose value is whatever the code after it needs, so where a call's
 // path and another meet, the call's base is tied to the other's (a weighted
-// union-find: each base's value relative to its root). Paths meeting at
-// different depths relative to the same root, or an instruction whose effect
-// is known only at run time, leave the stack in the Context.
+// union-find: each base's value relative to its root). Where paths meet at
+// different depths relative to the same root, the edge that brings another
+// depth than the planned one turns the locals to that (fturn_): a loop that
+// pushes four values and empties them with ffree goes round with TOP four
+// lower, as D3DX's matrix product does. An instruction whose effect is known
+// only at run time leaves the stack in the Context.
 void FnEmitter::plan_x87(const std::vector<std::vector<size_t>>& succ, const std::vector<bool>& falls) {
     const size_t n = ins_.size();
     bool any = false;
@@ -2250,19 +2253,18 @@ void FnEmitter::plan_x87(const std::vector<std::vector<size_t>>& succ, const std
     constexpr int kUnset = INT_MIN;
     std::vector<int> base(n, kUnset), off(n, 0);  // depth at k = value(base[k]) + off[k]
     std::vector<size_t> work;
-    auto reach = [&](size_t t, int b, int o) {  // false: a conflict
+    auto reach = [&](size_t t, int b, int o) {
         if (base[t] == kUnset) {
             base[t] = b;
             off[t] = o;
             work.push_back(t);
-            return true;
+            return;
         }
         const auto [r1, w1] = find(b);
         const auto [r2, w2] = find(base[t]);
-        if (r1 == r2) return w1 + o == w2 + off[t];
+        if (r1 == r2) return;  // the planned depth, or an edge that turns
         parent[size_t(r1)] = r2;  // value(r1) + w1 + o == value(r2) + w2 + off[t]
         weight[size_t(r1)] = w2 + off[t] - w1 - o;
-        return true;
     };
     const size_t entry = idx_.at(f_.start);
     reach(entry, new_base(), 0);
@@ -2274,7 +2276,7 @@ void FnEmitter::plan_x87(const std::vector<std::vector<size_t>>& succ, const std
             const int o = off[k] + (i.isa_ext == ZYDIS_ISA_EXT_X87 ? *x87_depth_change(i) : 0);
             for (const size_t t : succ[k]) {
                 const bool after_call = i.is_call() && falls[k] && t == k + 1 && !x87_passes(i);
-                if (!(after_call ? reach(t, new_base(), 0) : reach(t, base[k], o))) return;
+                after_call ? reach(t, new_base(), 0) : reach(t, base[k], o);
             }
         }
         while (seed < n && base[seed] != kUnset) ++seed;
@@ -2287,6 +2289,13 @@ void FnEmitter::plan_x87(const std::vector<std::vector<size_t>>& succ, const std
     for (size_t k = 0; k < n; ++k) {
         const auto [r, w] = find(base[k]);
         fd_[k] = w + off[k] - (r == er ? ew : 0);
+    }
+    fturn_.assign(n, false);
+    for (size_t k = 0; k < n; ++k) {
+        const Insn& i = *ins_[k];
+        const int after = fd_[k] + (i.isa_ext == ZYDIS_ISA_EXT_X87 ? *x87_depth_change(i) : 0);
+        for (const size_t t : succ[k])
+            if (!(i.is_call() && falls[k] && t == k + 1 && !x87_passes(i)) && fd_[t] != after) fturn_[k] = true;
     }
     fstatic_ = true;
     fuse_.assign(n, 0);
@@ -2863,6 +2872,15 @@ std::string FnEmitter::run() {
     }
     if (ins_.front()->addr != f_.start) labels.insert(f_.start);
 
+    // From depth `have` to depth `want`, TOP and every register staying what
+    // they are: the base moves by the difference and the locals against it.
+    auto turn = [](int have, int want) {
+        const unsigned by = unsigned(want - have) & 7u;
+        std::string s = "    { const double t_[8] = {fr0, fr1, fr2, fr3, fr4, fr5, fr6, fr7}; ";
+        for (unsigned j = 0; j < 8; ++j) s += std::format("fr{} = t_[{}]; ", j, (j + by) & 7u);
+        return s + std::format("fb = (fb + {0}u) & 7u; rtag = rt::tag_rotr(rtag, {0}u); }}\n", by);
+    };
+    std::string turns;
     if (ins_.front()->addr != f_.start) out_ += std::format("    goto L_{:08X};\n", f_.start);
     for (size_t k = 0; k < n; ++k) {
         const Insn& i = *ins_[k];
@@ -2874,15 +2892,33 @@ std::string FnEmitter::run() {
         df_now_ = df[k] == 0xFF ? 0 : df[k];
         cur_ = k;
         if (fstatic_) fd_now_ = fd_[k];
+        const size_t start = out_.size();
+        std::string fall_turn;
         emit(i, blive_out[k], live_out[k]);
         // The locals reloaded after a call, and a new control word, leave nothing known narrow.
         if ((i.is_call() && !x87_passes(i)) || (rdef_[k] & (1u << (16 + FPCW)))) fnar_ = 0;
         if (fstatic_)  // the depth the emitter reached is the plan's at every successor (a call starts a base of its own)
             for (const size_t t : succ[k])
-                if (!(i.is_call() && t == k + 1 && !x87_passes(i)) && fd_[t] != fd_now_)
-                    unsupported(i, std::format("x87 depth {} after it, {} planned at {:08X}", fd_now_, fd_[t], ins_[t]->addr));
+                if (!(i.is_call() && t == k + 1 && !x87_passes(i)) && fd_[t] != fd_now_) {
+                    if (!fturn_[k])
+                        unsupported(i, std::format("x87 depth {} after it, {} planned at {:08X}", fd_now_, fd_[t], ins_[t]->addr));
+                    // The locals turn on the way there: after the instruction
+                    // if it runs on to it, else behind a label of the edge's own.
+                    fuse_[k] = fdef_[k] = fused_ = fwritten_ = 0xFF;
+                    tag_op();
+                    fnar_ = 0;
+                    const uint32_t to = ins_[t]->addr;
+                    if (falls[k] && to == i.end()) fall_turn = turn(fd_now_, fd_[t]);
+                    if (const std::string jump = std::format("goto L_{:08X};", to); out_.find(jump, start) != std::string::npos) {
+                        const std::string by = std::format("goto T_{:08X}_{:08X};", i.addr, to);
+                        for (size_t at = start; (at = out_.find(jump, at)) != std::string::npos; at += by.size()) out_.replace(at, jump.size(), by);
+                        turns += std::format("T_{:08X}_{:08X}:;\n{}    {}\n", i.addr, to, turn(fd_now_, fd_[t]), jump);
+                    }
+                }
+        out_ += fall_turn;
         if (falls[k] && !(k + 1 < n && ins_[k + 1]->addr == i.end())) out_ += std::format("    goto L_{:08X};\n", i.end());
     }
+    out_ += turns;  // (behind the last instruction, which never runs on)
     for (size_t k = 0; k < n; ++k)
         if ((rdef_[k] & ((1u << ESP) | (1u << EBP))) && !sp_followed(*ins_[k]))
             unsupported(*ins_[k], "writes esp or ebp in a way the stack walk (stack_pops) doesn't follow");
@@ -2937,7 +2973,9 @@ std::string FnEmitter::run() {
     } else {
         fn = std::format("void {}(rt::Context& c) {{\n", Lifter::name(f_.start));
         fn += std::format("    QILIN_FRAME(0x{:X}u, c.esp);\n", f_.start);
-        if (conv_ && conv_->before_entry.contains(f_.start)) fn += std::format("    rt::before_entry(c, 0x{:X}u);\n", f_.start);
+        if (conv_ && conv_->before_entry.contains(f_.start))
+            fn += conv_->instead.contains(f_.start) ? std::format("    if (rt::instead_of(c, 0x{:X}u)) return;\n", f_.start)
+                                                    : std::format("    rt::before_entry(c, 0x{:X}u);\n", f_.start);
         fn += "    [[maybe_unused]] const rt::Mem m{c.mem, c.mem_size};\n";
     }
     if (esp0_) fn += "    const uint32_t esp0_ = c.esp;\n";

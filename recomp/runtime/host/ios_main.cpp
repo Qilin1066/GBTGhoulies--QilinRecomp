@@ -178,6 +178,7 @@ int play(void*) {
         std::fprintf(stderr, "qilin: an exception nobody caught\n");
         ios::show_fatal("An exception nobody caught.");
     }
+    qilin::finish_log();
     std::fflush(nullptr);
     std::_Exit(3);
 }

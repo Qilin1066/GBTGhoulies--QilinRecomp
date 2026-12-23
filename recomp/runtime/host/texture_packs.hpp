@@ -96,11 +96,11 @@ public:
     uint64_t generation() const { return generation_; }
     // The generation the replacements are of: one drawn since needs no other look.
     uint64_t pictures() const { return pictures_; }
-    bool active() const { return !index_.empty() || !dump_.empty(); }
+    bool active() const { return !index_.empty() || !dump_.empty() || !own_.empty(); }
     bool dumping() const { return !dump_.empty(); }
     // Whether the load folder has a replacement for this name; the
     // replacement, once it has been read (else null, and it is asked for, once).
-    bool has(const std::string& name) const { return index_.contains(name); }
+    bool has(const std::string& name) const { return own_picture(name) || index_.contains(name); }
     // (Read, drawn and let go before this was asked: read again.)
     bool ready(const std::string& name);
     // (Shared: its texels go to the renderer as they are, and may be let go here meanwhile.)
@@ -114,6 +114,13 @@ public:
     bool dump_room(size_t bytes);
     bool dump(const std::string& name, uint32_t width, uint32_t height, std::vector<uint32_t> rgba);
     uint32_t replaced() const { return replaced_; }
+    // Pictures made here for some textures (the player's own buttons:
+    // ui/button_pictures.hpp), before any in the load folder: every name of
+    // theirs, with no picture where the texture stays as it is. None: no more.
+    // Later changes are told by own_generation(), for these names alone.
+    void set_own(std::unordered_map<std::string, std::shared_ptr<const PackImage>> pictures);
+    bool own(const std::string& name) const { return own_.contains(name); }
+    uint64_t own_generation() const { return own_generation_; }  // (0: none)
     // Lines for the frame time counter's details: none while neither packs nor dumping are on.
     std::vector<std::string> status();
     // What the last look at the load folder found, in a sentence for the screen.
@@ -122,6 +129,10 @@ public:
     void wait_idle();
 
 private:
+    const std::shared_ptr<const PackImage>* own_picture(const std::string& name) const {
+        const auto at = own_.find(name);
+        return at != own_.end() && at->second ? &at->second : nullptr;
+    }
     void run();
     void index_load();
     void index_dump();
@@ -152,6 +163,8 @@ private:
     std::unordered_set<std::string> unreadable_;  // asked for, and not a picture that can be read
     std::vector<std::string> ahead_;              // to be read before they're asked for (read_ahead)
     uint64_t generation_ = 0, pictures_ = 0;
+    std::unordered_map<std::string, std::shared_ptr<const PackImage>> own_;
+    uint64_t own_generation_ = 0;
     uint32_t replaced_ = 0;
     // The workers: jobs in, replacements out.
     struct Job {

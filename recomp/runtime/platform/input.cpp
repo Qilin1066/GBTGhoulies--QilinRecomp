@@ -125,6 +125,7 @@ void merge(PadState& s, const PadState& other) {
     s.buttons |= other.buttons;
     for (int i = 0; i < 8; ++i) s.analog[i] = std::max(s.analog[i], other.analog[i]);
     for (int i = 0; i < 4; ++i) s.thumbs[i] = stronger(s.thumbs[i], other.thumbs[i]);
+    s.fight = s.fight || other.fight;
     s.connected = s.connected || other.connected;
 }
 
@@ -149,8 +150,8 @@ void halves(PadInputs& in, Control negative, Control positive, int v) {
 
 // The keyboard, as a controller, by the settings' keys (docs/input.md has the defaults).
 // `mouse`: the mouse's buttons down, which the keys can name too (key_code).
-PadState keyboard(const std::array<std::vector<int>, kControlCount>& keys, const std::vector<int>& walk, uint32_t mouse, bool focused,
-                  std::atomic<bool>& alt_enter) {
+PadState keyboard(const std::array<std::vector<int>, kControlCount>& keys, const std::vector<int>& walk, const std::vector<int>& fight, uint32_t mouse,
+                  bool focused, std::atomic<bool>& alt_enter) {
     PadState k;
     int key_count = 0;
     const bool* key = focused ? SDL_GetKeyboardState(&key_count) : nullptr;
@@ -183,6 +184,7 @@ PadState keyboard(const std::array<std::vector<int>, kControlCount>& keys, const
     k.thumbs[2] = axis(kCtlRightStickLeft, kCtlRightStickRight);
     k.thumbs[3] = axis(kCtlRightStickDown, kCtlRightStickUp);
     if ((k.thumbs[0] || k.thumbs[1]) && any_down(walk)) k.thumbs[0] /= 2, k.thumbs[1] /= 2;
+    k.fight = any_down(fight);
     return k;
 }
 
@@ -194,12 +196,14 @@ int key_code(const std::string& name) {
 }
 
 // What is pressed in `s`: the digital buttons' bits and above them (16 up)
-// the analog ones'. (Above 30 of 255: XInput's own trigger threshold, so a
+// the analog ones', and the fighting button's (24). (Above 30 of 255: XInput's own trigger threshold, so a
 // trigger resting a little pressed counts as let go.)
+constexpr uint32_t kFightBit = 1u << 24;
 uint32_t held_bits(const PadState& s) {
     uint32_t held = s.buttons;
     for (uint32_t i = 0; i < 8; ++i)
         if (s.analog[i] > 30) held |= 0x10000u << i;
+    if (s.fight) held |= kFightBit;
     return held;
 }
 
@@ -483,7 +487,7 @@ void Input::configure(const Settings& s) {
     response_.trigger_zone = std::min(s.trigger_deadzone, 50u);
     response_.trigger_full = std::clamp(s.trigger_full, 10u, 100u);
     response_.direct = s.stick_direct;
-    stick_shift_ = s.stick_shift, gyro_button_ = s.gyro_button;
+    stick_shift_ = s.stick_shift, gyro_button_ = s.gyro_button, fight_button_ = s.fight_button;
     {
         const std::lock_guard lock(hands_mutex_);
         if (stick_keep_ != s.stick_keep || shift_stays_ != s.stick_shift_stays)  // (nothing stays on that no button ends)
@@ -507,6 +511,9 @@ void Input::configure(const Settings& s) {
     walk_keys_.clear();
     for (const std::string& name : s.walk_keys)
         if (const int code = key_code(name)) walk_keys_.push_back(code);
+    fight_keys_.clear();
+    for (const std::string& name : s.fight_keys)
+        if (const int code = key_code(name)) fight_keys_.push_back(code);
     uint32_t toggled = 0, repeated = 0;
     const auto add = [&](Control c, uint32_t bit) {
         if (s.hold[c] == Hold::Toggle) toggled |= bit;
@@ -681,7 +688,7 @@ PadState Input::respond(PadInputs in, uint16_t held, const PadMap& pad) const {
 }
 
 PadState Input::mouse_and_keys() const {
-    PadState k = keyboard(keys_, walk_keys_, mouse_buttons_.load(std::memory_order_relaxed), focused_, alt_enter_);
+    PadState k = keyboard(keys_, walk_keys_, fight_keys_, mouse_buttons_.load(std::memory_order_relaxed), focused_, alt_enter_);
     if (mouse_stick_ && focused_) {
         const std::lock_guard lock(mouse_mutex_);
         settle_mouse(SDL_GetTicks());
@@ -794,10 +801,12 @@ PadState Input::pad_state(uint32_t port) const {
         // (Without the focus a press is another program's: what stays on isn't changed by it.)
         if (shift_stays_ && stick_shift_ != kControlCount && focused_) in[stick_shift_] = hands.shift.apply(in[stick_shift_] >= 16384) ? 32767 : 0;
         const bool turning = gyro_button_ == kControlCount || in[gyro_button_] >= 16384;
+        const bool fight = fight_button_ != kControlCount && in[fight_button_] >= 16384;
+        if (fight_button_ != kControlCount && fight_button_ != stick_shift_) in[fight_button_] = 0;
         // (The button that keeps the push isn't also the control it would press; respond does the same for the other.)
         if (stick_keep_ != kControlCount && stick_keep_ != stick_shift_) in[stick_keep_] = 0;
         s = respond(in, pad_held_[port].load(std::memory_order_relaxed), layout(port));
-        s.connected = true;
+        s.connected = true, s.fight = fight;
         pad_held_[port].store(s.buttons, std::memory_order_relaxed);
         if (stick_keep_ != kControlCount && focused_) hands.push.apply(keep, &s.thumbs[0], &s.thumbs[1]);
         if (gyro_ != Settings::Gyro::Off) add_turning(port, turning, s);
@@ -829,6 +838,7 @@ PadState Input::state(uint32_t port) const {
         s.buttons = uint16_t(s.buttons & ~wait);
         for (uint32_t i = 0; i < 8; ++i)
             if (wait & (0x10000u << i)) s.analog[i] = 0;
+        if (wait & kFightBit) s.fight = false;
     }
     if (shortest_press_ || ignore_repeats_) {
         const std::lock_guard lock(hands_mutex_);
@@ -836,13 +846,14 @@ PadState Input::state(uint32_t port) const {
         s.buttons = uint16_t(s.buttons & ~refused);
         for (uint32_t i = 0; i < 8; ++i)
             if (refused & (0x10000u << i)) s.analog[i] = 0;
+        if (refused & kFightBit) s.fight = false;
     }
     keep_and_repeat(port, s);
     return s;
 }
 
 void Input::hold_until_released() {
-    for (auto& wait : wait_release_) wait.store(0xFFFFFFu, std::memory_order_relaxed);
+    for (auto& wait : wait_release_) wait.store(0xFFFFFFu | kFightBit, std::memory_order_relaxed);
 }
 
 void Input::set_keys(const std::vector<std::string> (&names)[kControlCount]) {

@@ -43,6 +43,7 @@ struct PadState {
                                  // LEFT_THUMB 0x40, RIGHT_THUMB 0x80
     uint8_t analog[8] = {};      // A, B, X, Y, BLACK, WHITE, LEFT_TRIGGER, RIGHT_TRIGGER: 0 (released) to 255
     int16_t thumbs[4] = {};      // left x, left y, right x, right y; y is positive up
+    bool fight = false;          // not the console's: the right stick towards the nearest ghoul (host/fight_nearest.cpp)
     bool operator==(const PadState&) const = default;
 };
 
@@ -129,6 +130,7 @@ public:
     uint32_t first_port() const;
     ::SDL_Gamepad* first_pad() const { return ports_[first_port()].pad; }
     bool uses(uint32_t id) const;  // the SDL gamepad `id` has a port (a fifth has none)
+    bool on_screen(uint32_t id) const { return touch_ && id == touch_id_; }  // `id` is Android's own controls on the screen
     // The controllers' motors for a moment at the strength set, whatever
     // the game asks and even while they rest (the settings menu's Try it);
     // keep_rumbling ends it where the motors don't stop by themselves.
@@ -229,7 +231,7 @@ private:
         bool own_right_zone = false, direct = false;
     } response_;
     bool shared_ = false;
-    Control stick_shift_ = kControlCount, gyro_button_ = kControlCount, stick_keep_ = kControlCount;
+    Control stick_shift_ = kControlCount, gyro_button_ = kControlCount, stick_keep_ = kControlCount, fight_button_ = kControlCount;
     bool shift_stays_ = false;
     uint32_t shortest_press_ = 0, ignore_repeats_ = 0, steady_sticks_ = 0;
     mutable std::mutex hands_mutex_;
@@ -239,7 +241,7 @@ private:
     Settings::Gyro gyro_ = Settings::Gyro::Off;
     uint32_t gyro_speed_ = 100;
     std::map<std::string, PadMap> own_pads_;
-    std::vector<int> walk_keys_;
+    std::vector<int> walk_keys_, fight_keys_;
     uint32_t toggled_ = 0, repeated_ = 0;  // controls set so, by held_bits' bits
     mutable std::array<std::atomic<uint32_t>, kPorts> kept_on_{}, toggle_down_{};  // toggled: on now; their buttons held at the last look
     // The mouse: its buttons down (bit n: SDL's button n), and the push its

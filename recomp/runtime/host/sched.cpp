@@ -23,6 +23,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <map>
@@ -644,11 +645,12 @@ void idle_advance(std::unique_lock<std::mutex>& lk) {
 // A game that has stopped drawing (a hang players can only describe as "it
 // froze"): what each guest thread is doing, once for each time, in the log.
 // Looked at each second, from the first frame on; not under the menu.
-void watch_frames(Clock::time_point now) {
+// In virtual time only for scenes that play themselves (watch_play).
+bool watch_frames(Clock::time_point now, std::chrono::seconds most) {
     static uint64_t frames = 0;
     static Clock::time_point changed = now, looked = now;
     static bool said = false;
-    if (now - looked < std::chrono::seconds(1)) return;
+    if (now - looked < std::chrono::seconds(1)) return false;
     const bool slept = now - looked > std::chrono::seconds(5);  // the computer did, or this thread was held up
     looked = now;
     if (const uint64_t shown = frames_shown(); shown != frames || !shown || slept || game_clock_paused()) {
@@ -656,11 +658,11 @@ void watch_frames(Clock::time_point now) {
         if (shown != frames) said = false;
         frames = shown;
         changed = now;
-        return;
+        return false;
     }
-    if (said || now - changed < std::chrono::seconds(15)) return;  // (sooner than players end it by force)
+    if (said || now - changed < most) return false;
     said = true;
-    std::fprintf(stderr, "qilin: no frame for 15 seconds. The game's threads:\n");
+    std::fprintf(stderr, "qilin: no frame for %d seconds. The game's threads:\n", int(most.count()));
     for (const auto& t : s().threads) {
         if (t->terminated) continue;
         std::string doing = t.get() == s().current ? "runs" : t->suspend ? "suspended" : t->ready ? "ready" : t->waiting ? "waits for" : "neither runs nor waits";
@@ -668,7 +670,7 @@ void watch_frames(Clock::time_point now) {
             doing += strf(" %08X (type %u, state %d)", t->objects[k], unsigned(type_of(t->objects[k])), int(state_of(t->objects[k])));
         if (t->waiting && !t->object_count) doing += " a time";
         if (t->waiting && t->deadline != Clock::time_point::max())
-            doing += strf(", %lld ms left", static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(t->deadline - now).count()));
+            doing += strf(", %lld ms left", static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(t->deadline - clock::now()).count()));
         std::fprintf(stderr, "  thread %u, priority %d: %s\n", t->id, t->priority, doing.c_str());
         // Where it is in the game. (One that waits stands still; the running one's stack is read as it goes.)
         const uint32_t esp = t.get() == s().threads.front().get() ? mc().esp : t->ctx.esp;
@@ -679,6 +681,28 @@ void watch_frames(Clock::time_point now) {
     size_t n = describe_run(more, sizeof more);
     n += describe_events(more + n, sizeof more - n);
     std::fwrite(more, 1, n, stderr);
+    return true;
+}
+
+// Runs of --play have no clock thread, and are over in seconds: one that hangs
+// is told apart from one whose time was up, and ends.
+void watch_play() {
+    name_thread("play watch");
+    for (Clock::time_point before = Clock::now();;) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        const Clock::time_point after = Clock::now();
+        const auto late = std::chrono::duration_cast<std::chrono::milliseconds>(after - std::exchange(before, after)) - std::chrono::milliseconds(250);
+        if (late.count() > 1000) {  // (this thread asks for next to nothing: other programs had the computer)
+            std::printf("qilin_run: play: the computer held this run up for %lld ms\n", static_cast<long long>(late.count()));
+            std::fflush(stdout);
+        }
+        const std::unique_lock lk(s().mu, std::try_to_lock);  // (held for good by the one that hangs, perhaps)
+        if (!watch_frames(Clock::now(), std::chrono::seconds(4))) continue;
+        std::printf("qilin_run: play: HUNG: the game stopped drawing (its threads are in the log)\n");
+        std::fflush(nullptr);
+        if (std::getenv("QILIN_PROFILE")) std::exit(4);  // (its report is written at the exit)
+        std::_Exit(4);
+    }
 }
 
 void clock_thread() {
@@ -691,7 +715,7 @@ void clock_thread() {
         s().clock_until = Clock::time_point::min();
         const Clock::time_point now = clock::now();
         process_time(lk, now);
-        watch_frames(now);
+        watch_frames(now, std::chrono::seconds(15));  // (sooner than players end it by force)
     }
 }
 
@@ -1349,10 +1373,18 @@ void nt_signal_and_wait_for_single_object_ex(rt::Context& c) {
     ret(c, deliver_apcs(c, status), 20);
 }
 
+// A wait on a file, as GetOverlappedResult waits for a read without an event
+// (XACT's of a sound bank, kernel_io.cpp's StreamReader). With a time given it is
+// only asked about: the thread that waits keeps the guest's processor.
+uint32_t wait_file(const rt::Context& c, uint32_t handle, uint32_t timeout) {
+    const auto over = wait_for_file(handle, timeout_at(c, timeout) == std::nullopt);
+    return !over ? kStatusInvalidHandle : *over ? kStatusSuccess : kStatusTimeout;
+}
+
 // NTSTATUS NtWaitForSingleObjectEx(HANDLE, KPROCESSOR_MODE, BOOLEAN Alertable, PLARGE_INTEGER) (235)
 void nt_wait_for_single_object_ex(rt::Context& c) {
     const uint32_t o = object_of(arg(c, 0));
-    if (!o) return ret(c, kStatusInvalidHandle, 16);
+    if (!o) return ret(c, wait_file(c, arg(c, 0), arg(c, 3)), 16);
     const bool alertable = (arg(c, 1) & 0xFF) == 1 && (arg(c, 2) & 0xFF);
     const uint32_t r = deliver_apcs(c, wait_single(o, timeout_at(c, arg(c, 3)), alertable));
     ret(c, r, 16);
@@ -1360,7 +1392,7 @@ void nt_wait_for_single_object_ex(rt::Context& c) {
 // NTSTATUS NtWaitForSingleObject(HANDLE, BOOLEAN Alertable, PLARGE_INTEGER) (234)
 void nt_wait_for_single_object(rt::Context& c) {
     const uint32_t o = object_of(arg(c, 0));
-    if (!o) return ret(c, kStatusInvalidHandle, 12);
+    if (!o) return ret(c, wait_file(c, arg(c, 0), arg(c, 2)), 12);
     const uint32_t r = deliver_apcs(c, wait_single(o, timeout_at(c, arg(c, 2)), (arg(c, 1) & 0xFF) != 0));  // user mode
     ret(c, r, 12);
 }
@@ -1682,6 +1714,7 @@ void init_main(rt::Context& c, uint32_t kthread, GuestCall call) {
         rt::g_preempt.store(true);  // every preemption point counts (preempt())
         std::lock_guard lk(st_.mu);
         update_due();
+        if (self_playing()) std::thread(watch_play).detach();
     } else {
         std::thread(clock_thread).detach();
     }

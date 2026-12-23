@@ -67,6 +67,7 @@ struct Conventions {
     std::set<uint32_t> returns_past_caller;
     std::set<uint32_t> after_return;
     std::set<uint32_t> before_entry;
+    std::set<uint32_t> instead;     // those of before_entry that native code may do whole (rt::instead_of)
     uint32_t camera_far_limit = 0;  // read by the hooked projection builder
     uint32_t shadow_floor = 0;             // the function laying shadows on the floor, and
     std::set<uint32_t> shadow_cell_edges;  // the constants it reads through rt::shadow_cell_edge

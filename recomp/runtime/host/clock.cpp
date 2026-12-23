@@ -9,6 +9,7 @@ namespace qilin::host::clock {
 
 namespace {
 std::atomic<bool> g_virtual{false};
+std::atomic<uint32_t> g_rate{0};
 std::atomic<int64_t> g_ns{0};  // virtual time: nanoseconds since it began
 const Clock::time_point g_base = Clock::now();
 using Nanoseconds = std::chrono::nanoseconds;
@@ -19,8 +20,10 @@ const Clock::time_point kLatestVirtualTime = g_base + std::chrono::duration_cast
 constexpr int64_t kVirtualStart = 116444736000000000LL + 1005782400LL * 10000000;
 }  // namespace
 
-void use_virtual() { g_virtual.store(true); }
+void use_virtual(uint32_t rate) { g_rate.store(rate), g_virtual.store(true); }
 bool is_virtual() { return g_virtual.load(std::memory_order_relaxed); }
+uint32_t virtual_rate() { return g_rate.load(std::memory_order_relaxed); }
+bool is_virtual_console() { return is_virtual() && !virtual_rate(); }
 
 Clock::time_point now() {
     if (!is_virtual()) return Clock::now();

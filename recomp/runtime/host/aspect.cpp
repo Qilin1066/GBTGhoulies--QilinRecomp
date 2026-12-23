@@ -104,7 +104,58 @@ void set_game_aspect(const rt::Mem& m, float aspect, bool running) {
     g_applied = aspect;
 }
 
+// The game draws its pause menu, and the room behind it, over the whole
+// frame, and grabs that for a page of its book (0x48550), which is 4:3 at any
+// shape: drawn for the screen, the room was 1.8 times narrower there at 21:9
+// than it had been in play. So its camera takes the page's shape for as long
+// as the page is up, and the page has the middle of the room, as large and in
+// the same place as it was. (Not looked for in the Japan/Asia executable.)
+bool on_pause_page(const rt::Context& c) {
+    constexpr uint32_t kUp = 0x510CE8, kBook = 0x510E24, kDrawn = 0x24;
+    const rt::Mem m{c.mem, c.mem_size};
+    if (japan_layout() || !rt::ld32(m, kUp, 0)) return false;
+    const uint32_t book = rt::ld32(m, kBook, 0);
+    return book && rt::ld32(m, book + kDrawn, 0);
+}
+
+float pause_page_aspect(float camera, float screen) {
+    return screen > k43 ? camera * k43 / screen : camera;
+}
+
 namespace {
+struct PageShape {
+    uint32_t entry = 0;     // the format's aspect in the table; 0: left alone
+    uint32_t original = 0;
+};
+thread_local std::vector<PageShape> g_page_shapes;  // one for each call of the function, nested or not
+
+// The format of the camera being set up, for that alone: what else reads the
+// table (the viewports) goes by the frame's own shape.
+void page_shape_begin(rt::Context& c) {
+    g_page_shapes.emplace_back();
+    const rt::Mem m{c.mem, c.mem_size};
+    const uint32_t in_use = rt::ld32(m, layout_address(kFormatInUse), 0);
+    if (in_use != 1 || !on_pause_page(c)) return;
+    // At 16:9 with the console's frame rate the page stays the console's too, which had the room narrower.
+    const auto* settings = d3d_config().settings;
+    if (settings && settings->frame_rate == platform::Settings::FrameRate::Original && std::fabs(g_applied - g_wide_aspect) < 1e-3f) return;
+    const uint32_t camera = rt::ld32(m, build_address("active camera"), 0);
+    if (!camera) return;
+    uint32_t format = rt::ld32(m, camera + 0x3C, 0);
+    if (format == 3) format = in_use;  // the one in use
+    if (format != 1 && format != 2) return;  // (a 4:3 camera draws the pages themselves)
+    const uint32_t entry = layout_address(kFormats) + 12 * format;
+    g_page_shapes.back() = {entry, rt::ld32(m, entry, 0)};
+    stf(m, entry, pause_page_aspect(ldf(m, entry), ldf(m, layout_address(kFormats) + kWide)));
+}
+
+void page_shape_end(rt::Context& c) {
+    if (g_page_shapes.empty()) return;
+    const PageShape was = g_page_shapes.back();
+    g_page_shapes.pop_back();
+    if (was.entry) rt::st32(rt::Mem{c.mem, c.mem_size}, was.entry, was.original, 0);
+}
+
 struct CameraDistance {
     uint32_t camera = 0, original = 0, scaled = 0;
 };
@@ -168,6 +219,7 @@ uint32_t shadow_cell_edge(const Mem& m, uint32_t address, uint32_t pc) {
 void before_entry(Context& c, uint32_t fn) {
     if (fn == host::build_address("camera projection and frustum")) {
         const auto* settings = host::d3d_config().settings;
+        host::page_shape_begin(c);
         return host::camera_distance_begin(c, settings ? settings->draw_distance : 1);
     }
     if (host::comfort_begin(c, fn)) return;
@@ -177,11 +229,19 @@ void before_entry(Context& c, uint32_t fn) {
     if (host::time_ui_begin(c, fn)) return;
     if (host::time_more_begin(c, fn)) return;
     if (host::loading_begin(c, fn)) return;
+    if (host::scene_start_begin(c, fn)) return;
+    if (host::cloth_begin(c, fn)) return;
+    if (host::unpack_begin(c, fn)) return;
     trap(fn, "unknown game entry hook");
 }
 
+bool instead_of(Context& c, uint32_t fn) { return host::scene_setup_instead(c, fn); }
+
 void after_return(Context& c, uint32_t fn) {
-    if (fn == host::build_address("camera projection and frustum")) return host::camera_distance_end(c);
+    if (fn == host::build_address("camera projection and frustum")) {
+        host::page_shape_end(c);
+        return host::camera_distance_end(c);
+    }
     if (host::comfort_end(c, fn)) return;
     if (host::shadow_fix_end(c, fn)) return;
     if (host::time_world_end(c, fn)) return;
@@ -189,6 +249,9 @@ void after_return(Context& c, uint32_t fn) {
     if (host::time_ui_end(c, fn)) return;
     if (host::time_more_end(c, fn)) return;
     if (host::loading_end(c, fn)) return;
+    if (host::scene_start_end(c, fn)) return;
+    if (host::cloth_end(c, fn)) return;
+    if (host::unpack_end(c, fn)) return;
     trap(fn, "unknown game return hook");
 }
 

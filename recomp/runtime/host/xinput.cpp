@@ -13,7 +13,10 @@
 // another taking its port between two looks, is a removal (and an
 // insertion), the old handle stays closeable and reads as not connected,
 // and a game may open the new pad before closing the old handle.
+#include <algorithm>
 #include <array>
+#include <cstdlib>
+#include <iterator>
 #include <string>
 #include <unordered_map>
 
@@ -186,8 +189,11 @@ void x_input_get_state(rt::Context& c) {
     const uint32_t out = arg(c, 1);
     if (!out) return ret(c, kErrorInvalidParameter, 8);
     if (pad->connection != connection_id(pad->port)) return ret(c, kErrorDeviceNotConnected, 8);
-    const platform::PadState s = with_script(pad->port, g_input ? g_input->state(pad->port) : platform::PadState{});
+    platform::PadState s = with_script(pad->port, g_input ? g_input->state(pad->port) : platform::PadState{});
     if (!s.connected) return ret(c, kErrorDeviceNotConnected, 8);
+    // Photo mode's presses are its own: a moment let pass there must not have Cooper act on them.
+    if (photo_mode_on()) s = {}, s.connected = true;
+    fight_nearest(mem(c), s);
     if (s != pad->last) {
         ++pad->packet;
         pad->last = s;
@@ -227,6 +233,19 @@ void x_input_set_state(rt::Context& c) {
 }
 
 }  // namespace
+
+platform::PadState held_anywhere() {
+    platform::PadState all;
+    for (uint32_t port = 0; port < platform::Input::kPorts; ++port) {
+        const platform::PadState s = with_script(port, g_input ? g_input->state(port) : platform::PadState{});
+        if (!s.connected) continue;
+        all.connected = true, all.buttons |= s.buttons;
+        for (size_t k = 0; k < std::size(all.analog); ++k) all.analog[k] = std::max(all.analog[k], s.analog[k]);
+        for (size_t k = 0; k < std::size(all.thumbs); ++k)
+            if (std::abs(int(s.thumbs[k])) > std::abs(int(all.thumbs[k]))) all.thumbs[k] = s.thumbs[k];
+    }
+    return all;
+}
 
 bool a_held_anywhere() {
     for (uint32_t port = 0; port < platform::Input::kPorts; ++port) {

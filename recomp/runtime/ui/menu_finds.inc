@@ -32,7 +32,7 @@
 {"Menu text size", {"font bigger larger letters small scale ui", "schrift größer buchstaben klein", "police agrandir lettres petit", "letra fuente agrandar pequeño", "carattere caratteri ingrandire piccolo"}},
 {"High contrast menu", {"accessibility readable", "barrierefreiheit lesbar", "accessibilité lisible", "accesibilidad legible", "accessibilità leggibile"}},
 {"Rumble", {"vibration vibrate shake haptic force feedback", "rütteln rumble", "rumble secousses retour de force", "rumble temblor", "rumble tremore"}},
-{"Stick dead zone", {"drift deadzone analog walks by itself", "drift deadzone analog läuft von selbst", "drift dérive deadzone analogique", "drift deriva deadzone analógico joystick stick", "drift deriva deadzone analogico stick"}},
+{"Stick dead zone", {"drift deadzone analog walks by itself", "drift deadzone analog läuft von selbst", "drift dérive deadzone analogique", "drift deriva deadzone analógico joystick palanca", "drift deriva deadzone analogico stick"}},
 {"Stick curve", {"sensitivity response acceleration", "empfindlichkeit ansprechverhalten", "sensibilité réponse", "sensibilidad respuesta stick", "sensibilità risposta stick"}},
 {"Turning the controller moves", {"gyro motion tilt aim", "gyro bewegungssteuerung neigen", "gyro mouvement inclinaison", "giro movimiento inclinar", "giro movimento inclinazione"}},
 {"The mouse moves the right stick", {"mouse look aim", "maussteuerung zielen", "viser", "apuntar", "mirare"}},
@@ -53,8 +53,8 @@
 {"Keep a copy of the saves at each start", {"backup savegame", "sicherung backup speicherstand sichern", "backup", "copia de seguridad respaldo", "backup"}},
 {"At the next start", {"restore backup load savegame", "wiederherstellen sicherung laden", "restaurer charger", "restaurar cargar", "ripristinare caricare"}},
 {"Game speed in play", {"slow motion easy difficulty slower", "zeitlupe schwierigkeit einfach", "ralenti difficulté facile", "cámara lenta dificultad fácil", "rallentatore difficoltà facile"}},
-{"Damage from hits", {"difficulty easy health invincible god mode", "schwierigkeit einfach leben unverwundbar", "difficulté facile vie invincible", "dificultad fácil vida invencible", "difficoltà facile vita invincibile"}},
-{"Grim Reaper's countdown", {"timer death difficulty", "zeit tod schwierigkeit", "temps mort difficulté", "tiempo muerte dificultad", "tempo morte difficoltà"}},
+{"Damage from hits", {"difficulty easy health invincible god mode", "schwierigkeit einfach leben gesundheit unverwundbar", "difficulté facile vie santé invincible", "dificultad fácil vida salud invencible", "difficoltà facile vita salute invincibile"}},
+{"Grim Reaper's countdown", {"timer death difficulty", "zeit tod schwierigkeit", "temps mort difficulté", "tiempo parca dificultad", "tempo morte tristo mietitore difficoltà"}},
 {"Time to press each button", {"qte quick time event difficulty", "qte schwierigkeit", "qte difficulté", "qte dificultad", "qte difficoltà"}},
 {"Press the buttons for me", {"qte quick time event auto automatic", "qte automatisch", "qte automatique", "qte automático", "qte automatico"}},
 {"Camera shake", {"screen shake motion sickness nausea", "bildwackeln übelkeit bewegungskrankheit", "tremblement nausée mal des transports", "sacudida mareo", "tremolio nausea"}},
@@ -65,3 +65,11 @@
 {"Messages that close by themselves", {"text subtitles duration", "text untertitel dauer", "texte sous-titres durée", "texto subtítulos duración", "testo sottotitoli durata"}},
 {"Start skips every cutscene, new ones too", {"skip cinematics movies intro", "filme intro überspringen", "sauter vidéos intro", "omitir vídeos escenas intro", "saltare filmati intro"}},
 {"Start at the book, without the opening", {"skip intro logos boot", "intro logos überspringen", "intro logos sauter", "intro logos saltar omitir", "intro loghi saltare"}},
+// ---- play (host/play_tools.cpp)
+{"Clock for each scene", {"timer speedrun stopwatch best times record", "stoppuhr bestzeiten speedrun rekord", "minuteur speedrun record meilleurs temps", "cronómetro speedrun récord mejores tiempos", "orologio speedrun record tempi migliori"}},
+// ---- challenges (host/play_tools.cpp)
+{"Medal in reach in challenges", {"trophy target gold platinum score", "trophäe herausforderung ziel gold platin punkte", "trophée objectif or platine score", "trofeo objetivo oro platino puntos", "trofeo obiettivo oro platino punti"}},
+// ---- what players miss
+{"Soft colours beside the pages", {"black bars sides ultrawide border ambient pillarbox", "schwarze balken ränder ultrabreit seiten", "bandes noires côtés bords ultra-large", "barras negras lados bordes ultrapanorámico", "bande nere lati bordi ultrawide"}},
+{"The game's button pictures show my own", {"prompts icons glyphs playstation keyboard nintendo", "symbole tasten anzeige playstation tastatur nintendo", "icônes touches playstation clavier nintendo", "iconos teclas playstation teclado nintendo", "icone tasti playstation tastiera nintendo"}},
+{"Show the way", {"stuck hint objective arrow where lost help", "festgefahren hinweis ziel pfeil wohin hilfe", "bloqué indice objectif flèche où perdu aide", "atascado pista objetivo flecha dónde perdido ayuda", "bloccato indizio obiettivo freccia dove perso aiuto"}},

@@ -45,7 +45,10 @@ void read_on(rt::Context& c, const rt::Mem& m) {
     const uint32_t ret_to = c.ret_to;
     within = true;
     const auto until = std::chrono::steady_clock::now() + (first_scene ? kAtTheStart : rt::ld32(m, kScreen, 0) ? kUnderScreen : kInPlay);
-    while (rt::ld32(m, kSceneReading, 0) && rt::ld32(m, kReadsLeft, 0) && std::chrono::steady_clock::now() < until) call_guest(c, kReadsDone, {});
+    while (rt::ld32(m, kSceneReading, 0) && rt::ld32(m, kReadsLeft, 0) && std::chrono::steady_clock::now() < until) {
+        tell_finished_file_reads();
+        call_guest(c, kReadsDone, {});
+    }
     within = false;
     c.ret_to = ret_to;
 }

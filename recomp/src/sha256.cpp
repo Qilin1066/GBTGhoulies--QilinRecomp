@@ -2,6 +2,17 @@
 
 #include <bit>
 
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <intrin.h>
+#define QILIN_SHA_CODE
+#else
+#include <cpuid.h>
+#define QILIN_SHA_CODE __attribute__((target("sha,sse4.1,ssse3")))
+#endif
+#endif
+
 namespace qilin {
 
 namespace {
@@ -45,13 +56,68 @@ void compress(std::array<uint32_t, 8>& h, const uint8_t* block) {
     for (int i = 0; i < 8; ++i) h[i] += v[i];
 }
 
-}  // namespace
+void compress_all(std::array<uint32_t, 8>& h, const uint8_t* block, size_t blocks) {
+    for (; blocks; --blocks, block += 64) compress(h, block);
+}
 
-std::array<uint8_t, 32> sha256(std::span<const uint8_t> data) {
+#if defined(QILIN_SHA_CODE)
+// The same by the processor's own instructions, where it has them: the game's
+// executable is hashed at every start, 20 ms of it.
+bool has_sha() {
+    static const bool has = [] {
+        unsigned a = 0, b = 0, c = 0, d = 0;
+#if defined(_MSC_VER) && !defined(__clang__)
+        int r[4];
+        __cpuid(r, 0);
+        if (r[0] < 7) return false;
+        __cpuid(r, 1);
+        c = unsigned(r[2]);
+        __cpuidex(r, 7, 0);
+        b = unsigned(r[1]);
+        (void)a, (void)d;
+#else
+        unsigned unused = 0;
+        if (!__get_cpuid(1, &a, &unused, &c, &d) || !__get_cpuid_count(7, 0, &a, &b, &unused, &d)) return false;
+#endif
+        return (c & (1u << 9)) && (c & (1u << 19)) && (b & (1u << 29));  // SSSE3, SSE4.1, SHA
+    }();
+    return has;
+}
+
+QILIN_SHA_CODE void compress_fast(std::array<uint32_t, 8>& h, const uint8_t* block, size_t blocks) {
+    const __m128i swap = _mm_set_epi64x(0x0C0D0E0F08090A0Bll, 0x0405060700010203ll);
+    // The instructions want the state as ABEF and CDGH.
+    const __m128i dcba = _mm_loadu_si128(reinterpret_cast<const __m128i*>(h.data())), hgfe = _mm_loadu_si128(reinterpret_cast<const __m128i*>(h.data() + 4));
+    const __m128i cdab = _mm_shuffle_epi32(dcba, 0xB1), efgh = _mm_shuffle_epi32(hgfe, 0x1B);
+    __m128i abef = _mm_alignr_epi8(cdab, efgh, 8), cdgh = _mm_blend_epi16(efgh, cdab, 0xF0);
+    for (; blocks; --blocks, block += 64) {
+        const __m128i abef_before = abef, cdgh_before = cdgh;
+        __m128i w[4];
+        for (int i = 0; i < 4; ++i) w[i] = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(block + 16 * i)), swap);
+        for (int i = 0; i < 16; ++i) {
+            __m128i& now = w[i & 3];
+            if (i >= 4) {  // the next four words, from the sixteen before them
+                const __m128i &w4 = w[(i + 1) & 3], &w8 = w[(i + 2) & 3], &w12 = w[(i + 3) & 3];
+                now = _mm_sha256msg2_epu32(_mm_add_epi32(_mm_sha256msg1_epu32(now, w4), _mm_alignr_epi8(w12, w8, 4)), w12);
+            }
+            const __m128i four = _mm_add_epi32(now, _mm_loadu_si128(reinterpret_cast<const __m128i*>(kRound + 4 * i)));
+            cdgh = _mm_sha256rnds2_epu32(cdgh, abef, four);
+            abef = _mm_sha256rnds2_epu32(abef, cdgh, _mm_shuffle_epi32(four, 0x0E));
+        }
+        abef = _mm_add_epi32(abef, abef_before), cdgh = _mm_add_epi32(cdgh, cdgh_before);
+    }
+    const __m128i feba = _mm_shuffle_epi32(abef, 0x1B), dchg = _mm_shuffle_epi32(cdgh, 0xB1);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(h.data()), _mm_blend_epi16(feba, dchg, 0xF0));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(h.data() + 4), _mm_alignr_epi8(dchg, feba, 8));
+}
+#endif
+
+using Compress = void(std::array<uint32_t, 8>&, const uint8_t*, size_t);
+std::array<uint8_t, 32> sha256_by(Compress& compress_blocks, std::span<const uint8_t> data) {
     std::array<uint32_t, 8> h = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
                                  0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
-    size_t i = 0;
-    for (; i + 64 <= data.size(); i += 64) compress(h, data.data() + i);
+    const size_t i = data.size() / 64 * 64;
+    compress_blocks(h, data.data(), i / 64);
 
     // Final block(s): the rest, 0x80, zeros, then the length in bits (big-endian).
     uint8_t tail[128] = {};
@@ -61,13 +127,23 @@ std::array<uint8_t, 32> sha256(std::span<const uint8_t> data) {
     const size_t blocks = rest + 1 + 8 <= 64 ? 1 : 2;
     const uint64_t bits = uint64_t(data.size()) * 8;
     for (int k = 0; k < 8; ++k) tail[blocks * 64 - 1 - k] = static_cast<uint8_t>(bits >> (8 * k));
-    for (size_t k = 0; k < blocks; ++k) compress(h, tail + 64 * k);
+    compress_blocks(h, tail, blocks);
 
     std::array<uint8_t, 32> out{};
     for (int k = 0; k < 8; ++k)
         for (int b = 0; b < 4; ++b) out[4 * k + b] = static_cast<uint8_t>(h[k] >> (24 - 8 * b));
     return out;
 }
+
+}  // namespace
+
+std::array<uint8_t, 32> sha256(std::span<const uint8_t> data) {
+#if defined(QILIN_SHA_CODE)
+    if (has_sha()) return sha256_by(compress_fast, data);
+#endif
+    return sha256_by(compress_all, data);
+}
+std::array<uint8_t, 32> sha256_plain(std::span<const uint8_t> data) { return sha256_by(compress_all, data); }
 
 std::string sha256_hex(std::span<const uint8_t> data) {
     static constexpr char kHex[] = "0123456789abcdef";

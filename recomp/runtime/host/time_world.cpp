@@ -24,7 +24,7 @@ float ldf(const rt::Mem& m, uint32_t a) { return std::bit_cast<float>(rt::ld32(m
 bool by_time() {
     static const platform::Settings defaults;
     const auto* settings = host::d3d_config().settings;
-    return !clock::is_virtual() && (settings ? *settings : defaults).frame_rate != platform::Settings::FrameRate::Original;
+    return !clock::is_virtual_console() && (settings ? *settings : defaults).frame_rate != platform::Settings::FrameRate::Original;
 }
 
 // The scene where buttons have to be pressed in time (its update is 0x84960)

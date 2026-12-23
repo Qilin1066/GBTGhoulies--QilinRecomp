@@ -1,6 +1,7 @@
 // The menu's last frame as an image, drawn by the processor from ImGui's own
 // triangles: the preview's --pictures looks at pages with it, without a
 // window on the desktop and whatever the graphics card's driver does.
+// `see_through`: on nothing, to be laid over a picture of the game.
 #pragma once
 
 #include <algorithm>
@@ -12,11 +13,11 @@
 
 namespace qilin::ui {
 
-inline gfx::Image menu_picture(const ImDrawData& data, uint32_t width, uint32_t height) {
+inline gfx::Image menu_picture(const ImDrawData& data, uint32_t width, uint32_t height, bool see_through = false) {
     gfx::Image image;
     image.width = width, image.height = height;
     image.rgba.assign(size_t(width) * height * 4, 0);
-    for (size_t i = 0; i < image.rgba.size(); i += 4) image.rgba[i] = image.rgba[i + 1] = 45, image.rgba[i + 2] = 60, image.rgba[i + 3] = 255;
+    for (size_t i = 0; i < image.rgba.size(); i += 4) image.rgba[i] = image.rgba[i + 1] = 45, image.rgba[i + 2] = 60, image.rgba[i + 3] = see_through ? 0 : 255;
     for (const ImDrawList* list : data.CmdLists)
         for (const ImDrawCmd& cmd : list->CmdBuffer) {
             if (cmd.UserCallback) continue;
@@ -60,7 +61,10 @@ inline gfx::Image menu_picture(const ImDrawData& data, uint32_t width, uint32_t 
                             alpha *= float(texel[texture->BytesPerPixel - 1]) / 255.0f;
                         }
                         uint8_t* out = &image.rgba[(size_t(py) * width + size_t(px)) * 4];
-                        for (int c = 0; c < 3; ++c) out[c] = uint8_t(float(out[c]) + (colour[c] - float(out[c])) * alpha + 0.5f);
+                        const float under = float(out[3]) / 255.0f, whole = alpha + under * (1.0f - alpha);
+                        if (!(whole > 0.0f)) continue;
+                        for (int c = 0; c < 3; ++c) out[c] = uint8_t(float(out[c]) + (colour[c] - float(out[c])) * alpha / whole + 0.5f);
+                        out[3] = uint8_t(whole * 255.0f + 0.5f);
                     }
             }
         }

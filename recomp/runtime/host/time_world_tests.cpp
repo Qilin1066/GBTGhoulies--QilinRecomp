@@ -6,6 +6,7 @@
 #include <memory>
 #include <set>
 
+#include "clock.hpp"
 #include "host.hpp"
 #include "settings.hpp"
 
@@ -98,6 +99,15 @@ int main() {
         const uint32_t first = g.frame();
         CHECK(g.frame() != first);
         config.settings = nullptr;
+    }
+    {
+        // --virtual-time is the console's timing; --virtual-rate the player's, corrections and all.
+        host::clock::use_virtual();
+        CHECK(host::clock::is_virtual_console());
+        CHECK(Game(1.0f / 60.0f).beat() >= 15);  // one a frame
+        host::clock::use_virtual(60);
+        CHECK(host::clock::is_virtual() && !host::clock::is_virtual_console());
+        CHECK(Game(1.0f / 60.0f).beat() == 8);
     }
     if (failures) std::fprintf(stderr, "%d check(s) failed\n", failures);
     else std::puts("all time_world tests passed");

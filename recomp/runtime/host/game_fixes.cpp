@@ -145,7 +145,7 @@ const platform::Settings& shadow_settings() {
 // Whether what the console's shadows did wrong is mended: at its own frame
 // rate they are left as it drew them, but for what the shadow_* settings say.
 bool steady_shadows() {
-    return !clock::is_virtual() && shadow_settings().frame_rate != platform::Settings::FrameRate::Original;
+    return !clock::is_virtual_console() && shadow_settings().frame_rate != platform::Settings::FrameRate::Original;
 }
 
 // What is remembered of each actor's shadow from one frame to the next.

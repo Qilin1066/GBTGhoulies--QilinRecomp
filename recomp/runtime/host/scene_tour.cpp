@@ -33,6 +33,7 @@ constexpr uint32_t kAskForScript = 0x11EB30;   // eax: the script's name; one ar
 constexpr uint32_t kScriptName = 0x510ED9;     // the script last asked for, after its first byte (story_skip.cpp)
 constexpr uint32_t kLoaderState = 0x510F5C;    // 1: a script runs; 3 to 5: one is asked for, loaded and started
 constexpr uint32_t kCutscene = 0x4E1C34, kMessage = 0x4EE1EC, kHeld = 0x50E768, kSceneMode = 0x51248C, kModeInPlay = 0x30F144;  // (comfort.cpp)
+constexpr uint32_t kStory = 0x511B64;          // (play_tools.cpp)
 constexpr std::string_view kPrefix = "aid_script_";
 constexpr uint32_t kFrames = 300, kGiveUp = 1200;  // frames in a scene; frames until one asked for has to run
 // Frames here are the console's, thirtieths of a second on the runtime's
@@ -52,6 +53,7 @@ struct Tour {
     std::string moved_to;  // the scene the game went on to by itself
     uint32_t played = 0;   // frames with the player in control
     bool press_a = false, press_start = false;
+    uint32_t stands = 0;   // a message up (1), a cutscene (2), the player held (4), as the sound log last had it
 };
 Tour g;
 
@@ -68,8 +70,29 @@ std::string script_name(const rt::Mem& m) {
 // At once in the log, which a run that is ended or crashes would lose.
 template <typename... T>
 void say(const char* format, const T&... values) {
-    std::printf("qilin_run: visit: %s\n", strf(format, values...).c_str());
+    const std::string line = strf(format, values...);
+    std::printf("qilin_run: visit: %s\n", line.c_str());
     std::fflush(stdout);
+    note_sound_log(line);
+}
+
+// The story's scene after this one (0x511B64: their names, 0x80 bytes each); "" if it has none.
+std::string next_in_story(const rt::Mem& m, const std::string& name) {
+    uint32_t at = rt::ld32(m, layout_address(kStory), 0);
+    bool here = false;
+    for (uint32_t k = 0; at && k < 512; ++k, at += 0x80) {
+        std::string s;
+        for (uint32_t n = 0; n < 127; ++n) {
+            const char ch = char(rt::ld8(m, at + n, 0));
+            if (!ch) break;
+            s += ch;
+        }
+        if (!s.starts_with(kPrefix)) break;
+        s = s.substr(kPrefix.size());
+        if (here) return s;
+        here = s == name;
+    }
+    return {};
 }
 
 // Numbers in a name by their value: scene2 before scene10.
@@ -160,7 +183,7 @@ platform::PadState scene_tour_presses(platform::PadState s) {
         if (g.press_a) s.analog[platform::kPadA] = 255;
         if (g.press_start) s.buttons |= 0x10;
     }
-    return s;
+    return self_play_presses(s);
 }
 
 bool scene_tour_frame(rt::Context& c) {
@@ -175,16 +198,45 @@ bool scene_tour_frame(rt::Context& c) {
     if (g.running && state == 1 && !message && !cutscene && !rt::ld32(m, layout_address(kHeld), 0) &&
         rt::ld8(m, layout_address(kModeInPlay) + rt::ld32(m, layout_address(kSceneMode), 0), 0))
         g.played += g.since - before;
-    g.press_a = !g.running || g.left || message;
+    if (const uint32_t stands = uint32_t(message) | uint32_t(cutscene) << 1 | uint32_t(rt::ld32(m, layout_address(kHeld), 0) != 0) << 2; stands != g.stands) {
+        g.stands = stands;
+        note_sound_log(strf("frame %u:%s%s%s%s", g.since, message ? " a message" : "", cutscene ? " a cutscene" : "", stands & 4 ? " held" : "", stands ? "" : " in play"));
+    }
+    // (The bonus pictures' page is up before its script runs, and A leaves it.)
+    const bool pictures = g.asked && !g.left && g.visits[g.next].name.ends_with("unlockableart");
+    g.press_a = (!g.running || g.left || message) && !pictures;
     g.press_start = g.running && cutscene && !message && d3d_config().settings && d3d_config().settings->skip_cutscenes;
     const std::string now = state == 1 ? script_name(m) : std::string();
     if (g.running) {
-        const Visit& v = g.visits[g.next];
+        Visit& v = g.visits[g.next];
+        if (self_playing()) {
+            const auto over = [&](const char* how) { g.left = true, g.press_a = true, self_play_ends(how); };
+            if (!g.left) switch (self_play_frame(c)) {
+                case SelfPlay::OutOfTime:
+                    self_play_report();
+                    g.visits.clear();
+                    return false;
+                case SelfPlay::Stuck: over("STUCK"); break;
+                case SelfPlay::Over: over("over"); break;  // (a challenge: said there)
+                case SelfPlay::GoesOn: break;
+            }
+            if (!g.left && !now.empty() && now != v.name) {
+                // Won: the game goes on by itself, and so does the visit.
+                self_play_ends(v.name.ends_with("book") ? "read" : "won");
+                if (g.next + 1 < g.visits.size() && g.visits[g.next + 1].name == now) ++g.next;
+                else v.name = now;
+                self_play_scene(now);
+                g.from = tick, g.since = g.played = 0;
+                return true;
+            }
+            if (!g.left && g.since >= v.frames) over("given up");
+            if (!g.left) return true;
+        }
         if (g.moved_to.empty() && !now.empty() && now != v.name) {
             g.moved_to = now;
             say("%s went on to %s after %u frames", v.name.c_str(), now.c_str(), g.since);
         }
-        if (g.since < v.frames) return true;
+        if (g.since < v.frames && !self_playing()) return true;
         if (!g.left) say("%s left at frame %llu, played for %u", v.name.c_str(), (unsigned long long)frames_shown(), g.played);
         g.left = true;  // (a chapter's page the game went on to waits for A before the loader is free)
     } else if (g.asked) {
@@ -193,6 +245,7 @@ bool scene_tour_frame(rt::Context& c) {
             say("%s runs at frame %llu, %u after it was asked for", v.name.c_str(),
                         (unsigned long long)frames_shown(), g.since);
             g.running = true, g.from = tick, g.since = 0;
+            self_play_scene(v.name);
             return true;
         }
         if (g.since < kGiveUp) return true;
@@ -203,7 +256,12 @@ bool scene_tour_frame(rt::Context& c) {
     }
     if (state != 1 && g.since < (g.left ? g.visits[g.next].frames : 0) + kGiveUp) return true;  // (not while the game loads another by itself)
     if (g.asked) ++g.next;
+    if (self_playing() && g.next && g.next == g.visits.size()) {  // the story's next
+        const Visit last = g.visits.back();
+        if (const std::string next = next_in_story(m, last.name); !next.empty()) g.visits.push_back({next, last.frames});
+    }
     if (g.next >= g.visits.size()) {
+        self_play_report();
         say("all %zu done", g.visits.size());
         g.visits.clear();
         return false;

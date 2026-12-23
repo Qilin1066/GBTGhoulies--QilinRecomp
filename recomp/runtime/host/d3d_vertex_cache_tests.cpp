@@ -426,6 +426,61 @@ int main() {
     ++d.swaps;
     REQUIRE(stream(small_at, 16));
     REQUIRE(stream(live_at, 256));
+    // Buffers read from the disc: every run of one, from its first draw on,
+    // is a part of one conversion of it, and the stream drawn beside it has
+    // the same vertices in its own attribute; anew after a lock, and with
+    // room of its own while it is written.
+    {
+        slot(3, 1, 0, 0x40);
+        const uint32_t ram_size = std::exchange(rt::g_ram_size, 16u << 20);
+        const host::VertexLayout two = host::vertex_layout(c, "test");
+        REQUIRE(two.used == 3);
+        const uint32_t a = 0x400000, b = a + 1000 * 16, end = b + 1000 * 4, table = host::g_stream_table;
+        host::g_stream_table = 0xE20000;
+        for (uint32_t i = 0; i < 4000; ++i) {
+            const float f = float(i) * 0.5f;
+            std::memcpy(ram.get() + a + i * 4, &f, 4), ram[b + i] = uint8_t(i * 7);
+        }
+        const auto vb = [&](uint32_t s, uint32_t header, uint32_t data, uint32_t stride) {
+            host::st(c, header + 4, data);
+            host::st(c, 0xE20000 + 12 * s, stride), host::st(c, 0xE20000 + 12 * s + 4, 0), host::st(c, 0xE20000 + 12 * s + 8, header);
+            d.track.buffers[data].loaded = true;
+        };
+        vb(0, 0xE30000, a, 16), vb(1, 0xE30010, b, 4);
+        d.track.loaded = {a, b, end};
+        const auto draw = [&](uint32_t first, uint32_t count) {
+            host::Vertices v;
+            const bool kept = host::stream_from_arena(c, d, two, 0, a, a + first * 16, 16, count, v) &&
+                              host::stream_from_arena(c, d, two, 1, b, b + first * 4, 4, count, v);
+            for (uint32_t i = 0; kept && i < count; ++i) {
+                std::array<float, 4> p, q;
+                host::convert_attribute(ram.get() + a + (first + i) * 16, 0x42, p.data());
+                host::convert_attribute(ram.get() + b + (first + i) * 4, 0x40, q.data());
+                if (std::memcmp(d.renderer->arena_attribute(0, v.arena[0] + i), p.data(), 16) != 0 ||
+                    std::memcmp(d.renderer->arena_attribute(3, v.arena[3] + i), q.data(), 16) != 0) return UINT32_MAX;
+            }
+            return kept ? v.arena[0] == v.arena[3] ? v.arena[0] : UINT32_MAX - 1 : UINT32_MAX - 2;
+        };
+        const uint32_t kept_at = draw(100, 50);
+        REQUIRE(kept_at < UINT32_MAX - 2 && draw(0, 1000) == kept_at - 100 && draw(120, 300) == kept_at + 20);
+        REQUIRE(d.whole_buffers.size() == 2);
+        for (const auto& [k, w] : d.whole_buffers) REQUIRE(w.count == 1000 && w.runs == 3 && w.room.use_count() == 2);
+        // A lock: written, registered no more, compared as any other.
+        ram[a + 100 * 16 + 3] ^= 0x40;
+        d.track.buffers[a].gen = ++d.track.gen, d.track.buffers[a].loaded = false;
+        ++d.swaps;
+        REQUIRE(draw(100, 50) == UINT32_MAX - 1);  // (the right vertices, no longer side by side)
+        // Read from the disc again: converted again.
+        ram[a + 100 * 16 + 7] ^= 0x40;
+        d.track.buffers[a].gen = ++d.track.gen, d.track.buffers[a].loaded = true;
+        REQUIRE(draw(100, 50) == UINT32_MAX - 1 && draw(0, 1000) == UINT32_MAX - 1);
+        // Not drawn for long: their room is given back, and they go.
+        d.swaps += 8;
+        host::sweep_vertex_runs(d, 2);
+        REQUIRE(d.whole_buffers.empty());
+        d.track.loaded.clear(), host::g_stream_table = table, rt::g_ram_size = ram_size;
+        slot(3, 0, 0, 2);
+    }
     // Textures not drawn for long are dropped once their memory holds
     // something else, or were read through a palette; the others stay.
     {

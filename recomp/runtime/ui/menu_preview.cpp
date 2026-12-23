@@ -6,7 +6,7 @@
 // BarbieWildHorseRescue-QilinRecomp's (the same in SimpsonsRoadRage--QilinRecomp).
 //
 //   qilin_menu_preview [--data-dir DIR] [--frames N] [--open-menu] [--hidden] [--gpu N]
-//                      [--size WxH] [--pictures DIR [--find WORDS]]
+//                      [--size WxH] [--pictures DIR [--find WORDS | --marks FILE]]
 //
 // --frames N stops after N frames (for checks without a person);
 // --open-menu opens the menu at start, as F1 would; --hidden never shows the
@@ -15,7 +15,13 @@
 // --pictures DIR writes every page as the menu draws it, from its top to its
 // foot, to DIR as PNG files and stops: with the text size and language of the
 // settings file, in a window of --size, hidden. --find: the Find page alone,
-// with these words in it.
+// with these words in it. --marks: instead of the pages, the marks of a hidden
+// run's sounds as that size of window shows them, see-through, to be laid over
+// the pictures of the run: a line of the sound log (--log-sounds, --dump-frames)
+// each, "picture NAME.png;DEGREES:LOUDNESS:!WHO;...". What else is drawn over
+// the game can be written into such a line: "clock TIME BEST" (the scene's),
+// "medal MEDAL HAS AT VALUE" (0 bronze to 3 platinum, -1 none), "photo" (photo
+// mode's words), "skip" (the storybook's prompt), "said WORDS" (a message).
 #include <SDL3/SDL.h>
 
 #include <chrono>
@@ -23,9 +29,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <memory>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "command_line.hpp"
@@ -63,6 +72,7 @@ void apply(gfx::Renderer& r, platform::Input& input, const platform::Settings& s
     p.vsync = s.vsync;
     p.adaptive_vsync = s.adaptive_vsync;
     p.own_rotation = s.own_rotation;
+    p.exclusive = s.exclusive_fullscreen;
     p.low_latency = s.low_latency;
     p.aspect = aspect;
     r.set_picture(p);
@@ -113,6 +123,50 @@ void draw_card(gfx::Renderer& r, uint64_t frame) {
     fill(int32_t(40 + frame % 560), 420, 8, 20, 1, 0.6f, 0.8f);
 }
 
+// --marks: a line's sounds given to the menu, and what it drew of them.
+void show_marks(ui::Menu& menu, const std::string& line) {
+    static std::string words[64];
+    std::vector<ui::Menu::SoundMark> marks;
+    for (size_t at = line.find(';'); at != std::string::npos && marks.size() < std::size(words); at = line.find(';', at + 1)) {
+        float azimuth = 0, strength = 0;
+        int read = 0;
+        if (std::sscanf(line.c_str() + at, ";%f:%f:%n", &azimuth, &strength, &read) != 2 || !read) continue;
+        std::string who = line.substr(at + size_t(read), line.find(';', at + 1) - at - size_t(read));
+        const bool foe = who.starts_with('!');
+        std::string& kept = words[marks.size()] = foe ? who.substr(1) : who;
+        marks.push_back({azimuth, strength, kept.c_str(), foe});
+    }
+    menu.sound_marks(std::move(marks));
+    menu.scene_clock({}, {}, false), menu.medal_in_reach({}), menu.photo_mode(false, false), menu.skip_prompt(false), menu.way_mark({});
+    std::array<std::array<float, 4>, 4> corners{};
+    size_t corner = 0;
+    for (size_t at = line.find(';'); at != std::string::npos; at = line.find(';', at + 1)) {
+        const std::string item = line.substr(at + 1, line.find(';', at + 1) - at - 1);
+        char first[32] = {}, second[32] = {};
+        int medal = 0, has = 0;
+        std::array<float, 4> r{};
+        if (std::sscanf(item.c_str(), "hud %f %f %f %f", &r[0], &r[1], &r[2], &r[3]) == 4) corners[corner++ % 4] = r;
+        else if (std::sscanf(item.c_str(), "clock %31s %31s", first, second) >= 1) menu.scene_clock(first, second, false);
+        else if (std::sscanf(item.c_str(), "medal %d %d %31s %31s", &medal, &has, first, second) == 4 && medal >= 0 && medal < 4 && has >= -1 && has < 4)
+            menu.medal_in_reach({MedalInReach::kAt, medal, has, first, second});
+        else if (item == "photo") menu.photo_mode(true, true);
+        else if (std::sscanf(item.c_str(), "way %f %f", &r[0], &r[1]) == 2)
+            menu.way_mark(ui::Menu::WayMark{r[0], r[1], r[0] < 0 || r[0] > 1 || r[1] < 0 || r[1] > 1});
+        else if (item == "skip") menu.skip_prompt(true);
+        else if (item.starts_with("said ")) menu.banner(item.substr(5));
+    }
+    menu.hud_corners(corners);
+}
+bool write_marks(const std::filesystem::path& folder, const std::string& line) {
+    std::error_code ec;
+    std::filesystem::create_directories(folder, ec);
+    const std::string file = qilin::utf8_path(folder / qilin::native_path(line.substr(0, line.find(';'))).filename());
+    const ImDrawData* drawn = ImGui::GetDrawData();
+    if (drawn && gfx::write_png(file, ui::menu_picture(*drawn, uint32_t(drawn->DisplaySize.x), uint32_t(drawn->DisplaySize.y), true))) return true;
+    std::fprintf(stderr, "qilin_menu_preview: can't write %s\n", file.c_str());
+    return false;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -128,6 +182,7 @@ int main(int argc, char** argv) {
     unsigned size_w = 0, size_h = 0;
     std::filesystem::path pictures;
     std::string find;
+    std::vector<std::string> marks;  // --marks' lines
     for (int k = 1; k < argc; ++k) {
         const std::string a = argv[k];
         if (a == "--data-dir" && k + 1 < argc) folder = qilin::native_path(argv[++k]);
@@ -137,12 +192,22 @@ int main(int argc, char** argv) {
         else if (a == "--size" && k + 1 < argc && std::sscanf(argv[k + 1], "%ux%u", &size_w, &size_h) == 2 && size_w && size_h) ++k;
         else if (a == "--pictures" && k + 1 < argc) pictures = qilin::native_path(argv[++k]), open_menu = hidden = true;
         else if (a == "--find" && k + 1 < argc) find = argv[++k];
+        else if (a == "--marks" && k + 1 < argc) {
+            std::ifstream in(qilin::native_path(argv[++k]));
+            for (std::string line; std::getline(in, line);)
+                if (const size_t at = line.find("picture "); at != std::string::npos) marks.push_back(line.substr(at + 8));
+            if (marks.empty()) {
+                std::fprintf(stderr, "qilin_menu_preview: no line \"picture NAME.png;...\" in %s\n", argv[k]);
+                return 2;
+            }
+        }
         else if (a == "--hidden") hidden = true;
         else {
-            std::fprintf(stderr, "usage: qilin_menu_preview [--data-dir DIR] [--frames N] [--open-menu] [--hidden] [--gpu N] [--size WxH] [--pictures DIR [--find WORDS]]\n");
+            std::fprintf(stderr, "usage: qilin_menu_preview [--data-dir DIR] [--frames N] [--open-menu] [--hidden] [--gpu N] [--size WxH] [--pictures DIR [--find WORDS | --marks FILE]]\n");
             return 2;
         }
     }
+    if (!marks.empty()) open_menu = false;
     static platform::Settings settings = platform::load_settings(folder);
     std::printf("qilin_menu_preview: settings in %s\n", qilin::utf8_path(platform::settings_file(folder)).c_str());
 
@@ -219,6 +284,17 @@ int main(int argc, char** argv) {
                 }
             }
         }
+        if (menu && !marks.empty() && !pictures.empty()) {
+            menu->no_hint();
+            // (Each for three frames: ImGui's windows, of photo mode's words, aren't there in their first.)
+            if (shot_wait == 3) {
+                if (!write_marks(pictures, marks[size_t(shot_page)])) return 5;
+                shot_wait = 0, ++shot_page;
+            }
+            if (size_t(shot_page) >= marks.size()) break;
+            show_marks(*menu, marks[size_t(shot_page)]);
+            ++shot_wait;
+        }
         if (menu && open_menu && pictures.empty() && frames > 0 && frame % 8 == 7) {
             const int page = int(frame / 8 % ui::Menu::kPageCount);
             static constexpr uint32_t kLanguages[ui::Menu::kPageCount] = {3, 4, 5, 6, 3, 4};
@@ -241,6 +317,10 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "qilin_menu_preview: the menu can't draw on this window\n");
                 return 4;
             }
+            // As in the game, with made-up best times.
+            m->play_tools = true;
+            m->last_messages = [] { return std::vector<std::string>{"Crivens: The key is hidden somewhere in this room, sir.", "Look for the Grab icon."}; };
+            m->scene_times = [] { return std::vector<std::pair<std::string, uint32_t>>{{"chapter1_scene2", 61300}, {"chapter2a_scene10", 83456}}; };
             menu = std::move(m);
             if (open_menu) {
                 SDL_Event e;

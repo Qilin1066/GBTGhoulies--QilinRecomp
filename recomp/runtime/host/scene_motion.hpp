@@ -99,6 +99,29 @@ inline bool carry(const Mat& r, double x, double y, double z, double* px, double
     return true;
 }
 
+// The screen matrix as a pinhole's: the screen's pixels a unit covers at
+// depth 1, across and down, the pixel the lens looks at, and what gives the
+// view's depth (in the scene's units) from the depth buffer's, b / (depth - a).
+// False where it isn't a perspective.
+inline bool pinhole(const Mat& screen, float* across, float* down, float* middle_x, float* middle_y, float* a, float* b) {
+    const double w2 = screen[12] * screen[12] + screen[13] * screen[13] + screen[14] * screen[14], w = std::sqrt(w2);
+    if (!(w2 > 0) || !std::isfinite(w2)) return false;
+    // Each row as so many times the w row, and what is left: the lens' own.
+    const auto split = [&](size_t row, double* along) {
+        *along = (screen[row] * screen[12] + screen[row + 1] * screen[13] + screen[row + 2] * screen[14]) / w2;
+        double left = 0;
+        for (size_t k = 0; k < 3; ++k) left += (screen[row + k] - *along * screen[12 + k]) * (screen[row + k] - *along * screen[12 + k]);
+        return std::sqrt(left);
+    };
+    double mx = 0, my = 0, q = 0;
+    const double fx = split(0, &mx) / w, fy = split(4, &my) / w;
+    split(8, &q);
+    const double under = (screen[11] - q * screen[15]) / w;
+    if (!(fx > 0) || !(fy > 0) || !(under < 0) || !std::isfinite(fx * fy * under * mx * my * q)) return false;
+    *across = float(fx), *down = float(fy), *middle_x = float(mx), *middle_y = float(my), *a = float(q), *b = float(under);
+    return true;
+}
+
 struct Camera {
     bool found = false;
     bool cut = false;  // the camera jumped (find_camera)

@@ -31,7 +31,7 @@ void stf(const rt::Mem& m, uint32_t a, float v) { rt::st32(m, a, std::bit_cast<u
 // speed the game goes: 1 where nothing is to be changed. Never quite zero,
 // which speeds are divided by.
 float frame_steps(const rt::Mem& m) {
-    if (clock::is_virtual()) return 1.0f;
+    if (clock::is_virtual_console()) return 1.0f;
     const float step = ldf(m, kTimeStep), speed = ldf(m, kTimeScale);
     if (speed > 0 && speed < 1) return step >= 0 ? std::clamp(step * 30.0f * speed, 0.001f, 1.0f) : 1.0f;
     const auto* settings = d3d_config().settings;
@@ -412,7 +412,7 @@ bool time_actors_end(rt::Context& c, uint32_t fn) {
     const rt::Mem m{c.mem, c.mem_size};
     switch (fn) {
         case kFrameStart: return true;
-        case kShakes: shakes_end(m); return true;
+        case kShakes: shakes_end(m), photo_moment_done(m); return true;
         case kPieces: pieces_end(m); return true;
         case kThrowBit: throw_bit_end(m); return true;
         case kMoveBits: move_bits_end(m); return true;

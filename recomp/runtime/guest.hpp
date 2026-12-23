@@ -66,6 +66,20 @@
 #define QILIN_COLD [[gnu::noinline, gnu::cold]]
 #endif
 
+// The value of v, a float in a floating-point register, that the compiler can
+// know nothing about: an empty asm. In the rare case of an SSE operation
+// (sse_result) it keeps the operands' bits from being asked for as integers:
+// asked for that way there, Clang loaded and kept them in general registers on
+// the common path too, moving each across for the operation. (MSVC has no
+// inline asm for x64.)
+#if defined(__GNUC__) && defined(__x86_64__)
+#define QILIN_FLOAT_OPAQUE(v) __asm__("" : "+x"(v))
+#elif defined(__GNUC__) && defined(__aarch64__)
+#define QILIN_FLOAT_OPAQUE(v) __asm__("" : "+w"(v))
+#else
+#define QILIN_FLOAT_OPAQUE(v) ((void)0)
+#endif
+
 static_assert(std::endian::native == std::endian::little, "guest memory access assumes a little-endian host");
 
 namespace qilin::rt {
@@ -105,6 +119,7 @@ struct Context {
 [[noreturn]] void trap(uint32_t guest_addr, const char* why);
 void before_entry(Context& c, uint32_t fn);
 void after_return(Context& c, uint32_t fn);
+bool instead_of(Context& c, uint32_t fn);  // whether native code did the whole function, its return with it
 
 // ---------------------------------------------------------------- calls
 // A lifted function ends with its guest `ret`, which pops the return address
@@ -133,6 +148,14 @@ void call(Context& c, uint32_t target);
 // set). Provided by whatever links the generated code: the runtime, or the
 // differential test, which runs the original bytes.
 void call_unlifted(Context& c, uint32_t target);
+// The same from a direct call's stub (stubs.cpp), which always has the one
+// target: the runtime keeps what it found for it in `known`, so the next call
+// looks nothing up. What it points at is the runtime's own affair.
+struct UnliftedSite {
+    uint32_t target;
+    std::atomic<const void*> known{nullptr};
+};
+void call_unlifted(Context& c, UnliftedSite& site);
 // Whether target has a lifted body in the generated table.
 bool is_lifted(uint32_t target);
 
@@ -994,20 +1017,34 @@ inline bool is_nan32(uint32_t a) { return (a & 0x7FFFFFFFu) > 0x7F800000u; }
 inline uint32_t sse_nan(uint32_t a, uint32_t b) {
     return is_nan32(a) ? (a | 0x00400000u) : is_nan32(b) ? (b | 0x00400000u) : 0xFFC00000u;
 }
-inline uint32_t addss(uint32_t a, uint32_t b) { const float r = f32(a) + f32(b); return r == r ? u32(r) : sse_nan(a, b); }
-inline uint32_t subss(uint32_t a, uint32_t b) { const float r = f32(a) - f32(b); return r == r ? u32(r) : sse_nan(a, b); }
-inline uint32_t mulss(uint32_t a, uint32_t b) { const float r = f32(a) * f32(b); return r == r ? u32(r) : sse_nan(a, b); }
+// The result r of an operation on a and b (their bits). Both ways end in a
+// float, so that a result the next operation reads stays in a floating-point
+// register: ending in the bits, every operation of a chain moved its result to
+// a general register and the next one moved it back, longer than most of the
+// operations themselves take.
+QILIN_HOT float sse_result(float r, float a, float b) {
+    if (r != r) [[unlikely]] {
+        QILIN_FLOAT_OPAQUE(a);
+        QILIN_FLOAT_OPAQUE(b);
+        r = f32(sse_nan(u32(a), u32(b)));
+        QILIN_FLOAT_OPAQUE(r);
+    }
+    return r;
+}
+QILIN_HOT uint32_t addss(uint32_t a, uint32_t b) { return u32(sse_result(f32(a) + f32(b), f32(a), f32(b))); }
+QILIN_HOT uint32_t subss(uint32_t a, uint32_t b) { return u32(sse_result(f32(a) - f32(b), f32(a), f32(b))); }
+QILIN_HOT uint32_t mulss(uint32_t a, uint32_t b) { return u32(sse_result(f32(a) * f32(b), f32(a), f32(b))); }
 // IEEE division: x / 0 is an infinity or a NaN by design (MSVC's C4723 would
 // flag it wherever a constant zero divisor gets inlined).
 #if defined(_MSC_VER)
 #pragma warning(push)
 #pragma warning(disable : 4723)
 #endif
-inline uint32_t divss(uint32_t a, uint32_t b) { const float r = f32(a) / f32(b); return r == r ? u32(r) : sse_nan(a, b); }
+QILIN_HOT uint32_t divss(uint32_t a, uint32_t b) { return u32(sse_result(f32(a) / f32(b), f32(a), f32(b))); }
 #if defined(_MSC_VER)
 #pragma warning(pop)
 #endif
-inline uint32_t sqrtss(uint32_t a) { const float r = host_sqrt(f32(a)); return r == r ? u32(r) : sse_nan(a, a); }
+QILIN_HOT uint32_t sqrtss(uint32_t a) { return u32(sse_result(host_sqrt(f32(a)), f32(a), f32(a))); }
 
 // ---------------------------------------------------------------- x87
 // Registers hold doubles. That is exact for what the game does:
@@ -1079,13 +1116,13 @@ QILIN_HOT double fld64(uint64_t u) { const double d = dfrom(u); return d == d ? 
 #pragma warning(push)
 #pragma warning(disable : 4756)  // overflow to infinity is intended (IEEE)
 #endif
-QILIN_COLD inline uint32_t fst32_nan(double d) {
+QILIN_COLD inline float fst32_nan(double d) {
     const uint64_t b = dbits(d);
-    return uint32_t(b >> 63) << 31 | 0x7FC00000u | uint32_t((b >> 29) & 0x3FFFFFu);
+    return f32(uint32_t(b >> 63) << 31 | 0x7FC00000u | uint32_t((b >> 29) & 0x3FFFFFu));
 }
-QILIN_HOT uint32_t fst32(double d) {
+QILIN_HOT uint32_t fst32(double d) {  // (a float either way, as sse_result)
     const float f = float(d);  // for a NaN, redone from the bits
-    return d == d ? u32(f) : fst32_nan(d);
+    return u32(d == d ? f : fst32_nan(d));
 }
 #if defined(_MSC_VER)
 #pragma warning(pop)
@@ -1623,8 +1660,8 @@ inline uint32_t movmskps(Xmm x) {
 }
 
 // minss/maxss: return the second operand if either is NaN or both are zero.
-inline uint32_t minss(uint32_t a, uint32_t b) { return f32(a) < f32(b) ? a : b; }
-inline uint32_t maxss(uint32_t a, uint32_t b) { return f32(a) > f32(b) ? a : b; }
+QILIN_HOT uint32_t minss(uint32_t a, uint32_t b) { return u32(f32(a) < f32(b) ? f32(a) : f32(b)); }
+QILIN_HOT uint32_t maxss(uint32_t a, uint32_t b) { return u32(f32(a) > f32(b) ? f32(a) : f32(b)); }
 
 // ---- packed SSE (addps, subps, mulps, divps, minps, maxps): each lane as
 // the scalar operation above. On x86-64 and ARM64 the host's own instruction
@@ -1634,11 +1671,39 @@ inline uint32_t maxss(uint32_t a, uint32_t b) { return f32(a) > f32(b) ? a : b; 
 // the operands. Other results are IEEE's exact ones, the same either way.
 // (Lane by lane, each a branch on its NaN test, the game's matrix code ran
 // four times the instructions.)
+// Lanes: the four as the host's own vector type, in which the operations, the
+// rare case and shufps hand them on. (By reference to Xmm, the rare case's
+// call kept every register it could be given in memory: a store of four lanes
+// one by one and a load of all four, which waits for the stores, at each
+// operation of a matrix product.)
+#if defined(QILIN_MMX_SSE2)
+using Lanes = __m128;
+QILIN_HOT Lanes xmm_ps(const Xmm& x) { return _mm_castsi128_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(x.u))); }
+QILIN_HOT Xmm ps_xmm(Lanes v) {
+    Xmm x;
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(x.u), _mm_castps_si128(v));
+    return x;
+}
+#elif defined(QILIN_MMX_NEON)
+using Lanes = float32x4_t;
+QILIN_HOT Lanes xmm_ps(const Xmm& x) { return vreinterpretq_f32_u32(vld1q_u32(x.u)); }
+QILIN_HOT Xmm ps_xmm(Lanes v) {
+    Xmm x;
+    vst1q_u32(x.u, vreinterpretq_u32_f32(v));
+    return x;
+}
+#else
+using Lanes = Xmm;
+QILIN_HOT Xmm xmm_ps(const Xmm& x) { return x; }
+QILIN_HOT Xmm ps_xmm(const Xmm& x) { return x; }
+#endif
 // The four lanes by the scalar operation: the definition, and the rare case
 // of a NaN, out of line so that each use is the vector instruction and a test.
-#define QILIN_LANES(name, scalar)                                                                          \
-    QILIN_COLD inline Xmm name##_lanes(const Xmm& a, const Xmm& b) {                                       \
-        return Xmm{{scalar(a.u[0], b.u[0]), scalar(a.u[1], b.u[1]), scalar(a.u[2], b.u[2]), scalar(a.u[3], b.u[3])}}; \
+#define QILIN_LANES(name, scalar)                                                                                     \
+    QILIN_COLD inline Lanes name##_lanes(Lanes va, Lanes vb) {                                                        \
+        const Xmm a = ps_xmm(va), b = ps_xmm(vb);                                                                     \
+        return xmm_ps(                                                                                                \
+            Xmm{{scalar(a.u[0], b.u[0]), scalar(a.u[1], b.u[1]), scalar(a.u[2], b.u[2]), scalar(a.u[3], b.u[3])}});   \
     }
 QILIN_LANES(addps, addss)
 QILIN_LANES(subps, subss)
@@ -1648,43 +1713,29 @@ QILIN_LANES(minps, minss)
 QILIN_LANES(maxps, maxss)
 #undef QILIN_LANES
 #if defined(QILIN_MMX_SSE2)
-QILIN_HOT __m128 xmm_ps(const Xmm& x) { return _mm_castsi128_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(x.u))); }
-QILIN_HOT Xmm ps_xmm(__m128 v) {
-    Xmm x;
-    _mm_storeu_si128(reinterpret_cast<__m128i*>(x.u), _mm_castps_si128(v));
-    return x;
-}
-#define QILIN_PACKED(name, host, neon, check_operands)                                                     \
-    inline Xmm name(const Xmm& a, const Xmm& b) {                                                         \
-        const __m128 va = xmm_ps(a), vb = xmm_ps(b);                                                      \
-        if (check_operands) {                                                                             \
-            if (!_mm_movemask_ps(_mm_cmpunord_ps(va, vb))) [[likely]] return ps_xmm(host(va, vb));        \
-        } else {                                                                                          \
-            const __m128 r = host(va, vb);                                                                \
-            if (!_mm_movemask_ps(_mm_cmpunord_ps(r, r))) [[likely]] return ps_xmm(r);                     \
-        }                                                                                                 \
-        return name##_lanes(a, b);                                                                        \
+#define QILIN_PACKED(name, host, neon, check_operands)                                                                \
+    QILIN_HOT Xmm name(const Xmm& a, const Xmm& b) {                                                                  \
+        const Lanes va = xmm_ps(a), vb = xmm_ps(b);                                                                   \
+        Lanes r = host(va, vb);                                                                                       \
+        if (_mm_movemask_ps((check_operands) ? _mm_cmpunord_ps(va, vb) : _mm_cmpunord_ps(r, r))) [[unlikely]]         \
+            r = name##_lanes(va, vb);                                                                                 \
+        return ps_xmm(r);                                                                                             \
     }
 #elif defined(QILIN_MMX_NEON)
 // NEON's minimum and maximum order the zeros, which minss and maxss don't:
 // those two compare and select, as the scalar forms do (a NaN compares false).
 QILIN_HOT float32x4_t neon_min(float32x4_t a, float32x4_t b) { return vbslq_f32(vcltq_f32(a, b), a, b); }
 QILIN_HOT float32x4_t neon_max(float32x4_t a, float32x4_t b) { return vbslq_f32(vcgtq_f32(a, b), a, b); }
-#define QILIN_PACKED(name, host, neon, check_operands)                                                     \
-    inline Xmm name(const Xmm& a, const Xmm& b) {                                                         \
-        const float32x4_t r = neon(vreinterpretq_f32_u32(vld1q_u32(a.u)), vreinterpretq_f32_u32(vld1q_u32(b.u))); \
-        if ((check_operands) || vminvq_u32(vceqq_f32(r, r)) != 0u) [[likely]] {                           \
-            Xmm x;                                                                                        \
-            vst1q_u32(x.u, vreinterpretq_u32_f32(r));                                                     \
-            return x;                                                                                     \
-        }                                                                                                 \
-        return name##_lanes(a, b);                                                                        \
+#define QILIN_PACKED(name, host, neon, check_operands)                                                                \
+    QILIN_HOT Xmm name(const Xmm& a, const Xmm& b) {                                                                  \
+        const Lanes va = xmm_ps(a), vb = xmm_ps(b);                                                                   \
+        Lanes r = neon(va, vb);                                                                                       \
+        if (!(check_operands) && vminvq_u32(vceqq_f32(r, r)) == 0u) [[unlikely]] r = name##_lanes(va, vb);            \
+        return ps_xmm(r);                                                                                             \
     }
 #else
-#define QILIN_PACKED(name, host, neon, check_operands)                                                           \
-    inline Xmm name(const Xmm& a, const Xmm& b) {                                                         \
-        return name##_lanes(a, b);                                                                        \
-    }
+#define QILIN_PACKED(name, host, neon, check_operands) \
+    inline Xmm name(const Xmm& a, const Xmm& b) { return name##_lanes(a, b); }
 #endif
 QILIN_PACKED(addps, _mm_add_ps, vaddq_f32, false)
 QILIN_PACKED(subps, _mm_sub_ps, vsubq_f32, false)
@@ -1693,6 +1744,17 @@ QILIN_PACKED(divps, _mm_div_ps, vdivq_f32, false)
 QILIN_PACKED(minps, _mm_min_ps, neon_min, true)
 QILIN_PACKED(maxps, _mm_max_ps, neon_max, true)
 #undef QILIN_PACKED
+
+// shufps: lanes 0 and 1 from a, 2 and 3 from b, two bits of I choosing each.
+template <unsigned I>
+QILIN_HOT Xmm shufps(const Xmm& a, const Xmm& b) {
+    static_assert(I < 256);
+#if defined(QILIN_MMX_SSE2)
+    return ps_xmm(_mm_shuffle_ps(xmm_ps(a), xmm_ps(b), I));
+#else
+    return Xmm{{a.u[I & 3u], a.u[(I >> 2) & 3u], b.u[(I >> 4) & 3u], b.u[I >> 6]}};
+#endif
+}
 
 }  // namespace qilin::rt
 

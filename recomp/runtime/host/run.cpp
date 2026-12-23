@@ -34,9 +34,11 @@
 #include <SDL3/SDL_cpuinfo.h>
 #include "clock.hpp"
 #include "disc_image.hpp"
+#include "driver_ahead.hpp"
 #include "fatal.hpp"
 #include "game_file.hpp"
 #include "host.hpp"
+#include "ready_pipelines.hpp"
 #include "settings.hpp"
 #include "sched.hpp"
 #include "sha256.hpp"
@@ -47,6 +49,7 @@
 #include "audio.hpp"
 #include "audio_out.hpp"
 #include "input.hpp"
+#include "log_thread.hpp"
 #include "window.hpp"
 
 #if defined(__ANDROID__)
@@ -91,7 +94,7 @@ std::filesystem::path default_data_dir() {
 
 using host::call_guest;
 
-constexpr const char* kValued[] = {"--ram-mb", "--game-dir", "--game-image-fd", "--data-dir", "--dump-frames", "--dump-every", "--dump-audio", "--frames", "--visit", "--press",
+constexpr const char* kValued[] = {"--ram-mb", "--game-dir", "--game-image-fd", "--data-dir", "--dump-frames", "--dump-every", "--dump-scene", "--virtual-rate", "--dump-audio", "--dump-heard", "--log-sounds", "--frames", "--visit", "--play", "--press",
                                    "--press-port", "--audio-channels", "--gpu", "--export-saves", "--import-saves", "--restore-saves"};
 constexpr const char* kSwitches[] = {"--headless", "--mute", "--fullscreen", "--windowed", "--virtual-time", "--any-build", "--reset-settings",
                                      "--list-saves", "--help", "--version"};
@@ -120,16 +123,24 @@ void usage(std::FILE* to) {
                  "  --ram-mb N       guest RAM in MB (%u by default, as the retail Xbox)\n"
                  "  --dump-frames DIR  write every frame shown there as a PNG\n"
                  "  --dump-every N   with --dump-frames, only every Nth frame\n"
+                 "  --dump-scene FROM/FRAMES  with --dump-frames and --visit, only these of each scene, counted 30 a second\n"
                  "  --dump-audio FILE.wav  write everything the mixer plays there\n"
+                 "  --dump-heard FILE.wav  the same as the speakers get it: the sound settings on it, --audio-channels of them; for runs\n"
+                 "                   without a sound device\n"
+                 "  --log-sounds FILE.tsv  a line there for every sound the game starts: which, how, from when to when and why it ended\n"
                  "  --frames N       stop after N frames\n"
                  "  --visit SCENE[/FRAMES],...  start these scenes of an extracted disc one after another, each for FRAMES (300) of 30 a second,\n"
                  "                   then stop; a scene as its file in bundles/aid_script (chapter1_scene2_1viewcam), how several start\n"
                  "                   (chapter2a_) or all. On an empty hard disk of its own: no save is read or written\n"
+                 "  --play SECONDS   with --visit: the scenes are played by themselves, one after another as the story has them, for so\n"
+                 "                   many seconds of the computer's time; then how far each came. FRAMES is the most a scene gets.\n"
+                 "                   Nothing is drawn but with --dump-frames\n"
                  "  --press SCRIPT   controller presses on port 1 by frame: FRAME:BUTTONS[/FRAMES],... (e.g. 2100:start/8,2400:lu/60);\n"
                  "                   \"ms:\" before the script times it in milliseconds instead, \"scene:\" in frames of each scene of --visit\n"
                  "  --press-port N SCRIPT  the same for controller port N (1 to 4)\n"
                  "  --virtual-time   time moves as the game runs, not by the host's clock: a run goes the same way every\n"
                  "                   time, however fast the host (for --press scripts and frame comparisons; implies --mute)\n"
+                 "  --virtual-rate N the same with N frames a second (30 to 480) in place of the console's 30\n"
                  "  --headless       no window (frames are still drawn, for --dump-frames)\n"
                  "  --any-build      run an executable that is not the supported build\n"
                  "  --help, --version  this text; the version\n",
@@ -262,7 +273,7 @@ int main(int argc, char** argv) {
     const char* data_dir = nullptr;
     int image_fd = -1;
     host::D3dConfig d3d;
-    std::string dump_audio;
+    std::string dump_audio, dump_heard, log_sounds;
     const char* visit = nullptr;  // --visit
     bool headless = false, fullscreen = false, windowed = false, mute = false, any_build = false, reset = false;
     host::SavesCommand saves_command;
@@ -342,8 +353,28 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "qilin_run: --dump-every takes a positive number\n");
                 return 2;
             }
+        } else if (a == "--dump-scene") {
+            const std::string_view v = argv[++k];
+            const size_t slash = v.find('/');
+            if (slash == std::string_view::npos || !number(std::string(v.substr(0, slash)).c_str(), d3d.dump_scene_from) ||
+                !number(std::string(v.substr(slash + 1)).c_str(), d3d.dump_scene_frames) || !d3d.dump_scene_frames) {
+                std::fprintf(stderr, "qilin_run: --dump-scene takes FROM/FRAMES, counted 30 a second in each scene visited\n");
+                return 2;
+            }
+        } else if (a == "--virtual-rate") {
+            uint32_t rate = 0;
+            if (!number(argv[++k], rate) || rate < 30 || rate > 480) {
+                std::fprintf(stderr, "qilin_run: --virtual-rate takes 30 to 480 frames a second\n");
+                return 2;
+            }
+            host::clock::use_virtual(rate);
+            mute = true;
         } else if (a == "--dump-audio") {
             dump_audio = argv[++k];
+        } else if (a == "--dump-heard") {
+            dump_heard = argv[++k];
+        } else if (a == "--log-sounds") {
+            log_sounds = argv[++k];
         } else if (a == "--frames") {
             if (!number(argv[++k], d3d.max_frames) || !d3d.max_frames) {  // (0 would mean never stopping)
                 std::fprintf(stderr, "qilin_run: --frames takes a positive whole number\n");
@@ -351,6 +382,13 @@ int main(int argc, char** argv) {
             }
         } else if (a == "--visit") {
             visit = argv[++k];
+        } else if (a == "--play") {
+            uint32_t seconds = 0;
+            if (!number(argv[++k], seconds) || !seconds) {
+                std::fprintf(stderr, "qilin_run: --play takes a number of seconds\n");
+                return 2;
+            }
+            host::self_play(seconds);
         } else if (a == "--press" || a == "--press-port") {
             uint32_t port = 0;
             if (a == "--press-port") {
@@ -379,7 +417,7 @@ int main(int argc, char** argv) {
         } else if (a == "--mute") {
             mute = true;
         } else if (a == "--virtual-time") {
-            host::clock::use_virtual();
+            if (!host::clock::is_virtual()) host::clock::use_virtual();
             mute = true;  // a sound device plays in real time
         } else if (a == "--any-build") {
             any_build = true;
@@ -415,6 +453,14 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "qilin_run: --dump-every goes with --dump-frames DIR\n");
         return 2;
     }
+    if (d3d.dump_scene_frames && (d3d.dump_dir.empty() || !visit)) {
+        std::fprintf(stderr, "qilin_run: --dump-scene goes with --dump-frames DIR and --visit\n");
+        return 2;
+    }
+    if (host::self_playing() && !visit) {
+        std::fprintf(stderr, "qilin_run: --play goes with --visit\n");
+        return 2;
+    }
     if (fullscreen && windowed) {
         std::fprintf(stderr, "qilin_run: --fullscreen or --windowed, not both\n");
         return 2;
@@ -425,6 +471,8 @@ int main(int argc, char** argv) {
         usage(stderr);
         return 2;
     }
+    // The graphics driver takes its time to load: meanwhile, on a thread.
+    const gfx::DriverAhead driver;
     // The executable, and that it is the one the lifted code was made from.
     const bool image = is_disc_image(path);
     if (game_dir && (image || image_fd >= 0)) {
@@ -712,8 +760,10 @@ int main(int argc, char** argv) {
         sound = std::make_unique<platform::AudioOut>();
         sound->start(audio::kOutputRate, audio_channels, settings.sound_device); // keep retrying during an outage
     }
-    host::set_audio_surround(sound && sound->surround());
+    if (sound && !dump_heard.empty()) std::fprintf(stderr, "qilin_run: --dump-heard is for runs without a sound device (--mute, --headless): left out\n"), dump_heard.clear();
+    host::set_audio_surround(sound ? sound->surround() : !dump_heard.empty() && audio_channels == 6);
     host::register_dsound(dump_audio, sound.get());
+    host::follow_sounds(log_sounds, dump_heard, audio_channels == 6 ? 6 : 2);
     struct RuntimeLifetime {
         ~RuntimeLifetime() { host::shutdown_player(); }
     } runtime_lifetime; // before output, controllers and window, including normal main() return
@@ -763,9 +813,11 @@ int main(int argc, char** argv) {
         }
     }
     host::check_disc_folder(disc, boxes);
+    host::start_log_thread();  // from here on no line keeps the game waiting for a disk
     // The warm-up within a third of the computer's memory.
     const int memory_mb = SDL_GetSystemRAM();
-    host::register_kernel_io({disc, data, !headless, memory_mb > 0 ? uint64_t(memory_mb) * (1u << 20) / 3 : UINT64_MAX});
+    host::register_kernel_io({disc, data, !headless, memory_mb > 0 ? uint64_t(memory_mb) * (1u << 20) / 3 : UINT64_MAX, true});
+    host::ready::set_folders(disc, data_folder / "ready_pipelines.bin");
     std::printf("qilin_run: disc %s, hard disk %s\n", host::log_path(disc).c_str(), host::log_path(data).c_str());
     host::log_run();
 

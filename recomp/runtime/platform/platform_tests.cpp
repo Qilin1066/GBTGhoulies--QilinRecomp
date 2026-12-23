@@ -5,11 +5,14 @@
 #include "input.hpp"
 #include "audio_out.hpp"
 #include "window_place.hpp"
+#include "window_sight.hpp"
+#include "../gfx/show_watch.hpp"
 #include "linux_pads.hpp"
 #include <SDL3/SDL.h>
 #include <algorithm>
 #include <utility>
 #include <array>
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -140,6 +143,61 @@ int main() {
         const PlaceRect shrunk = fit_place({200, 200, 1600, 900}, small);                     // larger than the screen is now
         CHECK(shrunk.w <= 1280 && shrunk.h <= 648 && shrunk.x >= 0 && shrunk.y >= 32 && shrunk.x + shrunk.w <= 1280 && shrunk.y + shrunk.h <= 680);
         CHECK(std::abs(shrunk.w * 900 - shrunk.h * 1600) <= 1600);  // its shape kept
+    }
+    // Full screen, its monitor gone and back (with another id): back to it, but
+    // not when the player moved the window, then or before.
+    {
+        using Screens = std::vector<HomeScreen::Screen>;
+        const Screens two{{1, "Desk"}, {2, "Headset"}}, one{{2, "Headset"}}, again{{2, "Headset"}, {3, "Desk"}}, three{{2, "Headset"}, {4, "Wall"}};
+        HomeScreen h;
+        CHECK(h.look(two, 1, true) == -1 && !h.away());
+        CHECK(h.look(one, 2, true) == -1 && h.away() && h.name() == "Desk");
+        CHECK(h.look(one, 9, true) == -1 && h.away());  // on none, between two states
+        CHECK(h.look(again, 2, true) == 1);
+        CHECK(h.look(again, 3, true) == -1 && !h.away());
+        CHECK(h.look(again, 2, true) == -1 && !h.away() && h.name() == "Headset");  // moved from a screen still there
+        HomeScreen moved;  // to a third screen while its own was gone
+        (void)moved.look(two, 1, true), (void)moved.look(three, 2, true);
+        CHECK(moved.away() && moved.look(three, 4, true) == -1 && !moved.away() && moved.name() == "Wall");
+        HomeScreen window;  // not in full screen: left to the system
+        (void)window.look(two, 1, false);
+        CHECK(window.look(one, 2, false) == -1 && !window.away());
+    }
+    // Is the picture on the screen (window_sight.hpp): judged over the lit
+    // places, so a mostly black picture isn't taken for a black screen.
+    {
+        std::vector<uint32_t> picture(1000, 0), black(1000, 0x00050505), other(1000, 0x00FFFFFF);
+        for (size_t i = 0; i < 100; ++i) picture[i * 10] = 0x00406080;
+        std::vector<uint32_t> near = picture;
+        for (uint32_t& p : near) p += 0x00080808;
+        CHECK(judge_sight(picture, near, black, false) == Sight::Seen);  // (one of the two looks at the screen is enough)
+        CHECK(judge_sight(picture, black, black, false) == Sight::Missing && judge_sight(picture, black, black, true) == Sight::Exclusive);
+        CHECK(judge_sight(picture, other, other, false) == Sight::Other);
+        CHECK(judge_sight(black, other, other, false) == Sight::Dark && judge_sight({}, black, black, false) == Sight::Unknown);
+        // Missing twice running asks for new images, once a run; seen ends the looking.
+        SightWatch w;
+        w.start(0);
+        CHECK(!w.due(2999) && w.due(3000) && w.saw(Sight::Missing, 3000) && !w.take_remake());
+        CHECK(!w.due(3001) && w.due(6000) && !w.saw(Sight::Missing, 6000) && w.take_remake() && !w.take_remake());
+        CHECK(w.saw(Sight::Seen, 9000) && !w.watching());
+        w.start(10000);
+        CHECK(w.saw(Sight::Missing, 13000) && !w.saw(Sight::Missing, 16000) && !w.take_remake());
+    }
+    // Frames that don't reach the window: said after three seconds, and when they do again.
+    {
+        using qilin::gfx::ShowWatch;
+        const auto at = [](int ms) { return ShowWatch::Time{} + std::chrono::hours(1) + std::chrono::milliseconds(ms); };
+        ShowWatch w;
+        CHECK(w.shown(at(0)).empty() && w.missed(at(10), "x").empty() && w.shown(at(20)).empty());
+        CHECK(w.missed(at(100), "x").empty() && !w.remake(at(2000)) && w.remake(at(2100)) && !w.remake(at(2200)));
+        CHECK(!w.missed(at(3200), "x").empty() && w.missed(at(3300), "x").empty() && !w.remake(at(6000)) && w.remake(at(6100)));
+        CHECK(w.shown(at(7100)) == "frames reach the window again, after 7.0 s");
+        (void)w.missed(at(8000), "x"), w.idle();
+        CHECK(w.missed(at(20000), "x").empty());  // minimised meanwhile: counted from here
+        int said = 0;
+        for (int i = 0; i < 60; ++i) said += !w.made_again(at(30000 + i * 16), "out of date").empty();
+        for (int i = 0; i < 60; ++i) said += !w.made_again(at(60000 + i * 1000), "ok").empty();
+        CHECK(said == 1);
     }
     // The sticks' dead zone: within it the centre, beyond it the rest of the
     // travel stretched to the full range; none at 0.
@@ -656,6 +714,15 @@ int main() {
         SDL_Delay(130);
         CHECK(input.state(0).thumbs[2] == 0);
         button(0, SDL_GAMEPAD_BUTTON_LEFT_STICK, false);
+        // The button that fights isn't also the control it would press.
+        set = default_settings();
+        set.fight_button = kCtlA;
+        input.configure(set);
+        CHECK(!input.state(0).fight);
+        button(0, SDL_GAMEPAD_BUTTON_SOUTH, true);
+        CHECK(input.state(0).analog[kPadA] == 0 && input.state(0).fight);
+        button(0, SDL_GAMEPAD_BUTTON_SOUTH, false);
+        CHECK(!input.state(0).fight);
         // A control switched to stay on is let go as its controller leaves.
         set = default_settings();
         set.hold[kCtlA] = Hold::Toggle;
@@ -702,6 +769,14 @@ int main() {
         CHECK(hold_key("W", true) && mouse.state(0).thumbs[1] == 32767);
         CHECK(hold_key("C", true) && mouse.state(0).thumbs[1] == 16383);
         CHECK(hold_key("W", false) && hold_key("C", false));
+        // A key that fights: nothing else is pressed by it, and one held as the menu closes waits to be let go.
+        with.fight_keys = {"G"};
+        mouse.configure(with);
+        PadState fights;
+        fights.connected = fights.fight = true;
+        CHECK(!mouse.state(0).fight && hold_key("G", true) && mouse.state(0) == fights);
+        mouse.hold_until_released();
+        CHECK(!mouse.state(0).fight && hold_key("G", false) && !mouse.state(0).fight && hold_key("G", true) && mouse.state(0).fight && hold_key("G", false));
         e.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
         mouse.on_event(e);
         SDL_Event away{};

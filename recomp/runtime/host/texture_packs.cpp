@@ -622,18 +622,28 @@ void TexturePacks::let_go() {
 }
 
 bool TexturePacks::ready(const std::string& name) {
+    if (own_picture(name)) return true;
     if (ready_.contains(name)) return true;
     if (const auto it = gone_.find(name); it != gone_.end()) ask(name, it->second);
     return false;
 }
 
 std::shared_ptr<const PackImage> TexturePacks::replacement(const std::string& name, bool mipmapped) {
+    if (const auto* mine = own_picture(name)) return *mine;
     if (const auto it = ready_.find(name); it != ready_.end()) {
         it->second.drawn = ++replaced_;
         return it->second.image;
     }
     ask(name, mipmapped);
     return nullptr;
+}
+
+void TexturePacks::set_own(std::unordered_map<std::string, std::shared_ptr<const PackImage>> pictures) {
+    // (Every texture is looked at again as they come or go: their names aren't known until then.)
+    if (own_.empty() != pictures.empty()) ++generation_;
+    own_ = std::move(pictures);
+    static uint64_t given = 0;
+    own_generation_ = own_.empty() ? 0 : ++given;
 }
 
 std::vector<std::string> TexturePacks::status() {

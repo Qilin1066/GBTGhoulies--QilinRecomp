@@ -61,6 +61,7 @@ constexpr const char* kClosing = "qilin: the game was closing, with the saves an
 // The process gone at once, no exit handler or library's end run (they
 // could wait for the very thread that is stuck).
 [[noreturn]] void end_process(int code) {
+    qilin::finish_log(true);
 #if defined(_WIN32)
     TerminateProcess(GetCurrentProcess(), UINT(code));
 #endif
@@ -127,6 +128,7 @@ LONG WINAPI crashed(EXCEPTION_POINTERS* e) {
     // A second thread falling as the game closes leaves the first its report.
     if (!cpp_exception && leaving >= 0 && g_crashed.load()) Sleep(2000);
     if (!cpp_exception && !g_crashed.exchange(true)) {
+        qilin::finish_log(true);  // what was said before this comes before it
         // Where, as the module and the offset in it (what a debugger or the
         // build's PDB turns into a function), and for an access violation the
         // address it read or wrote. A stack overflow runs this on the stack's
@@ -182,6 +184,7 @@ LONG WINAPI crashed(EXCEPTION_POINTERS* e) {
 // (SA_RESETHAND), so returning runs the instruction again and the system
 // ends the program as it would have (with its core dump or crash report).
 void crashed(int sig, siginfo_t* info, void* context) {
+    qilin::finish_log(true);  // what was said before this comes before it
     [[maybe_unused]] const ssize_t build = write(2, g_build_line, g_build_line_size);
     char line[160] = "\n";  // the build line's end (nothing written before announce_build)
     size_t n = g_build_line_size ? 1 : 0;
@@ -220,11 +223,16 @@ void crashed(int sig, siginfo_t* info, void* context) {
     // again, ends the process instead of coming back here.
     signal(sig, SIG_DFL);
 }
+
+// std::abort, or a library's: the log's last lines first (the thread that
+// writes them ends with the process). abort() ends it after this returns.
+void aborted(int) { qilin::finish_log(true); }
 #endif
 
 // An exception nobody caught (a std::filesystem error, no memory): what it
 // says, before the program ends as it would have.
 [[noreturn]] void terminated() {
+    qilin::finish_log();
     say_build_line(stderr);
     if (const std::exception_ptr e = std::current_exception()) {
         try {
@@ -253,13 +261,16 @@ void crashed(int sig, siginfo_t* info, void* context) {
     std::abort();
 }
 
-#if defined(_MSC_VER)
+#if defined(_WIN32)
 // Microsoft's runtime keeps std::set_terminate's handler for each thread by
 // itself, so an exception nobody caught on any thread but the first ended the
 // program without a word. Its std::terminate aborts, and that signal is the
 // whole program's. An abort without an exception has had its line said.
 void aborted(int) {
+#if defined(_MSC_VER)
     if (std::current_exception()) terminated();
+#endif
+    qilin::finish_log();
 }
 #endif
 
@@ -268,6 +279,7 @@ void before_stop() {
     const std::string_view report = trouble_report();
     std::fwrite(report.data(), 1, report.size(), stderr);
     settle_file_work();
+    qilin::finish_log();
 }
 
 }  // namespace
@@ -321,9 +333,7 @@ void announce_build(const char* title) {
 
 void report_crashes() {
     std::set_terminate(terminated);
-#if defined(_MSC_VER)
     std::signal(SIGABRT, aborted);
-#endif
 #if defined(_WIN32)
     const LPTOP_LEVEL_EXCEPTION_FILTER before = SetUnhandledExceptionFilter(crashed);
     if (before != crashed) g_runtime_filter = before;

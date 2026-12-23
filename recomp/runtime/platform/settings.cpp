@@ -334,7 +334,13 @@ bool is_pad_kind(std::string_view kind) {
 }
 
 float aspect_ratio(const Settings& s, float screen) {
-    return s.aspect_w && s.aspect_h ? float(s.aspect_w) / float(s.aspect_h) : screen;
+    if (!s.aspect_w || !s.aspect_h) return screen;
+    const float asked = float(s.aspect_w) / float(s.aspect_h);
+    // The shapes are names for screens that differ a little: "21:9" is 64:27 at 2560x1080, but 3440x1440 is
+    // 43:18 and 3840x1600 is 12:5, and 1366x768 isn't quite 16:9. On such a screen its own shape is meant, or
+    // a thin black strip stood at each side. 4:3 stays the console's.
+    const bool console = s.aspect_w * 3 == s.aspect_h * 4;
+    return !console && screen > 0 && std::fabs(screen / asked - 1) < 0.02f ? screen : asked;
 }
 
 void resolution_scale(const Settings& s, float aspect, uint32_t shown_lines, uint32_t* x, uint32_t* y) {
@@ -400,6 +406,8 @@ static void console_picture(Settings& s) {
     s.fsr3_fg = false;
     s.look = Settings::Look::Plain;
     s.brightness = s.contrast = s.gamma = s.saturation = 100;
+    s.ambient_occlusion = s.glow = s.beside = 0;
+    s.smooth_hud = false;
     s.frame_rate = Settings::FrameRate::Original;
     s.anisotropy = 1;
     s.draw_distance = 1;
@@ -429,6 +437,10 @@ void set_original_display(Settings& s, bool original) {
     s.contrast = enhanced->contrast;
     s.gamma = enhanced->gamma;
     s.saturation = enhanced->saturation;
+    s.ambient_occlusion = enhanced->ambient_occlusion;
+    s.glow = enhanced->glow;
+    s.beside = enhanced->beside;
+    s.smooth_hud = enhanced->smooth_hud;
     s.frame_rate = enhanced->frame_rate;
     s.anisotropy = enhanced->anisotropy;
     s.draw_distance = enhanced->draw_distance;
@@ -623,10 +635,11 @@ void apply_key_layout(Settings& s, KeyLayout layout) {
     if (layout == KeyLayout::Mouse)
         set({{kCtlA, {"Space", "Mouse Left"}}, {kCtlB, {"L", "C"}}, {kCtlX, {"J", "R"}}, {kCtlY, {"I", "T"}},
              {kCtlRightTrigger, {"Right Shift", "Mouse Right"}}});
-    // A key kept for walking that the layout has given a control walks no more.
-    std::erase_if(s.walk_keys, [&](const std::string& walk) {
-        return std::ranges::any_of(s.keys, [&](const auto& list) { return std::ranges::any_of(list, [&](const std::string& k) { return same_key(k, walk); }); });
-    });
+    // A key kept for walking or fighting that the layout has given a control does so no more.
+    const auto given = [&](const std::string& key) {
+        return std::ranges::any_of(s.keys, [&](const auto& list) { return std::ranges::any_of(list, [&](const std::string& k) { return same_key(k, key); }); });
+    };
+    std::erase_if(s.walk_keys, given), std::erase_if(s.fight_keys, given);
 }
 
 void change_pad(PadMap& pad, PadChange change) {
@@ -660,6 +673,9 @@ std::string settings_text(const Settings& s) {
     o << "[display]\n"
          "# Borderless, at the desktop's mode (F11 or Alt+Enter switch it).\n"
          "fullscreen = " << on(s.fullscreen) << "\n"
+         "# Windows: on, the graphics driver may give a full-screen game the screen to\n"
+         "# itself, past the desktop; off: never. Try off if full screen stays black.\n"
+         "exclusive_fullscreen = " << on(s.exclusive_fullscreen) << "\n"
          "# integer: whole multiples of the picture (the sharpest); fit: the largest\n"
          "# that keeps its shape; stretch: the whole window.\n"
          "scaling = " << (s.scaling == Settings::Scaling::Integer ? "integer" : s.scaling == Settings::Scaling::Stretch ? "stretch" : "fit") << "\n"
@@ -692,6 +708,15 @@ std::string settings_text(const Settings& s) {
          "contrast = " << s.contrast << "\n"
          "gamma = " << s.gamma << "\n"
          "saturation = " << s.saturation << "\n"
+         "# Effects the console's picture doesn't have, 0 (off) to 100; each costs\n"
+         "# graphics speed. ambient_occlusion: soft shade in corners and where things\n"
+         "# meet the floor; glow: light spreads around lamps, flames and lightning.\n"
+         "ambient_occlusion = " << s.ambient_occlusion << "\n"
+         "glow = " << s.glow << "\n"
+         "# Beside a picture narrower than the window (the storybook's pages on a wide\n"
+         "# screen, a 4:3 picture): 0 black, as the original, to 100: the picture's own\n"
+         "# colours, soft, from dim to bright.\n"
+         "beside = " << s.beside << "\n"
          "# Colours that a kind of colour blindness confuses, moved apart: off,\n"
          "# protanopia or deuteranopia (red and green), or tritanopia (blue and yellow).\n"
          "colour_aid = " << kColourAids[size_t(s.colour_aid)] << "\n"
@@ -761,6 +786,7 @@ std::string settings_text(const Settings& s) {
          "texture_pack_size = " << s.texture_pack_size << "\n"
          "# The picture's shape, width:height: auto (the screen's own), 4:3 (the\n"
          "# original), 16:10, 16:9, 64:27 (21:9), 32:9, or any other from 4:3 to 4:1.\n"
+         "# One within 2% of the screen's own (64:27 on 3440x1440) is taken as that.\n"
          "# Wider than 4:3, the game's cameras see more at the sides.\n"
          "aspect = ";
     if (s.aspect_w && s.aspect_h) o << s.aspect_w << ":" << s.aspect_h;
@@ -783,6 +809,9 @@ std::string settings_text(const Settings& s) {
          "hud_inset_x = " << s.hud_inset_x << "\n"
          "hud_inset_y = " << s.hud_inset_y << "\n"
          "hud_size = " << s.hud_size << "\n"
+         "# on: the HUD, text and pages have smooth outlines at a higher render\n"
+         "# resolution, where the console's small pictures show their steps.\n"
+         "smooth_hud = " << on(s.smooth_hud) << "\n"
          "# The settings menu's text size, 75-200 percent (as far as the window has room).\n"
          "menu_text_size = " << s.menu_text_size << "\n"
          "# The settings menu's language: auto (the game's), english, german, french,\n"
@@ -853,6 +882,9 @@ std::string settings_text(const Settings& s) {
          "steady_sticks = " << s.steady_sticks << "\n"
          "# on: holding Back alone for a second opens the settings menu, as Back and Start do.\n"
          "menu_hold = " << on(s.menu_hold) << "\n"
+         "# on: the game's pictures of the Xbox controller's buttons show the keys or\n"
+         "# the buttons of what you play with instead.\n"
+         "own_buttons = " << on(s.own_buttons) << "\n"
          "# Turning a controller with a gyroscope pushes a stick: off, right or left;\n"
          "# how readily (10-400 percent); and the button to hold for it (none: always).\n"
          "gyro = " << (s.gyro == Settings::Gyro::Right ? "right" : s.gyro == Settings::Gyro::Left ? "left" : "off") << "\n"
@@ -865,6 +897,10 @@ std::string settings_text(const Settings& s) {
          "repeated = " << held_controls(s, Hold::Repeat) << "\n"
          "# Keys that make the keyboard push the left stick only half way while held.\n"
          "walk = " << write_keys(s.walk_keys) << "\n"
+         "# Keys, and a controller's input (named as further down, or none), that push the\n"
+         "# right stick towards the nearest ghoul while held.\n"
+         "fight = " << write_keys(s.fight_keys) << "\n"
+         "fight_button = " << pad_input_name(s.fight_button) << "\n"
          "# The keyboard's keys for each of the Xbox controller's controls (SDL's\n"
          "# names, or Mouse Left, Mouse Middle, Mouse Right, Mouse Back and Mouse\n"
          "# Forward; several separated by commas; empty for none). A key on two\n"
@@ -895,11 +931,11 @@ std::string settings_text(const Settings& s) {
          "# scare_flash and show_hud on, the rest off.\n"
          "# How fast the game goes while you're in control: 50-100 percent.\n"
          "game_speed = " << s.game_speed << "\n"
-         "# What a hit takes from you: 25-100 percent of the game's own (one at least).\n"
+         "# What hits take from you: 0-100 percent of the game's own.\n"
          "damage_taken = " << s.damage_taken << "\n"
          "# What a hit takes from a ghoul: 100-300 percent.\n"
          "damage_dealt = " << s.damage_dealt << "\n"
-         "# How long the Grim Reaper's countdown lasts: 100-400 percent.\n"
+         "# How long the Grim Reaper's countdown lasts: 100-1000 percent.\n"
          "reaper_time = " << s.reaper_time << "\n"
          "# How long messages stay that close by themselves: 100-400 percent.\n"
          "message_time = " << s.message_time << "\n"
@@ -936,6 +972,9 @@ std::string settings_text(const Settings& s) {
          "show_hud = " << on(s.show_hud) << "\n"
          "# on: an arrow over each ghoul in view, two red ones over the Grim Reaper.\n"
          "mark_ghouls = " << on(s.mark_ghouls) << "\n"
+         "# A blue arrow to what the scene waits for (a door, a thing, a key): off,\n"
+         "# stuck (once nothing has moved on for a minute), or always.\n"
+         "show_way = " << (s.show_way == Settings::ShowWay::Always ? "always" : s.show_way == Settings::ShowWay::Stuck ? "stuck" : "off") << "\n"
          "# on: an arrow at the screen's edge for each sound to the side or behind.\n"
          "show_sounds = " << on(s.show_sounds) << "\n"
          "# on: the name of who makes the sound beside each arrow.\n"
@@ -953,7 +992,12 @@ std::string settings_text(const Settings& s) {
          "# the book's pages, the pause menu and the messages.\n"
          "quick_transitions = " << on(s.quick_transitions) << "\n"
          "# on: the game starts at the book where you pick a save, without the opening.\n"
-         "skip_intro = " << on(s.skip_intro) << "\n";
+         "skip_intro = " << on(s.skip_intro) << "\n"
+         "# on: the time you take for each scene of the story is shown, and the best\n"
+         "# ones are kept in scene_times.txt beside this file.\n"
+         "scene_clock = " << on(s.scene_clock) << "\n"
+         "# on: in a challenge the next medal is shown, and the number it takes.\n"
+         "medal_in_reach = " << on(s.medal_in_reach) << "\n";
     kept("comfort");
     o << "\n[sound]\n"
          "# 0-200: over 100 is louder than the console, the peaks held back.\n"
@@ -1088,6 +1132,7 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
         };
         if (section == "display") {
             if (key == "fullscreen") ok = flag(&s.fullscreen);
+            else if (key == "exclusive_fullscreen") ok = flag(&s.exclusive_fullscreen);
             else if (key == "scaling") {
                 expect = "integer, fit or stretch";
                 if (lv == "integer") s.scaling = Settings::Scaling::Integer;
@@ -1123,6 +1168,9 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
             else if (key == "contrast") ok = number(50, 150, &s.contrast);
             else if (key == "gamma") ok = number(50, 200, &s.gamma);
             else if (key == "saturation") ok = number(0, 200, &s.saturation);
+            else if (key == "ambient_occlusion") ok = number(0, 100, &s.ambient_occlusion);
+            else if (key == "glow") ok = number(0, 100, &s.glow);
+            else if (key == "beside") ok = number(0, 100, &s.beside);
             else if (key == "colour_aid") {
                 expect = "off, protanopia, deuteranopia or tritanopia";
                 ok = false;
@@ -1186,6 +1234,7 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
                 else ok = false;
             } else if (key == "hud_inset_x") ok = number(0, 25, &s.hud_inset_x);
             else if (key == "hud_inset_y") ok = number(0, 25, &s.hud_inset_y);
+            else if (key == "smooth_hud") ok = flag(&s.smooth_hud);
             else if (key == "hud_size") ok = number(50, 200, &s.hud_size);
             else if (key == "menu_text_size") ok = number(75, 200, &s.menu_text_size);
             else if (key == "menu_language") {
@@ -1243,8 +1292,8 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
                 ok = flag(&s.stick_direct);
             } else if (key == "shared_controllers") {
                 ok = flag(&s.shared_controllers);
-            } else if (key == "stick_shift" || key == "gyro_button" || key == "stick_keep") {
-                ok = read_input(lv, key == "stick_shift" ? &s.stick_shift : key == "stick_keep" ? &s.stick_keep : &s.gyro_button);
+            } else if (key == "stick_shift" || key == "gyro_button" || key == "stick_keep" || key == "fight_button") {
+                ok = read_input(lv, key == "stick_shift" ? &s.stick_shift : key == "stick_keep" ? &s.stick_keep : key == "fight_button" ? &s.fight_button : &s.gyro_button);
                 expect = "a controller's input as [controller] names it, or none";
             } else if (key == "stick_shift_stays") {
                 ok = flag(&s.stick_shift_stays);
@@ -1256,6 +1305,8 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
                 ok = number(0, 100, &s.steady_sticks);
             } else if (key == "menu_hold") {
                 ok = flag(&s.menu_hold);
+            } else if (key == "own_buttons") {
+                ok = flag(&s.own_buttons);
             } else if (key == "gyro") {
                 ok = lv == "off" || lv == "right" || lv == "left";
                 if (ok) s.gyro = lv == "right" ? Settings::Gyro::Right : lv == "left" ? Settings::Gyro::Left : Settings::Gyro::Off;
@@ -1268,9 +1319,9 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
             } else {
                 uint32_t c = 0;
                 while (c < kControlCount && key != control_name(Control(c))) ++c;
-                known = c < kControlCount || key == "walk";
+                known = c < kControlCount || key == "walk" || key == "fight";
                 expect = "key names separated by commas, any quotes closed";
-                ok = known && read_keys(v, c < kControlCount ? s.keys[c] : s.walk_keys);
+                ok = known && read_keys(v, c < kControlCount ? s.keys[c] : key == "walk" ? s.walk_keys : s.fight_keys);
             }
         } else if (section == "controller" || !kind.empty()) {
             uint32_t c = 0;
@@ -1284,9 +1335,9 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
             if (ok) pad[c] = from;
         } else if (section == "comfort") {
             if (key == "game_speed") ok = number(50, 100, &s.game_speed);
-            else if (key == "damage_taken") ok = number(25, 100, &s.damage_taken);
+            else if (key == "damage_taken") ok = number(0, 100, &s.damage_taken);
             else if (key == "damage_dealt") ok = number(100, 300, &s.damage_dealt);
-            else if (key == "reaper_time") ok = number(100, 400, &s.reaper_time);
+            else if (key == "reaper_time") ok = number(100, 1000, &s.reaper_time);
             else if (key == "message_time") ok = number(100, 400, &s.message_time);
             else if (key == "button_scene_time") ok = number(100, 400, &s.button_time);
             else if (key == "button_scene_penalty") ok = flag(&s.button_penalty);
@@ -1303,6 +1354,13 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
             else if (key == "show_health") ok = flag(&s.show_health);
             else if (key == "show_hud") ok = flag(&s.show_hud);
             else if (key == "mark_ghouls") ok = flag(&s.mark_ghouls);
+            else if (key == "show_way") {
+                expect = "off, stuck or always";
+                if (lv == "off") s.show_way = Settings::ShowWay::Off;
+                else if (lv == "stuck") s.show_way = Settings::ShowWay::Stuck;
+                else if (lv == "always") s.show_way = Settings::ShowWay::Always;
+                else ok = false;
+            }
             else if (key == "show_sounds") ok = flag(&s.show_sounds);
             else if (key == "name_sounds") ok = flag(&s.name_sounds);
             else if (key == "rumble_sounds") ok = flag(&s.rumble_sounds);
@@ -1312,6 +1370,8 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
             else if (key == "skip_cutscenes") ok = flag(&s.skip_cutscenes);
             else if (key == "quick_transitions") ok = flag(&s.quick_transitions);
             else if (key == "skip_intro") ok = flag(&s.skip_intro);
+            else if (key == "scene_clock") ok = flag(&s.scene_clock);
+            else if (key == "medal_in_reach") ok = flag(&s.medal_in_reach);
             else ok = known = false;
         } else if (section == "sound") {
             if (key == "volume") ok = number(0, 200, &s.volume);

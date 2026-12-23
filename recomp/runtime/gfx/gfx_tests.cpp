@@ -1,5 +1,7 @@
 // Renderer tests: clears and presents on whatever Vulkan device there is,
 // checked by reading the frames back. Exits 77 (skipped) without Vulkan.
+#include <thread>
+#include <chrono>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -23,6 +25,8 @@
 #include "fsr3/fsr3_upscale.hpp"
 #include "gfx.hpp"
 #include "nv2a_shaders.hpp"
+#include "pipeline_recipe.hpp"
+#include "spare_batches.hpp"
 #include "spirv.hpp"
 #include "state_guard.hpp"
 #include "texture.hpp"
@@ -633,6 +637,14 @@ void graphics_regressions(gfx::Renderer& r, const gfx::Config& cfg) {
         d.arena[0] = d.arena[3] = gfx::DrawCmd::kNoArena, d.attributes[0] = many_pos.data(), d.attributes[3] = many_col.data();
         d.vertex_count = 280000;
         for (int k = 0; k < 2; ++k) draw_one(), expect(0, 255, 0);
+        // The planes a room's start fills, made on a builder's thread since the
+        // first run was kept: with the largest arena eight pieces of it and two
+        // for each slot, for 14 attributes.
+        uint32_t made = r.counts().planes;
+        for (int still = 0; still < 25; ++still) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            if (const uint32_t now = r.counts().planes; now != made) made = now, still = 0;
+        }
         // With the arena full, draws of 120,000 vertices: the third finds the
         // slot's vertices used and no room in the arena, so the next
         // submission's slot takes it.
@@ -640,6 +652,7 @@ void graphics_regressions(gfx::Renderer& r, const gfx::Config& cfg) {
         for (uint32_t size = 1u << 16, at = 0; size; size /= 2)
             while (r.arena_alloc(size, &at)) taken.push_back({at, size});
         CHECK(r.counts().arena_peak >= 1u << 19);  // (all of it, within its pieces)
+        if (r.counts().arena_peak > 1u << 20 && !std::getenv("QILIN_SYNC_PIPELINES")) CHECK(made >= 14 * (8 + 2 * 2));
         d.vertex_count = 120000;
         r.clear(nullptr, 0, gfx::kClearColor, black, 1, 0);
         for (int k = 0; k < 3; ++k) r.draw(d);
@@ -969,8 +982,48 @@ void shadow_regressions(gfx::Renderer& r, const gfx::Config& cfg) {
 }
 
 // Everything that needs no GPU: the file writers, the shader translators, the texture decoders.
+// The render thread's batches kept for the next ones: the last used first, and
+// no more bytes than it may, whichever of them were large.
+void spare_batches_checks() {
+    struct Batch {
+        size_t bytes = 1;
+        size_t held() const { return bytes; }
+    };
+    gfx::SpareBatches<Batch> spare(100);
+    std::vector<std::unique_ptr<Batch>> gone;
+    const auto give = [&](size_t bytes) { spare.give(std::make_unique<Batch>(Batch{bytes}), gone); };
+    CHECK(!spare.take());
+    give(40), give(30), give(20);
+    CHECK(spare.held() == 90 && spare.size() == 3 && gone.empty());
+    CHECK(spare.take()->bytes == 20 && spare.held() == 70);
+    give(50);  // the one unused longest goes
+    CHECK(spare.held() == 80 && spare.size() == 2 && gone.size() == 1 && gone[0]->bytes == 40);
+    give(500);  // larger than all may be: the others go, and it stays until another comes
+    CHECK(spare.size() == 1 && spare.held() == 500 && gone.size() == 3);
+    give(10);
+    CHECK(spare.size() == 1 && spare.held() == 10 && gone.size() == 4);
+    CHECK(spare.take()->bytes == 10 && !spare.take() && spare.held() == 0);
+}
+
+// A shader's code is translated once for a key, whoever asks; the same key
+// with other sources gets its own.
+void shader_code_checks() {
+    gfx::nv2a::CombinerSetup one{}, other{};
+    other.shadow = gfx::nv2a::ShadowLook(1);
+    const auto before = gfx::shader_code_count();
+    const uint64_t key = 0x5EED;
+    CHECK(gfx::fragment_code(key, one) == gfx::nv2a::combiners(one));
+    CHECK(gfx::fragment_code(key, one) == gfx::nv2a::combiners(one));
+    const auto after = gfx::shader_code_count();
+    CHECK(after.translated == before.translated + 1 && after.given == before.given + 1 && after.kept == before.kept + 1);
+    CHECK(gfx::fragment_code(key, other) == gfx::nv2a::combiners(other));
+    CHECK(gfx::shader_code_count().translated == after.translated + 1 && gfx::shader_code_count().kept == after.kept);
+}
+
 void format_checks(const std::string& fixture_id) {
     state_guard_checks();
+    spare_batches_checks();
+    shader_code_checks();
 
     // The PNG writer (no GPU needed): a picture with flat, smooth and noisy
     // parts compresses; noise alone is stored at little more than its size;
@@ -1302,6 +1355,10 @@ mad oPos.xyz, oPos.xyzz, r1.x, c-37.xyzz
             CHECK(soft.hash() != cs.hash() && light.hash() != cs.hash() && soft.hash() != light.hash());
             const auto samples = [](const std::vector<uint32_t>& code) { return std::ranges::count(code, (7u << 16) | 88u); };  // OpImageSampleExplicitLod
             CHECK(samples(spv) == 0 && samples(gfx::nv2a::combiners(light)) == 0 && samples(gfx::nv2a::combiners(soft)) == 32);
+            // The setting smooth_hud's: sixteen texels, by a key of its own.
+            gfx::nv2a::CombinerSetup picture = cs;
+            picture.shadow = gfx::nv2a::kFlatSmooth;
+            CHECK(samples(gfx::nv2a::combiners(picture)) == 16 && picture.hash() != cs.hash() && picture.hash() != soft.hash());
             gfx::nv2a::CombinerSetup two = cs;
             two.two_sided = 1;
             uint32_t word = 0;
@@ -1770,7 +1827,7 @@ int main(int argc, char** argv) {
     gfx::Image front = r->read_front_buffer();
     CHECK(pixel_is(front, 0, 0, 0, 0, 255, 255) && pixel_is(front, 50, 45, 255, 0, 0, 255));
     CHECK(pixel_is(r->read_back_buffer(), 0, 0, 0, 0, 0, 0));
-    const float grey[4] = {0.5f, 0.5f, 0.5f, 1};
+    const float grey[4] = {128 / 255.0f, 128 / 255.0f, 128 / 255.0f, 1};
     r->clear(nullptr, 0, gfx::kClearColor, grey, 0, 0);
     r->present();
     front = r->read_front_buffer();
@@ -2097,6 +2154,33 @@ int main(int argc, char** argv) {
         const gfx::Image wide = r->read_presented(cfg.width * 2 + 40, cfg.height * 2);
         CHECK(wide.width == cfg.width * 2 + 40 && pixel_is(wide, 19, 10, 0, 0, 0, 0) && pixel_is(wide, 148, 10, 0, 0, 0, 0) &&
               pixel_is(wide, 20, 10, 0, 25, 15, 255) && pixel_is(wide, 147, 10, 252, 25, 200, 255));
+        // The picture's own colours beside it (Picture::beside): none at 0,
+        // and none asked for; else the edge's, darker outwards, the picture
+        // itself as it was. A frame with a page in its middle half only gets
+        // them over its own black sides too, as strong as is asked.
+        {
+            gfx::Picture beside = pic;
+            beside.beside = 1;
+            r->set_picture(beside);
+            const gfx::Image lit = r->read_presented(cfg.width * 2 + 40, cfg.height * 2);
+            const auto at = [](const gfx::Image& im, uint32_t x, uint32_t y, uint32_t k) { return int(im.rgba[(size_t(y) * im.width + x) * 4 + k]); };
+            // (Red grows from left to right in the frame: from 0 to 252.)
+            CHECK(at(lit, 149, 80, 0) > 150 && at(lit, 149, 80, 0) > at(lit, 166, 80, 0) && at(lit, 166, 80, 0) > 60 && at(lit, 18, 80, 0) < 60);
+            CHECK(at(lit, 18, 80, 1) > at(lit, 1, 80, 1) && at(lit, 1, 80, 1) > 40);
+            bool same = true;
+            for (uint32_t y = 0; y < wide.height; ++y)
+                for (uint32_t x = 20; x < 148; ++x)
+                    for (uint32_t k = 0; k < 3; ++k) same = same && at(lit, x, y, k) == at(wide, x, y, k);
+            CHECK(same);
+            r->narrow(0.25f, 0.75f, 1);
+            const gfx::Image page = r->read_presented(cfg.width * 2 + 40, cfg.height * 2);
+            CHECK(at(page, 21, 80, 1) != at(wide, 21, 80, 1) && at(page, 84, 80, 1) == at(wide, 84, 80, 1) && at(page, 84, 80, 0) == at(wide, 84, 80, 0));
+            r->narrow(0.25f, 0.75f, 0);
+            CHECK(r->read_presented(cfg.width * 2 + 40, cfg.height * 2).rgba == wide.rgba);
+            r->narrow(0, 1, 1);
+            r->set_picture(pic);
+            CHECK(r->read_presented(cfg.width * 2 + 40, cfg.height * 2).rgba == wide.rgba);
+        }
         // A 16:9 window's every line is the picture's, and whole multiples
         // reach the last that fits (three times 48 lines in 256 x 144, as 480
         // in 2560 x 1440).
@@ -2114,7 +2198,11 @@ int main(int argc, char** argv) {
         // Drawn for a screen turned one to three quarters round: the same
         // picture, bars and all, turned clockwise as often; larger, and
         // shrunk to a quarter of its width (samples averaged along the frame's own x).
-        for (const uint32_t width : {cfg.width * 2 + 40, cfg.width / 4}) {
+        // (And with its colours beside it, but for the steps strewn by the window's own pixels.)
+        for (const uint32_t width : {cfg.width * 2 + 40, cfg.width / 4, cfg.width * 2 + 41}) {
+            gfx::Picture beside = pic;
+            beside.beside = width == cfg.width * 2 + 41 ? 0.8f : 0.0f;
+            r->set_picture(beside);
             const gfx::Image upright = r->read_presented(width, cfg.height * 2);
             for (uint32_t turn = 1; turn < 4; ++turn) {
                 const gfx::Image turned = r->read_presented(width, cfg.height * 2, turn);
@@ -2127,9 +2215,10 @@ int main(int argc, char** argv) {
                         for (uint32_t k = 0; k < 3; ++k)
                             most = std::max(most, std::abs(int(upright.rgba[(size_t(y) * w + x) * 4 + k]) - int(turned.rgba[(size_t(ty) * turned.width + tx) * 4 + k])));
                     }
-                CHECK(turned.rgba.size() == upright.rgba.size() && most <= 1);
+                CHECK(turned.rgba.size() == upright.rgba.size() && most <= (beside.beside > 0 ? 2 : 1));
             }
         }
+        r->set_picture(pic);
         pic.scaling = gfx::Picture::Scaling::Stretch;
         for (int change = 0; change < 2; ++change) {
             gfx::Picture other = pic;
@@ -2220,6 +2309,80 @@ int main(int argc, char** argv) {
         r->set_picture({});
         std::puts("present pass drawn without a window: blocks at twice the size, bars, the CRT look and smooth scaling");
         CHECK(r->validation_errors() == 0);
+    }
+
+    // The optional effects on the 3D scene. The occlusion, over a grey frame
+    // whose right half is nearer than its left: the left is shaded by the
+    // step and no farther, the nearer side and a sky (depth 1) aren't at all.
+    // The glow, over a black frame with a white square: it spreads around the
+    // square, less and less, and nothing of a frame without a bright part
+    // changes. Off, neither changes a pixel.
+    if (r) {
+        const float half_grey[4] = {128 / 255.0f, 128 / 255.0f, 128 / 255.0f, 1}, white[4] = {1, 1, 1, 1}, dark[4] = {0, 0, 0, 1};
+        const int32_t half = int32_t(cfg.width / 2), high = int32_t(cfg.height);
+        gfx::Renderer::SceneEffects e;
+        e.view = {0, 0, cfg.width, cfg.height};
+        e.across = e.down = float(cfg.width), e.middle_x = float(cfg.width) / 2, e.middle_y = float(cfg.height) / 2;
+        e.a = 1, e.b = -30;  // depth 0.5 is 60 units away, 0.25 is 40
+        const auto level = [&](const gfx::Image& im, int32_t x) { return int(im.rgba[(size_t(high / 2) * im.width + size_t(x)) * 4]); };
+        const auto stepped = [&](float strength, float behind) {
+            gfx::Picture pic;
+            pic.occlusion = strength;
+            r->set_picture(pic);
+            r->clear(nullptr, 0, gfx::kClearColor | gfx::kClearDepth | gfx::kClearStencil, half_grey, behind, 0);
+            const gfx::Rect right{half, 0, uint32_t(half), cfg.height};
+            r->clear(&right, 1, gfx::kClearDepth, half_grey, 0.25f, 0);
+            e.occlusion = true, e.glow = false;
+            r->scene_effects(e);
+            return r->read_back_buffer();
+        };
+        if (r->packs_depth()) {
+            const gfx::Image off = stepped(0, 0.5f), on = stepped(1, 0.5f), sky = stepped(1, 1);
+            CHECK(level(off, half - 1) == 128 && level(off, 2) == 128 && level(off, half + 4) == 128);
+            CHECK(level(on, half - 1) < 120 && level(on, 2) > level(on, half - 1) && level(on, half + 8) >= 126);
+            CHECK(level(sky, half - 1) == 128 && level(sky, 2) == 128);
+            // Of 1,920 lines it is found at a quarter of the size: shade up to the edge, none over it.
+            gfx::Config tall = cfg;
+            tall.width = 320, tall.height = 240, tall.scale_x = tall.scale_y = 8;
+            std::string why;
+            const auto large = gfx::Renderer::create(tall, &why);
+            CHECK(large != nullptr);
+            if (large) {
+                gfx::Picture pic;
+                pic.occlusion = 1;
+                large->set_picture(pic);
+                large->clear(nullptr, 0, gfx::kClearColor | gfx::kClearDepth | gfx::kClearStencil, half_grey, 0.5f, 0);
+                const gfx::Rect right{160, 0, 160, 240};
+                large->clear(&right, 1, gfx::kClearDepth, half_grey, 0.25f, 0);
+                gfx::Renderer::SceneEffects whole = e;
+                whole.view = {0, 0, 320, 240}, whole.across = whole.down = 320, whole.middle_x = 160, whole.middle_y = 120;
+                whole.occlusion = true, whole.glow = false;
+                large->scene_effects(whole);
+                const gfx::Image im = large->read_back_buffer();
+                const auto at = [&](size_t x) { return int(im.rgba[(120 * size_t(im.width) + x) * 4]); };
+                CHECK(im.width == 320 && at(159) < 120 && at(20) >= 126 && at(159) < at(130) && at(161) >= 124 && at(200) >= 126);
+                CHECK(large->validation_errors() == 0);
+            }
+        }
+        const auto lit = [&](float strength, const float* square) {
+            gfx::Picture pic;
+            pic.glow = strength;
+            r->set_picture(pic);
+            r->clear(nullptr, 0, gfx::kClearColor, dark, 1, 0);
+            const gfx::Rect lamp{half - 2, high / 2 - 2, 4, 4};
+            r->clear(&lamp, 1, gfx::kClearColor, square, 1, 0);
+            e.occlusion = false, e.glow = true;
+            r->scene_effects(e);
+            return r->read_back_buffer();
+        };
+        const gfx::Image off = lit(0, white), on = lit(1, white), dull = lit(1, half_grey);
+        CHECK(level(off, half - 4) == 0 && level(off, half) == 255);
+        CHECK(level(on, half) == 255 && level(on, half - 4) > 8 && level(on, half - 4) > level(on, half - 12));
+        CHECK(level(dull, half) == 128 && level(dull, half - 4) == 0);
+        r->set_picture({});
+        for (int k = 0; k < 2; ++k) r->present();  // (their images go)
+        CHECK(r->validation_errors() == 0);
+        std::puts("effects on the scene: shade by a step in depth, a glow around a bright square, nothing with both off");
     }
 
     // DXT1, 3 and 5 sampled from their blocks on the GPU (BC1-3) against the
@@ -2545,6 +2708,75 @@ int main(int argc, char** argv) {
         CHECK(r->validation_errors() == 0);
     }
 
+    // Fans added to the draw before (Renderer::extend): the same picture as
+    // each drawn on its own, overlapping and blended, in one draw. Refused
+    // after anything else was queued, and by the renderer itself.
+    {
+        gfx::vsh::Program prog;
+        gfx::vsh::Instruction to_pos;
+        to_pos.mac = gfx::vsh::Mac::Mov;
+        to_pos.a.kind = gfx::vsh::Src::Input;
+        to_pos.out_mask = 0xF;
+        to_pos.out_address = gfx::vsh::kPos;
+        gfx::vsh::Instruction to_d0 = to_pos;
+        to_d0.a.index = 3;
+        to_d0.out_address = gfx::vsh::kD0;
+        to_d0.final = true;
+        prog.code = {to_pos, to_d0};
+        gfx::nv2a::CombinerSetup setup{};
+        setup.final_abcd = 0x00000004u, setup.final_efgh = 0x00001400u;
+        const auto vs = gfx::nv2a::vertex_program(prog, 0b10001001), fs = gfx::nv2a::combiners(setup);
+        std::vector<float> vsu(gfx::nv2a::kVsUniformVec4s * 4, 0.0f), fsu(gfx::nv2a::kFsUniformVec4s * 4, 0.0f);
+        vsu[gfx::nv2a::kVsPixels * 4] = vsu[gfx::nv2a::kVsPixels * 4 + 1] = 1.0f;
+        vsu[gfx::nv2a::kVsScreen * 4] = 2.0f / float(cfg.width), vsu[gfx::nv2a::kVsScreen * 4 + 1] = 2.0f / float(cfg.height);
+        vsu[gfx::nv2a::kVsScreen * 4 + 2] = 1.0f;
+        const uint32_t square[6] = {0, 1, 2, 0, 2, 3};
+        const float one[4] = {1, 1, 1, 1};
+        gfx::DrawCmd d;
+        d.vs_key = 0xE7001, d.fs_key = 0xE7002, d.vs_code = &vs, d.fs_code = &fs, d.vs_program = &prog, d.fs_setup = &setup;
+        d.inputs = 0b10001001, d.constant_inputs = 1u << 7, d.vertex_count = 4, d.indices = square, d.index_count = 6;
+        d.attributes[7] = one;
+        d.vs_uniforms = vsu.data(), d.fs_uniforms = fsu.data();
+        d.scissor = {0, 0, cfg.width, cfg.height};
+        d.blend = true, d.src_color = d.src_alpha = gfx::BlendFactor::SrcAlpha, d.dst_color = d.dst_alpha = gfx::BlendFactor::OneMinusSrcAlpha;
+        const float black[4] = {0, 0, 0, 1};
+        gfx::Image shots[2];
+        uint64_t draws[2] = {};
+        for (const bool joined : {false, true}) {
+            r->clear(nullptr, 0, gfx::kClearColor, black, 1, 0);
+            const uint64_t before = r->counts().draws;
+            uint32_t refused = 0;
+            for (uint32_t k = 0; k < 400; ++k) {
+                const float x = float(k * 7 % 50), y = float(k * 11 % 40);
+                const float pos[4][4] = {{x, y, 0.5f, 1}, {x + 9, y, 0.5f, 1}, {x + 9, y + 7, 0.5f, 1}, {x, y + 7, 0.5f, 1}};
+                float col[4][4];
+                for (auto& c : col) c[0] = float(k % 3) / 2, c[1] = float(k % 5) / 4, c[2] = float(k % 7) / 6, c[3] = 0.6f;
+                gfx::Renderer::Room room;
+                if (joined && k && r->extend(4, 6, room)) {
+                    std::memcpy(room.attributes[0], pos, sizeof pos), std::memcpy(room.attributes[3], col, sizeof col);
+                    for (uint32_t i = 0; i < 6; ++i) room.indices[i] = room.first + square[i];
+                    CHECK(!room.attributes[7]);
+                    continue;
+                }
+                refused += joined && k;
+                d.attributes[0] = &pos[0][0], d.attributes[3] = &col[0][0];
+                r->draw(d);
+            }
+            CHECK(refused == (joined && !r->extends() ? 399u : 0u));
+            shots[joined] = r->read_back_buffer();
+            draws[joined] = r->counts().draws - before;
+        }
+        CHECK(shots[0].rgba == shots[1].rgba && draws[0] == 400 && draws[1] == (r->extends() ? 1u : 400u));
+        gfx::Renderer::Room room;
+        CHECK(!r->extend(4, 6, room));  // (read back: it is on its way)
+        const float pos[4][4] = {{0, 0, 0.5f, 1}, {9, 0, 0.5f, 1}, {9, 7, 0.5f, 1}, {0, 7, 0.5f, 1}};
+        d.attributes[0] = d.attributes[3] = &pos[0][0];
+        r->draw(d);
+        r->clear(nullptr, 0, gfx::kClearColor, black, 1, 0);
+        CHECK(!r->extend(4, 6, room));
+        CHECK(r->validation_errors() == 0);
+    }
+
     shadow_regressions(*r, cfg);
 
     // The pipeline library: two pipelines drawn with are kept in it; one's
@@ -2608,6 +2840,42 @@ int main(int argc, char** argv) {
             damage.put('\xFA');
         }
         CHECK(sizes[0] > 16 && sizes[1] == sizes[0]);
+        // Given ahead of the draws, to a renderer that never made them: drawn
+        // the same, with the pipelines made ahead. One given with another
+        // shader's sources under its key isn't used, nor kept.
+        const auto whole_file = [](const std::filesystem::path& path) {
+            std::ifstream in(path, std::ios::binary);
+            return std::string{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+        };
+        const std::string first = whole_file(library);
+        for (const bool wrong : {false, true}) {
+            gfx::RecipesRead read = gfx::read_recipes(first);
+            CHECK(read.whole && !read.damaged && read.recipes.size() == 2);
+            if (read.recipes.size() != 2) break;
+            if (wrong) read.recipes[0].setup.final_abcd = 0;
+            read.recipes.push_back(read.recipes[1]);       // twice: made once
+            read.recipes.push_back(read.recipes[1]);
+            read.recipes.back().key.factors[0] = 0xFA;  // no such factor: left out
+            std::filesystem::remove(library);
+            std::string why;
+            auto again = gfx::Renderer::create(kept, &why);
+            CHECK(again != nullptr);
+            if (!again) break;
+            again->make_ahead(std::move(read.recipes));
+            for (int k = 0; k < 1000 && again->ahead_count().made < 2; ++k) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            CHECK(again->ahead_count().given == 2 && again->ahead_count().made == 2 && again->ahead_count().taken == 0);
+            const float black[4] = {0, 0, 0, 1};
+            for (const uint8_t mask : {uint8_t(0xF), uint8_t(0xB)}) {
+                again->clear(nullptr, 0, gfx::kClearColor, black, 1, 0);
+                d.write_mask = mask;
+                again->draw(d);
+                CHECK(pixel_is(again->read_back_buffer(), 5, 5, 0, 255, mask == 0xF ? 255 : 0, 255));
+            }
+            CHECK(again->ahead_count().taken == (wrong ? 1u : 2u));
+            CHECK(again->validation_errors() == 0);
+            again.reset();
+            CHECK(whole_file(library).size() == first.size());
+        }
         std::error_code ec;
         std::filesystem::remove_all(dir, ec);
         std::puts("pipeline library: a damaged entry is left out and made again");

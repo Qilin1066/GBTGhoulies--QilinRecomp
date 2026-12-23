@@ -22,6 +22,7 @@ struct Press {
     uint64_t from = 0, until = 0;
     uint16_t buttons = 0;
     uint8_t analog = 0;  // bit n: analog button n fully pressed
+    bool fight = false;      // the fighting button (PadState::fight)
     int16_t thumbs[4] = {};  // full deflections: left x, y, right x, y (y positive up)
 };
 struct Script {
@@ -51,7 +52,7 @@ platform::PadState with_script(uint32_t port, platform::PadState s) {
     if (!port) s = scene_tour_presses(s);
     for (const Press& p : script.presses)
         if (now >= p.from && now < p.until) {
-            s.buttons |= p.buttons;
+            s.buttons |= p.buttons, s.fight |= p.fight;
             for (uint32_t i = 0; i < 8; ++i)
                 if (p.analog & (1u << i)) s.analog[i] = 255;
             for (uint32_t i = 0; i < 4; ++i)
@@ -91,7 +92,7 @@ bool set_input_script(std::string_view script, std::string* why, uint32_t port) 
     static constexpr Name kNames[] = {
         {"a", 0, 0}, {"b", 0, 1}, {"x", 0, 2}, {"y", 0, 3}, {"black", 0, 4}, {"white", 0, 5}, {"lt", 0, 6}, {"rt", 0, 7},
         {"up", 0x1, -1}, {"down", 0x2, -1}, {"left", 0x4, -1}, {"right", 0x8, -1}, {"start", 0x10, -1}, {"back", 0x20, -1},
-        {"ls", 0x40, -1}, {"rs", 0x80, -1},
+        {"ls", 0x40, -1}, {"rs", 0x80, -1}, {"fight", 0, -1},
         {"ll", 0, -1, 0, -32768}, {"lr", 0, -1, 0, 32767}, {"ld", 0, -1, 1, -32768}, {"lu", 0, -1, 1, 32767},
         {"rl", 0, -1, 2, -32768}, {"rr", 0, -1, 2, 32767}, {"rd", 0, -1, 3, -32768}, {"ru", 0, -1, 3, 32767},
     };
@@ -136,8 +137,9 @@ bool set_input_script(std::string_view script, std::string* why, uint32_t port) 
             if (it->analog >= 0) p.analog |= uint8_t(1u << it->analog);
             if (it->thumb >= 0) p.thumbs[it->thumb] = it->value;
             p.buttons |= it->button;
+            p.fight |= n == "fight";
         }
-        if (!p.buttons && !p.analog && !p.thumbs[0] && !p.thumbs[1] && !p.thumbs[2] && !p.thumbs[3]) {
+        if (!p.buttons && !p.analog && !p.fight && !p.thumbs[0] && !p.thumbs[1] && !p.thumbs[2] && !p.thumbs[3]) {
             return fail(strf("\"%.*s\" presses nothing", int(item.size()), item.data()));
         }
         p.until = p.from + hold;

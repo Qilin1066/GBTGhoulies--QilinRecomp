@@ -101,4 +101,42 @@ inline PlaceRect fit_place(const PlaceRect& saved, std::span<const PlaceRect> ar
     return r;
 }
 
+// The screen a full-screen window belongs on. A monitor switched off or
+// asleep is gone for the system (over DisplayPort), which moves the window to
+// another, a headset's or a remote desktop's among them, and leaves it there
+// when the monitor is back: the game was then on a screen nobody looked at,
+// and its place was kept there for the next start.
+class HomeScreen {
+public:
+    struct Screen {
+        uint32_t id = 0;  // SDL's: another one when it comes back
+        std::string name;
+    };
+    // The screens there are, and the one the window is on. `whole`: in full
+    // screen (a window's own place the system brings back). Returns the one of `screens` to go back to, or -1.
+    int look(std::span<const Screen> screens, uint32_t on, bool whole) {
+        const auto at = std::ranges::find(screens, on, &Screen::id);
+        if (at == screens.end()) return -1;  // between two states: at the next look
+        const auto settle = [&] {
+            home_ = *at, away_on_ = 0;
+            return -1;
+        };
+        const auto there = [&](uint32_t id) { return std::ranges::find(screens, id, &Screen::id) != screens.end(); };
+        // Never moved, or moved by the player: from a screen that is still there.
+        if (!whole || !home_.id || on == home_.id || there(home_.id)) return settle();
+        if (away_on_ && on != away_on_ && there(away_on_)) return settle();
+        away_on_ = on;
+        if (home_.name.empty()) return -1;
+        if (at->name == home_.name) return settle();  // back, and the window with it
+        const auto back = std::ranges::find(screens, home_.name, &Screen::name);
+        return back == screens.end() ? -1 : int(back - screens.begin());
+    }
+    bool away() const { return away_on_ != 0; }
+    const std::string& name() const { return home_.name; }
+
+private:
+    Screen home_;
+    uint32_t away_on_ = 0;  // where the system put it meanwhile
+};
+
 }  // namespace qilin::platform

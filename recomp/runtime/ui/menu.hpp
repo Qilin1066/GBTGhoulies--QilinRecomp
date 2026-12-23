@@ -20,7 +20,9 @@
 #include <functional>
 #include <string>
 
+#include "button_pictures.hpp"
 #include "input.hpp"
+#include "medal_reach.hpp"
 #include "saves.hpp"
 #include "settings.hpp"
 #include "touch_controls.hpp"
@@ -65,6 +67,7 @@ public:
     // Closes the menu, saving its settings, as leaving it does (for the window closing while it's open).
     void close_and_save() { close(); }
     bool quit_requested() const { return quit_; }
+    void stay_open() { quit_ = false; }  // the request isn't followed
 
     // An event from the window, first: true if the menu takes it (the game
     // doesn't see keys and buttons while the menu is up).
@@ -90,6 +93,23 @@ public:
     bool take_screenshot() { return std::exchange(screenshot_, false); }
     // Reload (texture packs) was pressed since the last call: the load folder is read again.
     bool take_reload_textures() { return std::exchange(reload_textures_, false); }
+    // F6 was pressed since the last call, or a scene started again from the
+    // Comfort page; and the same of F8 and photo mode (host/play_tools.cpp).
+    bool take_again_key() { return std::exchange(again_key_, false); }
+    bool take_again() { return std::exchange(again_, false); }
+    bool take_photo() { return std::exchange(photo_asked_, false); }
+    // Whether they work with this disc's edition (without: nothing of them is shown).
+    bool play_tools = false;
+    // The best time for each scene ("chapter1_scene2", milliseconds), and all of them forgotten.
+    std::function<std::vector<std::pair<std::string, uint32_t>>()> scene_times;
+    std::function<bool()> forget_times;
+    // What is drawn for them over the frames: how photo mode works (`on`: it is), and the
+    // scene's time so far with its best ("": nothing).
+    void photo_mode(bool on, bool words) { photo_on_ = on, photo_words_ = words; }
+    void scene_clock(std::string time, std::string best, bool part_only) {
+        clock_ = std::move(time), clock_best_ = std::move(best), clock_part_ = part_only;
+    }
+    void medal_in_reach(MedalShown shown) { medal_ = std::move(shown); }
     // Where that picture is, or that it couldn't be written.
     void screenshot_done(const std::string& file, bool written);
     // With the menu open: how long the window may wait for something to happen
@@ -111,6 +131,10 @@ public:
         bool foe = false;      // ... one to look out for: its words in another colour, and with a "!"
     };
     void sound_marks(std::vector<SoundMark> marks);
+    // Where the game's own numbers and pictures are in the window's corners
+    // (left, right, top, bottom, 0-1; no width: none): the names keep off them.
+    void hud_corners(const std::array<std::array<float, 4>, 4>& corners) { hud_corners_ = corners; }
+    void no_hint() { hint_until_ = banner_until_ = 0; }  // the marks alone (the preview's --marks)
     // The ghouls in view (the Comfort page's "Mark the ghouls"): where the top
     // of each is, 0-1 across and down the window.
     struct GhoulMark {
@@ -118,6 +142,17 @@ public:
         bool reaper = false;  // the Grim Reaper: another shape and colour
     };
     void ghoul_marks(std::vector<GhoulMark> marks) { ghoul_marks_ = std::move(marks); }
+    // Where what the scene waits for is, for this frame (show_way): as the
+    // marks, or past the window's sides, the direction it's in.
+    struct WayMark {
+        float x, y;
+        bool outside;
+    };
+    void way_mark(const std::optional<WayMark>& mark) { way_mark_ = mark; }
+    // The game's last messages, the newest first (no list of them without it).
+    std::function<std::vector<std::string>()> last_messages;
+    // The game's button pictures for what was used last (button_pictures.hpp).
+    ButtonFaces button_faces();
 
 private:
     qilin::MenuShortcut menu_shortcut_;
@@ -129,6 +164,13 @@ private:
     void draw_skip_prompt();
     void draw_sound_marks();
     void draw_ghoul_marks();
+    void draw_way_mark();
+    void see_player(const SDL_Event& e);
+    void draw_photo_words();
+    void place_clock();
+    void draw_clock();
+    float over_clock() const { return clock_box_[3] > 0 ? clock_box_[3] + 6 : 0; }  // how far up what else is at the bottom goes for it
+    void play_section();  // the Comfort page's first
     void draw_frame_times();
     void controls_page();
     void display_page();
@@ -158,8 +200,10 @@ private:
     void kept_settings();            // the profiles
     void controller_view();          // the sticks and triggers as they are and as the game reads them
     void window_place_settings();    // which screen, and the window's size
-    // The keys of control `c`, or of kControlCount: the walk keys, a row of their own after them.
-    std::vector<std::string>& key_list(uint32_t c) { return c < platform::kControlCount ? s_.keys[c] : s_.walk_keys; }
+    // The keys of control `c`, or of the two rows after them: the walk keys and the fighting ones.
+    static constexpr uint32_t kKeyRows = platform::kControlCount + 2;
+    static const char* key_row(uint32_t c);  // what the row is called
+    std::vector<std::string>& key_list(uint32_t c) { return c < platform::kControlCount ? s_.keys[c] : c == platform::kControlCount ? s_.walk_keys : s_.fight_keys; }
     void bind_key(const std::string& name);  // to capture_
     // The controller layout the page shows and changes: that of controller
     // 1's kind where it has its own, else everyone's.
@@ -213,10 +257,20 @@ private:
     bool capture_frames_ = false;
     bool reload_textures_ = false;
     bool screenshot_ = false;
+    bool again_key_ = false, again_ = false, photo_asked_ = false, photo_on_ = false, photo_words_ = false;
+    MedalShown medal_;  // the medal in reach, drawn where the clock is
+    std::string clock_, clock_best_;
+    std::array<std::string, 2> clock_lines_;
+    std::array<float, 4> clock_box_{};  // x, y, width, height; no height: not shown
+    bool clock_part_ = false;
+    bool times_forgotten_ = false;  // the best times: asked whether to forget them
     std::string banner_;
     bool skip_prompt_ = false;
     std::vector<SoundMark> sound_marks_;
+    std::array<std::array<float, 4>, 4> hud_corners_{};
     std::vector<GhoulMark> ghoul_marks_;
+    std::optional<WayMark> way_mark_;
+    std::optional<PlayedWith> played_with_;  // none yet
     uint64_t banner_until_ = 0;
     FrameTimes frame_times_;
     std::vector<std::string> frame_details_;

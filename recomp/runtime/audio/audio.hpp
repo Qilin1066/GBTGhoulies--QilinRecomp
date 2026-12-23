@@ -115,6 +115,7 @@ struct Svf {
 struct Voice3d {
     bool active = false;
     int32_t bin_offset[kMixBinCount] = {};  // millibels, added to each bin's volume
+    int32_t base = 0;  // the same for a submix it feeds: the distance and the cone
     int32_t pitch_offset = 0;
     bool hrtf = false;
     uint8_t taps[2][31] = {};  // left, right: the hardware's minifloats (hrtf_tap)
@@ -125,6 +126,14 @@ struct Voice3d {
     bool fcb_set = false;
     uint32_t fcb = 0;
 };
+
+// Bink puts a movie's stereo in all six speakers unless it's told where
+// (0x1A9930): the left in the front left, centre and back left, the right in
+// the front right, LFE and back right. Folded into fewer speakers, the
+// centre's copy of the left was heard on the right too, and the copies added up
+// (left 8.6 dB, right 6 dB) into the limiter. These are the bins to play for 4
+// or 2 speakers: each side in its own.
+std::vector<MixBinVolume> movie_bins(const std::vector<MixBinVolume>& bins, uint32_t speakers);
 
 // The pitch value that plays a sample rate at its own speed.
 int32_t pitch_for_rate(uint32_t rate);
@@ -155,6 +164,13 @@ public:
     // has put into any bin since it was last taken. The samples are the same.
     bool measured = false;
     float take_peak() { return std::exchange(peak_, 0.0f); }
+    // For the sound log: while `followed`, how loud the last block was where
+    // it went (the bins or a submix), and its last sample. The samples are the same.
+    bool followed = false;
+    struct Level {
+        float loudest = 0.0f, last = 0.0f;
+    };
+    Level take_level() { return std::exchange(level_now_, {}); }
     std::vector<MixBinVolume> mix_bins;  // which bins each channel feeds, in channel order
     bool mix_bins_explicit = false;  // an explicitly empty list routes to no outputs
     Voice3d three_d;
@@ -284,6 +300,8 @@ private:
     // moves the gains on. And for how many frames the filters have rested.
     bool quiet_ = false;
     float peak_ = 0.0f;
+    Level level_now_;
+    void follow(const float* row, float g, uint32_t frames);
     uint32_t rest_ = kHrtfReach;
     std::vector<float> hrtf_out_;      // process(): the left and right ears' rows
     std::vector<float> hrtf_ext_;      // process(): the history and the block, in a row
@@ -312,6 +330,7 @@ private:
     uint64_t play_start_ = 0, loop_start_ = 0;  // in frames
     std::optional<uint64_t> play_len_, loop_len_;  // unset: use the end of the enclosing region
     double pos_ = 0;  // in frames from the buffer's start
+    bool wrapped_ = false;  // it came there round a loop: the loop's end is what sounded before its start
     bool playing_ = false, looping_ = false;
     bool submix_ = false;
     std::vector<float> input_;
@@ -494,17 +513,17 @@ private:
 // interleaved 4-byte groups) into 64 samples per channel.
 void decode_xbox_adpcm_block(const uint8_t* block, uint32_t channels, int16_t out[][64]);
 
-// Writes 16-bit stereo PCM at kOutputRate as a WAV file, growing as frames arrive.
+// Writes 16-bit PCM (stereo, or as many channels as given) at kOutputRate as a WAV file, growing as frames arrive.
 class WavWriter {
 public:
-    explicit WavWriter(const std::string& path);
+    explicit WavWriter(const std::string& path, uint32_t channels = 2);
     ~WavWriter();
     WavWriter(const WavWriter&) = delete;
     WavWriter& operator=(const WavWriter&) = delete;
     bool ok() const { return file_ && healthy_; }
     const std::string& error() const { return error_; }
     // False (and nothing more written) once anything fails: the error says what.
-    bool write(const float* stereo, uint32_t frames);
+    bool write(const float* interleaved, uint32_t frames);
     bool close();  // finalise, flush and check fclose; idempotent
 
 private:
@@ -513,6 +532,7 @@ private:
     bool healthy_ = true;
     std::string error_;
     std::FILE* file_ = nullptr;
+    uint32_t channels_ = 2;
     uint64_t frames_ = 0;
 };
 

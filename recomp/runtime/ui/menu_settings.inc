@@ -85,7 +85,7 @@
 // (The table of keys: one setting to Find's "only what I have changed".)
 {"Keys and buttons", "controls.a,controls.b,controls.x,controls.y,controls.black,controls.white,controls.left_*,controls.right_trigger,"
                      "controls.right_stick_up,controls.right_stick_down,controls.right_stick_left,controls.right_stick_right,controls.right_stick_click,"
-                     "controls.start,controls.back,controls.dpad_*,controls.walk,controls.toggled,controls.repeated,controller*"},
+                     "controls.start,controls.back,controls.dpad_*,controls.walk,controls.fight,controls.toggled,controls.repeated,controller*"},
 // Game
 {"Volume", "sound.volume"},
 {"Music", "sound.music_volume"},
@@ -133,3 +133,19 @@
 {"Start skips every cutscene, new ones too", "comfort.skip_cutscenes"},
 {"Quicker screens between scenes", "comfort.quick_transitions"},
 {"Start at the book, without the opening", "comfort.skip_intro"},
+// Full screen
+{"The graphics driver may take over the whole screen", "display.exclusive_fullscreen"},
+// The picture's effects (area "picture").
+{"Shade in corners (ambient occlusion)", "display.ambient_occlusion"},
+{"Glow around lights", "display.glow"},
+{"Smooth HUD and text", "display.smooth_hud"},
+// ---- play (host/play_tools.cpp)
+{"Clock for each scene", "comfort.scene_clock"},
+// ---- fighting (host/fight_nearest.cpp)
+{"Held: fights the nearest ghoul", "controls.fight_button"},
+// ---- challenges (host/play_tools.cpp)
+{"Medal in reach in challenges", "comfort.medal_in_reach"},
+// ---- what players miss
+{"Soft colours beside the pages", "display.beside"},
+{"The game's button pictures show my own", "controls.own_buttons"},
+{"Show the way", "comfort.show_way"},

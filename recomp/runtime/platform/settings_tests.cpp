@@ -112,7 +112,7 @@ int main() {
         for (const char* key : {"name_sounds =", "rumble_sounds =", "read_menu =", "read_messages =", "reading_speed =", "stick_shift_stays =", "stick_keep =",
                                 "shortest_press =", "ignore_repeats =", "steady_sticks =", "menu_hold =", "fullscreen =", "scaling =", "smooth =", "fsr =", "sharpness =", "antialiasing =", "fsr3_mode =", "fsr3_frame_generation =", "performance_overlay =", "look =",
                                 "scanlines =", "mask =", "vsync =", "frame_rate =", "low_latency =", "anisotropy =", "texture_packs =", "texture_pack_size =",
-                                "frame_limit =", "unfocused_limit =", "battery_limit =", "brightness =", "contrast =", "gamma =", "saturation =", "colour_aid =", "adaptive_vsync =", "own_rotation =", "hud_size =",
+                                "frame_limit =", "unfocused_limit =", "battery_limit =", "brightness =", "contrast =", "gamma =", "saturation =", "colour_aid =", "adaptive_vsync =", "own_rotation =", "exclusive_fullscreen =", "hud_size =", "ambient_occlusion =", "glow =", "beside =", "own_buttons =", "show_way =", "smooth_hud =",
                                 "shadow_resolution =", "shadow_softness =", "shadow_strength =", "shadow_distance =", "shadow_fade =",
                                 "shadow_limit =", "shadow_waver =",
                                 "dump_textures =", "aspect =", "resolution =", "hud =", "hud_placement =", "hud_inset_x =", "hud_inset_y =",
@@ -219,9 +219,11 @@ int main() {
         s.mask = 90;
         s.brightness = 120, s.contrast = 85, s.gamma = 140, s.saturation = 0;
         s.colour_aid = Settings::ColourAid::Tritanopia;
+        s.ambient_occlusion = 60, s.glow = 35, s.beside = 45, s.own_buttons = true, s.smooth_hud = true;
         s.vsync = false;
         s.adaptive_vsync = true;
         s.own_rotation = true;
+        s.exclusive_fullscreen = false;
         s.frame_rate = Settings::FrameRate::Unlimited;
         s.low_latency = false;
         s.performance_overlay = true;
@@ -258,8 +260,18 @@ int main() {
         CHECK(b.fullscreen && b.scaling == Settings::Scaling::Integer && b.smooth && b.fsr && b.sharpness == 35 && b.smaa);
         CHECK(b.look == Settings::Look::Crt && b.scanlines == 10 && b.mask == 90 && !b.vsync);
         CHECK(b.brightness == 120 && b.contrast == 85 && b.gamma == 140 && b.saturation == 0 && b.colour_aid == Settings::ColourAid::Tritanopia);
-        CHECK(b.adaptive_vsync && b.own_rotation);
+        CHECK(b.adaptive_vsync && b.own_rotation && !b.exclusive_fullscreen && Settings{}.exclusive_fullscreen);
         CHECK(b.fsr3 == Settings::Fsr3::Off);
+        CHECK(b.ambient_occlusion == 60 && b.glow == 35 && b.beside == 45 && b.own_buttons && b.smooth_hud);
+        {  // The effects aren't the console's: off as the game starts and while Original shows its picture, the player's again after.
+            const Settings fresh = default_settings();
+            CHECK(!fresh.ambient_occlusion && !fresh.glow && !fresh.beside && !fresh.own_buttons && !fresh.smooth_hud);
+            Settings shown = b;
+            set_original_display(shown, true);
+            CHECK(!shown.ambient_occlusion && !shown.glow && !shown.beside && !shown.smooth_hud);
+            set_original_display(shown, false);
+            CHECK(shown.ambient_occlusion == 60 && shown.glow == 35 && shown.beside == 45 && shown.smooth_hud);
+        }
         // FSR 3 is the anti-aliasing, in its mode (either key first), and SMAA's off with it.
         const Settings f = parse_settings("[display]\nfsr3_mode = balanced\nantialiasing = fsr3\n", warnings);
         CHECK(warnings.empty() && f.fsr3 == Settings::Fsr3::Balanced && !f.smaa);
@@ -298,18 +310,22 @@ int main() {
                                     "camera_shake = 0\ncamera_turn_speed = 60\nsteady_lights = on\nshow_health = on\n"
                                     "skip_cutscenes = on\nquick_transitions = on ; a note\nskip_intro = on\n"
                                     "button_scene_fail = off\nscare_flash = off\nshow_hud = off\n"
-                                    "damage_dealt = 150\ncamera_follow = 0\ncamera_distance = 125\ncamera_height = 200\nmark_ghouls = on\n";
+                                    "damage_dealt = 150\ncamera_follow = 0\ncamera_distance = 125\ncamera_height = 200\nmark_ghouls = on\nscene_clock = on\nmedal_in_reach = on\n"
+                                    "show_way = stuck\n";
         const Settings made = parse_settings("", warnings);
         CHECK(made.button_fail && made.scare_flash && made.show_hud && !made.skip_intro);
-        CHECK(made.damage_dealt == 100 && made.camera_follow == 100 && made.camera_distance == 100 && made.camera_height == 100 && !made.mark_ghouls);
+        CHECK(made.damage_dealt == 100 && made.camera_follow == 100 && made.camera_distance == 100 && made.camera_height == 100 && !made.mark_ghouls && !made.scene_clock && !made.medal_in_reach);
+        CHECK(made.show_way == Settings::ShowWay::Off);
         const Settings s = parse_settings(settings_text(parse_settings(changed, warnings)), warnings);
         CHECK(warnings.empty());
         CHECK(s.game_speed == 80 && s.damage_taken == 50 && s.reaper_time == 200 && s.message_time == 300 && s.button_time == 150);
         CHECK(!s.button_penalty && s.button_auto && s.hold_to_shake && s.camera_shake == 0 && s.camera_turn_speed == 60);
         CHECK(s.steady_lights && s.show_health && s.skip_cutscenes && s.quick_transitions && s.skip_intro);
         CHECK(!s.button_fail && !s.scare_flash && !s.show_hud);
-        CHECK(s.damage_dealt == 150 && s.camera_follow == 0 && s.camera_distance == 125 && s.camera_height == 200 && s.mark_ghouls);
-        const Settings bad = parse_settings("[comfort]\ngame_speed = 40\ndamage_taken = 0\ncamera_shake = 101\ndamage_dealt = 50\ncamera_distance = 50\n", warnings);
+        CHECK(s.damage_dealt == 150 && s.camera_follow == 0 && s.camera_distance == 125 && s.camera_height == 200 && s.mark_ghouls && s.scene_clock && s.medal_in_reach);
+        CHECK(s.show_way == Settings::ShowWay::Stuck);
+        CHECK(parse_settings("[comfort]\nshow_way = always\n", warnings).show_way == Settings::ShowWay::Always && warnings.empty());
+        const Settings bad = parse_settings("[comfort]\ngame_speed = 40\ndamage_taken = 101\ncamera_shake = 101\ndamage_dealt = 50\ncamera_distance = 50\n", warnings);
         CHECK(warnings.size() == 5 && bad.damage_dealt == 100 && bad.camera_distance == 100 && bad.game_speed == 100 && bad.damage_taken == 100 && bad.camera_shake == 100);
     }
     // [saves]: written and read back, the folder's case, spaces and " ;" kept.
@@ -429,6 +445,16 @@ int main() {
         CHECK(aspect_ratio(s, 2.0f) == 2.0f);  // auto: the screen's own
         s.aspect_w = 4, s.aspect_h = 3;
         CHECK(aspect_ratio(s, 2.0f) > 1.33f && aspect_ratio(s, 2.0f) < 1.34f);
+        CHECK(aspect_ratio(s, 1.34f) == 4.0f / 3.0f);  // the console's shape is exact
+        {
+            // 21:9 fills the screens sold as that, which aren't quite 64:27; not a 16:9 one, nor with no screen known.
+            Settings wide = s;
+            wide.aspect_w = 64, wide.aspect_h = 27;
+            for (const float screen : {2560.0f / 1080, 3440.0f / 1440, 3840.0f / 1600}) CHECK(aspect_ratio(wide, screen) == screen);
+            for (const float screen : {16.0f / 9, 32.0f / 9, 0.0f}) CHECK(aspect_ratio(wide, screen) == 64.0f / 27);
+            wide.aspect_w = 16, wide.aspect_h = 9;
+            CHECK(aspect_ratio(wide, 1366.0f / 768) == 1366.0f / 768 && aspect_ratio(wide, 1.6f) == 16.0f / 9);
+        }
         uint32_t x = 0, y = 0;
         s.resolution = 2;
         resolution_scale(s, 4.0f / 3.0f, 1440, &x, &y);
@@ -821,7 +847,7 @@ int main() {
         const std::string joined = pages + source_of({"platform/settings.cpp", "ui/menu_widgets.hpp", "host/spoken_text.hpp", "host/comfort.cpp"});
         // Messages put together elsewhere, which the table has whole: each of
         // a phrase's own pieces has to be in one of these.
-        const std::string elsewhere = source_of({"host/d3d.cpp", "host/texture_packs.cpp", "platform/saves.cpp"});
+        const std::string elsewhere = source_of({"host/d3d.cpp", "host/play_tools.cpp", "host/texture_packs.cpp", "platform/saves.cpp"});
         const auto made_elsewhere = [&](const std::string& english) {
             static const std::regex place("\\{[0-9]\\}");
             for (std::sregex_token_iterator it(english.begin(), english.end(), place, -1), end; it != end; ++it)
@@ -985,7 +1011,7 @@ int main() {
             CHECK(key_words(Lang::French, "W") == "W" && key_words(Lang::English, "Space") == "Space");
             // Messages made elsewhere: whole, by sentences, and one no phrase fits.
             CHECK(translated_message(Lang::German, "Screenshot: C:/a. b/{0}.png") == "Bildschirmfoto: C:/a. b/{0}.png");
-            CHECK(translated_message(Lang::French, "Captured 12 frames to x (not packed: disk full)").find("(non compress\xc3\xa9" "es : disk full)") != std::string::npos);
+            CHECK(translated_message(Lang::French, "Captured 12 frames to x (not packed: disk full)").find("(non compress\xc3\xa9" "es\u00a0: disk full)") != std::string::npos);
             CHECK(translated_message(Lang::Italian, "Texture packs: 12 replacements. Archives have to be extracted.") ==
                   "Pacchetti di texture: 12 sostituzioni. Gli archivi vanno estratti.");
             CHECK(translated_message(Lang::Spanish, "Something new. And more.") == "Something new. And more.");
@@ -1001,12 +1027,14 @@ int main() {
         std::vector<std::string> notes;
         CHECK(s.stick_curve == 100 && s.trigger_full == 100 && !s.stick_outer && !s.trigger_deadzone && !s.right_stick_deadzone && !s.mouse_stick);
         s.right_stick_deadzone = 0, s.stick_outer = 7, s.stick_curve = 150, s.trigger_deadzone = 9, s.trigger_full = 55;
+        s.fight_keys = {"G", "Mouse Left"}, s.fight_button = kCtlBlack, s.damage_taken = 0, s.reaper_time = 1000;
         s.mouse_stick = true, s.mouse_speed = 220, s.walk_keys = {"C", ","}, s.menu_language = 4, s.menu_contrast = true;
         s.hold[kCtlLeftTrigger] = Hold::Toggle, s.hold[kCtlA] = s.hold[kCtlRightThumb] = Hold::Repeat;
         s.pad[kCtlX] = Control(kExtraPaddle2), s.pad[kCtlY] = kControlCount;
         s.keys[kCtlB] = {"Mouse Right"};
         const Settings b = parse_settings(settings_text(s), notes);
         CHECK(notes.empty() && b.right_stick_deadzone == 0u && b.stick_outer == 7 && b.stick_curve == 150 && b.trigger_deadzone == 9 && b.trigger_full == 55);
+        CHECK(b.fight_keys == s.fight_keys && b.fight_button == kCtlBlack && !b.damage_taken && b.reaper_time == 1000);
         CHECK(b.mouse_stick && b.mouse_speed == 220 && b.walk_keys == s.walk_keys && b.menu_language == 4 && b.menu_contrast);
         CHECK(b.hold == s.hold && b.pad == s.pad && b.keys[kCtlB] == s.keys[kCtlB]);
         CHECK(mouse_button_from_name("mouse right") == 3 && !mouse_button_from_name("M") && !mouse_button_name(6) && !mouse_button_name(0));
@@ -1076,9 +1104,9 @@ int main() {
         CHECK(preset_of(s) == Preset::None);
         // No ready-made layout has a key on two controls, or leaves one without.
         for (const KeyLayout l : {KeyLayout::Default, KeyLayout::NoKeypad, KeyLayout::LeftHanded, KeyLayout::Mouse}) {
-            s.walk_keys = {"Space", "V"};
+            s.walk_keys = {"Space", "V"}, s.fight_keys = {"Space", "G"};
             apply_key_layout(s, l);
-            CHECK(shared_keys(s).empty() && s.mouse_stick == (l == KeyLayout::Mouse) && s.walk_keys == std::vector<std::string>{"V"});
+            CHECK(shared_keys(s).empty() && s.mouse_stick == (l == KeyLayout::Mouse) && s.walk_keys == std::vector<std::string>{"V"} && s.fight_keys == std::vector<std::string>{"G"});
             for (const auto& list : s.keys) CHECK(!list.empty() && !key_reserved(list[0]));
         }
         for (const PadChange c : {PadChange::SwapSticks, PadChange::SwapFaces, PadChange::InvertRightY, PadChange::InvertRightX}) {

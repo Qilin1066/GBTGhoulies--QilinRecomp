@@ -86,6 +86,7 @@ std::string where_the_log_is(const char* name = "log.txt") {
 }
 
 [[noreturn]] void die(const char* text) {
+    qilin::finish_log();
     std::fprintf(stderr, "qilin: %s\n", text);
     std::fflush(nullptr);
     show_fatal(text);
@@ -302,6 +303,7 @@ void keep_stop(const char* message, size_t length) {
 }
 
 void show_fatal(const char* message) {
+    qilin::finish_log();
     std::fflush(nullptr);
     if (self_test()) return;  // the log has it
     static std::atomic<bool> showing{false};  // a stop while showing one: the first is enough
@@ -365,6 +367,7 @@ void say_where(const char* what) {
     backtrace_symbols_fd(frames, n, 2);
 }
 void on_signal(int sig) {
+    qilin::finish_log(true);
     say_where(sig == SIGSEGV ? "SIGSEGV" : sig == SIGBUS ? "SIGBUS" : sig == SIGABRT ? "SIGABRT" : sig == SIGILL ? "SIGILL" : sig == SIGTRAP ? "SIGTRAP" : "a signal");
     std::signal(sig, SIG_DFL);
     std::raise(sig);

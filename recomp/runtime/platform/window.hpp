@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "window_place.hpp"
+#include "window_sight.hpp"
 
 struct SDL_Window;
 union SDL_Event;
@@ -91,6 +92,9 @@ public:
     // with *on what was asked for (the window may still be on its way), so
     // the setting can follow it.
     bool take_fullscreen_switch(bool* on);
+    // True once if a full-screen window's picture didn't reach the screen
+    // (window_sight.hpp): its swapchain is to be made anew, borderless for certain.
+    bool take_unseen() { return sight_.take_remake(); }
     // `on_held` is told (inside pump, on its thread) when the system keeps
     // that thread from returning, true, and when it's over, false: a drag of
     // the window's frame on Windows, the app out of the front on Android.
@@ -98,6 +102,7 @@ public:
     void held(bool on);  // (the system's callbacks')
     ::SDL_Window* sdl() const { return window_; }
     bool quit_requested() const { return quit_; }
+    void stay_open() { quit_ = false; }  // the request isn't followed
 #if defined(QILIN_IOS)
     // iPadOS allows no GPU work in the background: from SDL's "will enter
     // background" (the app no longer in front: Control Centre, a call, the
@@ -137,6 +142,18 @@ private:
     uint64_t seen_at_ = 0;
     uint32_t place_display_ = 0;  // SDL's display id, maximised or full screen
     bool place_failed_ = false;
+    // The window and its screen, for the log, each time they change.
+    void say_window();
+    std::string window_said_;
+    uint32_t window_lines_ = 0;
+    // A second after screens or the window changed: is it on the screen it
+    // belongs on, and does it cover it (mind_screen).
+    void mind_screen();
+    HomeScreen home_;
+    uint64_t mind_at_ = 0;
+    uint32_t cover_tries_ = 0;
+    void watch_sight();
+    SightWatch sight_;
 #if defined(QILIN_IOS)
     void* metal_view_ = nullptr;  // SDL_MetalView, its layer the surface's (create_surface)
 #endif

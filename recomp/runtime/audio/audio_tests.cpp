@@ -612,6 +612,41 @@ int main() {
         src.volume = -10000;
         l = mixed_block(40);
         CHECK(near(l[0], 0.5f) && near(l[16], 0.25f) && l[32] == 0.0f);
+        // Its distance (its own 3D data's) counts as its volume does: 6 dB
+        // off, then out of earshot, then without 3D data as before.
+        src.volume = 0;
+        src.three_d.active = true;
+        src.three_d.base = -602;
+        CHECK(near(mixed_block(40)[39], 0.25f));
+        src.three_d.base = audio::kVolumeMin;
+        CHECK(mixed_block(40)[39] == 0.0f);
+        src.three_d.active = false;
+        CHECK(near(mixed_block(40)[39], 0.5f));
+    }
+
+    // A movie's stereo in Bink's six speakers, played on two and on four: the
+    // left on the left alone, once, with nothing in the centre.
+    {
+        std::vector<int16_t> left(512);
+        for (size_t i = 0; i < left.size(); i += 2) left[i] = 16384;
+        std::memcpy(mem.data() + 0x5000, left.data(), left.size() * 2);
+        const std::vector<audio::MixBinVolume> six = {{0, 0}, {1, 0}, {2, 0}, {3, 0}, {4, 0}, {5, 0}};
+        CHECK(audio::movie_bins(six, 6).size() == 6);
+        for (const uint32_t speakers : {2u, 4u}) {
+            audio::Format both;
+            both.channels = 2;
+            audio::Voice movie;
+            movie.set_format(both);
+            movie.set_data(0x5000, uint32_t(left.size() * 2));
+            movie.mix_bins = audio::movie_bins(six, speakers);
+            movie.play(true);
+            audio::Bins b;
+            b.clear(64);
+            movie.mix(mem.data(), mem.size(), b, 64);
+            CHECK(near(b.bin(audio::kFrontLeft)[63], 0.5f) && b.bin(audio::kFrontRight)[63] == 0.0f);
+            CHECK(b.bin(audio::kFrontCenter)[63] == 0.0f && b.bin(audio::kLowFrequency)[63] == 0.0f);
+            CHECK(near(b.bin(audio::kBackLeft)[63], speakers == 4 ? 0.5f : 0.0f) && b.bin(audio::kBackRight)[63] == 0.0f);
+        }
     }
 
     // A 3D voice's filter moves from the last one over 32 samples when its
@@ -1019,6 +1054,44 @@ int main() {
         CHECK(hash == expected);
     }
 
+    // Round a loop, the resampler's eight frames reach back over its end: a
+    // tone that fits its loop sounds as one that never loops, at any pitch,
+    // whether the loop is the whole buffer or begins inside it. (The frames
+    // before the loop's start were taken: a tick each time round.)
+    {
+        constexpr uint32_t kPeriod = 50, kLoop = 10 * kPeriod, kLead = 77, kLong = 16 * kLoop;
+        const auto put = [&](uint32_t at, uint32_t i, double phase) {
+            const auto x = int16_t(std::lround(20000 * std::sin(6.283185307179586 * phase / kPeriod)));
+            std::memcpy(mem.data() + at + 2 * i, &x, 2);
+        };
+        for (uint32_t lead : {0u, kLead}) {
+            for (uint32_t i = 0; i < kLong; ++i) put(0x1000, i, double(i));
+            for (uint32_t i = 0; i < lead; ++i) put(0x8000, i, double(i * 7));  // another sound before the loop
+            for (uint32_t i = 0; i < kLoop; ++i) put(0x8000, lead + i, double(i));
+            for (const uint32_t rate : {22050u, 44100u, 47999u}) {
+                audio::Voice looped, straight;
+                audio::Format f16;
+                f16.rate = rate;
+                looped.set_format(f16), straight.set_format(f16);
+                looped.set_data(0x8000, 2 * (lead + kLoop)), straight.set_data(0x1000, 2 * kLong);
+                looped.set_loop_region(2 * lead, 0);
+                looped.set_position(2 * lead + 2 * 8), straight.set_position(2 * 8);  // (clear of either's beginning)
+                looped.play(true), straight.play(false);
+                float worst = 0;
+                for (uint32_t done = 0; done < 5000; done += 250) {
+                    const std::vector<float> a = stereo(looped, 250), b = stereo(straight, 250);
+                    for (size_t i = 0; i < 500; ++i) worst = std::max(worst, std::fabs(a[i] - b[i]));
+                }
+                CHECK(worst < 1e-6f);
+                // Begun again from the start, nothing of the loop's end is heard.
+                looped.set_position(0), straight.set_data(0x8000, 2 * (lead + kLoop));
+                straight.play(false);
+                const std::vector<float> a = stereo(looped, 100), b = stereo(straight, 100);
+                CHECK(std::equal(a.begin(), a.end(), b.begin()));
+            }
+        }
+    }
+
     // The voices' output, bit for bit across platforms (macOS's maths
     // library gave other bits until audio_math.hpp replaced it): every
     // bin of every block of a battery of
@@ -1092,7 +1165,7 @@ int main() {
                     hash = (hash ^ voice.position_bytes()) * 0x100000001B3ull;
                 }
         // The cursor is wrapped or stopped at the end of the mix block.
-        const uint64_t expected = 0xe1c0c742ec12f591ull;
+        const uint64_t expected = 0xe82be3cb90bfa03cull;
         if (hash != expected) std::printf("voice battery hash %016llx\n", (unsigned long long)hash);
         CHECK(hash == expected);
     }

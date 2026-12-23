@@ -35,7 +35,9 @@
 #include <map>
 #include <unordered_map>
 #include <memory>
+#include <numeric>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <thread>
@@ -43,6 +45,7 @@
 #include <utility>
 #include <vector>
 
+#include "driver_ahead.hpp"
 #include "gfx.hpp"
 #include "nv2a_shaders.hpp"
 #include "spirv.hpp"
@@ -50,6 +53,10 @@
 #include "vsh.hpp"
 #include "clock.hpp"
 #include "host.hpp"
+#include "fixed_function.hpp"
+#include "hash_bytes.hpp"
+#include "ready_pipelines.hpp"
+#include "threads.hpp"
 #include "build_line.hpp"
 #include "hud_placement.hpp"
 #include "long_frames.hpp"
@@ -63,10 +70,12 @@
 #include "input.hpp"
 #include "phone.hpp"
 #include "menu.hpp"
+#include "menu_text.hpp"
 #include "settings.hpp"
 #include "strf.hpp"
 #include "surface_memory.hpp"
 #include "texture_packs.hpp"
+#include "button_pictures.hpp"
 
 #if defined(_MSC_VER) && !defined(__clang__) && defined(_M_X64)
 #include <xmmintrin.h>
@@ -129,9 +138,48 @@ void st(const rt::Context& c, uint32_t a, uint32_t v) { rt::st32(mem(c), a, v, 0
     rt::trap(0, why.c_str());
 }
 
+// An allocator whose resize leaves new floats as they are: every caller
+// writes them all at once (convert_attribute_run), and zeroing them first
+// was a frame's worth of memset for a large mesh drawn once (the save).
+template <class T>
+struct UninitAllocator : std::allocator<T> {
+    template <class U>
+    struct rebind {
+        using other = UninitAllocator<U>;
+    };
+    UninitAllocator() = default;
+    template <class U>
+    UninitAllocator(const UninitAllocator<U>&) {}
+    template <class U, class... Args>
+    void construct(U* p, Args&&... args) {
+        if constexpr (sizeof...(Args) == 0) ::new (static_cast<void*>(p)) U;
+        else ::new (static_cast<void*>(p)) U(std::forward<Args>(args)...);
+    }
+};
+using Floats = std::vector<float, UninitAllocator<float>>;
+
+// Vertices given one attribute at a time (Begin, SetVertexData*, End). An
+// attribute's floats are written up to the vertex it changes at, and to the
+// end at End: a vertex costs what changed since the one before, not its 16
+// registers (which were a tenth of the game's thread in a furnished room).
+struct ImmediateVertices {
+    uint32_t count = 0;
+    std::array<uint32_t, 16> filled{};  // the vertices attribute n has its floats for
+    std::array<Floats, 16> values;
+
+    void clear() { count = 0, filled.fill(0); }
+    // Attribute n's floats up to the last vertex, `value` for those it lacks.
+    void fill(uint32_t n, const float value[4]) {
+        Floats& v = values[n];
+        if (v.size() < size_t(count) * 4) v.resize(std::max(size_t(count) * 8, size_t(256)));
+        for (uint32_t& k = filled[n]; k < count; ++k) std::memcpy(v.data() + size_t(k) * 4, value, 16);
+    }
+};
+
 // ---------------------------------------------------------------- device state
 struct Device {
     std::unique_ptr<gfx::Renderer> renderer;
+    rt::Mem guest{};                 // the game's memory, for what has no context (pump_window)
     std::unique_ptr<ui::Menu> menu;  // the settings menu, once the window has shown a frame
     gfx::Picture picture;            // how frames are shown (the settings)
     bool settings_changed = false;   // by the menu, since the last frame
@@ -142,6 +190,9 @@ struct Device {
     };
     std::optional<Sound> sound;      // the sound settings in effect (apply_settings)
     host::SoundPulses sound_pulses;  // rumble_sounds
+    host::SoundsShown sounds;        // show_sounds, and this frame's marks, and what the sound log was last told of them
+    std::vector<SoundHeard> sounds_shown;
+    std::string sounds_said;
     float aspect = 0;                // the shape the game draws for and frames are shown at (0: not yet set)
     D3dConfig config;
     uint32_t width = 0, height = 0, interval = 1;
@@ -160,12 +211,29 @@ struct Device {
     std::chrono::nanoseconds slept{0};  // of the computer's sleep, what these clocks have left out (leave_out_sleep)
     uint32_t still = 0;                 // how many reasons the game stands still for (stand_still)
     std::chrono::steady_clock::time_point still_from{};
+    uint32_t quiet = 0;                 // ... and the sound and the motors rest for (quiet)
+    bool photo = false;                 // photo mode (play_tools.cpp)
     // The flat draws' extents in the frame buffer (x0, x1, y0, y1, the
     // game's pixels), this frame's and the last's: a line of text the game
     // draws in pieces moves as one when the HUD is re-anchored.
     uint32_t floor_projections = 0;  // traced since the last Swap: a "draw" line's number, and its "recorded" line's
+    std::array<hud::Rect, 4> hud_corners{};  // where the frame's flat pieces are in each corner (hud::add_to_corner), for the sounds' names
+    std::vector<hud::Rect> flat_in_play;  // the HUD's pieces as the pause menu came up (while hud_paused)
+    bool hud_paused = false;
+    uint32_t hud_closing = 0;  // the Swap at which the menu was closed
     std::vector<std::array<float, 4>> flat_now, flat_before;  // the last Swap's present (the frame rate counter)  // when the last early acquire returned (the display's refresh)
     std::vector<uint32_t> frame_buffers;  // guest surfaces; frame_buffers[i] is the renderer's buffer i
+    // How much of the frame has a picture, across (Picture::beside): the
+    // game's pages and menus are drawn in a 4:3 viewport in the middle.
+    struct Across {
+        float from = 1, to = 0;      // of this frame's draws so far, 0-1
+        float left = 0, right = 1;   // of the last frame that drew anything
+        float strength = 0;          // comes with a narrow one, over a third of a second
+        std::chrono::steady_clock::time_point at;
+    } across;
+    ui::ButtonFaces button_faces;    // the pictures given for the game's buttons (own_buttons)
+    std::vector<std::pair<ui::ButtonFace, std::shared_ptr<const PackImage>>> button_pictures;  // those drawn so far
+    uint32_t button_size = 0;
     // Frame buffers the CPU locked (cpu_frames.cpp below): the renderer's
     // buffer index and the hash of guest memory as the image was copied there.
     struct CpuFrame {
@@ -185,12 +253,18 @@ struct Device {
         struct Seen {
             uint32_t draws = 0;
             scene_motion::Mat clip{}, screen{};
+            gfx::Rect view;  // the viewport of the first of them
         };
         std::unordered_map<uint64_t, Seen> cameras;  // this frame's camera matrices (with the screen's), by their floats
         scene_motion::Mat before{};                  // last frame's camera's screen matrix
         bool had = false;                            // last frame had one
         float width = 640, height = 480;             // the back buffer's, the game's pixels
         bool drawn = false, ended = false;
+        bool occluded = false;       // the ambient occlusion is over this frame's solid things (new_depth)
+        bool smoke = false;          // a see-through draw came
+        uint32_t solid[2] = {};      // draws that write depth, before the first of those and after
+        bool mixed = false, mixed_now = false;  // many came after, last frame or in this one
+        bool book = false;           // the storybook is up, or no room: its white paper isn't a lamp (no effects)
         // Things that move on their own (DrawCmd::vs_uniforms_before): each
         // 3D draw's vertex uniforms, this frame's and last frame's, by the
         // draw (its program, primitive, vertices, indices and first texture,
@@ -297,11 +371,23 @@ struct Device {
     uint32_t immediate = 0;  // the primitive between Begin and End, 0 outside
     float attribute_values[16][4] = {};
     uint32_t attributes_written = 0;
+    uint32_t attribute_writes = 0;  // counts the writes
+    // The last draw, where a fan like it can go into it (join_fan): what it
+    // was drawn with that neither the state cache's inputs nor the vertices say.
+    struct Joinable {
+        bool on = false;
+        uint32_t swap = 0, memory_epoch = 0, attribute_writes = 0;
+        uint64_t gen = 0, vertex_epoch = 0;
+        uint32_t constant = 0;  // the attributes that are one value for every vertex
+        std::array<uint32_t, 13> words{};  // joinable_words
+        uint32_t* camera_draws = nullptr;  // its camera's count in the scene (Scene::cameras), and the solid or see-through draws': null outside a scene
+        uint32_t* solid = nullptr;
+    } joinable;
     // The transforms SetModelView gives the GPU (D3D's matrix layout, row
     // vectors), which the fixed-function pipeline uses in place of
     // World × View × Projection while D3D's dirty flag 0x80000000 is set.
     float model_view[16] = {}, inverse_model_view[12] = {}, composite[16] = {};
-    std::vector<float> immediate_vertices;  // 16 vec4s a vertex
+    ImmediateVertices immediate_vertices;
     // Draws decoded since the last Swap, until the renderer draws them.
     // Shaders made so far, by key, and textures uploaded, by their header and address.
     std::unordered_map<uint64_t, std::vector<uint32_t>> shaders;
@@ -331,9 +417,22 @@ struct Device {
         uint64_t hash = 0;
     };
     std::array<StagePalette, 4> stage_palettes;
+    // Bytes the render thread may be reading still: written over only when it isn't.
+    struct SharedBytes {
+        std::shared_ptr<uint8_t[]> bytes;
+        size_t count = 0;
+        void assign(const uint8_t* from, const uint8_t* to) {
+            const size_t n = size_t(to - from);
+            if (n != count || !bytes || bytes.use_count() != 1) bytes.reset(new uint8_t[n]), count = n;
+            else std::atomic_thread_fence(std::memory_order_acquire);  // (after the last read of them there)
+            std::memcpy(bytes.get(), from, n);
+        }
+        const uint8_t* data() const { return bytes.get(); }
+        size_t size() const { return count; }
+    };
     struct CachedTexture {
         uint32_t id = 0;
-        std::vector<uint8_t> texels;  // the guest's texels when uploaded, compared byte for byte
+        SharedBytes texels;  // the guest's texels when uploaded, compared byte for byte
         uint32_t checked_epoch = ~0u;
         uint32_t checked = ~0u;  // the frame the texels were last compared
         uint64_t sample = 0;     // sample_bytes of them
@@ -353,6 +452,7 @@ struct Device {
         std::string pack_waiting;
         std::string pack_name;       // the replacement drawn (pack_replaced)
         uint64_t pack_pictures = 0;  // and the packs' pictures() it came from
+        uint64_t pack_own = 0;       // the packs' own_generation() it was decoded at, for a button's picture (0: it isn't one)
         bool pack_replaced = false;
         bool pack_undumped = false;  // not saved yet: too many waited to be written (TexturePacks::dump)
         int32_t level_shift = 0;  // how many levels more than the game's texture its replacement has above the same size
@@ -369,6 +469,7 @@ struct Device {
         uint64_t gen = 0;  // its last lock or registration
         uint32_t locked = ~0u;  // the swap that came in (buffer_vouched)
         bool freed = false, foreign = false;
+        bool loaded = false;  // registered (read from the disc), and not locked or destroyed since
     };
     // Vertex streams converted once and kept in the renderer's vertex arena
     // (vertex_arrays): one stream's attributes for one run of vertices, with
@@ -379,6 +480,27 @@ struct Device {
 #pragma warning(push)
 #pragma warning(disable : 4324)  // (padded to its alignment, as meant)
 #endif
+    // A buffer read from the disc and never locked, one stream's attributes
+    // of it from its first vertex on, converted once for all the runs drawn
+    // of it (whole_buffer). The game draws a room from a handful of buffers
+    // of up to 55,000 vertices in hundreds of runs, many over the same ones
+    // and some over nearly all: with room for each a room took three to
+    // seven times its vertices, and the largest found the arena full.
+    // Buffers drawn side by side, a stream each, have their room at the same
+    // indices: each fills its own attributes there.
+    struct WholeRoom {
+        uint32_t first = 0, vertices = 0;
+        uint32_t attributes = 0;  // those filled since it was made (draws may be reading them still)
+    };
+    struct WholeBuffer {
+        uint32_t at = 0, stride = 0, count = 0;  // the first vertex; those converted
+        std::shared_ptr<WholeRoom> room;         // in the arena; null for none
+        uint64_t layout = 0, seen = 0;           // track.gen when they were converted
+        uint32_t used = 0;           // the swap a run of it was last drawn in
+        uint32_t refused_until = 0;  // no room for it: not asked again until this swap
+        uint32_t runs = 0;           // how many of vertex_runs point here
+        std::vector<uint8_t> src;    // the bytes they came from, for QILIN_CHECK_TRACKING alone
+    };
     struct alignas(64) VertexRun {
         uint32_t at = 0, stride = 0, count = 0;
         uint32_t base = 0;               // the vertex buffer's data: its locks are what can change the bytes
@@ -386,6 +508,7 @@ struct Device {
         const TrackedBuffer* buffer = nullptr;  // its tracking
         uint64_t seen = 0;               // track.gen when they were last found the same (0: compare)
         uint32_t first = 0, vertices = 0;  // in the arena (each attribute in its plane); vertices 0 for none
+                                           // (of a whole buffer: how far into it, and 0)
         uint32_t used = 0;               // the swap it was last drawn in
         uint32_t changes = 0;            // its bytes changed this many draws in a row
         uint32_t unstable_until = 0;     // a stream that keeps changing goes the old way until this swap
@@ -396,6 +519,7 @@ struct Device {
             uint64_t key = 0;
             const void *run = nullptr, *buffer = nullptr;
         } next;
+        WholeBuffer* whole = nullptr;    // what it is a run of, where that is
         std::vector<uint8_t> src;
         uint32_t checked_swap = UINT32_MAX;  // when they were last found the same: the swap, and vertex_epoch then
         uint64_t checked_epoch = 0;
@@ -417,6 +541,7 @@ struct Device {
         size_t operator()(uint64_t k) const noexcept { return place_of(k); }
     };
     std::unordered_map<uint64_t, VertexRun, MixedKey> vertex_runs;
+    std::unordered_map<uint64_t, WholeBuffer, MixedKey> whole_buffers;
     // The runs by key in one flat table (open addressing, linear probing,
     // half full at most): a look-up is a cache line or so, found or not,
     // where the map's was a cache miss or two (its buckets, its nodes): a
@@ -481,6 +606,7 @@ struct Device {
     } run_index;
     VertexRun* last_run = nullptr;  // the last draw's (stream_from_arena); null once any run has been dropped
     size_t run_bucket = 0;  // where age_vertex_runs goes on
+    bool between_scenes = false;  // one asked for and not running yet, at the last Swap
     // Runs seen in one frame only so far, by key: the swap they were first
     // drawn in. A run takes room in the vertex arena once it's drawn again
     // in a later frame (stream_from_arena), within 16; after that it starts
@@ -577,6 +703,7 @@ struct Device {
         uint64_t everything = 0;            // a write event whose extent isn't known: everything before it is stale
         std::map<uint32_t, uint32_t> freed;    // [lo, hi): a destroyed resource's memory, anyone's until locked again
         std::map<uint32_t, uint32_t> foreign;  // [lo, hi): locked by a thread that doesn't draw
+        std::set<uint32_t> loaded;  // where the vertex buffers registered since the last scene lie: where one may end
         std::unordered_map<uint32_t, TrackedBuffer> buffers;  // vertex buffers, by their data's address (never erased: runs point into it)
         uint32_t draw_thread = 0;           // the guest thread (its TIB) that made the device and draws
         bool exact = true;                  // false once another thread draws: every resource compared each frame
@@ -615,6 +742,15 @@ void stand_still(Device& d, bool on);
 // those frames there (frame_NNNNN.png) and what each render target a logged
 // draw samples holds (swap_n_address.pam).
 bool trace_draws(const Device& d);
+// QILIN_DUMP_SHOWN's window size for the dumped frames; 0 without it.
+std::pair<uint32_t, uint32_t> dump_shown() {
+    static const std::pair<uint32_t, uint32_t> shown = [] {
+        std::pair<uint32_t, uint32_t> size{};
+        if (const char* v = std::getenv("QILIN_DUMP_SHOWN"); v && std::sscanf(v, "%ux%u", &size.first, &size.second) != 2) size = {};
+        return size;
+    }();
+    return shown;
+}
 bool trace_wanted(const std::string& line);
 void trace_line(const std::string& line);
 bool g_trace_matched = false;  // a line was logged this frame: QILIN_TRACE_DUMP keeps it
@@ -906,7 +1042,7 @@ void frame_pacing(rt::Context& c, Device& d) {
         host::sched::spare_processor(minimized || (d.on_battery && s->battery_limit) || (!focused && s->unfocused_limit));
     }
     const bool display_paces = d.picture.vsync && d.config.window && d.frame_rate != Rate::Sixty;
-    const float kept = clock_rate(d.frame_rate, display_paces, hz, limit);
+    const float kept = host::clock::is_virtual() ? float(host::clock::virtual_rate()) : clock_rate(d.frame_rate, display_paces, hz, limit);
     if (kept > 0) hz = kept;
     const auto period = std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(1.0 / hz));
     const auto now = host::clock::now();
@@ -985,10 +1121,17 @@ void deliver_frame(Device& d) {
         }
     }
     static const char* trace_dir = std::getenv("QILIN_TRACE_DUMP");
-    if ((!d.config.dump_dir.empty() && n % d.config.dump_every == 0) || g_capture.log || (trace_dir && trace_draws(d) && std::exchange(g_trace_matched, false))) {
-        gfx::Image im = d.renderer->read_front_buffer();
+    const uint64_t at = host::scene_tour_frame_number();
+    const bool in_dump = !d.config.dump_scene_frames ||
+                         (at != UINT64_MAX && at >= d.config.dump_scene_from && at - d.config.dump_scene_from < d.config.dump_scene_frames);
+    if ((!d.config.dump_dir.empty() && in_dump && n % d.config.dump_every == 0) || g_capture.log || (trace_dir && trace_draws(d) && std::exchange(g_trace_matched, false))) {
+        // QILIN_DUMP_SHOWN=1920x1080: as a window of that size shows them, with the picture's own settings
+        // (anti-aliasing, FSR, colours, the CRT), which the game's 640x480 leaves out and averages away.
+        const std::pair<uint32_t, uint32_t> shown = dump_shown();
+        const bool as_shown = shown.first && shown.second && !g_capture.log;
+        gfx::Image im = as_shown ? d.renderer->read_presented(shown.first, shown.second) : d.renderer->read_front_buffer();
         for (size_t i = 0; i < im.rgba.size(); i += 4) {  // as the TV gets it: through the gamma ramp, alpha unused
-            for (int k = 0; k < 3; ++k) im.rgba[i + k] = d.gamma[k][im.rgba[i + k]];
+            for (int k = 0; k < 3 && !as_shown; ++k) im.rgba[i + k] = d.gamma[k][im.rgba[i + k]];
             im.rgba[i + 3] = 255;
         }
         const std::string path = (g_capture.log ? qilin::utf8_path(g_capture.dir) : d.config.dump_dir.empty() ? std::string(trace_dir) : d.config.dump_dir) +
@@ -998,6 +1141,17 @@ void deliver_frame(Device& d) {
             for (const GhoulMark& mark : take_ghoul_marks())
                 std::printf("qilin_run: visit: frame %llu has a mark at %.3f %.3f%s\n", (unsigned long long)n, double(mark.x), double(mark.y),
                             mark.reaper ? " (the Reaper)" : "");
+        if (!d.menu && host::scene_tour_frame_number() != UINT64_MAX)
+            if (const auto way = take_way_mark())
+                std::printf("qilin_run: visit: frame %llu shows the way at %.3f %.3f%s\n", (unsigned long long)n, double(way->x), double(way->y), way->outside ? " (outside)" : "");
+        // ... and the sounds' (qilin_menu_preview --marks draws them).
+        if (!d.menu && !d.sounds_shown.empty()) {
+            std::string line = strf("picture frame_%05llu.png", (unsigned long long)n);
+            for (const SoundHeard& m : d.sounds_shown) line += strf(";%.0f:%.2f:%s%s", double(m.azimuth), double(m.strength), m.of.foe ? "!" : "", m.of.name);
+            for (const hud::Rect& r : d.hud_corners)
+                if (r[1] > r[0]) line += strf(";hud %.3f %.3f %.3f %.3f", double(r[0]), double(r[1]), double(r[2]), double(r[3]));
+            note_sound_log(line);
+        }
         gfx::write_png_later(path, std::move(im));  // compressing takes longer than a frame at high resolutions
         // A capture's first four frames at the render resolution too (full_NNNNN.png): what the
         // reduction to the game's size averages away (thin stripes, edges) shows there.
@@ -1027,6 +1181,8 @@ void set_push_buffer_size(rt::Context& c) {
     st(c, host::layout_address(kKickOffSize), arg(c, 1));
     ret(c, c.eax, 8);
 }
+
+void make_pipelines_ready(const rt::Context& c, Device& d);  // (with the fixed-function pipeline)
 
 // HRESULT Direct3D_CreateDevice(UINT Adapter, D3DDEVTYPE, HWND, DWORD BehaviorFlags,
 //     D3DPRESENT_PARAMETERS*, IDirect3DDevice8** ppReturnedDeviceInterface)
@@ -1089,6 +1245,10 @@ void create_device(rt::Context& c) {
     gc.depth_stencil = auto_depth != 0;
     gc.gpu = d->config.gpu;
     gc.pipeline_cache = d->config.pipeline_cache;
+    gc.background_thread = [] {
+        host::name_thread("pipelines ahead");
+        host::helper_thread();
+    };
     if (platform::Window* w = d->config.window) {
         gc.surface.instance_extensions = w->vulkan_instance_extensions();
         gc.surface.loader = w->vulkan_loader();
@@ -1099,6 +1259,7 @@ void create_device(rt::Context& c) {
         };
     }
     std::string error;
+    gfx::DriverAhead::wait();  // (both at the loader at once would wait for each other)
     d->renderer = gfx::Renderer::create(gc, &error);
     if (!d->renderer) {
         std::fflush(stdout);
@@ -1149,12 +1310,14 @@ void create_device(rt::Context& c) {
         unmodelled("Direct3D_CreateDevice", strf("multisample type %#x", multisample));
     st(c, g_device_storage + host::device_offset(kDevRefs), 1);  // the device's reference count, which Release reads
     g_device = d.release();
+    g_device->guest = mem(c);
     g_device->track.page_gen.assign(size_t(c.mem_size >> kTrackPageBits), 0);
     g_device->track.draw_thread = c.fs_base;
     st(c, g_device_pointer, g_device_storage);
     mirror_device(c, *g_device);
     init_push_sink(c, *g_device);
     init_device_state(c);
+    if (host::ready::wanted()) make_pipelines_ready(c, *g_device);
     if (out) st(c, out, g_device_storage);
     ret(c, 0, 24);  // D3D_OK
 }
@@ -1346,6 +1509,7 @@ void track_resource(rt::Context& c, Device& d, uint32_t resource, bool destroy, 
         Device::TrackedBuffer& b = t.buffers[data];
         b.gen = ++t.gen;
         b.locked = d.swaps;
+        b.loaded = false;  // (resource_register's to say)
         if (foreign) b.foreign = true;
         else b.freed = destroy;
     } else if (type == kTypeTexture || type == kTypeSurface) {
@@ -1373,7 +1537,8 @@ void track_resource(rt::Context& c, Device& d, uint32_t resource, bool destroy, 
 // so its image is copied into guest memory first (cpu_frame_to_guest).
 void cpu_frame_to_guest(rt::Context& c, Device& d, uint32_t index);
 void sweep_vertex_runs(Device& d, uint32_t idle);
-void age_vertex_runs(Device& d, uint32_t idle);
+constexpr uint32_t kLoaderState = 0x510F5C;  // the scene loader's: 1 while a scene runs, 3 to 5 from one asked for to its start
+void age_vertex_runs(Device& d, uint32_t idle, uint32_t parts);
 uint32_t swaps_for(const Device& d, uint32_t console_swaps);
 void measure_swap_rate(Device& d);
 void sweep_textures(const uint8_t* guest, Device& d);
@@ -1454,6 +1619,7 @@ void resource_register(rt::Context& c) {
     // Its data was just read into memory: a write event over it (what the
     // CPU writes, above), which also ends a destroyed resource's claim there.
     if (g_device) track_resource(c, *g_device, r, false, "register");
+    if (g_device && (ld(c, r) & kTypeMask) == kTypeVertexBuffer) g_device->track.buffers[data].loaded = true, g_device->track.loaded.insert(data);
     ret(c, c.eax, 8);
 }
 
@@ -1599,6 +1765,8 @@ void clear_color_channels(gfx::Renderer& renderer, std::span<const gfx::Rect> re
     }
 }
 
+void new_depth(rt::Context& c, Device& d);  // within the 3D scene (with issue_draw)
+
 void clear(rt::Context& c) {
     Device& d = device("D3DDevice_Clear");
     const uint32_t count = arg(c, 0), rects = arg(c, 1), color = arg(c, 3), stencil = arg(c, 5);
@@ -1649,6 +1817,9 @@ void clear(rt::Context& c) {
         trace_line(strf("clear %u rt=%08X flags=%x color=%08X z=%g s=%u rects=%zu first=%d,%d %ux%u\n", d.swaps,
                      ld(c, ld(c, g_device_storage + host::device_offset(kDevRenderTarget)) + 4), flags, color, double(z), stencil & 0xFF, list.size(), list[0].x, list[0].y,
                      list[0].w, list[0].h));
+    if (whole && std::ranges::find(d.frame_buffers, ld(c, g_device_storage + host::device_offset(kDevRenderTarget))) != d.frame_buffers.end())
+        d.across.from = 1, d.across.to = 0;  // (what was there is gone)
+    if (f & gfx::kClearDepth) new_depth(c, d);
     if (f) d.renderer->clear(list.data(), uint32_t(list.size()), f, rgba, z, stencil & 0xFF);
     if (mask && mask != 0xF) clear_color_channels(*d.renderer, list, mask, rgba);
     if ((flags & kClearTarget) && !d.targets.empty()) {
@@ -1671,6 +1842,54 @@ void mute_follows_focus(Device& d) {
 
 void prepare_shadow_shaders(Device& d);
 
+// The part of the frame with a picture in it, for what is shown beside it.
+void give_across(Device& d) {
+    if (d.picture.beside <= 0) return;
+    Device::Across& a = d.across;
+    const auto now = std::chrono::steady_clock::now();
+    const float gone = std::min(std::chrono::duration<float>(now - std::exchange(a.at, now)).count(), 0.1f);
+    if (a.to > a.from) a.left = std::max(a.from, 0.0f), a.right = std::min(a.to, 1.0f);
+    a.from = 1, a.to = 0;
+    const bool narrow = a.left > 0.01f || a.right < 0.99f;
+    a.strength = narrow ? std::min(a.strength + gone * 3, 1.0f) : 0;
+    if (narrow) d.renderer->narrow(a.left, a.right, a.strength);
+    else d.renderer->narrow(0, 1, 1);  // (the window's own bars, where it has any: always)
+}
+
+// The game's pictures of the controller's buttons as the player's own
+// (own_buttons): looked at a few times a second, for a setting changed or
+// another thing played with.
+void give_buttons(Device& d) {
+    const platform::Settings* s = d.config.settings;
+    if (!s || !s->own_buttons) {
+        if (d.packs.own_generation()) d.packs.set_own({}), d.button_faces = {}, d.button_pictures.clear();
+        return;
+    }
+    const uint32_t size = 64 * std::clamp(d.renderer->resolution_scale_y(), 2u, 4u);
+    if (d.packs.own_generation() && d.swaps % 12 && size == d.button_size) return;
+    ui::ButtonFaces faces = d.menu ? d.menu->button_faces()
+                                   : ui::button_faces(*s, s->pad, ui::PlayedWith::Keyboard, {}, ui::menu_lang(s->menu_language, s->language));
+    if (d.packs.own_generation() && faces == d.button_faces && size == d.button_size) return;
+    if (std::exchange(d.button_size, size) != size || d.button_pictures.size() > 64) d.button_pictures.clear();
+    std::unordered_map<std::string, std::shared_ptr<const PackImage>> pictures;
+    for (size_t k = 0; k < faces.size(); ++k) {
+        std::shared_ptr<const PackImage>& picture = pictures[ui::kButtonPictures[k].texture];
+        if (faces[k].kind == ui::ButtonFace::Original) continue;
+        const auto drawn = std::ranges::find(d.button_pictures, faces[k], [](const auto& p) -> const ui::ButtonFace& { return p.first; });
+        if (drawn != d.button_pictures.end()) {
+            picture = drawn->second;
+            continue;
+        }
+        auto image = std::make_shared<PackImage>();
+        image->width = image->height = size;
+        image->pixels = ui::draw_button(faces[k], size);
+        picture = image;
+        d.button_pictures.emplace_back(faces[k], picture);
+    }
+    d.button_faces = std::move(faces);
+    d.packs.set_own(std::move(pictures));
+}
+
 // What went wrong outside the picture since the last frame, said over it:
 // the game shows a save it couldn't write or a disc it can't read in its own
 // words at best, and an image that couldn't be written not at all. And the
@@ -1688,6 +1907,8 @@ void tell_troubles(Device& d) {
     switch (host::g_notice.exchange(host::Notice::None)) {
         case host::Notice::None: break;
         case host::Notice::SaveFailed: d.menu->banner("The game couldn't write its save: is the disk full or write-protected?"); break;
+        case host::Notice::SaveWaits: d.menu->banner("The disk doesn't take the save (full, locked, or its drive gone?). It is kept, and tried again until it's written."); break;
+        case host::Notice::SaveWritten: d.menu->banner("The save that had to wait is on the disk now."); break;
         case host::Notice::DiscGone: d.menu->banner("The game's files can't be read: is the drive they are on still connected?"); break;
         case host::Notice::ImageFailed: d.menu->banner("A picture couldn't be saved: is the disk full?"); break;
     }
@@ -1705,18 +1926,23 @@ void apply_settings(Device& d, const platform::Settings& s) {
     p.fsr3 = s.fsr3 != platform::Settings::Fsr3::Off;
     p.fsr3_ratio = platform::fsr3_ratio(s.fsr3);
     p.fsr3_fg = p.fsr3 && s.fsr3_fg;
+    p.occlusion = float(s.ambient_occlusion) / 100.0f, p.glow = float(s.glow) / 100.0f;
+    p.beside = float(s.beside) / 100.0f;
     p.look = gfx::Picture::Look(uint8_t(s.look));
     p.scanlines = float(s.scanlines) / 100.0f;
     p.mask = float(s.mask) / 100.0f;
     p.vsync = s.vsync;
     p.adaptive_vsync = s.adaptive_vsync;
     p.own_rotation = s.own_rotation;
+    p.exclusive = s.exclusive_fullscreen && !p.window_anew;  // (once the picture didn't reach the screen: no more in this run)
     p.brightness = float(s.brightness) / 100.0f, p.contrast = float(s.contrast) / 100.0f, p.gamma = float(s.gamma) / 100.0f;
     p.saturation = float(s.saturation) / 100.0f;
     p.colour_aid = gfx::Picture::ColourAid(uint8_t(s.colour_aid));
     p.low_latency = s.low_latency;
-    // Virtual time paces frames by the console's vblanks only.
-    d.frame_rate = host::clock::is_virtual() ? platform::Settings::FrameRate::Original : s.frame_rate;
+    // Virtual time paces frames by the console's vblanks, or at --virtual-rate.
+    d.frame_rate = !host::clock::is_virtual()     ? s.frame_rate
+                   : host::clock::virtual_rate() ? platform::Settings::FrameRate::Unlimited
+                                                 : platform::Settings::FrameRate::Original;
     p.aspect = d.aspect ? d.aspect : 16.0f / 9.0f;  // a new shape comes with the game's next frame (update_aspect)
     d.renderer->set_picture(p);
     d.renderer->set_anisotropy(s.anisotropy);
@@ -1757,7 +1983,8 @@ void apply_settings(Device& d, const platform::Settings& s) {
 void update_aspect(rt::Context& c, Device& d, bool settings_changed) {
     const platform::Settings* s = d.config.settings;
     if (!s || (!settings_changed && d.aspect && d.swaps % 64)) return;
-    const float screen = d.config.window ? d.config.window->screen_aspect() : 0.0f;
+    const auto [shown_w, shown_h] = dump_shown();  // (without a window, QILIN_DUMP_SHOWN's is the screen)
+    const float screen = d.config.window ? d.config.window->screen_aspect() : shown_w && shown_h ? float(shown_w) / float(shown_h) : 0.0f;
     const float aspect = game_aspect_ratio(platform::aspect_ratio(*s, screen));
     if (aspect != d.aspect) {
         set_game_aspect(mem(c), aspect, true);
@@ -1780,6 +2007,13 @@ void update_aspect(rt::Context& c, Device& d, bool settings_changed) {
     }
 }
 
+// The motors and the sound alone: under the settings menu, and in photo mode (play_frame), in which the game's clocks go on.
+void quiet(Device& d, bool on) {
+    if (on ? d.quiet++ > 0 : !d.quiet || --d.quiet > 0) return;
+    pause_audio(on);
+    if (d.config.input) d.config.input->pause_rumble(on);
+}
+
 // The game standing still: under the settings menu, and while the system
 // keeps the window's thread or the app away. The motors rest and take up the
 // game's rumble after (stopped, it stayed off until the game set it again),
@@ -1789,8 +2023,7 @@ void update_aspect(rt::Context& c, Device& d, bool settings_changed) {
 void stand_still(Device& d, bool on) {
     if (on) {
         if (d.still++) return;
-        if (d.config.input) d.config.input->pause_rumble(true);
-        pause_audio(true);
+        quiet(d, true);
         host::game_clock_pause(true);  // the time-stamp counter and KeTickCount
         d.still_from = host::clock::now();
         leave_out_sleep(d, d.still_from);  // (one before this: a sleep from here on is in the time away)
@@ -1798,8 +2031,7 @@ void stand_still(Device& d, bool on) {
     }
     if (!d.still || --d.still) return;
     host::game_clock_pause(false);
-    pause_audio(false);
-    if (d.config.input) d.config.input->pause_rumble(false);
+    quiet(d, false);
     leave_out(d, host::clock::now() - d.still_from);
 }
 
@@ -1825,12 +2057,31 @@ void pump_window(Device& d) {
 #if defined(QILIN_IOS)
     g_pumping = false;
 #endif
+    // Whether the player was told that quitting loses a save that waits for the
+    // disk. Once that one is written, a later one that waits is told of anew.
+    static bool told = false;
+    if (told && !host::save_waits_for_disk()) told = false;
     if (g_stop_asked || w->quit_requested() || (d.menu && d.menu->quit_requested())) {
-        // In the middle of a save: the game goes on until it has closed the
-        // file, two seconds at most (a file it keeps open).
+        // In the middle of a save, or with one that waits (a book found just
+        // after another save was lost): the game goes on until the file is
+        // closed, two seconds at most (a file it keeps open). The menu, under
+        // which it stands still, closes for it.
         static std::optional<std::chrono::steady_clock::time_point> asked;
         if (!asked) asked = std::chrono::steady_clock::now();
-        if (host::save_being_written() && std::chrono::steady_clock::now() - *asked < std::chrono::seconds(2)) return;
+        if (std::chrono::steady_clock::now() - *asked < std::chrono::seconds(2) && (host::save_unfinished(d.guest) || host::save_waits_for_disk())) {
+            if (d.menu && d.menu->open()) d.menu->close_and_save();
+            return;
+        }
+        // Progress the disk still doesn't take would be lost: said, once,
+        // and the window stays. Asked for again, it closes.
+        if (!g_stop_asked && d.menu && host::save_waits_for_disk() && !std::exchange(told, true)) {
+            asked.reset();
+            w->stay_open();
+            d.menu->stay_open();
+            d.menu->banner("Your last save isn't on the disk yet. Make room or connect its drive, or quit once more to leave without it.");
+            std::printf("qilin_run: asked to quit with a save the disk doesn't take: the window stays once\n");
+            return;
+        }
         // The window closed with the menu open: its changes are saved as
         // its own close saves them (they were lost).
         if (d.menu && d.menu->open()) d.menu->close_and_save();
@@ -2147,6 +2398,73 @@ void screenshot(Device& d) {
         else g_screenshot_done.compare_exchange_strong(none, 1);
     });
 }
+// What the player asked for of the scene they are in (play_tools.cpp), and what is shown of it; true: this frame is wanted as a picture.
+bool play_tools(rt::Context& c, Device& d) {
+    PlayAsk ask;
+    if (d.menu) ask = {d.menu->take_again(), d.menu->take_again_key(), d.menu->take_photo()};
+    PlayNow now = play_frame(c, ask);
+    if (now.photo != d.photo) {
+        quiet(d, d.photo = now.photo);
+        if (!now.photo && d.config.input) d.config.input->hold_until_released();  // the press that ended it isn't also the game's
+    }
+    if (!d.menu) return false;
+    if (now.said) d.menu->banner(ui::fill(now.said, {now.values[0], now.values[1]}));
+    d.menu->photo_mode(now.photo, now.words);
+    d.menu->scene_clock(std::move(now.clock), std::move(now.best), now.part_only);
+    d.menu->medal_in_reach(std::move(now.medal));
+    return now.take_picture;
+}
+// The part of the window the game's picture has.
+hud::Share window_share(const Device& d) {
+    using Scaling = platform::Settings::Scaling;
+    const platform::Settings* const s = d.config.settings;
+    if (!s || s->scaling == Scaling::Stretch) return {};
+    uint32_t w = 0, h = 0;
+    if (d.config.window) d.config.window->pixel_size(&w, &h);
+    return hud::picture_share(float(w), float(h), d.aspect, s->scaling == Scaling::Integer ? 480.0f : 0.0f);
+}
+// The sounds in the world for whoever can't hear them (show_sounds,
+// name_sounds) and the loudest foe's pulse (rumble_sounds). A run without a
+// window has no menu to draw the marks: the sound log says what they are.
+void see_sounds(const rt::Context& c, Device& d) {
+    const platform::Settings* const s = d.config.settings;
+    std::vector<SoundHeard> now;
+    if (s && (s->show_sounds || s->rumble_sounds) && !d.photo) now = sounds_heard();
+    else if (d.sounds_shown.empty()) return;
+    const PlayerView view = host::player_view(c);
+    const auto ms = uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(host::clock::now().time_since_epoch()).count());
+    if (s && s->rumble_sounds && view.in_play) {
+        SoundHeard foe;
+        for (const SoundHeard& m : now)
+            if (m.of.foe && std::fabs(m.azimuth) > host::SoundsShown::kInView && m.strength > foe.strength) foe = m;
+        if (const auto p = d.sound_pulses.next(foe.strength, foe.azimuth, ms); p.left || p.right) {
+            if (d.config.input) d.config.input->pulse(p.left, p.right, 160);
+            note_sound_log(strf("pulse: left %u right %u, for %s at %.0f", unsigned(p.left), unsigned(p.right), foe.of.name, double(foe.azimuth)));
+        }
+    }
+    if (!s || !s->show_sounds || d.photo || !view.in_room) d.sounds.clear(), d.sounds_shown.clear();
+    else d.sounds_shown = d.sounds.next(now, view.turned, view.goes_on, ms);
+    std::vector<ui::Menu::SoundMark> marks;
+    std::string said = "shown:";
+    for (SoundHeard& m : d.sounds_shown) {
+        if (!s->name_sounds) m.of = {};
+        marks.push_back({m.azimuth, m.strength, m.of.name, m.of.foe});
+        said += strf(" %s%s@%d", *m.of.name ? m.of.name : "-", m.of.foe ? "!" : "", int(std::lround(m.azimuth / 45.0f)) * 45);
+    }
+    if (said != d.sounds_said) note_sound_log(d.sounds_said = said);
+    if (d.menu) {
+        // Where the game's own numbers are in the window: the names keep off them.
+        const hud::Share share = window_share(d);
+        std::array<std::array<float, 4>, 4> corners{};
+        for (size_t k = 0; k < corners.size(); ++k) {
+            const hud::Rect& r = d.hud_corners[k];
+            if (r[1] > r[0]) corners[k] = {0.5f + (r[0] - 0.5f) * share.x, 0.5f + (r[1] - 0.5f) * share.x, 0.5f + (r[2] - 0.5f) * share.y, 0.5f + (r[3] - 0.5f) * share.y};
+        }
+        d.menu->hud_corners(corners);
+        d.menu->sound_marks(std::move(marks));
+    }
+}
+
 void screenshot_said(Device& d) {
     if (const int done = g_screenshot_done.exchange(0); done && d.menu) d.menu->screenshot_done(g_screenshot, done > 0);
 }
@@ -2157,7 +2475,8 @@ void screenshot_said(Device& d) {
 // device (the only kind CreateDevice makes here) COPY and BYPASSCOPY do
 // nothing (the copy is for a copy-swap device's separate front buffer) and
 // FINISH flips, so a swap without FINISH only returns the count.
-void next_fsr3_frame(Device& d);  // FSR 3's scene, at a Swap (with issue_draw)
+void next_scene(Device& d);  // the 3D scene's end, at a Swap (with issue_draw)
+void note_assembled_shaders(const rt::Context& c, Device& d);
 
 void swap(rt::Context& c) {
     Device& d = device("D3DDevice_Swap");
@@ -2168,39 +2487,34 @@ void swap(rt::Context& c) {
         return;
     }
     if (!host::scene_tour_frame(c) && !g_stop_asked) stop_run(d);  // (--visit's scenes are done)
+    note_assembled_shaders(c, d);
     const uint32_t old_back = d.frame_buffers[d.renderer->back_index()];
     if (!d.cpu_frames.empty()) flush_cpu_frames(c, d);
     d.cpu_frames.clear();  // a lock lasts until the next Swap
+    const bool picture = play_tools(c, d);
     // The storybook's skip (story_skip.cpp): not while the settings menu is up (the game's paused under it).
     if (!d.menu || !d.menu->open()) {
         const bool prompt = host::story_skip_frame(c, host::a_held_anywhere());
         if (d.menu) {
             d.menu->skip_prompt(prompt);
-            std::vector<ui::Menu::SoundMark> marks;
-            const platform::Settings* const s = d.config.settings;
-            SoundMark foe{0, 0};
-            for (const SoundMark& m : sound_marks()) {
-                if (s && s->show_sounds) marks.push_back({m.azimuth, m.strength, s->name_sounds ? m.who : "", s->name_sounds && m.foe});
-                if (m.foe && std::fabs(m.azimuth) > 40.0f && m.strength > foe.strength) foe = m;
-            }
-            d.menu->sound_marks(std::move(marks));
             std::vector<ui::Menu::GhoulMark> ghouls;
-            uint32_t w = 0, h = 0;
-            if (d.config.window) d.config.window->pixel_size(&w, &h);
-            using Scaling = platform::Settings::Scaling;
-            const hud::Share share = !s || s->scaling == Scaling::Stretch ? hud::Share{}
-                                     : hud::picture_share(float(w), float(h), d.aspect, s->scaling == Scaling::Integer ? 480.0f : 0.0f);
+            const hud::Share share = window_share(d);
             for (const GhoulMark& m : take_ghoul_marks()) ghouls.push_back({0.5f + (m.x - 0.5f) * share.x, 0.5f + (m.y - 0.5f) * share.y, m.reaper});
             d.menu->ghoul_marks(std::move(ghouls));
-            if (s && s->rumble_sounds && d.config.input) {
-                const auto now = uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
-                if (const auto p = d.sound_pulses.next(foe.strength, foe.azimuth, now); p.left || p.right) d.config.input->pulse(p.left, p.right, 160);
-            }
+            std::optional<ui::Menu::WayMark> way;
+            if (const auto m = take_way_mark()) way = {0.5f + (m->x - 0.5f) * share.x, 0.5f + (m->y - 0.5f) * share.y, m->outside};
+            d.menu->way_mark(way);
         }
+        see_sounds(c, d);
     }
     if (d.menu) d.menu->tick();  // what's drawn over this frame (the hint, the frame rate counter, the skip prompt)
     const auto present_from = std::chrono::steady_clock::now();
-    next_fsr3_frame(d);
+    next_scene(d);
+    if (!host::japan_layout()) {
+        constexpr uint32_t kLevelOn = 0x5493E0, kBookPage = 0x4DE9AC, kLoadingScreen = 0x54632C;  // (as in comfort.cpp and loading.cpp)
+        d.scene.book = !ld(c, kLevelOn) || ld(c, kBookPage) || ld(c, kLoadingScreen);
+    }
+    give_across(d);
     d.renderer->present();
     if (d.menu && d.config.settings && d.config.settings->performance_overlay) {
         const auto now = std::chrono::steady_clock::now();
@@ -2229,10 +2543,17 @@ void swap(rt::Context& c) {
     }
     ++d.swaps;
     measure_swap_rate(d);
-    if (d.menu && d.menu->take_screenshot()) screenshot(d);
+    if (d.menu && (d.menu->take_screenshot() || picture)) screenshot(d);
     screenshot_said(d);
+    // The picture in the window but not on the screen: its images made anew, the desktop's for certain.
+    if (d.config.window && d.config.window->take_unseen()) {
+        ++d.picture.window_anew, d.picture.exclusive = false;
+        d.renderer->set_picture(d.picture);
+        std::printf("qilin_run: the window's images are made again, borderless; if the picture is there now, set exclusive_fullscreen = off\n");
+    }
     const bool reload_packs = d.menu && d.menu->take_reload_textures();
     if (reload_packs) d.packs.reload();
+    give_buttons(d);
     d.packs.update();  // (texture packs: the settings' changes, and the replacements read since)
     if (reload_packs) d.menu->banner(d.packs.found());
     d.pack_bytes = 0;
@@ -2252,6 +2573,10 @@ void swap(rt::Context& c) {
             const SoundStatus s = sound_status();
             return ui::Menu::SoundNow{s.device, s.rate, s.channels, s.kept_ms, s.ran_dry};
         };
+        m->play_tools = !japan_layout();
+        m->scene_times = best_scene_times;
+        if (!japan_layout()) m->last_messages = [] { return host::last_messages(); };
+        m->forget_times = forget_scene_times;
         if (m->ok()) d.menu = std::move(m);
     }
     // The menu open: the game stands still under it. Its frame is shown again
@@ -2275,11 +2600,28 @@ void swap(rt::Context& c) {
         if (d.config.input) d.config.input->hold_until_released();  // the press that closed the menu isn't also the game's
     }
     update_aspect(c, d, std::exchange(d.settings_changed, false));
+    // The HUD keeps to the lines it had in play until the pause menu's words,
+    // which fly off over it for eight of the game's frames once the menu is
+    // closed, are gone (a second at the most: the HUD may have changed).
+    if (on_pause_page(c)) {
+        if (!d.hud_paused) d.flat_in_play = d.flat_before;
+        d.hud_paused = true, d.hud_closing = 0;
+    } else if (d.hud_paused && !d.hud_closing) {
+        d.hud_closing = d.swaps;
+    }
+    if (d.hud_closing && (d.swaps - d.hud_closing > 60 || std::ranges::all_of(d.flat_now, [&](const hud::Rect& r) { return hud::one_of(r, d.flat_in_play, 640); })))
+        d.hud_paused = false, d.hud_closing = 0;
     d.flat_before.swap(d.flat_now);
     d.flat_now.clear();
     d.floor_projections = 0;
     sweep_textures(c.mem, d);
-    age_vertex_runs(d, swaps_for(d, 120));  // runs not drawn for 4 seconds leave the vertex arena
+    // Runs not drawn for 4 seconds leave the vertex arena; a third of one
+    // while the game goes from one scene to the next, whose first frames would
+    // find the arena full of the last one's, or fill pieces of it not made yet.
+    const bool between = ld(c, host::layout_address(kLoaderState)) != 1;
+    if (between && !d.between_scenes) d.track.loaded.clear();
+    d.between_scenes = between;
+    age_vertex_runs(d, swaps_for(d, between ? 10 : 120), between ? 16 : 64);
     // A render target that was the back buffer becomes the new one (the
     // device's internal reference moves with it).
     if (ld(c, g_device_storage + host::device_offset(kDevRenderTarget)) == old_back) {
@@ -2329,6 +2671,7 @@ void swap(rt::Context& c) {
     }
     if (g_recorded_watched) trace_line(strf("casters %u ", d.swaps - 1) + host::shadow_report(c));
     deliver_frame(d);
+    d.hud_corners = {};
     test_run(d);
     capture_step(c, d);
     if (const bool traced = trace_draws(d); traced != g_recorded_watched) d.renderer->watch_recorded(g_recorded_watched = traced);
@@ -2638,26 +2981,6 @@ void notice_once(Device& d, const std::string& what) {
 
 // ---- Vertices: each hardware attribute as vec4 floats, NV2A formats
 // converted as the hardware reads them; missing components (0, 0, 0, 1).
-// An allocator whose resize leaves new floats as they are: every caller
-// writes them all at once (convert_attribute_run), and zeroing them first
-// was a frame's worth of memset for a large mesh drawn once (the save).
-template <class T>
-struct UninitAllocator : std::allocator<T> {
-    template <class U>
-    struct rebind {
-        using other = UninitAllocator<U>;
-    };
-    UninitAllocator() = default;
-    template <class U>
-    UninitAllocator(const UninitAllocator<U>&) {}
-    template <class U, class... Args>
-    void construct(U* p, Args&&... args) {
-        if constexpr (sizeof...(Args) == 0) ::new (static_cast<void*>(p)) U;
-        else ::new (static_cast<void*>(p)) U(std::forward<Args>(args)...);
-    }
-};
-using Floats = std::vector<float, UninitAllocator<float>>;
-
 struct Vertices {
     uint32_t count = 0, mask = 0;
     // The attributes' floats, in one block of their own: a draw's Vertices
@@ -2904,6 +3227,19 @@ constexpr uint32_t kUnstableChanges = 3, kUnstableSwaps = 300;
 void forget_vertex_run(Device& d, Device::VertexRun& r) {
     if (r.vertices) d.renderer->arena_free(r.first, r.vertices);
     r.vertices = 0;
+    if (r.whole) --r.whole->runs, r.whole = nullptr;
+}
+void forget_whole_buffer(Device& d, Device::WholeBuffer& w) {
+    if (w.room && w.room.use_count() == 1) d.renderer->arena_free(w.room->first, w.room->vertices);
+    w.room.reset(), w.count = 0;
+}
+void age_whole_buffers(Device& d, uint32_t idle) {
+    for (auto it = d.whole_buffers.begin(); it != d.whole_buffers.end();) {
+        Device::WholeBuffer& w = it->second;
+        if (d.swaps - w.used > idle) forget_whole_buffer(d, w);
+        if (!w.room && !w.runs) it = d.whole_buffers.erase(it);
+        else ++it;
+    }
 }
 
 // Frames for a time given in the console's (30 a second): as many more as are
@@ -2924,12 +3260,14 @@ void measure_swap_rate(Device& d) {
 // Runs not drawn lately leave the arena: all of them looked at under
 // pressure, and a 64th at each Swap (the whole map and the index made again
 // every 64th frame took a few milliseconds of that frame).
-void age_vertex_runs(Device& d, uint32_t idle) {
+// (`parts`: 64, or fewer to have looked at all of them sooner.)
+void age_vertex_runs(Device& d, uint32_t idle, uint32_t parts) {
+    if (d.swaps % 8 == 0) age_whole_buffers(d, idle);
     if (d.vertex_runs.empty()) return;
     const size_t buckets = d.vertex_runs.bucket_count();
     thread_local std::vector<uint64_t> going;
     going.clear();
-    for (size_t n = buckets / 64 + 1; n; --n) {
+    for (size_t n = buckets / parts + 1; n; --n) {
         d.run_bucket = (d.run_bucket + 1) % buckets;
         for (auto it = d.vertex_runs.begin(d.run_bucket); it != d.vertex_runs.end(d.run_bucket); ++it) {
             if (d.swaps - it->second.used <= idle) continue;
@@ -2952,6 +3290,23 @@ void sweep_vertex_runs(Device& d, uint32_t idle) {
         }
     }
     if (erased) d.last_run = nullptr, d.run_index.rebuild(d.vertex_runs);
+    age_whole_buffers(d, idle);
+}
+// Room in the arena for `count` vertices, or none now.
+bool arena_room(Device& d, uint32_t count, uint32_t* first) {
+    if (d.renderer->arena_alloc(count, first)) return true;
+    // Dynamic meshes fill the arena in the mansion. Scanning every
+    // cached run for every failed allocation then makes a frame
+    // quadratic in its draws. Runs age only at Swap, so one pressure
+    // sweep per frame finds everything this frame can evict. Frees
+    // are GPU-deferred: retrying immediately cannot use their space.
+    if (d.vertex_pressure_sweep != d.swaps) {
+        d.vertex_pressure_sweep = d.swaps;
+        ++d.vertex_pressure_sweeps;
+        sweep_vertex_runs(d, 2);
+    }
+    ++d.arena_full;
+    return false;
 }
 
 // One stream's attributes for a run of vertices from the vertex arena:
@@ -2999,6 +3354,87 @@ bool check_settled() {
     return on;
 }
 
+// How many vertices from `at` on there can be before the next buffer read
+// with this one, of `bytes` each, `stride` apart; `none` where nothing says.
+uint64_t vertices_to_next(const Device& d, uint32_t base, uint32_t at, uint32_t stride, uint32_t bytes, uint64_t none) {
+    const auto next = d.track.loaded.upper_bound(base);
+    return next == d.track.loaded.end() || *next < uint64_t(at) + bytes ? none : (*next - at - bytes) / stride + 1;
+}
+uint64_t whole_key(uint32_t at, uint32_t stride, uint64_t layout) { return (uint64_t(at) << 32 | stride) * 0x9E3779B97F4A7C15ull ^ layout; }
+// The whole buffer a run is drawn of (Device::WholeBuffer), converted as far
+// as the run goes at least: to the end of the shortest of the buffers this
+// draw reads side by side (each ends where the next one begins, or before),
+// if that is within a piece of the arena, else twice as far as before. Null
+// where the run needs room of its own.
+constexpr uint32_t kMostWhole = 1u << 17;  // (a piece of the arena)
+Device::WholeBuffer* whole_buffer(rt::Context& c, Device& d, const VertexLayout& vl, uint32_t stream, Device::VertexRun& r) {
+    if (!r.whole) {
+        if (r.at < r.base) return nullptr;
+        const uint32_t at = r.base + (r.at - r.base) % r.stride, from = (r.at - at) / r.stride;
+        if (uint64_t(from) + r.count > kMostWhole) return nullptr;
+        Device::WholeBuffer& w = d.whole_buffers[whole_key(at, r.stride, r.layout)];
+        if (!w.stride) w.at = at, w.stride = r.stride, w.layout = r.layout;
+        if (w.at != at || w.stride != r.stride || w.layout != r.layout || w.refused_until > d.swaps) return nullptr;
+        forget_vertex_run(d, r);  // (room of its own, from before)
+        r.first = from;
+        r.whole = &w, ++w.runs;
+    }
+    Device::WholeBuffer& w = *r.whole;
+    const uint32_t end = r.first + r.count;
+    const bool same = w.room && buffer_since(d, *r.buffer, w.seen) == Since::Same;
+    if (same && end <= w.count) {
+        w.used = d.swaps;
+        return &w;
+    }
+    if (w.refused_until > d.swaps) return nullptr;
+    const uint32_t fed = vl.streams[stream].slots, hi = vl.streams[stream].hi;
+    // What the draw's other streams say: where they end, and whether one has
+    // room at these very indices, whose attributes aren't this one's.
+    constexpr uint64_t kNone = UINT64_MAX;
+    const uint32_t index = (r.at - r.base - ld(c, g_stream_table + 12 * stream + 4)) / r.stride;  // the run's first, as the draw counts them
+    uint64_t fit = vertices_to_next(d, r.base, r.at, r.stride, hi, kNone);
+    std::array<std::shared_ptr<Device::WholeRoom>, 16> beside;
+    for (uint32_t bits = vl.used & ~(1u << stream); bits; bits &= bits - 1) {
+        const uint32_t s = uint32_t(std::countr_zero(bits)), entry = g_stream_table + 12 * s;
+        const uint32_t stride = ld(c, entry), vb = ld(c, entry + 8), data = vb ? ld(c, vb + 4) : 0;
+        const auto other = d.track.buffers.find(data);
+        if (!stride || !vb || other == d.track.buffers.end() || !other->second.loaded) continue;
+        const uint32_t at = data + ld(c, entry + 4) + stride * index;
+        if (const uint64_t its = vertices_to_next(d, data, at, stride, vl.streams[s].hi, kNone); its >= r.count) fit = std::min(fit, its);
+        const uint32_t from = (at - data) / stride;
+        const auto w2 = d.whole_buffers.find(whole_key(at - from * stride, stride, vl.streams[s].hash));
+        if (from == r.first && w2 != d.whole_buffers.end()) beside[s] = w2->second.room;
+    }
+    uint32_t count = std::max(end, same ? std::min(w.count * 2, kMostWhole) : 0u);
+    if (fit != kNone && r.first + fit >= end && r.first + fit <= kMostWhole) count = std::max(uint32_t(r.first + fit), same ? w.count : 0u);
+    if (uint64_t(w.at) + uint64_t(w.stride) * (count - 1) + hi > std::min<uint64_t>(c.mem_size, rt::g_ram_size)) count = end;  // (RAM's end; past it only what is committed can be read)
+    forget_whole_buffer(d, w);
+    for (const auto& room : beside)
+        if (room && !(room->attributes & fed) && room->vertices >= end) {
+            w.room = room, count = std::min(count, room->vertices);
+            break;
+        }
+    if (!w.room) {
+        beside = {};  // (arena_room may give rooms back: held here as well, one would be lost)
+        uint32_t first = 0;
+        if (!arena_room(d, count, &first)) {
+            w.refused_until = d.swaps + kUnstableSwaps;
+            return nullptr;
+        }
+        w.room = std::make_shared<Device::WholeRoom>(Device::WholeRoom{first, count, 0});
+    }
+    w.room->attributes |= fed;
+    w.count = count, w.used = d.swaps, w.seen = d.track.gen;
+    const std::array<Slot, 16>& sl = vl.slots;
+    const uint8_t* const from = mem(c).base + w.at;
+    for (uint32_t bits = fed; bits; bits &= bits - 1) {
+        const uint32_t n = uint32_t(std::countr_zero(bits));
+        convert_attribute_run(from + sl[n].offset, w.stride, count, sl[n].format, d.renderer->arena_attribute(n, w.room->first));
+    }
+    if (check_tracking()) w.src.assign(from, from + size_t(w.stride) * (count - 1) + hi);
+    return &w;
+}
+
 bool stream_from_arena(rt::Context& c, Device& d, const VertexLayout& vl, uint32_t stream, uint32_t base, uint32_t stream_at,
                        uint32_t stride, uint32_t count, Vertices& v) {
     static const bool off = [] { const char* e = std::getenv("QILIN_NO_VERTEX_CACHE"); return e && *e == '1'; }();
@@ -3020,10 +3456,17 @@ bool stream_from_arena(rt::Context& c, Device& d, const VertexLayout& vl, uint32
     // frame's draws (about 1,500), the scenery's included, were converted
     // for their draw only, every frame. Its first frame a run is converted
     // for each draw, as a run without room is.
+    // A run of a buffer read from the disc and never locked is a scene's own,
+    // drawn in every frame it is in sight: it is kept at once, in the whole
+    // buffer's room (whole_buffer). A large room's first frame converted all
+    // of them for their draws alone, 25 ms of copying them to the render
+    // thread, and its second once more.
     // (The run through the flat index: Device::RunIndex.)
     Device::VertexRun* run = d.run_index.find(key);
     if (!run) {
-        if (!d.run_candidates.again(key, d.swaps)) return ++d.runs_turned_away, false;
+        const auto buffer = d.track.buffers.find(base);
+        const bool loaded = buffer != d.track.buffers.end() && buffer->second.loaded && buffer->second.locked != d.swaps;
+        if (!loaded && !d.run_candidates.again(key, d.swaps)) return ++d.runs_turned_away, false;
         ++d.runs_admitted;
         run = &d.vertex_runs.try_emplace(key).first->second;
         d.run_index.add(key, run);
@@ -3035,9 +3478,9 @@ bool stream_from_arena(rt::Context& c, Device& d, const VertexLayout& vl, uint32
     if (d.last_run && d.last_run != run) d.last_run->next = {key, run, r.buffer};
     d.last_run = run;
     if (r.next.run) d.run_index.prefetch(r.next.key), prefetch(r.next.run), prefetch(r.next.buffer);
-    auto from_arena = [&] {
+    auto from_arena = [&](uint32_t first) {
         v.mask |= fed;
-        for (uint32_t bits = fed; bits; bits &= bits - 1) v.arena[std::countr_zero(bits)] = r.first;
+        for (uint32_t bits = fed; bits; bits &= bits - 1) v.arena[std::countr_zero(bits)] = first;
         if (fed & 1) v.positions = mem(c).base + stream_at + sl[0].offset, v.position_stride = stride, v.position_format = sl[0].format;
         return true;
     };
@@ -3049,6 +3492,13 @@ bool stream_from_arena(rt::Context& c, Device& d, const VertexLayout& vl, uint32
     }
     if (!r.buffer) r.buffer = &d.track.buffers[base];
     r.used = d.swaps;
+    if (r.buffer->loaded && r.buffer->locked != d.swaps && stride && d.track.exact && !r.buffer->foreign) {
+        if (const Device::WholeBuffer* w = whole_buffer(c, d, vl, stream, r)) {
+            if (check_tracking() && std::memcmp(w->src.data() + (src_at - w->at), src, size_t(span)) != 0) tracking_missed(d, "a whole vertex buffer", stream_at);
+            return from_arena(w->room->first + r.first);
+        }
+    }
+    if (r.whole) forget_vertex_run(d, r);  // (locked since, or no room for all of it)
     if (r.unstable_until > d.swaps) return false;
     // Compared again only after a lock or registration of its vertex buffer
     // (what the CPU writes, above). Where the tracking can't say, as below.
@@ -3057,7 +3507,7 @@ bool stream_from_arena(rt::Context& c, Device& d, const VertexLayout& vl, uint32
     // (Nearly every draw: nothing further to look at.)
     if (since == Since::Same && r.vertices && !stats && !check_tracking() && !check_settled()) {
         r.changes = 0;
-        return from_arena();
+        return from_arena(r.first);
     }
     if (since == Since::Same && check_tracking() && (r.src.size() != span || std::memcmp(r.src.data(), src, size_t(span)) != 0))
         tracking_missed(d, "a vertex run", stream_at);
@@ -3108,19 +3558,7 @@ bool stream_from_arena(rt::Context& c, Device& d, const VertexLayout& vl, uint32
         // Converted afresh into new vertices (the old may still be read by
         // draws in flight), each attribute into its plane at the same index.
         forget_vertex_run(d, r);
-        if (!d.renderer->arena_alloc(count, &r.first)) {
-            // Dynamic meshes fill the arena in the mansion. Scanning every
-            // cached run for every failed allocation then makes a frame
-            // quadratic in its draws. Runs age only at Swap, so one pressure
-            // sweep per frame finds everything this frame can evict. Frees
-            // are GPU-deferred: retrying immediately cannot use their space.
-            if (d.vertex_pressure_sweep != d.swaps) {
-                d.vertex_pressure_sweep = d.swaps;
-                ++d.vertex_pressure_sweeps;
-                sweep_vertex_runs(d, 2);
-            }
-            return ++d.arena_full, false;
-        }
+        if (!arena_room(d, count, &r.first)) return false;
         r.vertices = count;
         for (uint32_t bits = fed; bits; bits &= bits - 1) {
             const uint32_t n = uint32_t(std::countr_zero(bits));
@@ -3130,7 +3568,7 @@ bool stream_from_arena(rt::Context& c, Device& d, const VertexLayout& vl, uint32
         r.sample = sample_bytes(src, span);
         r.seen = buffer_vouched(d, *r.buffer, since);
     }
-    return from_arena();
+    return from_arena(r.first);
 }
 
 Vertices vertex_arrays(rt::Context& c, const char* fn, uint32_t base, uint32_t first, uint32_t count) {
@@ -3235,32 +3673,6 @@ gfx::Primitive convert_primitive(const char* fn, uint32_t prim, std::vector<uint
     }
     done();
     return gfx::Primitive::Triangles;
-}
-
-// Four independent lanes over 32-byte blocks (a serial chain of multiplies
-// is bound by their latency; the lanes overlap), folded into h, then the
-// rest 8 bytes at a time.
-uint64_t hash_bytes(const uint8_t* p, size_t n, uint64_t h = 0x9E3779B97F4A7C15ull) {
-    size_t i = 0;
-    if (n >= 64) {
-        uint64_t lane[4] = {h, h ^ 0x632BE59BD9B4E019ull, h ^ 0x85EBCA77C2B2AE63ull, h ^ 0x27D4EB2F165667C5ull};
-        for (; i + 32 <= n; i += 32)
-            for (int k = 0; k < 4; ++k) {
-                uint64_t w;
-                std::memcpy(&w, p + i + 8 * k, 8);
-                lane[k] = (lane[k] ^ w) * 0xFF51AFD7ED558CCDull;
-                lane[k] ^= lane[k] >> 32;
-            }
-        for (int k = 0; k < 4; ++k) h = (h ^ lane[k]) * 0xC4CEB9FE1A85EC53ull, h ^= h >> 29;
-    }
-    for (; i + 8 <= n; i += 8) {
-        uint64_t w;
-        std::memcpy(&w, p + i, 8);
-        h = (h ^ w) * 0xFF51AFD7ED558CCDull;
-        h ^= h >> 32;
-    }
-    for (; i < n; ++i) h = (h ^ p[i]) * 0x100000001B3ull;
-    return h ^ n;
 }
 
 // A byte over 255 as a float, from a table (the same values: 19 colours a
@@ -3454,7 +3866,7 @@ const Device::CachedTexture* stage_texture(rt::Context& c, Device& d, const char
     // doesn't touch it (dumping switched) or until its file has been read
     // again: Reload, or another largest size, showed the game's own textures
     // for as long as the whole pack took to read.
-    if (e.id && e.pack_replaced && e.pack_generation != d.packs.generation() && d.packs.has(e.pack_name)) {
+    if (e.id && e.pack_replaced && e.pack_generation != d.packs.generation() && !e.pack_own && !d.packs.own(e.pack_name) && d.packs.has(e.pack_name)) {
         const bool current = e.pack_pictures == d.packs.pictures();
         if ((current || !pack_room || !d.packs.ready(e.pack_name)) && e.texels.size() == shape.bytes && std::memcmp(e.texels.data(), texels, shape.bytes) == 0) {
             if (!current && !d.packs.ready(e.pack_name)) (void)d.packs.replacement(e.pack_name, shape.levels > 1);  // (asked for)
@@ -3470,6 +3882,7 @@ const Device::CachedTexture* stage_texture(rt::Context& c, Device& d, const char
     const bool packs_again = e.id && ((e.pack_generation != d.packs.generation() && (d.packs.active() || e.pack_replaced)) ||
                                       (!e.pack_waiting.empty() && pack_room && d.packs.ready(e.pack_waiting)) ||
                                       (e.pack_replaced && !e.pack_waiting.empty() && d.packs.failed(e.pack_waiting)) ||
+                                      (e.pack_own && e.pack_own != d.packs.own_generation()) ||
                                       (e.pack_undumped && d.packs.dump_room(size_t(e.width) * e.height * 4)));
     if (!packs_again && since == Since::Same) {
         if (check_tracking() && std::memcmp(e.texels.data(), texels, shape.bytes) != 0) tracking_missed(d, "a texture", data);
@@ -3488,19 +3901,23 @@ const Device::CachedTexture* stage_texture(rt::Context& c, Device& d, const char
     if (!same) {
         e.changed = d.swaps;
         // DXT blocks go to the GPU as they are where it samples BC1-3 (a
-        // quarter or an eighth of the memory, and no decoding here).
+        // quarter or an eighth of the memory, and no decoding here), from
+        // the copy kept to compare with: a scene's first frame has 6 to 10 MB
+        // of them, each in new memory.
+        e.texels.assign(texels, texels + shape.bytes);
         gfx::TextureData t = shape.compressed && shape.depth == 1 && d.renderer->takes_blocks()
-                                 ? gfx::texture_blocks(shape, texels)
+                                 ? gfx::texture_blocks(shape, e.texels.data(), e.texels.bytes)
                                  : gfx::decode_texture(shape, texels, palette);
         // Texture packs: a 2D texture the hardware addresses by normalised
         // coordinates (not a cube, volume or linear one), by the hash of its
         // texels, header words and palette: drawn as its replacement once
         // that is ready, else dumped (once) if dumping is on.
-        e.pack_generation = d.packs.generation(), e.pack_waiting.clear(), e.pack_replaced = e.pack_undumped = false, e.level_shift = 0;
+        e.pack_generation = d.packs.generation(), e.pack_waiting.clear(), e.pack_replaced = e.pack_undumped = false, e.level_shift = 0, e.pack_own = 0;
         if (e.id && !packs_again) e.pack_churn = d.swaps - e.pack_changed <= 30 ? e.pack_churn + 1 : 0, e.pack_changed = d.swaps;
         if (d.packs.active() && t.faces == 1 && t.depth == 1 && !t.linear) {
             const std::string name =
                 pack_name(t.width, t.height, pack_key(pack_bytes_hash(texels, shape.bytes), format, size, palette ? pack_bytes_hash(palette, kPaletteBytes) : 0));
+            if (d.packs.own(name)) e.pack_own = d.packs.own_generation();
             if (d.packs.has(name)) {
                 // (No room this frame: asked for all the same, so it's read meanwhile.)
                 const auto p = pack_room || !d.packs.ready(name) ? d.packs.replacement(name, t.levels > 1) : nullptr;
@@ -3534,7 +3951,6 @@ const Device::CachedTexture* stage_texture(rt::Context& c, Device& d, const char
                 e.pack_undumped = !d.packs.dump(name, t.width, t.height, std::move(first));
             }
         }
-        e.texels.assign(texels, texels + shape.bytes);
         e.sample = sample_bytes(texels, shape.bytes);
         e.data = data, e.palettized = shape.palettized;
         e.dims = t.dims(), e.linear = t.linear, e.width = t.width, e.height = t.height, e.depth = t.depth;
@@ -3603,7 +4019,6 @@ void viewport_constants(rt::Context& c, float scale[4], float offset[4]) {
 }
 
 // ---------------------------------------------------------------- render targets
-uint64_t hash_bytes(const uint8_t* p, size_t n, uint64_t h);
 std::pair<uint32_t, uint32_t> surface_size(const rt::Context& c, uint32_t surf);
 
 // ---------------------------------------------------------------- CPU frames
@@ -4035,138 +4450,53 @@ FixedFunction fixed_function_program(rt::Context& c, const Device& dv, const cha
 
     FixedFunction f;
     const bool point_scale = points && rs(kRsPointScaleEnable);
-    f.key = 0xF1F0000000000000ull | uint64_t(fvf) | uint64_t(fog_gen) << 32 | uint64_t(points) << 36 | uint64_t(point_scale) << 37;
+    f.key = fixed_function_key(fvf, fog_gen, points, point_scale);
     if (const auto it = dv.shaders.find(f.key ^ mask_bits); it != dv.shaders.end() && !it->second.empty()) return f;
-    auto input = [](uint8_t i) { Operand o; o.kind = Src::Input; o.index = i; return o; };
-    auto temp = [](uint8_t i) { Operand o; o.kind = Src::Temp; o.index = i; return o; };
-    auto konst = [] { Operand o; o.kind = Src::Const; return o; };
-    auto out = [](Instruction& in, uint8_t address, uint8_t mask) { in.out_address = address, in.out_mask = mask; };
-    for (uint8_t row = 0; row < 4; ++row) {  // dp4 oPos.<row>, v0, c<row>
-        Instruction in;
-        in.mac = Mac::Dp4, in.a = input(0), in.b = konst(), in.constant = row;
-        out(in, kPos, uint8_t(8 >> row));
-        f.program.code.push_back(in);
-    }
-    {  // mul oPos.xyz, r12, c-38 + rcc r1.x, r12.w
-        Instruction in;
-        in.mac = Mac::Mul, in.a = temp(12), in.b = konst(), in.constant = 58;
-        in.ilu = Ilu::Rcc, in.c = temp(12);
-        for (auto& s : in.c.swizzle) s = 3;
-        in.ilu_temp_mask = 8;
-        out(in, kPos, 0xE);
-        f.program.code.push_back(in);
-    }
-    {  // mad oPos.xyz, r12, r1.x, c-37
-        Instruction in;
-        in.mac = Mac::Mad, in.a = temp(12), in.b = temp(1), in.c = konst(), in.constant = 59;
-        for (auto& s : in.b.swizzle) s = 0;
-        out(in, kPos, 0xE);
-        f.program.code.push_back(in);
-    }
-    auto mov = [&](uint8_t address, uint8_t from) {
-        Instruction in;
-        in.mac = Mac::Mov, in.a = input(from);
-        out(in, address, 0xF);
-        f.program.code.push_back(in);
-    };
-    mov(kD0, 3);  // the vertices' colours, or the registers' (absent_colour_registers)
-    mov(kD1, 4);
-    if (fog_gen == 0) {  // mov oFog.x, v4.w
-        Instruction in;
-        in.mac = Mac::Mov, in.a = input(4);
-        for (auto& s : in.a.swizzle) s = 3;
-        out(in, kFog, 8);
-        f.program.code.push_back(in);
-    } else if (fog_gen != 3) {
-        for (uint8_t row = 0; row < 3; ++row) {  // dp4 r2.<row>, v0, c<4 + row>: the eye-space position
-            Instruction in;
-            in.mac = Mac::Dp4, in.a = input(0), in.b = konst(), in.constant = uint8_t(4 + row);
-            in.temp = 2, in.mac_temp_mask = uint8_t(8 >> row);
-            f.program.code.push_back(in);
-        }
-        Instruction in;
-        if (fog_gen == 2) {  // mov oFog.x, r2.z
-            in.mac = Mac::Mov, in.a = temp(2);
-            for (auto& s : in.a.swizzle) s = 2;
-        } else {  // dp3 r3.x, r2, r2 + rsq r1.x, r3.x, then mul oFog.x, r3.x, r1.x
-            Instruction d;
-            d.mac = Mac::Dp3, d.a = temp(2), d.b = temp(2);
-            d.temp = 3, d.mac_temp_mask = 8;
-            f.program.code.push_back(d);
-            Instruction r;
-            r.ilu = Ilu::Rsq, r.c = temp(3), r.temp = 1;  // the ILU alone: writes the instruction's temporary
-            for (auto& s : r.c.swizzle) s = 0;
-            r.ilu_temp_mask = 8;
-            f.program.code.push_back(r);
-            in.mac = Mac::Mul, in.a = temp(3), in.b = temp(1);
-            for (auto& s : in.a.swizzle) s = 0;
-            for (auto& s : in.b.swizzle) s = 0;
-        }
-        out(in, kFog, 8);
-        f.program.code.push_back(in);
-    }
-    if (points) {
-        // The point size (point_constants): D3DRS_POINTSIZE in pixels, or
-        // with D3DRS_POINTSCALEENABLE the viewport height × the size ×
-        // 1/sqrt(A + B·d + C·d²), d the distance to the eye; either way
-        // clamped to D3DRS_POINTSIZE_MIN and _MAX, as the NV2A's point
-        // parameters (LazySetPointParams, 0x1783E0) have it.
-        Operand size = konst();
-        for (auto& s : size.swizzle) s = 0;
-        if (point_scale) {
-            for (uint8_t row = 0; row < 3; ++row) {  // dp4 r2.<row>, v0, c<4 + row>
-                Instruction in;
-                in.mac = Mac::Dp4, in.a = input(0), in.b = konst(), in.constant = uint8_t(4 + row);
-                in.temp = 2, in.mac_temp_mask = uint8_t(8 >> row);
-                f.program.code.push_back(in);
-            }
-            Instruction d2;  // dp3 r3.x, r2, r2
-            d2.mac = Mac::Dp3, d2.a = temp(2), d2.b = temp(2), d2.temp = 3, d2.mac_temp_mask = 8;
-            f.program.code.push_back(d2);
-            Instruction inv;  // rsq r1.x, r3.x
-            inv.ilu = Ilu::Rsq, inv.c = temp(3), inv.temp = 1, inv.ilu_temp_mask = 8;
-            for (auto& s : inv.c.swizzle) s = 0;
-            f.program.code.push_back(inv);
-            Instruction dist;  // mul r3.y, r3.x, r1.x: d
-            dist.mac = Mac::Mul, dist.a = temp(3), dist.b = temp(1), dist.temp = 3, dist.mac_temp_mask = 4;
-            for (auto& s : dist.a.swizzle) s = 0;
-            for (auto& s : dist.b.swizzle) s = 0;
-            f.program.code.push_back(dist);
-            Instruction mov0;  // mov r3.z, c9.w (0)
-            mov0.mac = Mac::Mov, mov0.a = konst(), mov0.constant = 9, mov0.temp = 3, mov0.mac_temp_mask = 2;
-            for (auto& s : mov0.a.swizzle) s = 3;
-            f.program.code.push_back(mov0);
-            Instruction att;  // dph r4.x, r3.xyz, c8: C·d² + B·d + A
-            att.mac = Mac::Dph, att.a = temp(3), att.b = konst(), att.constant = 8, att.temp = 4, att.mac_temp_mask = 8;
-            f.program.code.push_back(att);
-            Instruction root;  // rsq r1.y, r4.x
-            root.ilu = Ilu::Rsq, root.c = temp(4), root.temp = 1, root.ilu_temp_mask = 4;
-            for (auto& s : root.c.swizzle) s = 0;
-            f.program.code.push_back(root);
-            Instruction scaled;  // mul r4.y, r1.y, c9.x
-            scaled.mac = Mac::Mul, scaled.a = temp(1), scaled.b = konst(), scaled.constant = 9, scaled.temp = 4, scaled.mac_temp_mask = 4;
-            for (auto& s : scaled.a.swizzle) s = 1;
-            for (auto& s : scaled.b.swizzle) s = 0;
-            f.program.code.push_back(scaled);
-            size = temp(4);
-            for (auto& s : size.swizzle) s = 1;
-        }
-        Instruction lo;  // max r4.z, size, c9.y
-        lo.mac = Mac::Max, lo.a = size, lo.b = konst(), lo.constant = 9, lo.temp = 4, lo.mac_temp_mask = 2;
-        for (auto& s : lo.b.swizzle) s = 1;
-        if (!point_scale) lo.a = lo.b, lo.a.swizzle[0] = lo.a.swizzle[1] = lo.a.swizzle[2] = lo.a.swizzle[3] = 0;
-        f.program.code.push_back(lo);
-        Instruction hi;  // min oPts.x, r4.z, c9.z
-        hi.mac = Mac::Min, hi.a = temp(4), hi.b = konst(), hi.constant = 9;
-        for (auto& s : hi.a.swizzle) s = 2;
-        for (auto& s : hi.b.swizzle) s = 2;
-        out(hi, kPts, 8);
-        f.program.code.push_back(hi);
-    }
-    for (uint8_t n = 0; n < texcount; ++n) mov(uint8_t(kT0 + n), uint8_t(9 + n));
-    f.program.code.back().final = true;
-    f.program.header = 0x2078u | uint32_t(f.program.code.size()) << 16;
+    f.program = fixed_function_code(f.key);
     return f;
+}
+
+// The original's passthrough programs (translate_state): each one's key, less
+// the vertex inputs' part, and its words, a header before them.
+constexpr uint32_t kPassthroughPrograms[] = {0x17FC28, 0x17FB78, 0x17FAB8};
+constexpr uint64_t passthrough_key(uint32_t start) { return 0xF2F0000000000000ull ^ uint64_t(start); }
+std::vector<uint32_t> passthrough_words(const rt::Context& c, uint32_t start) {
+    const uint32_t dwords = start == 0x17FB78u ? 0x2Cu : 0x30u, program = host::layout_address(start);
+    std::vector<uint32_t> words{0x2078u | (dwords / 4) << 16};
+    for (uint32_t i = 0; i < dwords; ++i) words.push_back(ld(c, program + 4 * i));
+    return words;
+}
+
+// The pipelines this game is known to draw with (ready_pipelines.hpp), looked
+// for on a thread of their own from the device's making on.
+void make_pipelines_ready(const rt::Context& c, Device& d) {
+    const platform::Settings* const set = d.config.settings;
+    const uint32_t softness = set ? std::min(set->shadow_softness, 100u) : 0, strength = set ? std::min(set->shadow_strength, 100u) : 100;
+    host::ready::start([renderer = d.renderer.get(), softness, strength](std::vector<gfx::PipelineRecipe> found) {
+        renderer->make_ahead(host::ready::with_shadow_look(std::move(found), softness, strength));
+    });
+    for (const uint32_t start : kPassthroughPrograms) host::ready::note_passthrough(passthrough_key(start), passthrough_words(c, start));
+}
+
+// At each Swap until the game has assembled its own pixel shaders, all in one
+// go (0x63FB0): a table of 20, each entry's shader 12 bytes into it. The
+// vertex shaders come by themselves (create_vertex_shader).
+void note_assembled_shaders(const rt::Context& c, Device& d) {
+    if (!host::ready::waiting()) return;
+    constexpr uint32_t kTable = 0x425DE0, kEntries = 20, kEntryBytes = 16;
+    if (host::g_japan_layout) return host::ready::made_all();  // (its table's place isn't known: these are made as they're drawn with)
+    bool any = false;
+    for (uint32_t i = 0; i < kEntries; ++i) {
+        const uint32_t shader = ld(c, host::layout_address(kTable + kEntryBytes * i + 12));
+        if (!shader || uint64_t(shader) + 12 > c.mem_size) continue;
+        const uint32_t def = ld(c, shader + 8);
+        uint32_t words[host::ready::kDefWords];
+        if (uint64_t(def) + sizeof words > c.mem_size) continue;
+        std::memcpy(words, c.mem + def, sizeof words);
+        host::ready::note_definition(words);
+        any = true;
+    }
+    if (any || d.swaps > 1800) host::ready::made_all();
 }
 
 // The constants the original loads with its passthrough program (0x173900),
@@ -4473,8 +4803,14 @@ void set_shadow_shader(Device& d, gfx::nv2a::ShadowLook look, gfx::DrawCmd& cmd,
     cs.shadow = look;
     const uint64_t key = cs.hash() ^ 2;  // as every setup's
     auto& code = shader_code(d, key);
-    if (code.empty()) code = gfx::nv2a::combiners(cs), d.fs_setups[key] = cs;
+    if (code.empty()) code = gfx::fragment_code(key, cs), d.fs_setups[key] = cs;
     cmd.fs_key = key, cmd.fs_code = &code, cmd.fs_setup = find_kept(d, d.fs_setups, key);
+}
+// A flat draw whose picture smooth_hud's filter can enlarge: one 2D texture,
+// filtered (what the game wants in blocks stays so).
+bool enlarges_softly(const gfx::DrawCmd& cmd, const gfx::nv2a::CombinerSetup& cs) {
+    return cs.texture_modes == 1 && cs.texture_dims[0] == 2 && cs.shadow == gfx::nv2a::kShadowPlain && !cmd.floor_projection &&
+           cmd.samplers[0].mag == gfx::Filter::Linear;
 }
 gfx::nv2a::ShadowLook shadow_look(const ShadowSettings& s) {
     return s.softness ? gfx::nv2a::kShadowSoft : s.strength != 100 ? gfx::nv2a::kShadowStrength : gfx::nv2a::kShadowPlain;
@@ -4590,12 +4926,9 @@ void translate_state(rt::Context& c, Device& d, const char* fn, uint32_t prim, c
         // one of three in its image by the fog table mode, scaling by c-96 and
         // offsetting by c-95, which it loads with it (passthrough_constants).
         const uint32_t start = rs(kRsFogTableMode) == 0 ? 0x17FC28u : (ld(c, dev + 8) & 0x2) ? 0x17FB78u : 0x17FAB8u;
-        const uint32_t dwords = start == 0x17FB78u ? 0x2Cu : 0x30u;
-        const uint32_t program = host::layout_address(start);
-        vs_key = 0xF2F0000000000000ull ^ uint64_t(start) ^ (uint64_t(v.mask) << 40);
+        vs_key = passthrough_key(start) ^ (uint64_t(v.mask) << 40);
         if (shader_code(d, vs_key).empty()) {
-            std::vector<uint32_t> words{0x2078u | (dwords / 4) << 16};
-            for (uint32_t i = 0; i < dwords; ++i) words.push_back(ld(c, program + 4 * i));
+            const std::vector<uint32_t> words = passthrough_words(c, start);
             std::string error;
             prog = gfx::vsh::decode(words.data(), words.size(), &error);
             if (!prog) unmodelled(fn, "the passthrough program doesn't decode (" + error + ")");
@@ -4620,7 +4953,7 @@ void translate_state(rt::Context& c, Device& d, const char* fn, uint32_t prim, c
     auto& vs_code = shader_code(d, vs_key);
     if (vs_code.empty()) {
         try {
-            vs_code = gfx::nv2a::vertex_program(*prog, v.mask);
+            vs_code = gfx::vertex_code(vs_key, *prog, v.mask);
         } catch (const std::exception& e) {
             unmodelled(fn, e.what());
         }
@@ -4697,7 +5030,7 @@ void translate_state(rt::Context& c, Device& d, const char* fn, uint32_t prim, c
     if (!last_key || !(cs == last_setup)) last_setup = cs, last_key = cs.hash() ^ 2;
     const uint64_t fs_key = last_key;
     auto& fs_code = shader_code(d, fs_key);
-    if (fs_code.empty()) fs_code = gfx::nv2a::combiners(cs), d.fs_setups[fs_key] = cs;
+    if (fs_code.empty()) fs_code = gfx::fragment_code(fs_key, cs), d.fs_setups[fs_key] = cs;
     if (!fixed_pixels) {
         for (uint32_t i = 0; i < 8; ++i) {
             color_to_float(rs(kRsPsConstant0 + i), &fsu[(gfx::nv2a::kFsC0 + i) * 4]);
@@ -4927,13 +5260,56 @@ void compare_translations(const Device& d, const char* fn, StateCache& sc, const
                      (unsigned long long)(sc.hits + sc.misses), d.swaps, fn, what.c_str());
 }
 
+// The projection most of this frame's 3D draws used so far, or null.
+const Device::Scene::Seen* scene_camera(const Device& d) {
+    const Device::Scene::Seen* most = nullptr;
+    for (const auto& [key, seen] : d.scene.cameras)
+        if (!most || seen.draws > most->draws) most = &seen;
+    return most;
+}
+
+// The picture's effects on the 3D scene (Renderer::scene_effects) are on.
+bool effects_on(const Device& d) { return !d.scene.book && (d.picture.occlusion > 0 || d.picture.glow > 0); }
+
+// Much that's solid is drawn after something see-through: the occlusion then
+// waits for the scene's end (as last frame says; each frame counts anew).
+void count_mixed(Device& d) {
+    d.scene.mixed_now |= d.scene.solid[1] * 4 > d.scene.solid[0] + d.scene.solid[1];
+    d.scene.solid[0] = d.scene.solid[1] = 0;
+    d.scene.smoke = false;
+}
+
+// They are drawn over what there is of the scene: the occlusion once its
+// solid things are drawn, the glow at its end (and the occlusion, where
+// nothing see-through came before that).
+void draw_scene_effects(Device& d, bool ended) {
+    if (d.scene.book) return;
+    const Device::Scene::Seen* camera = scene_camera(d);
+    if (!camera) return;
+    gfx::Renderer::SceneEffects e;
+    e.occlusion = !d.scene.occluded && scene_motion::pinhole(camera->screen, &e.across, &e.down, &e.middle_x, &e.middle_y, &e.a, &e.b);
+    e.glow = ended;
+    e.view = camera->view;
+    d.scene.occluded = true;
+    d.renderer->scene_effects(e);
+}
+
+// The depth is cleared within the scene: a room with a mirror (a floor of
+// ice, a wet one) is drawn turned over first, then, after a clear, as it is,
+// and each has an occlusion of its own.
+void new_depth(rt::Context& c, Device& d) {
+    if (!d.scene.drawn || d.scene.ended || d.picture.occlusion <= 0) return;
+    const uint32_t target = ld(c, g_device_storage + host::device_offset(kDevRenderTarget));
+    if (std::find(d.frame_buffers.begin(), d.frame_buffers.end(), target) == d.frame_buffers.end()) return;
+    if (!d.scene.occluded) draw_scene_effects(d, false);
+    d.scene.occluded = false;
+    count_mixed(d);
+}
+
 // FSR 3's scene ends (Renderer::end_scene): with the reprojection and the
 // lens, from the projection most of this frame's 3D draws used and last frame's.
 void end_fsr3_scene(Device& d) {
-    d.scene.ended = true;
-    const Device::Scene::Seen* now = nullptr;
-    for (const auto& [key, seen] : d.scene.cameras)
-        if (!now || seen.draws > now->draws) now = &seen;
+    const Device::Scene::Seen* now = scene_camera(d);
     scene_motion::Camera cam;
     if (now && d.scene.had) cam = scene_motion::find_camera(d.scene.before, now->screen, now->clip, d.scene.width, d.scene.height);
     d.scene.had = now != nullptr;
@@ -4951,10 +5327,22 @@ void end_fsr3_scene(Device& d) {
     d.renderer->end_scene(e);
 }
 
-// FSR 3, at a Swap: the scene ended if the HUD didn't end it.
-void next_fsr3_frame(Device& d) {
-    if (d.picture.fsr3 && d.scene.drawn && !d.scene.ended) end_fsr3_scene(d);
-    if (!d.scene.drawn) d.scene.had = false;
+// The 3D scene is all drawn: the effects over it, then FSR 3's work.
+void end_scene(Device& d) {
+    d.scene.ended = true;
+    if (effects_on(d)) {
+        static const bool trace = std::getenv("QILIN_EFFECTS_TRACE") != nullptr;
+        if (trace)
+            std::fprintf(stderr, "qilin: effects frame %u: %u solid draws, %u more after the first see-through one\n", d.swaps, d.scene.solid[0], d.scene.solid[1]);
+        draw_scene_effects(d, true);
+    }
+    if (d.picture.fsr3) end_fsr3_scene(d);
+}
+
+// At a Swap: the scene ended if the HUD didn't end it.
+void next_scene(Device& d) {
+    if ((d.picture.fsr3 || effects_on(d)) && d.scene.drawn && !d.scene.ended) end_scene(d);
+    if (!d.scene.drawn || !d.picture.fsr3) d.scene.had = false;
     d.scene.cameras.clear();
     d.scene.occurrences.clear();
     d.scene.moved = 0;
@@ -4962,7 +5350,9 @@ void next_fsr3_frame(Device& d) {
         d.scene.swept = d.swaps;
         std::erase_if(d.scene.objects, [&](const auto& e) { return e.second.swap + 2 < d.swaps; });
     }
-    d.scene.drawn = d.scene.ended = false;
+    d.scene.drawn = d.scene.ended = d.scene.occluded = false;
+    count_mixed(d);
+    d.scene.mixed = std::exchange(d.scene.mixed_now, false);
 }
 
 // The vec4s of the vertex constants a draw writes its own values over, put
@@ -5004,10 +5394,43 @@ uint64_t name_vertex_uniforms(Device& d, bool fixed_function) {
     return d.vs_uniforms_id;
 }
 
+// The device's words a draw takes that the state cache leaves to be read at
+// every draw: the targets, the screen's scales and each stage's texture with
+// its data.
+std::array<uint32_t, 13> joinable_words(const rt::Context& c) {
+    const uint32_t dev = g_device_storage;
+    std::array<uint32_t, 13> w{ld(c, dev + host::device_offset(kDevRenderTarget)), ld(c, dev + host::device_offset(kDevDepth)),
+                               ld(c, dev + host::device_offset(0x944)), ld(c, dev + host::device_offset(0x958)), ld(c, dev + host::device_offset(0x95C))};
+    for (uint32_t stage = 0; stage < 4; ++stage) {
+        const uint32_t tex = w[5 + 2 * stage] = ld(c, dev + host::device_offset(0xF78) + 4 * stage);
+        if (tex) w[6 + 2 * stage] = ld(c, tex + 4);
+    }
+    return w;
+}
+// Fans of up to this many vertices go into the draw before.
+constexpr uint32_t kJoinedMost = 64;
+
+// QILIN_NO_DRAW=1, and scenes that play themselves (--play) with no frames
+// dumped: nothing is drawn (clears and presents stay), nor made ready for it,
+// so a slow test machine reaches the frame rates a fast one does. What the
+// game reads back of a draw, the device's flags, is as after any.
+bool draws_nothing(const Device& d) {
+    static const bool asked = std::getenv("QILIN_NO_DRAW") != nullptr;
+    return asked || (host::self_playing() && d.config.dump_dir.empty());
+}
+// A draw left out: true, and the device's flags as issue_draw leaves them.
+bool left_out(rt::Context& c, Device& d) {
+    if (!draws_nothing(d)) return false;
+    d.joinable.on = false;
+    st(c, g_device_storage + 8, ld(c, g_device_storage + 8) | 0x800u);
+    return true;
+}
+
 void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertices&& v, std::vector<uint32_t> seq, bool indexed,
                 const RawIndices& raw = {}) {
+    d.joinable.on = false;
     st(c, g_device_storage + 8, ld(c, g_device_storage + 8) | 0x800u);
-    if (!v.count) {
+    if (!v.count || draws_nothing(d)) {
         t_spare_vertices = std::move(v), t_spare_sequence = std::move(seq);
         return;
     }
@@ -5129,6 +5552,7 @@ void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertic
     // menus' and pages' pictures and text), and where on screen across.
     bool flat = false;
     float flat_x0 = 0, flat_x1 = 0, flat_y0 = 0, flat_y1 = 0;
+    float flat_row = 0;  // a row of the target's pixels in the positions' own y; 0: not known
     // (Positions in the vertex arena are converted again for it: attr[0] is
     // then what an earlier draw left there, whose place, or memory past its
     // end, was taken for this one's.)
@@ -5153,14 +5577,27 @@ void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertic
                 flat_y0 = std::min(flat_y0, y), flat_y1 = std::max(flat_y1, y);
             }
             flat = v.count > 0;
+            if (m[1] == 0 && m[5] * sy != 0) flat_row = m[15] / (m[5] * sy);
         }
+    }
+    // Where across the frame there is a picture (Picture::beside).
+    if (d.picture.beside > 0 && target_w && std::ranges::find(d.frame_buffers, ld(c, dev + host::device_offset(kDevRenderTarget))) != d.frame_buffers.end()) {
+        const auto x = float(ld(c, dev + host::device_offset(kDevViewport))), w = float(ld(c, dev + host::device_offset(kDevViewport) + 8)), whole = float(target_w);
+        // What is over a page has the whole frame to be in: a message's
+        // letters, the face of who speaks. (The slime between scenes covers
+        // it, flat; in a room its walls come first.) And a page's own
+        // picture, taken to be turned, is drawn past both sides.
+        const bool page = d.across.to > d.across.from && d.across.to - d.across.from < 0.99f;
+        const bool over = w >= whole && (flat ? flat_x1 - flat_x0 < 0.9f * whole || (flat_x0 < -10 && flat_x1 > whole + 10) : page);
+        if (!over) d.across.from = std::min(d.across.from, x / whole), d.across.to = std::max(d.across.to, (x + w) / whole);
     }
     // The HUD at its own shape on pictures wider than 4:3. The game lays its
     // 2D out in 640×480 and, for 16:9, lets the TV stretch it with the 3D;
     // what it draws flat across the whole frame (its menus and pages draw in
     // a 4:3 viewport of their own, already their shape) is squeezed back by
     // 4:3 over the picture's shape, about the screen's edge it's nearest (a
-    // part within the left or right third) or its middle. Pictures across
+    // part within the left or right third, or one that begins there and is
+    // long: hud::side_of) or its middle. Pictures across
     // the whole frame (videos, fades) stay as they are. A part is the line
     // it's on: the flat draws of this frame and the last that share its
     // height and sit within 3% of the frame's width of it, as the game draws
@@ -5173,7 +5610,11 @@ void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertic
     // insets asked for from the screen's edges, squeezed about their own
     // side (hud::corner_placement), at any HUD setting but "stretched",
     // which only moves them.
-    const bool squeeze_hud = hs && hs->hud != platform::Settings::Hud::Stretched && d.aspect > 4.0f / 3.0f + 1e-3f;
+    //
+    // The pause menu's picture is grabbed for a page of the book, which is 4:3
+    // whatever the screen's shape: there the game's own layout has its shape
+    // already, and squeezed for the screen its words were half as wide.
+    const bool squeeze_hud = hs && hs->hud != platform::Settings::Hud::Stretched && d.aspect > 4.0f / 3.0f + 1e-3f && !(flat && on_pause_page(c));
     const bool custom_hud = hs && hs->hud_placement == platform::Settings::HudPlacement::Custom;
     hud::Offset hud_offset;
     float corner_size = 1;  // hud_size, for a corner's piece
@@ -5182,29 +5623,29 @@ void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertic
         const bool frame_buffer = std::find(d.frame_buffers.begin(), d.frame_buffers.end(), target) != d.frame_buffers.end();
         const float w = float(target_w);
         if (frame_buffer && ld(c, dev + host::device_offset(kDevViewport)) == 0 && ld(c, dev + host::device_offset(kDevViewport) + 8) == target_w && flat_x1 - flat_x0 < 0.9f * w) {
-            d.flat_now.push_back({flat_x0, flat_x1, flat_y0, flat_y1});
-            float lo = flat_x0, hi = flat_x1;
-            const float gap = 0.03f * w, h = flat_y1 - flat_y0;
-            for (bool grew = true; grew;) {
-                grew = false;
-                for (const auto* list : {&d.flat_before, &d.flat_now})
-                    for (const auto& r : *list) {
-                        const float shared = std::min(r[3], flat_y1) - std::max(r[2], flat_y0);
-                        if (shared <= 0.5f * std::min(h, r[3] - r[2]) || r[0] > hi + gap || r[1] < lo - gap) continue;
-                        if (r[0] < lo || r[1] > hi) lo = std::min(lo, r[0]), hi = std::max(hi, r[1]), grew = true;
-                    }
-            }
-            const float centre = (lo + hi) * 0.5f;
+            const hud::Rect piece = {flat_x0, flat_x1, flat_y0, flat_y1};
+            d.flat_now.push_back(piece);
+            // (The pause menu's title reaches the clock beside it, which went to the middle with it as it flew off.)
+            const bool in_play = d.hud_paused && hud::one_of(piece, d.flat_in_play, w);
+            const hud::Rect line = in_play ? hud::line_of(piece, {d.flat_in_play}, w) : hud::line_of(piece, {d.flat_before, d.flat_now}, w);
+            const int side = hs->hud == platform::Settings::Hud::Middle ? 0 : hud::side_of(line[0], line[1], w);
             const float k = squeeze_hud ? (4.0f / 3.0f) / d.aspect : 1.0f;
-            float about = hs->hud == platform::Settings::Hud::Middle ? w * 0.5f : centre < w / 3 ? 0.0f : centre > w * 2 / 3 ? w : w * 0.5f;
+            float about = side < 0 ? 0.0f : side > 0 ? w : w * 0.5f;
             hud::Placement p;
             const float size = float(hs->hud_size) / 100.0f;
-            if (custom_hud && hud::corner_placement({lo, hi, flat_y0, flat_y1}, d.flat_before, w, float(target_h), k * size, hs->hud_inset_x,
+            if (custom_hud && hud::corner_placement(line, in_play ? d.flat_in_play : d.flat_before, w, float(target_h), k * size, hs->hud_inset_x,
                                                     hs->hud_inset_y, &p, size))
                 about = p.about, hud_offset = p.offset, corner_size = size;
             vsu[gfx::nv2a::kVsPixels * 4 + 1] = k * corner_size;
             vsu[gfx::nv2a::kVsPixels * 4 + 2] = about;
         }
+    }
+    if (flat && hs && hs->show_sounds && ld(c, dev + host::device_offset(kDevViewport)) == 0 && ld(c, dev + host::device_offset(kDevViewport) + 8) == target_w &&
+        flat_x1 - flat_x0 < 0.9f * float(target_w) && std::ranges::find(d.frame_buffers, ld(c, dev + host::device_offset(kDevRenderTarget))) != d.frame_buffers.end()) {
+        const float k = vsu[gfx::nv2a::kVsPixels * 4 + 1], about = vsu[gfx::nv2a::kVsPixels * 4 + 2], w = float(target_w), h = float(target_h);
+        const auto x = [&](float at) { return (about + (at - about) * k + hud_offset.x) / w; };
+        const auto y = [&](float at) { return (at * corner_size + hud_offset.y) / h; };
+        hud::add_to_corner({x(flat_x0), x(flat_x1), y(flat_y0), y(flat_y1)}, &d.hud_corners);
     }
     // A picture over the whole viewport reaches its edges at any render
     // resolution (hud::cover_edges); at the game's own it's the console's.
@@ -5232,6 +5673,23 @@ void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertic
         offset[1] += hud_offset.y;
     }
 
+    // A panel's lines at a higher render resolution (hud::lines_across).
+    if (prim == 2 && flat_row != 0 && vsu[gfx::nv2a::kVsPixels * 4] > 1 && !indexed && !raw.at && !(v.constant & 1) && cmd.cull == gfx::Cull::None &&
+        cmd.line_width <= 1 && std::ranges::all_of(v.arena, [](uint32_t a) { return a == gfx::DrawCmd::kNoArena; }) &&
+        hud::lines_across(v.attr[0].data(), v.count)) {
+        const bool rounded = std::fabs(flat_row - 1) < 1e-3f && hud::rounded_ends(v.attr[0].data(), v.count);
+        thread_local Floats rows;
+        for (uint32_t bits = v.mask & ~v.constant & 0xFFFFu; bits; bits &= bits - 1) {
+            const uint32_t n = uint32_t(std::countr_zero(bits));
+            rows.resize(size_t(v.count) * (rounded ? 8 * hud::kRoundSteps : 8));
+            if (rounded) hud::round_rows(v.attr[n].data(), v.count, n == 0, rows.data());
+            else hud::rows_of_lines(v.attr[n].data(), v.count, n ? 0.0f : flat_row, rows.data());
+            std::swap(v.attr[n], rows);
+        }
+        v.count *= rounded ? 2 * hud::kRoundSteps : 2, prim = 8;
+        seq.resize(v.count);
+        std::iota(seq.begin(), seq.end(), 0u);
+    }
     cmd.primitive = convert_primitive(fn, prim, seq, indexed);
     for (uint32_t gone = cmd.inputs & ~v.mask; gone; gone &= gone - 1) {
         const uint32_t n = uint32_t(std::countr_zero(gone));
@@ -5266,7 +5724,7 @@ void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertic
                  rs(kRsAlphaBlendEnable), rs(kRsSrcBlend), rs(kRsDestBlend), rs(kRsBlendOp), zenable, rs(kRsZWriteEnable), rs(kRsZFunc),
                  rs(kRsStencilEnable), ld(c, g_render_state + 4 * kRsZBias), cw, rs(kRsAlphaTestEnable), rs(kRsAlphaRef), cull, cs.texture_modes,
                  rs(kRsPsRgbInputs), rs(kRsPsRgbOutputs), ld(c, dev + host::device_offset(kDevVertexShader)),
-                 ((flat ? strf(" flat=%.0f..%.0f", double(flat_x0), double(flat_x1)) : std::string()) +
+                 ((flat ? strf(" flat=%.6g..%.6g,%.6g..%.6g", double(flat_x0), double(flat_x1), double(flat_y0), double(flat_y1)) : std::string()) +
                   (cmd.depth_bias != 0 || cmd.depth_slope != 0 ? strf(" bias=%g/%g", double(cmd.depth_bias), double(cmd.depth_slope)) : "") +
                   (cmd.floor_projection ? strf(" floor-projection=%u", d.floor_projections) : ""))
                      .c_str());
@@ -5306,7 +5764,7 @@ void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertic
                 for (uint32_t n = 0; n < 16; ++n)
                     if ((v.mask & (1u << n)) && v.attr[n].size() >= ((v.constant & (1u << n)) ? 0 : i * 4) + 4) {  // not those in the arena
                         const float* a = v.attr[n].data() + ((v.constant & (1u << n)) ? 0 : i * 4);
-                        x += strf(" a%u=(%.3g %.3g %.3g %.3g)", n, a[0], a[1], a[2], a[3]);
+                        x += strf(" a%u=(%.7g %.7g %.7g %.7g)", n, a[0], a[1], a[2], a[3]);
                     }
                 x += "\n";
             }
@@ -5336,14 +5794,13 @@ void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertic
                     }
         }
     }
-    // QILIN_NO_DRAW=1: nothing drawn (clears and presents only), so a slow
-    // test machine reaches the frame rates a fast one does.
-    static const bool no_draw = std::getenv("QILIN_NO_DRAW") != nullptr;
-    // FSR 3's scene: the 3D draws into the back buffer (depth tested, not
-    // flat), each program's camera matrix counted (with the screen's), until
-    // the first draw after them that's flat or isn't depth tested (the HUD,
-    // which the game draws depth tested but flat) ends it.
-    if (d.picture.fsr3 && !d.scene.ended &&
+    uint32_t *camera_draws = nullptr, *solid_draws = nullptr;  // the scene's counts this draw is in, for the fans that join it
+    // The 3D scene (FSR 3's, and the optional effects'): the 3D draws into
+    // the back buffer (depth tested, not flat), each program's camera matrix
+    // counted (with the screen's), until the first draw after them that's
+    // flat or isn't depth tested (the HUD, which the game draws depth tested
+    // but flat) ends it.
+    if ((d.picture.fsr3 || effects_on(d)) && !d.scene.ended &&
         std::find(d.frame_buffers.begin(), d.frame_buffers.end(), ld(c, dev + host::device_offset(kDevRenderTarget))) != d.frame_buffers.end()) {
         if (!flat && !passthrough && cmd.depth_test) {
             if (const int* at = tr.camera_at; at && *at >= 0) {
@@ -5355,10 +5812,14 @@ void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertic
                 };
                 mix(m, 16), mix(&vsu[58 * 4], 3), mix(&vsu[59 * 4], 3), mix(&depth_scale, 1);
                 Device::Scene::Seen& seen = d.scene.cameras[key];
+                camera_draws = &seen.draws;
                 if (!seen.draws++) {
                     for (int k = 0; k < 16; ++k) seen.clip[size_t(k)] = m[k];
                     seen.screen = scene_motion::screen_matrix(m, &vsu[58 * 4], &vsu[59 * 4], depth_scale);
+                    seen.view = cmd.scissor;
                 }
+            }
+            if (const int* at = tr.camera_at; at && *at >= 0 && d.picture.fsr3) {
                 // Moved on its own: a uniform it reads differs from last
                 // frame's at the same draw, other than the camera's and the screen's.
                 uint64_t id = 0xcbf29ce484222325ull;
@@ -5413,9 +5874,15 @@ void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertic
                 }
             }
             d.scene.width = float(target_w), d.scene.height = float(target_h);
+            // Smoke, flames and glints, which write no depth, come after all
+            // that's solid: the occlusion is drawn before the first of them.
+            if (cmd.blend && !cmd.depth_write && !cmd.floor_projection && !std::exchange(d.scene.smoke, true) && d.picture.occlusion > 0 && !d.scene.mixed)
+                draw_scene_effects(d, false);
+            d.scene.solid[d.scene.smoke] += cmd.depth_write;
+            if (cmd.depth_write) solid_draws = &d.scene.solid[d.scene.smoke];
             d.scene.drawn = true;
         } else if (d.scene.drawn && (flat || !cmd.depth_test)) {
-            end_fsr3_scene(d);
+            end_scene(d);
         }
     } else if (d.picture.fsr3 && d.scene.ended && cmd.floor_projection &&
                std::find(d.frame_buffers.begin(), d.frame_buffers.end(), ld(c, dev + host::device_offset(kDevRenderTarget))) != d.frame_buffers.end()) {
@@ -5426,13 +5893,27 @@ void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertic
     const bool character_shadow = is_character_shadow(cmd, cs);
     if (character_shadow) note_shadow_draw(d, cmd, cs);
     // At strength 0 nothing of it would be seen, and it writes no depth.
-    if (!no_draw && !(character_shadow && words.shadow_strength == 0)) {
-        if (!cmd.floor_projection || floor_projections_shown().empty()) {
+    if (!(character_shadow && words.shadow_strength == 0)) {
+        if (flat && d.config.settings && d.config.settings->smooth_hud && enlarges_softly(cmd, cs)) {
+            gfx::DrawCmd smooth = cmd;  // (the translation's stay as they are)
+            gfx::nv2a::CombinerSetup setup = cs;
+            set_shadow_shader(d, gfx::nv2a::kFlatSmooth, smooth, setup);
+            d.renderer->draw(smooth);
+        } else if (!cmd.floor_projection || floor_projections_shown().empty()) {
             d.renderer->draw(cmd);
         } else {
             gfx::DrawCmd shown = cmd;  // (the translation's stays as it is)
             if (show_floor_projection(shown)) d.renderer->draw(shown);
         }
+        // Whether the next fan may go into it (join_fan): a fan of the 3D
+        // scene, nothing of which is worked out from the draw's own vertices
+        // or logged by draws (a capture), or followed from frame to frame by
+        // them (FSR 3: small spots of its picture differed). What the effects
+        // count, a fan that joins counts too.
+        static const bool apart = std::getenv("QILIN_NO_JOINED_DRAWS") != nullptr || std::getenv("QILIN_NO_VERTEX_CACHE") != nullptr;
+        if (prim == 7 && !apart && d.renderer->extends() && !flat && !passthrough && !fixed_function && !character_shadow && !cmd.floor_projection && !d.picture.fsr3 &&
+            !trace_draws(d) && !check_state_cache() && std::ranges::none_of(tr.binding.t, [](const auto* t) { return t && t->palettized; }))
+            d.joinable = {true, d.swaps, d.memory_epoch, d.attribute_writes, d.track.gen, d.vertex_epoch, v.constant, joinable_words(c), camera_draws, solid_draws};
         if (cmd.write_mask && !d.targets.empty()) {
             const uint32_t data = ld(c, ld(c, dev + host::device_offset(kDevRenderTarget)) + 4);
             if (auto target = d.targets.find(data); target != d.targets.end()) target->second.guest_current = false;
@@ -5454,6 +5935,7 @@ void draw_vertices(rt::Context& c) {
     Device& d = device(fn);
     const uint32_t primitive = arg(c, 0), start = arg(c, 1), count = arg(c, 2);
     consume_dirty_state(c, 0);
+    if (left_out(c, d)) return ret(c, c.eax, 12);
     // (The sequence only for the primitives convert_primitive makes lists of.)
     const bool as_they_are = primitive == 1 || primitive == 2 || primitive == 4 || primitive == 5 || primitive == 6;
     issue_draw(c, d, fn, primitive, vertex_arrays(c, fn, 0, start, count), identity_sequence(as_they_are ? 0 : count), false);
@@ -5542,12 +6024,70 @@ void index_bounds(const uint8_t* src, uint32_t n, uint32_t& lo, uint32_t& hi) {
     }
 }
 
+// A fan drawn with all that the draw before it was, added to that draw
+// (Renderer::extend). The game draws much of a room as fans of about five
+// vertices, one call each and hundreds in a row with nothing changed between
+// them: half of a fight's draws. All that issue_draw reads is compared here,
+// or what counts its changes, and the vertices are converted straight into
+// the draw. False for a fan to be drawn on its own.
+bool join_fan(rt::Context& c, Device& d, const char* fn, uint32_t first, uint32_t vertices, const uint8_t* indices, uint32_t lo, uint32_t count) {
+    const Device::Joinable& j = d.joinable;
+    if (!j.on || count < 3 || vertices > kJoinedMost || j.swap != d.swaps || j.memory_epoch != d.memory_epoch || j.gen != d.track.gen ||
+        j.vertex_epoch != d.vertex_epoch || j.attribute_writes != d.attribute_writes || d.vs_changed || !d.cpu_frames.empty() ||
+        c.fs_base != d.track.draw_thread || (ld(c, g_dirty_flags) & 0x40000000u) || joinable_words(c) != j.words)
+        return false;
+    const VertexLayout& vl = vertex_layout(c, fn);
+    uint32_t fed = 0;
+    for (uint32_t streams = vl.used; streams; streams &= streams - 1) fed |= vl.streams[size_t(std::countr_zero(streams))].slots;
+    const uint32_t constant = d.attributes_written & ~fed & 0xFFFFu;
+    if (constant != j.constant) return false;
+    const StateCache& sc = state_cache(d);
+    const StateCache::Entry& last = sc.entries[sc.last];
+    StateWords words;
+    state_words(c, d, 7, fed | constant, words);
+    rt::check(mem(c), g_dirty_flags, kStateTablesBytes, 0);
+    if (!last.valid || std::memcmp(&last.in.words, &words, sizeof words) != 0 || std::memcmp(last.in.tables, c.mem + g_dirty_flags, sizeof last.in.tables) != 0)
+        return false;
+    // Where each attribute is read, all of it checked before any is taken.
+    uint32_t at[16], strides[16];
+    for (uint32_t bits = fed; bits; bits &= bits - 1) {
+        const uint32_t n = uint32_t(std::countr_zero(bits)), entry = g_stream_table + 12 * vl.slots[n].stream;
+        const uint32_t vb = ld(c, entry + 8);
+        if (!vb) return false;  // (vertex_arrays says what is wrong)
+        strides[n] = ld(c, entry);
+        at[n] = ld(c, vb + 4) + ld(c, entry + 4) + strides[n] * first + vl.slots[n].offset;
+        const uint64_t span = uint64_t(strides[n]) * (vertices - 1) + vl.slots[n].bytes;
+        if (uint64_t(at[n]) + span > 0x100000000ull) return false;
+        rt::check(mem(c), at[n], span, 0);
+    }
+    gfx::Renderer::Room room;
+    if (!d.renderer->extend(vertices, 3 * (count - 2), room)) return false;
+    for (uint32_t bits = fed; bits; bits &= bits - 1) {
+        const uint32_t n = uint32_t(std::countr_zero(bits));
+        convert_attribute_run(mem(c).base + at[n], strides[n], vertices, vl.slots[n].format, room.attributes[n]);
+    }
+    // The fan's triangles as convert_primitive makes them.
+    const auto index = [&](uint32_t k) {
+        uint16_t i;
+        std::memcpy(&i, indices + 2 * size_t(k), 2);
+        return room.first + i - lo;
+    };
+    uint32_t* out = room.indices;
+    const uint32_t hub = index(0);
+    for (uint32_t k = 1; k + 1 < count; ++k) *out++ = hub, *out++ = index(k), *out++ = index(k + 1);
+    if (j.camera_draws) ++*j.camera_draws;
+    if (j.solid) ++*j.solid;
+    st(c, g_device_storage + 8, ld(c, g_device_storage + 8) | 0x800u);
+    return true;
+}
+
 void draw_indexed_vertices(rt::Context& c) {
     const char* fn = "D3DDevice_DrawIndexedVertices";
     Device& d = device(fn);
     const uint32_t primitive = arg(c, 0), count = arg(c, 1), index_data = arg(c, 2);
     const uint32_t base = ld(c, g_device_storage + 0x1C);
     consume_dirty_state(c, base);
+    if (left_out(c, d)) return ret(c, c.eax, 12);
     // The whole list checked once, then read in place for its bounds (a
     // plain loop the compiler vectorises).
     rt::check(mem(c), index_data, uint64_t(count) * 2, 0);
@@ -5555,6 +6095,7 @@ void draw_indexed_vertices(rt::Context& c) {
     uint32_t lo = 0xFFFF, hi = 0;
     index_bounds(src, count, lo, hi);
     if (!count) lo = hi = 0;
+    if (primitive == 7 && join_fan(c, d, fn, base + lo, hi - lo + 1, src, lo, count)) return ret(c, c.eax, 12);
     // The vertices from the lowest index on. Points, lines, line strips,
     // triangle lists and strips take the game's indices as they are, the
     // lowest taken off by the draw's base vertex (half the bytes into the
@@ -5626,7 +6167,10 @@ void decode_push(rt::Context& c, Device& d, uint32_t from, uint32_t to) {
             }
         } else if (method == kNv097InlineArray && (same_method || count == 1)) {
             if (!open) unmodelled(fn, "INLINE_ARRAY outside SET_BEGIN_END");
-            for (uint32_t k = 0; k < count; ++k) inline_data.push_back(ld(c, at + 4 * k));
+            rt::check(mem(c), at, uint64_t(count) * 4, 0);
+            const size_t had = inline_data.size();
+            inline_data.resize(had + count);
+            if (count) std::memcpy(inline_data.data() + had, mem(c).base + at, size_t(count) * 4);
         } else {
             unmodelled(fn, strf("NV2A method %04X x%u%s", method, count, same_method ? " (non-incrementing)" : ""));
         }
@@ -5655,6 +6199,14 @@ void end_push(rt::Context& c) {
 // draws the vertices collected, with every attribute ever written.
 constexpr uint32_t kDevStateFlags = 8;  // the device's flags word: 0x800 between Begin and End
 
+// A register's new value, for the vertices from here on.
+void set_attribute(Device& d, uint32_t reg, const float v[4]) {
+    if (d.immediate) d.immediate_vertices.fill(reg, d.attribute_values[reg]);
+    std::memcpy(d.attribute_values[reg], v, 16);
+    d.attributes_written |= 1u << reg;
+    ++d.attribute_writes;
+}
+
 void immediate_attribute(const char* fn, uint32_t reg, const float v[4]) {
     Device& d = device(fn);
     const bool provoke = reg == 0xFFFFFFFFu || reg == 0;  // D3DVSDE_VERTEX, or the position register
@@ -5663,10 +6215,8 @@ void immediate_attribute(const char* fn, uint32_t reg, const float v[4]) {
     if (reg == 0xFFFFFFFFu) reg = 0;
     if (reg >= 16) unmodelled(fn, strf("attribute register %u", reg));
     if (provoke && !d.immediate) unmodelled(fn, "a vertex outside Begin/End");
-    std::copy(v, v + 4, d.attribute_values[reg]);
-    d.attributes_written |= 1u << reg;
-    if (provoke)
-        for (const auto& a : d.attribute_values) d.immediate_vertices.insert(d.immediate_vertices.end(), a, a + 4);
+    set_attribute(d, reg, v);
+    if (provoke) ++d.immediate_vertices.count;
 }
 
 float arg_float(const rt::Context& c, int i) { return std::bit_cast<float>(arg(c, i)); }
@@ -5720,13 +6270,13 @@ void end(rt::Context& c) {
     const uint32_t prim = d.immediate;
     d.immediate = 0;
     Vertices v = take_vertices();
-    v.count = uint32_t(d.immediate_vertices.size() / 64);
+    v.count = d.immediate_vertices.count;
     v.mask = d.attributes_written;
-    for (uint32_t n = 0; n < 16; ++n) {
-        if (!(v.mask & (1u << n))) continue;
+    for (uint32_t bits = v.mask; bits; bits &= bits - 1) {
+        const uint32_t n = uint32_t(std::countr_zero(bits));
+        d.immediate_vertices.fill(n, d.attribute_values[n]);
+        v.attr[n].swap(d.immediate_vertices.values[n]);
         v.attr[n].resize(size_t(v.count) * 4);
-        for (uint32_t i = 0; i < v.count; ++i)
-            std::copy_n(&d.immediate_vertices[size_t(i) * 64 + n * 4], 4, &v.attr[n][size_t(i) * 4]);
     }
     if (v.count) {
         const uint32_t n = v.count;
@@ -5774,6 +6324,7 @@ void create_vertex_shader(rt::Context& c) {
             std::fprintf(stderr, "\n");
         }
         if (!vs.program) unmodelled("D3DDevice_CreateVertexShader", "a function that isn't a vertex program (" + error + ")");
+        host::ready::note_program(words);
     }
     // The shader object, as the original builds it (0x1732A0) with D3D's
     // own helpers: {refs 1, flags (Usage; 0x10 a program, 1 unless a plain
@@ -6358,8 +6909,8 @@ void absent_colour_registers(rt::Context& c, uint32_t vs) {
     constexpr struct { uint32_t flag, reg; float value; } kColours[] = {{0x400, 3, 1}, {0x800, 4, 0}, {0x1000, 7, 1}, {0x2000, 8, 0}};
     for (const auto& k : kColours) {
         if (flags & k.flag) continue;
-        std::fill_n(d.attribute_values[k.reg], 4, k.value);
-        d.attributes_written |= 1u << k.reg;
+        const float value[4] = {k.value, k.value, k.value, k.value};
+        set_attribute(d, k.reg, value);
     }
 }
 
@@ -6553,6 +7104,7 @@ D3dConfig& config_storage() {
 const D3dConfig& d3d_config() { return config_storage(); }
 
 void shutdown_d3d() {
+    host::ready::stop();  // (its thread gives the renderer pipelines)
     // Device was process-owned via a raw pointer. Explicit destruction is
     // needed: std::exit bypasses the player's automatic platform objects.
     std::unique_ptr<Device> owned(std::exchange(g_device, nullptr));

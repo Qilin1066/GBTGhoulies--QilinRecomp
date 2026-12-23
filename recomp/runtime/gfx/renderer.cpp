@@ -35,6 +35,7 @@
 #include <span>
 #include <unordered_map>
 
+#include "effects/scene_effects.hpp"
 #include "fsr/fsr_constants.hpp"
 #include "fsr3/fsr3_inputs.hpp"
 #include "fsr3/fsr3_upscale.hpp"
@@ -45,6 +46,8 @@
 #include "build_line.hpp"
 #include "file_store.hpp"
 #include "path.hpp"
+#include "pipeline_recipe.hpp"
+#include "show_watch.hpp"
 #include "spirv.hpp"
 #include "state_guard.hpp"
 #include "texture.hpp"
@@ -154,6 +157,30 @@ std::string vk_result_text(VkResult r) {
     return text;
 }
 
+// The answers a present or an acquire gives, short, for the log.
+std::string present_answer(VkResult r) {
+    switch (r) {
+        case VK_SUCCESS: return "ok";
+        case VK_SUBOPTIMAL_KHR: return "suboptimal";
+        case VK_ERROR_OUT_OF_DATE_KHR: return "out of date";
+        case VK_ERROR_SURFACE_LOST_KHR: return "surface lost";
+        case VK_TIMEOUT:
+        case VK_NOT_READY: return "none free";
+        default: return "VkResult " + std::to_string(int(r));
+    }
+}
+
+// VK_EXT_full_screen_exclusive's, whose header (vulkan_win32.h) wants all of
+// Windows': said to the driver, it leaves the screen to the desktop.
+constexpr char kFullScreenExclusive[] = "VK_EXT_full_screen_exclusive";
+struct FullScreenExclusiveInfo {  // VkSurfaceFullScreenExclusiveInfoEXT
+    VkStructureType type;
+    void* next;
+    int32_t exclusive;  // VkFullScreenExclusiveEXT
+};
+constexpr VkStructureType kFullScreenExclusiveInfo = VK_STRUCTURE_TYPE_SURFACE_FULL_SCREEN_EXCLUSIVE_INFO_EXT;
+constexpr int32_t kFullScreenDisallowed = 2;
+
 }  // namespace
 void stop_run(const std::string& text) {
     std::fflush(stdout);
@@ -180,6 +207,10 @@ std::string running_state(VkResult r);  // what the renderer was doing, for the 
 void check(VkResult r, const char* what) {
     if (r != VK_SUCCESS) fatal(what, r);
 }
+
+// How far off a thing takes a surface's light, for the ambient occlusion: the
+// game's units.
+constexpr float kOcclusionReach = 40.0f;
 
 struct Target {
     VkImage image = VK_NULL_HANDLE;
@@ -257,6 +288,7 @@ struct PresentShape {
     bool smooth = false, crt = false, colours = false;
     bool sideways = false;  // turned a quarter: the frame's x runs along the window image's y
     uint32_t taps_x = 1, taps_y = 1;
+    bool fading = false;    // the colour matrix changes across the triangles (what is beside the picture), and the steps between two levels are strewn
 };
 
 class VulkanRenderer final : public Renderer {
@@ -296,6 +328,11 @@ public:
     }
     void draw(const DrawCmd& cmd) override;
     void prepare(const DrawCmd& cmd) override;
+    void make_ahead(std::vector<PipelineRecipe> recipes) override;
+    AheadCount ahead_count() override {
+        std::lock_guard<std::mutex> hold(ahead_.lock);
+        return {ahead_.given, ahead_.count, ahead_.taken};
+    }
     uint32_t create_render_target(uint32_t width, uint32_t height, uint32_t scale) override;
     void set_target_scale(uint32_t id, uint32_t scale) override;
     void copy_frame_to_target(uint32_t frame_index, uint32_t target_id, const std::vector<CopyRegion>& regions) override;
@@ -309,7 +346,7 @@ public:
     bool acquire_early() override;
     void set_picture(const Picture& p) override {
         if (p.vsync != picture_.vsync || p.low_latency != picture_.low_latency || p.adaptive_vsync != picture_.adaptive_vsync ||
-            p.own_rotation != picture_.own_rotation)
+            p.own_rotation != picture_.own_rotation || p.exclusive != picture_.exclusive || p.window_anew != picture_.window_anew)
             swap_stale_ = true;  // a new swapchain
         const bool levels = p.brightness != picture_.brightness || p.contrast != picture_.contrast || p.gamma != picture_.gamma;
         picture_ = p;
@@ -382,6 +419,10 @@ public:
         scene_.asked = true;
         if (scene_.active && !scene_.ended) finish_scene(&s);
     }
+    void scene_effects(const SceneEffects& e) override;
+    void narrow(float left, float right, float strength) override {
+        narrow_ = {std::clamp(left, 0.0f, 1.0f), std::clamp(right, 0.0f, 1.0f), std::clamp(strength, 0.0f, 1.0f)};
+    }
 
 private:
     bool create_instance(std::string* error);
@@ -401,6 +442,16 @@ private:
     Target fsr_images_[2];              // their outputs
     void fsr_objects(uint32_t width, uint32_t height);  // made, at this size, before the frame's commands
     Target& run_fsr(Target& frame);
+    // What is beside a picture narrower than the window (Picture::beside): the
+    // picture's part of the frame, made smaller and smaller and larger again
+    // by linear blits, which leaves its colours without its shapes; mirrored
+    // at its edges and darker outwards by record_present.
+    struct Narrow {
+        float left = 0, right = 1, strength = 1;
+    } narrow_;
+    static constexpr std::array<VkExtent2D, 6> kSoftSizes{{{256, 192}, {128, 96}, {64, 48}, {32, 24}, {16, 12}, {8, 6}}};
+    Target soft_images_[kSoftSizes.size()];
+    void soften(Target& frame, float left, float right);  // into soft_images_[1], to be sampled
     // SMAA 1x (smaa/): edge detection, blending weights and neighbourhood
     // blending, three full-screen passes over the frame at its own size,
     // before FSR and the present pass.
@@ -448,6 +499,9 @@ private:
     Target* scene_depth();      // the depth the scene's draws used
     bool in_scene() const { return scene_.active && !scene_.ended && current_rt_ == 0; }
     void start_scene();                       // at a present, for the next frame
+    // The optional effects on the scene (effects/), made when one is first on.
+    effects::SceneEffects effects_;
+    int effects_ready_ = -1;  // as fsr3_ready_
     void finish_scene(const SceneEnd* s);     // FSR 3 over the scene (no camera, nothing known: s null)
     // Depth targets packed as the console's D24S8 words (pack_depth): one
     // full-screen pass reading the depth and stencil aspects.
@@ -521,7 +575,7 @@ private:
         // The GPU's own time, by timestamps: each submission from its first
         // command to its last, and the present pass (SMAA, FSR, scaling, the
         // menu) within it. Milliseconds, summed.
-        double gpu_ms = 0, present_ms = 0;
+        double gpu_ms = 0, present_ms = 0, occlusion_ms = 0, glow_ms = 0;
         double gpu_wait_ms = 0, display_wait_ms = 0;  // this thread's waits (Costs)
         uint64_t barriers = 0, submissions = 0, pipelines = 0;
         double pipeline_ms = 0, pipeline_frame_ms = 0, pipeline_worst_ms = 0;  // draws' waits for pipelines: all, this frame's, the worst frame's
@@ -529,8 +583,10 @@ private:
         uint32_t slot_vertices_peak = 0;                            // of a slot's own vertices
         uint32_t arena_end = 0, arena_inputs = 0, own_inputs = 0;   // the arena's highest vertex drawn and the attributes read from it, and from draws' own
     } stats_;
-    // QILIN_GPU_STATS's timestamps: four a slot (its submission's start and
-    // end, the present pass's start and end), and a tick's nanoseconds.
+    // QILIN_GPU_STATS's timestamps, for each slot: its submission's start and
+    // end, the present pass's, the early commands', and three times an
+    // effect's (scene_effects); and a tick's nanoseconds.
+    static constexpr uint32_t kTimes = 12;
     VkQueryPool times_ = VK_NULL_HANDLE;
     double tick_ns_ = 0;
     void print_stats();
@@ -571,6 +627,14 @@ private:
     uint64_t acquire_wait_ns() const { return acquire_stuck_ ? kAcquireStuckNs : kAcquireWaitNs; }
     bool acquire_stuck_ = false;
     void choose_format(const std::vector<VkSurfaceFormatKHR>& formats);
+    // Why nothing comes to the window, if nothing does (show_watch.hpp), and
+    // how the first presents of a new kind of swapchain were answered.
+    ShowWatch show_watch_;
+    void not_shown(const std::string& why);
+    std::string first_presents_;
+    uint32_t first_left_ = 0;
+    std::string swap_why_ = "none";  // the answer that had the swapchain made again
+    bool surface_caps2_ = false, exclusive_ext_ = false;  // VK_KHR_get_surface_capabilities2, VK_EXT_full_screen_exclusive
     void suboptimal();                               // the swapchain still works but no longer matches the surface
     void create_draw_objects();
     VkDeviceSize ring_alloc(VkDeviceSize bytes, VkDeviceSize align, const void* data);  // into this submission's ring
@@ -696,12 +760,14 @@ private:
         std::mutex lock;
         std::condition_variable wake;
         bool stop = false, wanted = false;
+        std::string read;  // the file as it was read, for this thread to know it by
         std::atomic<bool> failed{false};  // the last save didn't happen: the next present asks again
     } saver_;
     void start_saver();
     void stop_saver();
 public:
     void save_caches() {
+        stop_ahead();
         stop_saver();
         save_pipeline_cache();
     }
@@ -805,15 +871,7 @@ private:
     uint8_t* ring_mapped_ = nullptr;
     VkDeviceSize ring_size_ = 0, ring_used_ = 0, uniform_align_ = 256;
     std::unordered_map<uint64_t, VkShaderModule> shaders_;
-    struct PipelineKey {
-        uint64_t vs = 0, fs = 0;
-        uint32_t inputs = 0, constant_inputs = 0;
-        uint8_t primitive = 0, blend = 0, write_mask = 0, factors[4] = {}, ops[2] = {};
-        uint8_t depth = 0;  // the target has a depth-stencil attachment
-        auto operator<=>(const PipelineKey&) const = default;
-    };
     static PipelineKey pipeline_key(const DrawCmd& cmd, bool depth);
-    static bool key_sound(const PipelineKey& k);
     std::map<PipelineKey, VkPipeline> pipelines_;
     // The last pipeline found made, with its key: about two draws in three
     // have the same as the draw before (the map's search was 1.3% of the
@@ -847,6 +905,7 @@ private:
         std::condition_variable wake, done;
         std::deque<std::shared_ptr<Build>> queue;
         bool stop = false;
+        std::atomic<bool> busy{false};     // it has work: the pipelines no draw waits for stand aside (run_ahead)
     } builder_;
     std::map<PipelineKey, std::shared_ptr<Build>> building_;  // asked for, not yet in pipelines_
     // A pipeline of a pass that can be left out for a frame or two (FSR 3's
@@ -983,7 +1042,7 @@ private:
     struct Library {
         std::filesystem::path path;
         std::ofstream out;  // new entries, appended
-        // Each pipeline's shaders' sources (library_sources), by key, in
+        // Each pipeline's shaders' sources (recipe_sources), by key, in
         // the order first seen; stale: one changed, so the file is
         // written again whole at the end.
         std::map<PipelineKey, std::string> sources;
@@ -991,12 +1050,7 @@ private:
         bool stale = false;
         // An entry read back from the file, and the threads that make them,
         // one after another from `next` on.
-        struct Entry {
-            PipelineKey key;
-            vsh::Program program;
-            nv2a::CombinerSetup setup;
-        };
-        std::vector<Entry> entries;
+        std::vector<PipelineRecipe> entries;
         std::vector<std::thread> workers;
         std::mutex lock;
         std::condition_variable done;
@@ -1008,11 +1062,33 @@ private:
         std::atomic<bool> stop{false};
         std::atomic<bool> cache_grew{false};     // the driver compiled some of them: its cache is worth saving
     } library_;
+    // Pipelines no run on this computer has drawn with yet, given to be made
+    // before a draw needs them (make_ahead): made by one to four threads whose
+    // work can wait, once the library's own are through. A draw takes what is
+    // made; one still being made it doesn't wait for (a thread that gives way
+    // to every other could keep it), but has made as if it weren't known. Only
+    // those drawn with go into the library's file.
+    struct Ahead {
+        struct Made {
+            VkPipeline pipeline = VK_NULL_HANDLE;
+            size_t sources = 0;  // a hash of recipe_sources
+        };
+        std::mutex lock;
+        std::deque<PipelineRecipe> queue;         // (under the lock, as the rest)
+        std::set<PipelineKey> known;              // the library's, those given, and those the draws made or took
+        std::map<PipelineKey, Made> made;         // not yet taken
+        std::vector<std::thread> workers;
+        uint32_t running = 0, count = 0, taken = 0, given = 0;  // workers at work; pipelines made, drawn with, and given
+        std::atomic<bool> on{false}, stop{false};
+    } ahead_;
+    VkPipeline make_from(const PipelineRecipe& e) const;  // null where it can't be made
+    void run_ahead();                                     // a worker's run
+    VkPipeline take_ahead(const PipelineKey& k, const DrawCmd& c);
+    void stop_ahead();
     size_t cache_written_ = 0;  // a hash of what the cache's file holds, as read or last written (one thread at a time: the saver's, or the one that stopped it)
     size_t cache_loaded_ = 0;  // the pipeline cache's bytes as it was made from the file
     void make_library(std::chrono::steady_clock::time_point t0);  // a worker's run
     void note_library_cache();
-    void write_library_entry(std::ostream& out, const PipelineKey& k, const std::string& sources);
     void write_library();
     void start_library();
     void record_in_library(const PipelineKey& k, const DrawCmd& c);
@@ -1184,6 +1260,7 @@ private:
         std::vector<std::pair<uint32_t, uint32_t>> arena_freed;  // arena vertices given back while this submission was recorded
         bool pending = false;
         bool timed = false, timed_present = false, timed_early = false;  // its timestamps written (QILIN_GPU_STATS)
+        uint32_t timed_effects = 0, timed_glow = 0;  // how many of the effects', and which is the glow's end (0: none)
         // Acquire semaphores this submission waits on: free again once it's done.
         std::vector<VkSemaphore> acquire_waited;
     };
@@ -1213,16 +1290,33 @@ private:
     static constexpr uint32_t kSegments = (1u << 21) / kSegment + kSlots * 2;  // the largest arena's and the slots'
     struct Segment {
         VkBuffer buffer = VK_NULL_HANDLE;
-        VkDeviceMemory memory = VK_NULL_HANDLE;
         std::atomic<uint8_t*> mapped{nullptr};  // set last: the rest is there once this is
+        // Held while it is made: the game's thread, the render thread and the
+        // builder's do. Each its own: with one for all, the game's thread stood
+        // up to 40 ms in a scene's second frame while the builder's threads made
+        // others, a dozen in a row, for later.
+        std::mutex making;
     } planes_[16][kSegments];
-    std::mutex segments_lock_;  // making one: the game's thread, the render thread and the builder's do
     Segment& segment(uint32_t attribute, uint32_t vertex) {
         Segment& s = planes_[attribute][vertex / kSegment];
         return s.mapped.load(std::memory_order_acquire) ? s : make_segment(attribute, vertex / kSegment);
     }
     Segment& make_segment(uint32_t attribute, uint32_t index);
+    // The segments' memory, four to an allocation: most of what making one
+    // took was the driver's allocation and mapping, which cost little more
+    // for four, and a scene's second frame makes dozens.
+    static constexpr uint32_t kSegmentsABlock = 4;
+    struct SegmentBlock {
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        uint8_t* mapped = nullptr;
+    };
+    SegmentBlock make_segment_block(uint32_t types, VkDeviceSize bytes);
+    std::vector<SegmentBlock> segment_blocks_;
+    uint32_t block_left_ = 0;  // segments the last block still has room for
+    std::mutex block_lock_;    // over both, while a segment takes its place
+    void first_segments();  // as the renderer is made
     void segments_ahead();  // at a submission
+    std::shared_ptr<Build> segments_task(std::vector<uint32_t> wanted, uint32_t inputs);
     std::atomic<uint32_t> arena_top_{0};       // the highest arena vertex given out so far, plus one
     uint32_t slot_top_ = 0;                    // the most of its own vertices a submission used
     std::atomic<uint32_t> plane_inputs_{0};    // the attributes written so far
@@ -1414,6 +1508,15 @@ bool VulkanRenderer::create_instance(std::string* error) {
         }
         if (std::ranges::none_of(extensions, [&](const char* x) { return std::strcmp(x, e) == 0; })) extensions.push_back(e);
     }
+
+#if defined(_WIN32)
+    // (What VK_EXT_full_screen_exclusive asks of the instance.)
+    if (config_.surface.create && has(available, VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME)) {
+        surface_caps2_ = true;
+        if (std::ranges::none_of(extensions, [](const char* x) { return std::strcmp(x, VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME) == 0; }))
+            extensions.push_back(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME);
+    }
+#endif
 
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     app.pApplicationName = "qilin";
@@ -1631,6 +1734,8 @@ void VulkanRenderer::create_device() {
         take(present_wait_ext_, f_id, VK_KHR_PRESENT_ID_EXTENSION_NAME);
         take(present_wait_ext_, f_wait, VK_KHR_PRESENT_WAIT_EXTENSION_NAME);
         if (memory_budget_) extensions.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+        exclusive_ext_ = surface_ && surface_caps2_ && has(there, kFullScreenExclusive);
+        if (exclusive_ext_) extensions.push_back(kFullScreenExclusive);
     }
     // Points wider than a pixel (the game's sprites), where the device has them.
     VkPhysicalDeviceFeatures have{};
@@ -1893,8 +1998,9 @@ bool VulkanRenderer::init(const Config& config, std::string* error) {
         blank_view_ = textures_.at(create_texture(blank)).view;
     }
     submit();
-    start_library();
     start_builder();
+    first_segments();
+    start_library();
     return true;
 }
 
@@ -1907,6 +2013,7 @@ void VulkanRenderer::destroy() {
     if (device_) {
         // What is kept between runs first: the rest is the driver's work,
         // which can fail (below) or, over a lost GPU, never come back.
+        stop_ahead();
         stop_library();
         stop_builder();
         stop_saver();
@@ -1922,6 +2029,7 @@ void VulkanRenderer::destroy() {
         for (Target& t : color_) drop(t);
         for (Target& t : fsr_images_) drop(t);
         for (Target& t : smaa_images_) drop(t);
+        for (Target& t : soft_images_) drop(t);
         for (VkPipeline p : smaa_pipelines_) if (p) vkDestroyPipeline(device_, p, nullptr);
         if (pack_pipeline_) vkDestroyPipeline(device_, pack_pipeline_, nullptr);
         if (pack_layout_) vkDestroyPipelineLayout(device_, pack_layout_, nullptr);
@@ -1932,6 +2040,7 @@ void VulkanRenderer::destroy() {
         if (fsr_layout_) vkDestroyPipelineLayout(device_, fsr_layout_, nullptr);
         if (fsr_set_layout_) vkDestroyDescriptorSetLayout(device_, fsr_set_layout_, nullptr);
         fsr3_.destroy();
+        effects_.destroy();
         for (auto& [key, l] : motion_pipelines_) drop_later(l);
         if (motion_fs_) vkDestroyShaderModule(device_, motion_fs_, nullptr);
         if (motion_layout_) vkDestroyPipelineLayout(device_, motion_layout_, nullptr);
@@ -1991,8 +2100,9 @@ void VulkanRenderer::destroy() {
         for (auto& plane : planes_)
             for (Segment& p : plane) {
                 if (p.buffer) vkDestroyBuffer(device_, p.buffer, nullptr);
-                if (p.memory) vkFreeMemory(device_, p.memory, nullptr);
             }
+        for (const SegmentBlock& b : segment_blocks_) vkFreeMemory(device_, b.memory, nullptr);
+        segment_blocks_.clear();
         if (pipeline_layout_) vkDestroyPipelineLayout(device_, pipeline_layout_, nullptr);
         if (set_layout_) vkDestroyDescriptorSetLayout(device_, set_layout_, nullptr);
         if (texture_set_layout_) vkDestroyDescriptorSetLayout(device_, texture_set_layout_, nullptr);
@@ -2035,9 +2145,10 @@ void VulkanRenderer::record() {
     recording_ = true;
     drawn_.valid = false;
     if (times_) {
-        vkCmdResetQueryPool(cmd_, times_, slot_ * 6, 4);
-        vkCmdWriteTimestamp2(cmd_, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, times_, slot_ * 6);
-        slots_[slot_].timed = true, slots_[slot_].timed_present = false;
+        vkCmdResetQueryPool(cmd_, times_, slot_ * kTimes, 4);
+        vkCmdResetQueryPool(cmd_, times_, slot_ * kTimes + 6, 6);
+        vkCmdWriteTimestamp2(cmd_, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, times_, slot_ * kTimes);
+        slots_[slot_].timed = true, slots_[slot_].timed_present = false, slots_[slot_].timed_effects = slots_[slot_].timed_glow = 0;
     }
 }
 
@@ -2214,8 +2325,8 @@ bool VulkanRenderer::begin_early() {
         check(vkBeginCommandBuffer(cmd_, &begin), "vkBeginCommandBuffer");
         early_recording_ = true;
         if (times_) {
-            vkCmdResetQueryPool(cmd_, times_, slot_ * 6 + 4, 2);
-            vkCmdWriteTimestamp2(cmd_, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, times_, slot_ * 6 + 4);
+            vkCmdResetQueryPool(cmd_, times_, slot_ * kTimes + 4, 2);
+            vkCmdWriteTimestamp2(cmd_, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, times_, slot_ * kTimes + 4);
         }
     }
     drawn_.valid = false;
@@ -2240,6 +2351,8 @@ void VulkanRenderer::print_stats() {
     if (times_)
         std::fprintf(stderr, "qilin: gpu stats: the GPU busy %.2f ms a frame, the present pass (SMAA, FSR, scaling, the menu) %.2f ms of it\n",
                      s.gpu_ms / f, s.present_ms / f);
+    if (s.occlusion_ms > 0 || s.glow_ms > 0)
+        std::fprintf(stderr, "qilin: gpu stats: of it %.3f ms a frame ambient occlusion, %.3f ms glow\n", s.occlusion_ms / f, s.glow_ms / f);
     std::fprintf(stderr, "qilin: gpu stats: waited %.2f ms a frame for the GPU, %.2f ms for the display\n", s.gpu_wait_ms / f, s.display_wait_ms / f);
     if (s.shadow_marks)
         std::fprintf(stderr, "qilin: gpu stats: FSR 3's shadow mask: %.2f projections drawn into it a frame, in %.2f passes\n",
@@ -2344,7 +2457,7 @@ void VulkanRenderer::submit(VkSemaphore wait, VkSemaphore signal) {
     if (held_.on) end_pass();
     flush_deferred();  // (end_pass has recorded them already)
     if (!recording_) return;
-    if (times_ && slots_[slot_].timed) vkCmdWriteTimestamp2(cmd_, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, times_, slot_ * 6 + 1);
+    if (times_ && slots_[slot_].timed) vkCmdWriteTimestamp2(cmd_, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, times_, slot_ * kTimes + 1);
     check(vkEndCommandBuffer(cmd_), "vkEndCommandBuffer");
     recording_ = false;
     ++submissions_;
@@ -2364,7 +2477,7 @@ void VulkanRenderer::submit(VkSemaphore wait, VkSemaphore signal) {
     }
     if (std::exchange(early_recording_, false)) {
         const VkCommandBuffer early = slots_[slot_].early;
-        if (times_) vkCmdWriteTimestamp2(early, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, times_, slot_ * 6 + 5), slots_[slot_].timed_early = true;
+        if (times_) vkCmdWriteTimestamp2(early, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, times_, slot_ * kTimes + 5), slots_[slot_].timed_early = true;
         check(vkEndCommandBuffer(early), "vkEndCommandBuffer");
         add(early);
     }
@@ -2422,10 +2535,10 @@ void VulkanRenderer::submit(VkSemaphore wait, VkSemaphore signal) {
 // a file from another GPU or driver is left unread, as the driver would
 // ignore it anyway, and some drivers don't take foreign data well.
 void VulkanRenderer::load_pipeline_cache() {
-    std::vector<char> data;
+    std::string data;
     if (!config_.pipeline_cache.empty()) {
-        std::ifstream in(qilin::native_path(config_.pipeline_cache), std::ios::binary);
-        if (in) data.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        // (In one go: a character at a time, its megabytes took 40 ms and more of every start.)
+        (void)platform::read_file(qilin::native_path(config_.pipeline_cache), data);
         VkPhysicalDeviceProperties props{};
         vkGetPhysicalDeviceProperties(gpu_, &props);
         uint32_t header[4] = {};
@@ -2439,7 +2552,7 @@ void VulkanRenderer::load_pipeline_cache() {
     info.initialDataSize = data.size();
     info.pInitialData = data.empty() ? nullptr : data.data();
     if (vkCreatePipelineCache(device_, &info, nullptr, &pipeline_cache_) == VK_SUCCESS) {
-        if (!data.empty()) cache_written_ = std::hash<std::string_view>{}({data.data(), data.size()});
+        saver_.read = std::move(data);
         if (vkGetPipelineCacheData(device_, pipeline_cache_, &cache_loaded_, nullptr) != VK_SUCCESS) cache_loaded_ = 0;
         return;
     }
@@ -2482,7 +2595,9 @@ bool VulkanRenderer::write_pipeline_cache() {
 void VulkanRenderer::start_saver() {
     if (!pipeline_cache_ || config_.pipeline_cache.empty() || saver_.worker.joinable()) return;
     saver_.stop = false;
-    saver_.worker = std::thread([this] {
+    saver_.worker = std::thread([this, read = std::exchange(saver_.read, {})]() mutable {
+        if (!read.empty()) cache_written_ = std::hash<std::string_view>{}(read);
+        read = {};
         std::unique_lock<std::mutex> hold(saver_.lock);
         for (;;) {
             saver_.wake.wait(hold, [&] { return saver_.stop || saver_.wanted; });
@@ -2536,6 +2651,16 @@ void VulkanRenderer::drop_early_image() {
 // the answer (the specification's rule for out of date and a lost surface
 // too), so nothing is left signalled.
 void VulkanRenderer::presented(VkResult shown) {
+    if (first_left_) {
+        first_presents_ += (first_presents_.empty() ? "" : ", ") + present_answer(shown);
+        if (!--first_left_) std::fprintf(stderr, "qilin: window: its first presents: %s\n", first_presents_.c_str());
+    }
+    if (shown == VK_SUCCESS || shown == VK_SUBOPTIMAL_KHR) {
+        if (const std::string said = show_watch_.shown(std::chrono::steady_clock::now()); !said.empty()) std::fprintf(stderr, "qilin: window: %s\n", said.c_str());
+    } else {
+        not_shown("a present was answered " + present_answer(shown));
+    }
+    if (shown != VK_SUCCESS) swap_why_ = present_answer(shown);
     if (shown == VK_ERROR_SURFACE_LOST_KHR) {
         surface_lost_ = swap_stale_ = true;
     } else if (shown == VK_ERROR_OUT_OF_DATE_KHR) {
@@ -2548,6 +2673,11 @@ void VulkanRenderer::presented(VkResult shown) {
         surface_losses_ = 0;
         if (!acquired_suboptimal_) suboptimal_remakes_ = 0;
     }
+}
+
+void VulkanRenderer::not_shown(const std::string& why) {
+    if (const std::string said = show_watch_.missed(std::chrono::steady_clock::now(), why); !said.empty())
+        std::fprintf(stderr, "qilin: window: %s\n", said.c_str());
 }
 
 void VulkanRenderer::suboptimal() {
@@ -2723,7 +2853,10 @@ bool VulkanRenderer::make_swapchain(uint32_t width, uint32_t height) {
         extent.width = std::clamp(width, caps.minImageExtent.width, caps.maxImageExtent.width);
         extent.height = std::clamp(height, caps.minImageExtent.height, caps.maxImageExtent.height);
     }
-    if (extent.width == 0 || extent.height == 0) return false;  // minimised
+    if (extent.width == 0 || extent.height == 0) {  // minimised
+        show_watch_.idle();
+        return false;
+    }
     // Drawn into (every surface should take that), else copied into.
     present_pass_ = (caps.supportedUsageFlags & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0;
     if (!present_pass_ && !(caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_DST_BIT))
@@ -2798,6 +2931,8 @@ bool VulkanRenderer::make_swapchain(uint32_t width, uint32_t height) {
             info.compositeAlpha = a;
             break;
         }
+    FullScreenExclusiveInfo borderless{kFullScreenExclusiveInfo, nullptr, kFullScreenDisallowed};
+    if (exclusive_ext_ && !picture_.exclusive) info.pNext = &borderless;
     info.presentMode = mode;
     info.clipped = VK_TRUE;
     info.oldSwapchain = swapchain_;
@@ -2813,6 +2948,9 @@ bool VulkanRenderer::make_swapchain(uint32_t width, uint32_t height) {
     } else {
         check(created, "vkCreateSwapchainKHR");
     }
+    if (swapchain_ && extent.width == swap_extent_.width && extent.height == swap_extent_.height)
+        if (const std::string again = show_watch_.made_again(std::chrono::steady_clock::now(), swap_why_); !again.empty())
+            std::fprintf(stderr, "qilin: window: %s\n", again.c_str());
     if (swapchain_) vkDestroySwapchainKHR(device_, swapchain_, nullptr);
     swapchain_ = made;
     swap_extent_ = extent;
@@ -2839,9 +2977,17 @@ bool VulkanRenderer::make_swapchain(uint32_t width, uint32_t height) {
         if (picture_.vsync && picture_.adaptive_vsync && !relaxed) said += " (adaptive vsync isn't offered by the display)";
         if (turn) said += ", turned " + std::to_string(turn * 90) + " degrees here";
         if (!present_pass_) said += "; its images can only be copied into: no gamma ramp, menu, CRT look or colour settings";
+        // For a report of a window that shows nothing: what its images are made with.
+        char more[160];
+        std::snprintf(more, sizeof more, "; colour space %d, alpha %#x of %#x, uses %#x, at least %u images%s", int(swap_space_), unsigned(info.compositeAlpha),
+                      unsigned(caps.supportedCompositeAlpha), unsigned(info.imageUsage), caps.minImageCount,
+                      info.pNext ? ", borderless for certain" : exclusive_ext_ ? ", exclusive if the driver likes" : "");
+        said += more;
+        if (width != extent.width || height != extent.height) said += turn & 1 ? "" : ", not the window's own size";
         if (said != swap_said_) {
             std::fprintf(stderr, "qilin: window: %ux%u, %s\n", extent.width, extent.height, said.c_str());
             swap_said_ = said;
+            first_left_ = 3, first_presents_.clear();
         }
     }
     for (VkImageView v : swap_views_) vkDestroyImageView(device_, v, nullptr);
@@ -2894,11 +3040,14 @@ void VulkanRenderer::fit(uint64_t sw, uint64_t sh, int32_t* dx, int32_t* dy, uin
 void VulkanRenderer::show(Target& frame) {
     uint32_t w = 0, h = 0;
     if (config_.surface.size) config_.surface.size(&w, &h);
-    if (w == 0 || h == 0) return submit();  // minimised: nothing to show
+    if (w == 0 || h == 0) return show_watch_.idle(), submit();  // minimised: nothing to show
     const bool resized = w != swap_asked_.width || h != swap_asked_.height;
     if (resized) suboptimal_remakes_ = 0;  // a new size: a new count
     if (!swapchain_ || swap_stale_ || surface_lost_ || resized)
-        if (!make_swapchain(w, h)) return submit();
+        if (!make_swapchain(w, h)) {
+            if (surface_lost_) not_shown("its surface was lost (" + present_answer(lost_as_) + ")");
+            return submit();
+        }
     uint32_t index = 0;
     if (early_index_ >= 0) {  // taken already (acquire_early)
         index = uint32_t(early_index_);
@@ -2932,6 +3081,12 @@ void VulkanRenderer::show(Target& frame) {
             acquire_free_.push_back(sem);
             if (got == VK_ERROR_SURFACE_LOST_KHR) surface_lost_ = true;
             if (got == VK_ERROR_OUT_OF_DATE_KHR || got == VK_ERROR_SURFACE_LOST_KHR) swap_stale_ = true;
+            swap_why_ = present_answer(got);
+            not_shown("asked for an image, the display answered " + swap_why_);
+#if defined(_WIN32)
+            // (Elsewhere a window on another workspace gets none for as long as it's there.)
+            if (acquire_stuck_ && show_watch_.remake(std::chrono::steady_clock::now())) swap_stale_ = true;
+#endif
             return submit();
         }
         acquired_suboptimal_ = got == VK_SUBOPTIMAL_KHR;
@@ -3201,7 +3356,7 @@ std::vector<uint32_t> present_fs(uint32_t width, uint32_t height, uint32_t lines
         spv::Id out[3];
         for (uint32_t i = 0; i < 3; ++i) {
             const spv::Id row_in = b.input(v4, 2 + i);
-            b.decorate(row_in, spv::deco::Flat);
+            if (!shape.fading) b.decorate(row_in, spv::deco::Flat);
             io.push_back(row_in);
             const spv::Id row = b.load(v4, row_in);
             auto part = [&](uint32_t k) { return b.op(op::FMul, f, {b.extract(f, row, k), b.extract(f, c, k)}); };
@@ -3216,9 +3371,23 @@ std::vector<uint32_t> present_fs(uint32_t width, uint32_t height, uint32_t lines
         const spv::Id pos = b.op(op::CompositeConstruct, v2, {x, b.c_float(0.5f)});
         return b.extract(f, b.op(op::ImageSampleImplicitLod, v4, {ramp, pos}), k);
     };
+    spv::Id last[3] = {through(0), through(1), through(2)};
+    if (shape.fading) {
+        // Soft dark colours over half a screen show the steps between their
+        // levels: half a level up or down by the pixel's place hides them
+        // (interleaved gradient noise, Jimenez).
+        const spv::Id frag_coord = b.builtin_var(spv::Storage::Input, v4, spv::builtin::FragCoord);
+        io.push_back(frag_coord);
+        const spv::Id coord = b.load(v4, frag_coord);
+        const spv::Id along = b.op(op::FAdd, f, {b.op(op::FMul, f, {b.extract(f, coord, 0), b.c_float(0.06711056f)}),
+                                                 b.op(op::FMul, f, {b.extract(f, coord, 1), b.c_float(0.00583715f)})});
+        const spv::Id noise = b.ext(glsl::Fract, f, {b.op(op::FMul, f, {b.c_float(52.9829189f), b.ext(glsl::Fract, f, {along})})});
+        const spv::Id step = b.op(op::FMul, f, {b.op(op::FSub, f, {noise, b.c_float(0.5f)}), b.c_float(1.0f / 255.0f)});
+        for (spv::Id& level : last) level = b.op(op::FAdd, f, {level, step});
+    }
     const spv::Id out = b.output(v4, 0);
     io.push_back(out);
-    b.store(out, b.vec4(through(0), through(1), through(2), b.c_float(1)));
+    b.store(out, b.vec4(last[0], last[1], last[2], b.c_float(1)));
     return b.finish(io);
 }
 }  // namespace
@@ -3263,7 +3432,7 @@ void VulkanRenderer::make_ramp() {
 VkPipeline VulkanRenderer::present_pipeline(VkFormat format, const PresentShape& shape) {
     const std::array<uint32_t, 4> key = {uint32_t(format), config_.scale_x, config_.scale_y,
                                          uint32_t(shape.smooth) | uint32_t(shape.crt) << 1 | uint32_t(shape.colours) << 2 | uint32_t(shape.sideways) << 3 |
-                                             shape.taps_x << 4 | shape.taps_y << 8};
+                                             shape.taps_x << 4 | shape.taps_y << 8 | uint32_t(shape.fading) << 12};
     if (const auto it = present_pipelines_.find(key); it != present_pipelines_.end()) return it->second;
     if (!present_set_layout_) {
         VkDescriptorSetLayoutBinding b[2]{};
@@ -3357,12 +3526,34 @@ VkPipeline VulkanRenderer::present_pipeline(VkFormat format, const PresentShape&
 // around it, through the gamma ramp (the identity until the title sets one).
 void VulkanRenderer::present_through_pass(Target& frame, uint32_t index, int32_t dx, int32_t dy, uint64_t dw, uint64_t dh) {
     const bool timed = times_ && recording_ && slots_[slot_].timed;
-    if (timed) vkCmdWriteTimestamp2(cmd_, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, times_, slot_ * 6 + 2);
+    if (timed) vkCmdWriteTimestamp2(cmd_, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, times_, slot_ * kTimes + 2);
     record_present(frame, swap_images_[index], swap_views_[index], swap_format_, swap_extent_, dx, dy, dw, dh, swap_turn_,
                    VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
-    if (timed) vkCmdWriteTimestamp2(cmd_, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, times_, slot_ * 6 + 3), slots_[slot_].timed_present = true;
+    if (timed) vkCmdWriteTimestamp2(cmd_, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, times_, slot_ * kTimes + 3), slots_[slot_].timed_present = true;
     submit(present_wait_, rendered_[index]);
     queue_present(index);
+}
+
+void VulkanRenderer::soften(Target& frame, float left, float right) {
+    record();
+    const auto blit = [&](Target& from, VkOffset3D from_at, VkOffset3D from_end, Target& to) {
+        transition(from, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        transition(to, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, true);
+        VkImageBlit region{};
+        region.srcSubresource = region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        region.srcOffsets[0] = from_at, region.srcOffsets[1] = from_end;
+        region.dstOffsets[1] = {int32_t(to.width), int32_t(to.height), 1};
+        vkCmdBlitImage(cmd_, from.image, from.layout, to.image, to.layout, 1, &region, VK_FILTER_LINEAR);
+    };
+    const auto whole = [](const Target& t) { return VkOffset3D{int32_t(t.width), int32_t(t.height), 1}; };
+    // (A pixel of the game's less at each side: a page's edge is half black there.)
+    const int32_t rim = int32_t(frame.width / std::max(config_.width, 1u));
+    const int32_t x0 = int32_t(left * float(frame.width)) + (left > 0 ? rim : 0);
+    const int32_t x1 = std::clamp(int32_t(right * float(frame.width)) - (right < 1 ? rim : 0), x0 + 1, int32_t(frame.width));
+    blit(frame, {x0, 0, 0}, {x1, int32_t(frame.height), 1}, soft_images_[0]);
+    for (size_t i = 1; i < kSoftSizes.size(); ++i) blit(soft_images_[i - 1], {}, whole(soft_images_[i - 1]), soft_images_[i]);
+    for (size_t i = kSoftSizes.size() - 1; i > 1; --i) blit(soft_images_[i], {}, whole(soft_images_[i]), soft_images_[i - 1]);
+    transition(soft_images_[1], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 }
 
 void VulkanRenderer::record_present(Target& frame, VkImage image, VkImageView view, VkFormat format, VkExtent2D extent, int32_t dx, int32_t dy,
@@ -3393,20 +3584,51 @@ void VulkanRenderer::record_present(Target& frame, VkImage image, VkImageView vi
     const float sl = std::clamp(picture_.scanlines, 0.0f, 1.0f), mk = std::clamp(picture_.mask, 0.0f, 1.0f), on = crt ? 1.0f : 0.0f;
     const float corners[3][8] = {{-1, -1, 0, 0, 0, on, sl, mk}, {3, -1, 2, 0, 0, on, sl, mk}, {-1, 3, 0, 2, 0, on, sl, mk}};
     const std::array<float, 12> rows = colour_rows(picture_);
-    float tri[3][20];
+    float tri[3 + 12][20];  // and two triangles for each side, beside the picture
     for (int i = 0; i < 3; ++i) std::copy_n(corners[i], 8, tri[i]), std::copy_n(rows.data(), 12, tri[i] + 8);
     // Turned: the corners each a quarter clockwise (right goes to the bottom)
     // as often as asked, and the rectangle likewise in an image of its shape;
     // the places in the frame they show stay.
     VkViewport viewport{float(dx), float(dy), float(dw), float(dh), 0, 1};
     VkExtent2D upright = turn & 1 ? VkExtent2D{extent.height, extent.width} : extent;
+    // Beside it, over the bars the game or the window leaves: from the
+    // picture's edge outwards its colours mirrored, half as bright at the end.
+    VkViewport sides[2]{};
+    const float light = picture_.beside * narrow_.strength;
+    if (light > 0 && narrow_.right > narrow_.left) {
+        const float x0 = std::ceil(float(dx) + narrow_.left * float(dw)), x1 = std::floor(float(dx) + narrow_.right * float(dw)), wide = x1 - x0;
+        const float across[2] = {x0, float(upright.width) - x1};
+        for (int s = 0; s < 2; ++s) {
+            if (across[s] < 2 || wide < 2) continue;
+            sides[s] = {s ? x1 : 0.0f, float(dy), across[s], float(dh), 0, 1};
+            for (int i = 0; i < 6; ++i) {
+                constexpr float kAt[6][2] = {{0, 0}, {1, 0}, {0, 1}, {0, 1}, {1, 0}, {1, 1}};
+                const float x = kAt[i][0], y = kAt[i][1], out = (s ? x : 1 - x) * std::min(across[s] / wide, 1.0f);
+                float* v = tri[3 + 6 * s + i];
+                const float place[8] = {2 * x - 1, 2 * y - 1, s ? 1 - out : out, y, 0, 0, 0, 0};
+                std::copy_n(place, 8, v);
+                const float dim = light * (1 - 0.5f * (s ? x : 1 - x));
+                for (int k = 0; k < 12; ++k) v[8 + k] = rows[size_t(k)] * dim;
+            }
+        }
+    }
+    const bool beside = sides[0].width > 0 || sides[1].width > 0;
     for (uint32_t t = 0; t < turn; ++t) {
         for (auto& corner : tri) corner[1] = std::exchange(corner[0], -corner[1]);
-        viewport = {float(upright.height) - viewport.y - viewport.height, viewport.x, viewport.height, viewport.width, 0, 1};
+        for (VkViewport* v : {&viewport, &sides[0], &sides[1]}) *v = {float(upright.height) - v->y - v->height, v->x, v->height, v->width, 0, 1};
         std::swap(upright.width, upright.height);
     }
-    const VkDeviceSize at = ring_alloc(sizeof tri, 16, tri);
+    VkPipeline beside_pl = VK_NULL_HANDLE;
+    if (beside) {
+        beside_pl = present_pipeline(format, {.smooth = true, .colours = true, .sideways = shape.sideways, .fading = true});
+        for (size_t i = 0; i < kSoftSizes.size(); ++i)
+            if (!soft_images_[i].image)
+                soft_images_[i] = create_image(frame.format, VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                                               VK_IMAGE_ASPECT_COLOR_BIT, kSoftSizes[i].width, kSoftSizes[i].height);
+    }
+    const VkDeviceSize at = ring_alloc(beside ? sizeof tri : 3 * sizeof tri[0], 16, tri);
     record();
+    if (beside) soften(frame, narrow_.left, narrow_.right);
     transition(frame, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     Target& smoothed = picture_.smaa ? run_smaa(frame) : frame;
     Target& source = fsr ? run_fsr(smoothed) : smoothed;
@@ -3435,8 +3657,9 @@ void VulkanRenderer::record_present(Target& frame, VkImage image, VkImageView vi
     ai.descriptorPool = descriptor_pool_;
     ai.descriptorSetCount = 1;
     ai.pSetLayouts = &present_set_layout_;
-    VkDescriptorSet set = VK_NULL_HANDLE;
+    VkDescriptorSet set = VK_NULL_HANDLE, beside_set = VK_NULL_HANDLE;
     check(vkAllocateDescriptorSets(device_, &ai, &set), "vkAllocateDescriptorSets");
+    if (beside) check(vkAllocateDescriptorSets(device_, &ai, &beside_set), "vkAllocateDescriptorSets");
     SamplerDesc linear;
     linear.u = linear.v = Address::Clamp;
     linear.anisotropy = 0;
@@ -3454,6 +3677,11 @@ void VulkanRenderer::record_present(Target& frame, VkImage image, VkImageView vi
         writes[i].pImageInfo = &images[i];
     }
     vkUpdateDescriptorSets(device_, 2, writes, 0, nullptr);
+    if (beside) {
+        const VkDescriptorImageInfo soft[2] = {{present_sampler, soft_images_[1].view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}, images[1]};
+        for (uint32_t i = 0; i < 2; ++i) writes[i].dstSet = beside_set, writes[i].pImageInfo = &soft[i];
+        vkUpdateDescriptorSets(device_, 2, writes, 0, nullptr);
+    }
 
     VkRenderingAttachmentInfo color{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
     color.imageView = view;
@@ -3475,6 +3703,18 @@ void VulkanRenderer::record_present(Target& frame, VkImage image, VkImageView vi
     const VkRect2D scissor{{int32_t(viewport.x), int32_t(viewport.y)}, {uint32_t(viewport.width), uint32_t(viewport.height)}};
     vkCmdSetScissor(cmd_, 0, 1, &scissor);
     vkCmdDraw(cmd_, 3, 1, 0, 0);
+    if (beside) {
+        vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, beside_pl);
+        vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, present_layout_, 0, 1, &beside_set, 0, nullptr);
+        for (uint32_t s = 0; s < 2; ++s) {
+            const VkViewport& v = sides[s];
+            if (v.width <= 0) continue;
+            vkCmdSetViewport(cmd_, 0, 1, &v);
+            const VkRect2D part{{int32_t(v.x), int32_t(v.y)}, {uint32_t(v.width), uint32_t(v.height)}};
+            vkCmdSetScissor(cmd_, 0, 1, &part);
+            vkCmdDraw(cmd_, 6, 1, 3 + 6 * s, 0);
+        }
+    }
     if (overlay_ && final_layout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR) {  // the menu over it, on the whole window
         const VkViewport whole{0, 0, float(extent.width), float(extent.height), 0, 1};
         vkCmdSetViewport(cmd_, 0, 1, &whole);
@@ -4423,6 +4663,76 @@ void VulkanRenderer::finish_scene(const SceneEnd* s) {
     vkCmdPipelineBarrier2(cmd_, &dep);
 }
 
+// The optional effects over the scene as it stands (effects/).
+void VulkanRenderer::scene_effects(const SceneEffects& e) {
+    const bool occlusion = e.occlusion && picture_.occlusion > 0 && current_rt_ == 0, glow = e.glow && picture_.glow > 0;
+    if ((!occlusion && !glow) || !effects_ready_) return;
+    if (effects_ready_ < 0) {
+        std::string why;
+        effects_ready_ = effects_.init(gpu_, device_, pipeline_cache_, color_[back_].format, &why) ? 1 : 0;
+        if (!effects_ready_) {
+            std::fprintf(stderr, "qilin: ambient occlusion and glow are off: this device %s\n", why.c_str());
+            return;
+        }
+    }
+    Target& frame = color_[back_];
+    // In FSR 3's scene, the frame's top left at the render size, and the lens moved by the jitter.
+    const bool part = scene_.active && !scene_.ended;
+    const float sx = float(frame.sx) * (part ? scene_.scale_x : 1.0f), sy = float(frame.sy) * (part ? scene_.scale_y : 1.0f);
+    const auto at = [](double x, float scale, uint32_t most) { return int32_t(std::clamp<int64_t>(std::llround(x * double(scale)), 0, int64_t(most))); };
+    effects::View v;
+    v.x = at(e.view.x, sx, frame.width), v.y = at(e.view.y, sy, frame.height);
+    v.w = uint32_t(std::max(at(double(e.view.x) + e.view.w, sx, frame.width) - v.x, 0));
+    v.h = uint32_t(std::max(at(double(e.view.y) + e.view.h, sy, frame.height) - v.y, 0));
+    if (v.w < 16 || v.h < 16) return;
+    v.across = e.across * sx, v.down = e.down * sy;
+    v.middle_x = e.middle_x * sx + (part ? scene_.jitter_x : 0.0f), v.middle_y = e.middle_y * sy + (part ? scene_.jitter_y : 0.0f);
+    v.a = e.a, v.b = e.b;
+    const effects::Frame f{frame.image, frame.view, std::min(uint32_t(std::ceil(float(frame.width) * (part ? scene_.scale_x : 1.0f))), frame.width),
+                           std::min(uint32_t(std::ceil(float(frame.height) * (part ? scene_.scale_y : 1.0f))), frame.height)};
+    // QILIN_GPU_STATS: the GPU's time for each (three at most a submission: a mirror's occlusion, the room's, the glow).
+    const auto time_of = [&](bool start) {
+        uint32_t& n = slots_[slot_].timed_effects;
+        if (!times_ || !slots_[slot_].timed || n >= 6 || start != !(n & 1)) return;
+        vkCmdWriteTimestamp2(cmd_, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, times_, slot_ * kTimes + 6 + n++);
+    };
+    if (Target* depth = occlusion && depth_sampled_ ? part ? scene_depth() : depth_target() : nullptr;
+        depth && depth->width >= frame.width && depth->height >= frame.height) {
+        end_pass(EndWhy::Other);
+        if (effects_.needs_occlusion_images(f)) wait_idle(), effects_.make_occlusion_images(f);
+        record();
+        if (!depth->depth_view) {
+            VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+            view.image = depth->image;
+            view.viewType = VK_IMAGE_VIEW_TYPE_2D;
+            view.format = depth->format;
+            view.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+            check(vkCreateImageView(device_, &view, nullptr, &depth->depth_view), "vkCreateImageView");
+        }
+        transition(*depth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+        transition(frame, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        time_of(true);
+        effects_.occlusion(cmd_, descriptor_pool_, f, depth->depth_view, v, picture_.occlusion, kOcclusionReach);
+        time_of(false);
+        drawn_.valid = false;  // its pipeline and sets are these passes' now
+    }
+    if (glow) {
+        // How wide the scene is for its height on the screen: a glow is round there.
+        const float shape = picture_.aspect * (float(v.w) / (float(frame.width) * (part ? scene_.scale_x : 1.0f))) /
+                            (float(v.h) / (float(frame.height) * (part ? scene_.scale_y : 1.0f)));
+        end_pass(EndWhy::Other);
+        if (effects_.needs_glow_images(v, shape)) wait_idle(), effects_.make_glow_images(v, shape);
+        record();
+        transition(frame, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        time_of(true);
+        effects_.glow(cmd_, descriptor_pool_, f, v, picture_.glow);
+        slots_[slot_].timed_glow = slots_[slot_].timed_effects;
+        time_of(false);
+        frame.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        drawn_.valid = false;
+    }
+}
+
 VkBuffer VulkanRenderer::staging_buffer(VkDeviceSize bytes, const std::function<void(uint8_t*)>& fill) {
     VkBuffer staging = VK_NULL_HANDLE;
     VkDeviceMemory memory = VK_NULL_HANDLE;
@@ -4582,8 +4892,11 @@ void VulkanRenderer::drop_pass_images() {
     };
     drop(smaa_images_, picture_.smaa);
     drop(fsr_images_, picture_.fsr);
+    drop(soft_images_, picture_.beside > 0);
     const bool between = picture_.fsr3 && picture_.fsr3_fg;
     drop({&fg_hudless_, 1}, between), drop({&fg_with_hud_, 1}, between), drop({&fg_out_, 1}, between);
+    if (picture_.occlusion <= 0 && effects_.has_occlusion_images()) wait_idle(), effects_.drop_occlusion_images();
+    if (picture_.glow <= 0 && effects_.has_glow_images()) wait_idle(), effects_.drop_glow_images();
     if (!picture_.fsr3 && shadow_masks_[0].image) shadow_mask_drawn_ = shadow_mask_before_ = false;
     drop(shadow_masks_, picture_.fsr3), drop({&shadow_moved_, 1}, picture_.fsr3);
 }
@@ -4718,6 +5031,9 @@ constexpr VkDeviceSize kRingBytes = 8ull << 20, kRingMost = 32ull << 20;
 // planes with the largest arena were 738 MB from the start, of which the
 // title, the book and the menus wrote a tenth (VulkanRenderer::Segment).
 constexpr uint32_t kArenaVerticesHuge = 1u << 21, kArenaVerticesLarge = 1u << 20, kArenaVerticesSmall = 1u << 19, kSlotVertices = 1u << 18;
+// The attributes this game draws with, and how many of the largest arena's
+// segments a scene of the mansion fills in its first two frames.
+constexpr uint32_t kSceneAttributes = 14, kSceneSegments = 8;
 // (A card sold with 4 or 8 GB can say somewhat less: AMD's keep the 256 MB the
 // CPU sees as a heap of its own, so 3.75 and 7.75.)
 constexpr VkDeviceSize kLargeArenaMemory = 7ull << 29, kHugeArenaMemory = 7ull << 30;
@@ -4827,21 +5143,29 @@ void VulkanRenderer::create_draw_objects() {
         if (queue_family_ < n && families[queue_family_].timestampValidBits >= 32 && gp.limits.timestampPeriod > 0) {
             VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
             qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
-            qi.queryCount = kSlots * 6;
+            qi.queryCount = kSlots * kTimes;
             check(vkCreateQueryPool(device_, &qi, nullptr, &times_), "vkCreateQueryPool");
             tick_ns_ = gp.limits.timestampPeriod;
         }
     }
     use_slot(0);
-    // The arena's first two segments and each slot's first are made now, not
-    // at the first draw that wants them, for the attributes this game draws
-    // with (the first 14): its first frames made 14 whole planes, each a GPU
-    // allocation and its pages touched (a 34 ms frame).
-    for (uint32_t a = 0; a < 14; ++a) {
-        for (uint32_t i = 0; i < 2; ++i) make_segment(a, i);
-        for (uint32_t i = 0; i < slot_count_; ++i) make_segment(a, arena_vertices_ / kSegment + 2 * i);
-    }
+}
+
+// The arena's first two segments and each slot's first, made now, not at the
+// first draw that wants them, for the attributes this game draws with (the
+// first 14): its first frames made 14 whole planes, each a GPU allocation and
+// its pages touched (a 34 ms frame). A builder's thread makes them while the
+// game goes to its first frame; without one, this thread does.
+void VulkanRenderer::first_segments() {
+    std::vector<uint32_t> first{arena_vertices_ / kSegment, 0, 1};
+    for (uint32_t i = 1; i < slot_count_; ++i) first.push_back(arena_vertices_ / kSegment + 2 * i);
     arena_ahead_ = 1;
+    if (builder_.most) {
+        ask_builder(segments_task(std::move(first), (1u << kSceneAttributes) - 1));
+        return;
+    }
+    for (const uint32_t i : first)
+        for (uint32_t a = 0; a < kSceneAttributes; ++a) make_segment(a, i);
 }
 
 void VulkanRenderer::make_ring(Slot& slot, VkDeviceSize bytes) {
@@ -4880,13 +5204,40 @@ void VulkanRenderer::make_ring(Slot& slot, VkDeviceSize bytes) {
     if (const size_t i = size_t(&slot - &slots_[0]); i < motion_sets_.size() && motion_sets_[i]) point_motion_set(uint32_t(i));
 }
 
-// An attribute's vertices of one segment, made when first wanted: device-local memory the
-// CPU can write where the GPU has it (integrated GPUs, Apple's, the
-// Raspberry Pi's, resizable BAR), else host memory, which the GPU reads as
-// it reads the ring.
+// Memory for the next segments: device-local memory the CPU can write where
+// the GPU has it (integrated GPUs, Apple's, the Raspberry Pi's, resizable
+// BAR), else host memory, which the GPU reads as it reads the ring.
+VulkanRenderer::SegmentBlock VulkanRenderer::make_segment_block(uint32_t types, VkDeviceSize bytes) {
+    const VkMemoryPropertyFlags visible = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    uint32_t type = UINT32_MAX;
+    for (uint32_t i = 0; i < memory_.memoryTypeCount && type == UINT32_MAX; ++i) {
+        const VkMemoryPropertyFlags f = memory_.memoryTypes[i].propertyFlags;
+        const VkDeviceSize heap = memory_.memoryHeaps[memory_.memoryTypes[i].heapIndex].size;
+        if ((types & (1u << i)) && (f & (visible | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) == (visible | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
+            heap >= (VkDeviceSize(256) << 20))  // at least 256 MB of it, not a small window
+            type = i;
+    }
+    SegmentBlock b;
+    VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    alloc.allocationSize = bytes;
+    // (Device-local memory the CPU writes can be a small window that runs
+    // out: then host memory.)
+    VkResult made = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    if (type != UINT32_MAX) alloc.memoryTypeIndex = type, made = vkAllocateMemory(device_, &alloc, nullptr, &b.memory);
+    if (made != VK_SUCCESS) {
+        alloc.memoryTypeIndex = memory_type(types, visible);
+        check(vkAllocateMemory(device_, &alloc, nullptr, &b.memory), "vkAllocateMemory");
+    }
+    void* mapped = nullptr;
+    check(vkMapMemory(device_, b.memory, 0, VK_WHOLE_SIZE, 0, &mapped), "vkMapMemory");
+    b.mapped = static_cast<uint8_t*>(mapped);
+    return b;
+}
+
+// An attribute's vertices of one segment, made when first wanted.
 VulkanRenderer::Segment& VulkanRenderer::make_segment(uint32_t attribute, uint32_t index) {
     Segment& p = planes_[attribute][index];
-    std::lock_guard<std::mutex> hold(segments_lock_);
+    std::lock_guard<std::mutex> hold(p.making);
     if (p.mapped.load(std::memory_order_relaxed)) return p;  // (another thread's just now)
     const VkDeviceSize bytes = VkDeviceSize(kSegment) * 16;
     VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
@@ -4896,59 +5247,71 @@ VulkanRenderer::Segment& VulkanRenderer::make_segment(uint32_t attribute, uint32
     check(vkCreateBuffer(device_, &bi, nullptr, &p.buffer), "vkCreateBuffer");
     VkMemoryRequirements req{};
     vkGetBufferMemoryRequirements(device_, p.buffer, &req);
-    const VkMemoryPropertyFlags visible = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-    uint32_t type = UINT32_MAX;
-    for (uint32_t i = 0; i < memory_.memoryTypeCount && type == UINT32_MAX; ++i) {
-        const VkMemoryPropertyFlags f = memory_.memoryTypes[i].propertyFlags;
-        const VkDeviceSize heap = memory_.memoryHeaps[memory_.memoryTypes[i].heapIndex].size;
-        if ((req.memoryTypeBits & (1u << i)) && (f & (visible | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) == (visible | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
-            heap >= (VkDeviceSize(256) << 20))  // at least 256 MB of it, not a small window
-            type = i;
+    // Its place in the last block, or in a new one. (Every segment's buffer is
+    // made alike, so one's requirements are the next one's.)
+    const VkDeviceSize apart = (req.size + req.alignment - 1) / req.alignment * req.alignment;
+    uint8_t* mapped = nullptr;
+    {
+        std::lock_guard<std::mutex> place(block_lock_);
+        if (!block_left_) {
+            segment_blocks_.push_back(make_segment_block(req.memoryTypeBits, apart * kSegmentsABlock));
+            block_left_ = kSegmentsABlock;
+        }
+        const VkDeviceSize at = apart * (kSegmentsABlock - block_left_--);
+        const SegmentBlock& b = segment_blocks_.back();
+        check(vkBindBufferMemory(device_, p.buffer, b.memory, at), "vkBindBufferMemory");
+        mapped = b.mapped + at;
     }
-    VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-    alloc.allocationSize = req.size;
-    // (Device-local memory the CPU writes can be a small window that runs
-    // out: then host memory.)
-    VkResult made = VK_ERROR_OUT_OF_DEVICE_MEMORY;
-    if (type != UINT32_MAX) alloc.memoryTypeIndex = type, made = vkAllocateMemory(device_, &alloc, nullptr, &p.memory);
-    if (made != VK_SUCCESS) {
-        alloc.memoryTypeIndex = memory_type(req.memoryTypeBits, visible);
-        check(vkAllocateMemory(device_, &alloc, nullptr, &p.memory), "vkAllocateMemory");
-    }
-    check(vkBindBufferMemory(device_, p.buffer, p.memory, 0), "vkBindBufferMemory");
-    void* mapped = nullptr;
-    check(vkMapMemory(device_, p.memory, 0, bytes, 0, &mapped), "vkMapMemory");
     // Its pages touched now, not as the vertices go in (a fault for each
     // page then, mid-frame).
     std::memset(mapped, 0, size_t(bytes));
-    p.mapped.store(static_cast<uint8_t*>(mapped), std::memory_order_release);
+    p.mapped.store(mapped, std::memory_order_release);
     ++segments_made_;
     return p;
 }
 
-// The segments that will be wanted next, made on the builder's threads before
+// The segments that will be wanted next, made on a builder's thread before
 // a frame is filled with vertices that need them: the arena's after the one it
 // is filling, and the slots' second ones once a submission has used most of its first.
+// With the largest arena those a scene fills at once are made as soon as
+// vertices are kept, while the opening is up: a scene's second frame goes
+// through six of the arena's, and the game's thread made them itself, for 14
+// attributes each (20 ms and more).
 void VulkanRenderer::segments_ahead() {
     if (!builder_.most) return;  // (made as they're wanted)
-    const auto ask = [&](uint32_t index) {
-        auto b = std::make_shared<Build>();
-        b->ahead = true;
-        b->how = [this, index, inputs = plane_inputs_.load()]() -> VkPipeline {
-            for (uint32_t m = inputs; m; m &= m - 1) (void)segment(uint32_t(std::countr_zero(m)), index * kSegment);
-            return VK_NULL_HANDLE;
-        };
-        ask_builder(b);
-    };
-    const uint32_t arena = arena_vertices_ / kSegment, next = std::min(arena_top_.load() / kSegment + 1, arena - 1);
-    if (arena_top_.load() && next > arena_ahead_) {
-        for (uint32_t i = std::max(arena_ahead_ + 1, next - 1); i <= next; ++i) ask(i);
+    const uint32_t arena = arena_vertices_ / kSegment, top = arena_top_.load();
+    const bool large = arena_vertices_ == kArenaVerticesHuge && top;
+    const bool scene = large && arena_ahead_ < kSceneSegments - 1;
+    std::vector<uint32_t> wanted;
+    const uint32_t next = std::min(std::max(top / kSegment + 1, scene ? kSceneSegments - 1 : 0u), arena - 1);
+    if (top && next > arena_ahead_) {
+        for (uint32_t i = scene ? arena_ahead_ + 1 : std::max(arena_ahead_ + 1, next - 1); i <= next; ++i) wanted.push_back(i);
         arena_ahead_ = next;
     }
-    if (!slots_ahead_ && slot_top_ > kSegment / 2) {
+    if (!slots_ahead_ && (large || slot_top_ > kSegment / 2)) {
         slots_ahead_ = true;
-        for (uint32_t i = 0; i < slot_count_; ++i) ask(arena + 2 * i + 1);
+        for (uint32_t i = 0; i < slot_count_; ++i) wanted.push_back(arena + 2 * i + 1);
     }
+    if (!wanted.empty()) ask_builder(segments_task(std::move(wanted), plane_inputs_.load() | (scene ? (1u << kSceneAttributes) - 1 : 0u)));
+}
+
+// One of these segments, then the rest as a task behind what else is asked
+// for by then: a draw's pipeline waits for one at the most, and only one
+// thread is at them (several held each other up in the driver, and the
+// game's thread with them).
+std::shared_ptr<VulkanRenderer::Build> VulkanRenderer::segments_task(std::vector<uint32_t> wanted, uint32_t inputs) {
+    auto b = std::make_shared<Build>();
+    b->ahead = true;
+    b->how = [this, wanted, inputs]() -> VkPipeline {
+        for (uint32_t m = inputs; m; m &= m - 1) (void)segment(uint32_t(std::countr_zero(m)), wanted.front() * kSegment);
+        if (wanted.size() > 1) {
+            const auto rest = segments_task({wanted.begin() + 1, wanted.end()}, inputs);
+            std::lock_guard<std::mutex> hold(builder_.lock);
+            builder_.queue.push_back(rest);  // (this thread looks there next)
+        }
+        return VK_NULL_HANDLE;
+    };
+    return b;
 }
 
 void VulkanRenderer::print_memory() const {
@@ -4964,6 +5327,7 @@ void VulkanRenderer::print_memory() const {
     for (const Target& t : spare_targets_) spare += of(t);
     for (const Target& t : fsr_images_) passes += of(t);
     for (const Target& t : smaa_images_) passes += of(t);
+    for (const Target& t : soft_images_) passes += of(t);
     for (const Target* t : {&shadow_masks_[0], &shadow_masks_[1], &shadow_moved_, &fg_hudless_, &fg_with_hud_, &fg_out_}) passes += of(*t);
     for (const PoolBlock& b : texture_blocks_) {
         if (!b.memory) continue;
@@ -5139,12 +5503,15 @@ void VulkanRenderer::retire(uint32_t i) {
         sl.pending = false;
         if (sl.timed) {
             uint64_t t[4] = {};
-            if (vkGetQueryPoolResults(device_, times_, i * 6, sl.timed_present ? 4 : 2, sizeof t, t, sizeof t[0], VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+            if (vkGetQueryPoolResults(device_, times_, i * kTimes, sl.timed_present ? 4 : 2, sizeof t, t, sizeof t[0], VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
                 stats_.gpu_ms += double(t[1] - t[0]) * tick_ns_ / 1e6;
                 if (sl.timed_present) stats_.present_ms += double(t[3] - t[2]) * tick_ns_ / 1e6;
             }
-            if (sl.timed_early && vkGetQueryPoolResults(device_, times_, i * 6 + 4, 2, sizeof t, t, sizeof t[0], VK_QUERY_RESULT_64_BIT) == VK_SUCCESS)
+            if (sl.timed_early && vkGetQueryPoolResults(device_, times_, i * kTimes + 4, 2, sizeof t, t, sizeof t[0], VK_QUERY_RESULT_64_BIT) == VK_SUCCESS)
                 stats_.gpu_ms += double(t[1] - t[0]) * tick_ns_ / 1e6;
+            for (uint32_t k = 0; k + 1 < sl.timed_effects; k += 2)
+                if (vkGetQueryPoolResults(device_, times_, i * kTimes + 6 + k, 2, sizeof t, t, sizeof t[0], VK_QUERY_RESULT_64_BIT) == VK_SUCCESS)
+                    (k + 1 == sl.timed_glow ? stats_.glow_ms : stats_.occlusion_ms) += double(t[1] - t[0]) * tick_ns_ / 1e6;
             sl.timed = sl.timed_present = sl.timed_early = false;
         }
         vkResetDescriptorPool(device_, sl.pool, 0);
@@ -5348,76 +5715,8 @@ VkShaderModule VulkanRenderer::shader(uint64_t key, const std::vector<uint32_t>*
     return m;
 }
 
-namespace {
 
-// The library's record of a pipeline's shaders: the vertex program, field
-// by field, and the combiners as they are.
-constexpr char kLibraryMagic[8] = {'Q', 'I', 'L', 'I', 'N', 'P', 'L', '1'};
-std::string library_sources(const vsh::Program& p, const nv2a::CombinerSetup& cs) {
-    std::string out;
-    auto put32 = [&](uint32_t v) { out.append(reinterpret_cast<const char*>(&v), 4); };
-    put32(p.header);
-    put32(uint32_t(p.code.size()));
-    for (const vsh::Instruction& in : p.code) {
-        out += char(in.mac), out += char(in.ilu);
-        for (const vsh::Operand* o : {&in.a, &in.b, &in.c}) {
-            out += char(o->kind), out += char(o->index);
-            for (uint8_t k : o->swizzle) out += char(k);
-            out += char(o->negate);
-        }
-        for (uint8_t v : {in.constant, uint8_t(in.relative), in.temp, in.mac_temp_mask, in.ilu_temp_mask, in.out_mask, uint8_t(in.out_is_const),
-                          in.out_address, uint8_t(in.out_from_ilu), uint8_t(in.final)})
-            out += char(v);
-    }
-    static_assert(std::is_trivially_copyable_v<nv2a::CombinerSetup>);
-    out.append(reinterpret_cast<const char*>(&cs), sizeof cs);
-    return out;
-}
-bool library_read(std::string_view& in, vsh::Program& p, nv2a::CombinerSetup& cs) {
-    auto take = [&](void* to, size_t n) {
-        if (in.size() < n) return false;
-        std::memcpy(to, in.data(), n);
-        in.remove_prefix(n);
-        return true;
-    };
-    uint32_t count = 0;
-    if (!take(&p.header, 4) || !take(&count, 4) || count > 136) return false;
-    p.code.assign(count, {});
-    for (vsh::Instruction& i : p.code) {
-        uint8_t b[2 + 3 * 7 + 10];
-        if (!take(b, sizeof b)) return false;
-        const uint8_t* q = b;
-        i.mac = vsh::Mac(*q++), i.ilu = vsh::Ilu(*q++);
-        for (vsh::Operand* o : {&i.a, &i.b, &i.c}) {
-            o->kind = vsh::Src(*q++), o->index = *q++;
-            for (uint8_t& k : o->swizzle) k = *q++;
-            o->negate = *q++ != 0;
-            for (uint8_t k : o->swizzle)
-                if (k > 3) return false;
-        }
-        if (i.mac > vsh::Mac::Arl || i.ilu > vsh::Ilu::Lit) return false;
-        i.constant = *q++, i.relative = *q++ != 0, i.temp = *q++, i.mac_temp_mask = *q++, i.ilu_temp_mask = *q++, i.out_mask = *q++;
-        i.out_is_const = *q++ != 0, i.out_address = *q++, i.out_from_ilu = *q++ != 0, i.final = *q++ != 0;
-    }
-    if (!take(&cs, sizeof cs)) return false;
-    for (uint8_t d : cs.texture_dims)
-        if (d != 0 && d != 2 && d != 3 && d != 6) return false;
-    return nv2a::combiners_unsupported(cs) == nullptr;
-}
-
-}  // namespace
-
-// Whether a key read from the file is one pipeline_key makes: its numbers go
-// to the driver as Vulkan's enums, where one out of range (a damaged file)
-// can crash it, at every start again.
-bool VulkanRenderer::key_sound(const PipelineKey& k) {
-    const bool blend = std::ranges::all_of(k.factors, [](uint8_t v) { return v <= uint8_t(BlendFactor::SrcAlphaSaturate); }) &&
-                       std::ranges::all_of(k.ops, [](uint8_t v) { return v <= uint8_t(BlendOp::Max); });
-    return k.primitive <= uint8_t(Primitive::TriangleStrip) && k.blend <= 1 && k.depth <= 1 && k.write_mask <= 0xF && blend && k.inputs <= 0xFFFF &&
-           !(k.constant_inputs & ~k.inputs);
-}
-
-VulkanRenderer::PipelineKey VulkanRenderer::pipeline_key(const DrawCmd& c, bool depth) {
+PipelineKey VulkanRenderer::pipeline_key(const DrawCmd& c, bool depth) {
     PipelineKey k;
     k.vs = c.vs_key, k.fs = c.fs_key, k.inputs = c.inputs, k.constant_inputs = c.constant_inputs & c.inputs, k.primitive = topology_class(c.primitive);
     k.blend = c.blend, k.write_mask = c.write_mask, k.depth = depth;
@@ -5435,6 +5734,11 @@ void VulkanRenderer::prepare(const DrawCmd& c) {
     if (!builder_.most) return;
     const PipelineKey k = pipeline_key(c, true);
     if (pipelines_.contains(k) || building_.contains(k) || library_.sources.contains(k)) return;
+    if (const VkPipeline p = take_ahead(k, c)) {
+        pipelines_[k] = p;
+        record_in_library(k, c);
+        return;
+    }
     auto b = std::make_shared<Build>();
     b->key = k, b->vs = shader(c.vs_key, c.vs_code), b->fs = shader(c.fs_key, c.fs_code), b->ahead = true;
     building_[k] = b;
@@ -5468,13 +5772,18 @@ VkPipeline VulkanRenderer::pipeline(const DrawCmd& c, std::shared_ptr<Build>* pe
             const VkPipeline p = it->second;
             library_.made.erase(it);
             const auto known = library_.sources.find(k);
-            if (c.vs_program && c.fs_setup && known != library_.sources.end() && known->second == library_sources(*c.vs_program, *c.fs_setup)) {
+            if (c.vs_program && c.fs_setup && known != library_.sources.end() && known->second == recipe_sources(*c.vs_program, *c.fs_setup)) {
                 pipelines_[k] = p;
                 return p;
             }
             vkDestroyPipeline(device_, p, nullptr);  // never used
         }
         library_.claimed.insert(k);
+    }
+    if (const VkPipeline p = take_ahead(k, c)) {
+        pipelines_[k] = p;
+        record_in_library(k, c);
+        return p;
     }
     if (builder_.most) {  // made on a builder's thread; this draw waits for it, in order
         auto b = std::make_shared<Build>();
@@ -5519,6 +5828,7 @@ void VulkanRenderer::ask_builder(const std::shared_ptr<Build>& wanted) {
     {
         std::lock_guard<std::mutex> hold(builder_.lock);
         builder_.queue.push_back(wanted);
+        builder_.busy = true;
         enough = builder_.queue.size() <= builder_.idle;
     }
     builder_.wake.notify_one();
@@ -5541,6 +5851,7 @@ void VulkanRenderer::ask_builder(const std::shared_ptr<Build>& wanted) {
             {
                 std::lock_guard<std::mutex> hold(builder_.lock);
                 b->made = p, b->done = true;
+                if (builder_.queue.empty()) builder_.busy = false;  // (or what's left of it is being made)
             }
             builder_.done.notify_all();
         }
@@ -5603,7 +5914,8 @@ VkPipeline VulkanRenderer::take_build(const std::shared_ptr<Build>& b) {
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     ++costs_.pipelines, costs_.pipeline_ms += ms;
     ++stats_.pipelines, stats_.pipeline_ms += ms, stats_.pipeline_frame_ms += ms;
-    if (trace) std::fprintf(stderr, "qilin: pipeline %zu made for a draw, waited %.2f ms\n", pipelines_.size() + 1, ms);
+    if (trace) std::fprintf(stderr, "qilin: pipeline %zu made for a draw, waited %.2f ms (vs %016llx, fs %016llx)\n", pipelines_.size() + 1, ms,
+                            static_cast<unsigned long long>(b->key.vs), static_cast<unsigned long long>(b->key.fs));
     pipelines_[b->key] = b->made;
     building_.erase(b->key);
     ++unsaved_pipelines_;
@@ -5713,75 +6025,31 @@ VkPipeline VulkanRenderer::make_pipeline(const PipelineKey& k, VkShaderModule vs
     return made == VK_SUCCESS ? p : VK_NULL_HANDLE;
 }
 
-// The library file: a header (kLibraryMagic, then the sizes of the key's
-// and the combiners' records, which tell an older layout), then entries,
-// each the key's fields and its shaders' sources with their length.
-void VulkanRenderer::write_library_entry(std::ostream& out, const PipelineKey& k, const std::string& sources) {
-    out.write(reinterpret_cast<const char*>(&k.vs), 8).write(reinterpret_cast<const char*>(&k.fs), 8);
-    out.write(reinterpret_cast<const char*>(&k.inputs), 4).write(reinterpret_cast<const char*>(&k.constant_inputs), 4);
-    const uint8_t bytes[10] = {k.primitive, k.blend, k.write_mask, k.factors[0], k.factors[1], k.factors[2], k.factors[3], k.ops[0], k.ops[1], k.depth};
-    out.write(reinterpret_cast<const char*>(bytes), sizeof bytes);
-    const uint32_t n = uint32_t(sources.size());
-    out.write(reinterpret_cast<const char*>(&n), 4).write(sources.data(), std::streamsize(n));
-}
-
-constexpr uint32_t kLibraryLayout[2] = {34, uint32_t(sizeof(nv2a::CombinerSetup))};
-
-// The whole file again, through a temporary as the driver's cache is: written
-// over in place, a crash or a power cut partway lost every pipeline recorded
-// so far, and the next run made each at its first draw again.
+// The library file: pipeline_recipe.hpp's. The whole of it again, through a
+// temporary as the driver's cache is: written over in place, a crash or a
+// power cut partway lost every pipeline recorded so far, and the next run
+// made each at its first draw again.
 void VulkanRenderer::write_library() {
-    std::ostringstream out(std::ios::binary);
-    out.write(kLibraryMagic, 8).write(reinterpret_cast<const char*>(kLibraryLayout), 8);
-    for (const PipelineKey& k : library_.order) write_library_entry(out, k, library_.sources[k]);
-    platform::atomic_write(library_.path, out.view());  // (it fails: the old file stays, read as far as it goes)
+    std::string out = recipes_header();
+    for (const PipelineKey& k : library_.order) append_recipe(out, k, library_.sources[k]);
+    platform::atomic_write(library_.path, out);  // (it fails: the old file stays, read as far as it goes)
 }
 
 void VulkanRenderer::start_library() {
     if (config_.pipeline_cache.empty()) return;
     library_.path = qilin::native_path(config_.pipeline_cache).replace_filename("pipeline_library.bin");  // a UTF-8 name
-    const uint32_t* layout = kLibraryLayout;
     std::string data;
-    if (std::ifstream in(library_.path, std::ios::binary); in) data.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
-    std::vector<Library::Entry>& entries = library_.entries;
-    bool older = false;  // entries to write again
-    uint32_t damaged = 0;
-    bool whole = data.size() >= 16 && std::memcmp(data.data(), kLibraryMagic, 8) == 0 && std::memcmp(data.data() + 8, layout, 8) == 0;
-    if (whole) {
-        std::string_view in(data);
-        in.remove_prefix(16);
-        while (!in.empty()) {
-            Library::Entry e;
-            PipelineKey& k = e.key;
-            uint8_t b[10];
-            uint32_t n = 0;
-            if (in.size() < 38) break;
-            std::memcpy(&k.vs, in.data(), 8), std::memcpy(&k.fs, in.data() + 8, 8);
-            std::memcpy(&k.inputs, in.data() + 16, 4), std::memcpy(&k.constant_inputs, in.data() + 20, 4);
-            std::memcpy(b, in.data() + 24, 10), std::memcpy(&n, in.data() + 34, 4);
-            in.remove_prefix(38);
-            k.primitive = b[0], k.blend = b[1], k.write_mask = b[2], k.factors[0] = b[3], k.factors[1] = b[4], k.factors[2] = b[5];
-            k.factors[3] = b[6], k.ops[0] = b[7], k.ops[1] = b[8], k.depth = b[9];
-            if (in.size() < n || k.primitive > 4) break;
-            if (k.primitive != topology_class(Primitive(k.primitive))) {  // written before topology was dynamic (round 7)
-                k.primitive = topology_class(Primitive(k.primitive));
-                older = true;
-            }
-            std::string_view src = in.substr(0, n);
-            in.remove_prefix(n);
-            if (!key_sound(k) || !library_read(src, e.program, e.setup) || !src.empty()) {
-                ++damaged;
-                continue;
-            }
-            if (library_.sources.count(k)) continue;
-            library_.sources[k] = library_sources(e.program, e.setup);
-            library_.order.push_back(k);
-            entries.push_back(std::move(e));
-        }
-        whole = in.empty();  // else what's after a damaged entry is dropped, and the file written again
+    (void)platform::read_file(library_.path, data);
+    RecipesRead read = read_recipes(data);
+    std::vector<PipelineRecipe>& entries = library_.entries;
+    entries = std::move(read.recipes);
+    for (const PipelineRecipe& e : entries) {
+        library_.sources[e.key] = recipe_sources(e.program, e.setup);
+        library_.order.push_back(e.key);
+        ahead_.known.insert(e.key);
     }
-    if (damaged) std::fprintf(stderr, "qilin: %u damaged entries of pipeline_library.bin left out; their pipelines are made when drawn with\n", damaged);
-    if (!whole || older || damaged) write_library();
+    if (read.damaged) std::fprintf(stderr, "qilin: %u damaged entries of pipeline_library.bin left out; their pipelines are made when drawn with\n", read.damaged);
+    if (!read.whole || read.older || read.damaged) write_library();  // (what's after a damaged entry's length is dropped)
     library_.out.open(library_.path, std::ios::binary | std::ios::app);
     if (entries.empty()) return;
     // Several at once, as the builder's: after an update the driver compiles
@@ -5793,36 +6061,120 @@ void VulkanRenderer::start_library() {
     for (uint32_t i = 0; i < threads; ++i) library_.workers.emplace_back([this, t0] { make_library(t0); });
 }
 
+VkPipeline VulkanRenderer::make_from(const PipelineRecipe& e) const {
+    VkPipeline p = VK_NULL_HANDLE;
+    VkShaderModule modules[2] = {};
+    try {
+        const std::vector<uint32_t> code[2] = {vertex_code(e.key.vs, e.program, e.key.inputs), fragment_code(e.key.fs, e.setup)};
+        for (int i = 0; i < 2; ++i) {
+            VkShaderModuleCreateInfo info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+            info.codeSize = code[i].size() * 4;
+            info.pCode = code[i].data();
+            if (vkCreateShaderModule(device_, &info, nullptr, &modules[i]) != VK_SUCCESS) throw std::runtime_error("vkCreateShaderModule");
+        }
+        VkResult failed = VK_SUCCESS;
+        p = make_pipeline(e.key, modules[0], modules[1], false, &failed);
+    } catch (const std::exception&) {
+        p = VK_NULL_HANDLE;  // made when a draw wants it, or reported then
+    }
+    for (VkShaderModule m : modules)
+        if (m) vkDestroyShaderModule(device_, m, nullptr);
+    return p;
+}
+
+// (From any thread, unlike the rest of the renderer.)
+void VulkanRenderer::make_ahead(std::vector<PipelineRecipe> recipes) {
+    std::lock_guard<std::mutex> hold(ahead_.lock);
+    if (ahead_.stop) return;
+    for (PipelineRecipe& e : recipes)
+        if (key_sound(e.key) && !nv2a::combiners_unsupported(e.setup) && ahead_.known.insert(e.key).second) ahead_.queue.push_back(std::move(e)), ++ahead_.given;
+    if (ahead_.queue.empty()) return;
+    ahead_.on = true;
+    // A quarter of the processor's threads (the game, its drawing and its
+    // sound keep theirs), and one for every 16 at the most. One whose work
+    // is done has ended: its place is taken by the next.
+    const uint32_t most = std::min(std::clamp(std::thread::hardware_concurrency() / 4, 1u, 4u), uint32_t(ahead_.queue.size() / 16) + 1);
+    while (ahead_.running < most) {
+        ++ahead_.running;
+        ahead_.workers.emplace_back([this] { run_ahead(); });
+    }
+}
+
+void VulkanRenderer::run_ahead() {
+    if (config_.background_thread) config_.background_thread();
+    {  // the player's own first
+        std::unique_lock<std::mutex> hold(library_.lock);
+        library_.done.wait(hold, [&] { return ahead_.stop || !library_.working; });
+    }
+    uint32_t made = 0;
+    std::unique_lock<std::mutex> hold(ahead_.lock);
+    while (!ahead_.stop && !ahead_.queue.empty()) {
+        const PipelineRecipe e = std::move(ahead_.queue.front());
+        ahead_.queue.pop_front();
+        if (ahead_.made.contains(e.key)) continue;  // (a draw was here first: take_ahead)
+        hold.unlock();
+        // Those a draw waits for first: drivers make one of theirs wait for
+        // one of ours now and then.
+        while (builder_.busy && !ahead_.stop) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        const VkPipeline p = ahead_.stop ? VK_NULL_HANDLE : make_from(e);
+        const size_t sources = std::hash<std::string>{}(recipe_sources(e.program, e.setup));
+        hold.lock();
+        if (!p) continue;
+        ++made, ++ahead_.count;
+        if (const auto [it, fresh] = ahead_.made.try_emplace(e.key, Ahead::Made{p, sources}); !fresh) vkDestroyPipeline(device_, p, nullptr);  // the draw's own is in use
+    }
+    if (made) library_.cache_grew = true;  // (what the driver compiled is worth saving)
+    --ahead_.running;
+}
+
+// The pipeline made ahead for a draw, if there is one and it was made from
+// what this draw's shaders are; if not the draw makes its own, and an empty
+// place in `made` says that nobody else need.
+VkPipeline VulkanRenderer::take_ahead(const PipelineKey& k, const DrawCmd& c) {
+    if (!ahead_.on) return VK_NULL_HANDLE;
+    std::lock_guard<std::mutex> hold(ahead_.lock);
+    ahead_.known.insert(k);
+    Ahead::Made& m = ahead_.made[k];
+    const VkPipeline p = std::exchange(m.pipeline, VK_NULL_HANDLE);
+    if (!p) return VK_NULL_HANDLE;
+    if (c.vs_program && c.fs_setup && m.sources == std::hash<std::string>{}(recipe_sources(*c.vs_program, *c.fs_setup))) {
+        ++ahead_.taken;
+        return p;
+    }
+    vkDestroyPipeline(device_, p, nullptr);  // never used
+    return VK_NULL_HANDLE;
+}
+
+void VulkanRenderer::stop_ahead() {
+    {
+        std::scoped_lock hold(ahead_.lock, library_.lock);
+        ahead_.stop = true;
+    }
+    library_.done.notify_all();
+    for (std::thread& t : ahead_.workers) t.join();  // (none is added once stop is set)
+    ahead_.workers.clear();
+    if (ahead_.on && std::getenv("QILIN_TRACE_PIPELINES"))
+        std::fprintf(stderr, "qilin: %u of the %u pipelines made ahead (%u asked for) were drawn with\n", ahead_.taken, ahead_.count, ahead_.given);
+    for (auto& [k, m] : ahead_.made)
+        if (m.pipeline) vkDestroyPipeline(device_, m.pipeline, nullptr);
+    ahead_.made.clear(), ahead_.queue.clear();
+}
+
 void VulkanRenderer::make_library(std::chrono::steady_clock::time_point t0) {
     std::unique_lock<std::mutex> hold(library_.lock);
     while (!library_.stop && library_.next < library_.entries.size()) {
-        const Library::Entry& e = library_.entries[library_.next++];
+        const PipelineRecipe& e = library_.entries[library_.next++];
         if (library_.claimed.count(e.key)) continue;
         library_.making.insert(e.key);
         hold.unlock();
-        VkPipeline p = VK_NULL_HANDLE;
-        VkShaderModule modules[2] = {};
-        try {
-            const std::vector<uint32_t> code[2] = {nv2a::vertex_program(e.program, e.key.inputs), nv2a::combiners(e.setup)};
-            for (int i = 0; i < 2; ++i) {
-                VkShaderModuleCreateInfo info{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-                info.codeSize = code[i].size() * 4;
-                info.pCode = code[i].data();
-                if (vkCreateShaderModule(device_, &info, nullptr, &modules[i]) != VK_SUCCESS) throw std::runtime_error("vkCreateShaderModule");
-            }
-            VkResult failed = VK_SUCCESS;
-            p = make_pipeline(e.key, modules[0], modules[1], false, &failed);
-        } catch (const std::exception&) {
-            p = VK_NULL_HANDLE;  // made when a draw wants it, or reported then
-        }
-        for (VkShaderModule m : modules)
-            if (m) vkDestroyShaderModule(device_, m, nullptr);
+        const VkPipeline p = make_from(e);
         hold.lock();
         library_.making.erase(e.key);
         if (p) library_.made[e.key] = p, ++library_.count;
         library_.done.notify_all();
     }
     if (--library_.working) return;
+    library_.done.notify_all();  // (run_ahead waits for it)
     // The last one through. What the driver compiled anew is in its cache:
     // that is saved, or (no draw making one itself) every start after an
     // update compiled them all again.
@@ -5842,10 +6194,12 @@ void VulkanRenderer::note_library_cache() {
 
 void VulkanRenderer::record_in_library(const PipelineKey& k, const DrawCmd& c) {
     if (!library_.out.is_open() || !c.vs_program || !c.fs_setup) return;
-    std::string src = library_sources(*c.vs_program, *c.fs_setup);
+    std::string src = recipe_sources(*c.vs_program, *c.fs_setup);
     auto it = library_.sources.find(k);
     if (it == library_.sources.end()) {
-        write_library_entry(library_.out, k, src);
+        std::string entry;
+        append_recipe(entry, k, src);
+        library_.out.write(entry.data(), std::streamsize(entry.size()));
         library_.sources.emplace(k, std::move(src));
         library_.order.push_back(k);
     } else if (it->second != src) {

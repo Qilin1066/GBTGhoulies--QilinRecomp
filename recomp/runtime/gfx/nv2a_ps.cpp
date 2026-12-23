@@ -215,6 +215,50 @@ Id soft_shadow(Ps& p, Id sampler, Id t, Id scale, Id radius, Id diffuse) {
     return b.vec4(p.comp(color, 0), p.comp(color, 1), p.comp(color, 2), b.op(op::FMul, p.f, {alpha, b.c_float(1.0f / kTaps)}));
 }
 
+// A flat picture enlarged (kFlatSmooth): sixteen texels by cubic weights in
+// place of bilinear's four, whose outlines show each texel as a step. The
+// colours by the one halfway between the sharp cubic and the smooth, the
+// alpha by the smooth (a B-spline), its edge then drawn in by a quarter. Where
+// the picture isn't enlarged, `plain`; between one and two pixels a texel, a
+// mixture. `uv`: 0 to 1 over the texture.
+Id smooth_picture(Ps& p, Id sampler, Id uv, Id plain) {
+    Builder& b = p.b;
+    const Id v2 = b.t_vec(2);
+    b.image_query();
+    const Id size = b.op(op::ConvertSToF, v2, {b.op(op::ImageQuerySizeLod, b.t_ivec2(), {b.image2d(sampler), b.c_int(0)})});
+    const Id at = b.op(op::FMul, v2, {uv, size});
+    const Id step = b.op(op::FAdd, v2, {b.ext(glsl::FAbs, v2, {b.op(op::DPdx, v2, {at})}), b.ext(glsl::FAbs, v2, {b.op(op::DPdy, v2, {at})})});
+    const Id most = b.ext(glsl::FMax, p.f, {p.comp(step, 0), p.comp(step, 1)});
+    const Id enlarged = b.ext(glsl::FClamp, p.f, {b.op(op::FSub, p.f, {b.c_float(2), b.op(op::FMul, p.f, {most, b.c_float(2)})}), b.c_float(0), b.c_float(1)});
+    const Id from = b.op(op::FSub, v2, {at, b.c_vec({0.5f, 0.5f})}), whole = b.ext(glsl::Floor, v2, {from}), part = b.op(op::FSub, v2, {from, whole});
+    // The weight of a texel x away, (the colours', the alpha's).
+    const auto weight = [&](Id x, bool inner) {
+        const Id cubic[4] = {inner ? b.c_vec({5, 4}) : b.c_vec({10, 8}), inner ? b.c_vec({0, 0}) : b.c_vec({-18, -12}),
+                             inner ? b.c_vec({-10.5f, -6}) : b.c_vec({10.5f, 6}), inner ? b.c_vec({6, 3}) : b.c_vec({-2, -1})};
+        Id w = cubic[3];
+        for (int k = 2; k >= 0; --k) w = b.op(op::FAdd, v2, {b.op(op::VectorTimesScalar, v2, {w, x}), cubic[k]});
+        return b.op(op::VectorTimesScalar, v2, {w, b.c_float(1.0f / 6)});
+    };
+    Id weights[2][4];
+    for (uint32_t axis = 0; axis < 2; ++axis) {
+        const Id f = p.comp(part, axis);
+        const Id away[4] = {b.op(op::FAdd, p.f, {f, b.c_float(1)}), f, b.op(op::FSub, p.f, {b.c_float(1), f}), b.op(op::FSub, p.f, {b.c_float(2), f})};
+        for (int k = 0; k < 4; ++k) weights[axis][k] = weight(away[k], k == 1 || k == 2);
+    }
+    Id sum = p.zero4;
+    for (int y = 0; y < 4; ++y)
+        for (int x = 0; x < 4; ++x) {
+            const Id texel_at = b.op(op::FDiv, v2, {b.op(op::FAdd, v2, {whole, b.c_vec({float(x) - 0.5f, float(y) - 0.5f})}), size});
+            constexpr uint32_t kLod = 2;  // the image operand: at this level
+            const Id texel = b.op(op::ImageSampleExplicitLod, p.v4, {sampler, texel_at, kLod, b.c_float(0)});
+            const Id w = b.op(op::FMul, v2, {weights[0][x], weights[1][y]});
+            sum = b.op(op::FAdd, p.v4, {sum, b.op(op::FMul, p.v4, {texel, b.shuffle(p.v4, w, w, {0, 0, 0, 1})})});
+        }
+    const Id alpha = b.op(op::FSub, p.f, {b.op(op::FMul, p.f, {p.comp(sum, 3), b.c_float(1.25f)}), b.c_float(0.125f)});
+    const Id drawn = p.clamp01(b.vec4(p.comp(sum, 0), p.comp(sum, 1), p.comp(sum, 2), alpha));
+    return b.ext(glsl::FMix, p.v4, {plain, drawn, b.splat(enlarged)});
+}
+
 }  // namespace
 
 uint64_t CombinerSetup::hash() const {
@@ -405,6 +449,8 @@ std::vector<uint32_t> combiners(const CombinerSetup& s) {
                     result = soft_shadow(p, smp, t[i], scale, p.comp(p.uniform(kFsAlphaRef), 2), d0);
                 } else {
                     result = b.op(op::ImageSampleProjImplicitLod, p.v4, {smp, b.shuffle(p.v3, coords, coords, {0, 1, 3})});
+                    if (i == 0 && s.shadow == kFlatSmooth)
+                        result = smooth_picture(p, smp, b.op(op::FDiv, b.t_vec(2), {b.shuffle(b.t_vec(2), coords, coords, {0, 1}), b.splat(q, 2)}), result);
                 }
             }
         }
@@ -554,7 +600,7 @@ std::vector<uint32_t> combiners(const CombinerSetup& s) {
     // A shadow's strength, after the test, so its outline stays the same. The
     // game blends SRCALPHA, INVSRCALPHA: the alpha alone is how much of the
     // floor it takes.
-    if (s.shadow) {
+    if (s.shadow == kShadowStrength || s.shadow == kShadowSoft) {
         const Id strength = p.comp(p.uniform(kFsAlphaRef), 1);
         color = b.vec4(p.comp(color, 0), p.comp(color, 1), p.comp(color, 2), b.op(op::FMul, p.f, {p.comp(color, 3), strength}));
     }

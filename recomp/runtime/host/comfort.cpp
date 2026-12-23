@@ -17,6 +17,7 @@
 
 #include "host.hpp"
 #include "menu_text.hpp"
+#include "screen_place.hpp"
 #include "settings.hpp"
 #include "speech.hpp"
 #include "spoken_text.hpp"
@@ -104,31 +105,118 @@ constexpr uint32_t kHealthShown = 0x130710, kHealthTime = 0x433C14;
 // returns it. The player is an actor of kind 2 at +0xCDC, or one with +0x93C
 // set, as the original tells. 0x22010 calls it with the whole health, to kill:
 // that one is left alone.
+// What is under a whole point is kept for the next hit: a quarter of four hits
+// of 1 is 1. Until then a hit still is one, for the game and for a rule of the
+// room's that forbids them: it takes 1, which is given back as the call ends.
 // The other kinds, set from the actor's data: 1 a ghoul (the bosses too), 4 a
 // friend, 5 the Grim Reaper, 6 a prisoner.
-constexpr uint32_t kDamage = 0x21120, kKillReturns = 0x22089, kKind = 0xCDC, kPlays = 0x93C;
+constexpr uint32_t kDamage = 0x21120, kKillReturns = 0x22089, kKind = 0xCDC, kPlays = 0x93C, kHealth = 0x94;
+thread_local uint32_t t_owed = 0;       // hundredths of a point
+thread_local uint32_t t_unharmed = 0;   // whose health is given back,
+thread_local uint16_t t_health = 0;     // ... and what it was
+
+bool player(const rt::Mem& m, uint32_t actor) { return rt::ld16(m, actor + kKind, 0) == 2 || rt::ld32(m, actor + kPlays, 0); }
 
 void damage(rt::Context& c, const rt::Mem& m) {
+    t_unharmed = 0;
     const uint32_t taken = chosen().damage_taken, dealt = chosen().damage_dealt;
     if ((taken >= 100 && dealt <= 100) || int32_t(c.eax) <= 0 || rt::ld32(m, c.esp, 0) == kKillReturns) return;
-    const uint32_t actor = rt::ld32(m, c.esi + 8, 0), kind = rt::ld16(m, actor + kKind, 0);
-    const bool player = kind == 2 || rt::ld32(m, actor + kPlays, 0);
-    if (!player && kind != 1) return;
-    // (Rounded up: a hit always takes something.)
-    c.eax = uint32_t((uint64_t(c.eax) * (player ? std::min(taken, 100u) : std::max(dealt, 100u)) + 99) / 100);
+    const uint32_t actor = rt::ld32(m, c.esi + 8, 0);
+    if (!player(m, actor)) {
+        if (rt::ld16(m, actor + kKind, 0) != 1) return;
+        c.eax = uint32_t((uint64_t(c.eax) * std::max(dealt, 100u) + 99) / 100);
+        return;
+    }
+    if (taken >= 100) return;
+    const uint64_t takes = uint64_t(c.eax) * taken + t_owed;
+    t_owed = uint32_t(takes % 100);
+    c.eax = uint32_t(takes / 100);
+    if (c.eax) return;
+    c.eax = 1, t_unharmed = c.esi, t_health = rt::ld16(m, c.esi + kHealth, 0);
+}
+void damage_end(const rt::Mem& m) {
+    if (const uint32_t body = std::exchange(t_unharmed, 0)) rt::st16(m, body + kHealth, t_health, 0);
+}
+
+// Two others take the player's health without that function. 0x8BE60 (eax: the
+// hold) takes 1 now and then from the one a ghoul holds (+0x20 of it, an
+// actor), and beats him at 0; 0x23740 (ebx: the health) the damage a button
+// scene says as it ends (+8 of what [esp + 4] points to). Where less than a
+// point is due the health is one higher during the call.
+constexpr uint32_t kDrain = 0x8BE60, kSceneDamage = 0x23740, kBodyOf = 0x95C;
+struct Drained {
+    uint32_t body = 0;
+    uint16_t health = 0;
+    bool due = false;
+};
+thread_local Drained t_drained;
+struct Said {
+    uint32_t at = 0, damage = 0;
+};
+thread_local Said t_said;
+
+void drain_begin(const rt::Mem& m, uint32_t hold) {
+    t_drained = {};
+    const uint32_t held = rt::ld32(m, hold + 0x20, 0), taken = chosen().damage_taken;
+    if (taken >= 100 || !held || !player(m, held)) return;
+    const uint32_t body = rt::ld32(m, held + kBodyOf, 0);
+    const uint16_t health = rt::ld16(m, body + kHealth, 0);
+    if (!health) return;
+    t_drained = {body, health, t_owed + taken >= 100};
+    if (!t_drained.due) rt::st16(m, body + kHealth, uint16_t(health + 1), 0);
+}
+void drain_end(const rt::Mem& m) {
+    const Drained was = std::exchange(t_drained, {});
+    if (!was.body) return;
+    const uint32_t given = was.health + (was.due ? 0u : 1u);
+    if (rt::ld16(m, was.body + kHealth, 0) >= given) return rt::st16(m, was.body + kHealth, was.health, 0);  // nothing was taken in this call
+    t_owed = t_owed + chosen().damage_taken - (was.due ? 100u : 0u);
+}
+
+void scene_damage_begin(const rt::Mem& m, uint32_t body, uint32_t said) {
+    t_said = {};
+    const uint32_t damage = rt::ld32(m, said + 8, 0), taken = chosen().damage_taken;
+    const uint16_t health = rt::ld16(m, body + kHealth, 0);
+    if (taken >= 100 || int32_t(damage) <= 0 || !health || !player(m, rt::ld32(m, body + 8, 0))) return;
+    const uint64_t takes = uint64_t(damage) * taken + t_owed;
+    const auto points = uint32_t(takes / 100);
+    t_owed = uint32_t(takes % 100);
+    t_said = {said, damage};
+    rt::st32(m, said + 8, std::max(points, 1u), 0);
+    if (!points) rt::st16(m, body + kHealth, uint16_t(health + 1), 0);
+}
+void scene_damage_end(const rt::Mem& m) {
+    if (const Said was = std::exchange(t_said, {}); was.at) rt::st32(m, was.at + 8, was.damage, 0);
 }
 
 // ---- The Grim Reaper's countdown
 
-// 0xF2920 takes the frame's step off the seconds at 0x506C60, when the player
-// is in control. What it took is made less.
-constexpr uint32_t kReaper = 0xF2920, kReaperTime = 0x506C60;
-thread_local float t_reaper = 0;
+// A room's rules are checked once a frame, each by its own function, told the
+// rule. 0xCFE50 has the time limits (15 to 90 seconds, in sixteen rooms of
+// chapters 2 and 3): it takes the frame's step off the seconds at +0x18, when
+// the player is in control, and returns 2, or 3 once none are left, for which
+// the rule is broken and the Reaper comes. 0xF2920 does so with chapter 5's
+// clock, the seconds at 0x506C60, whose end its caller sees by itself. What
+// they took is made less. (The rooms where one has to last some time, 0xCFEE0,
+// are left alone.)
+constexpr uint32_t kReaper = 0xF2920, kReaperTime = 0x506C60, kTimeLimit = 0xCFE50, kLimitLeft = 0x18;
+struct Countdown {
+    uint32_t at = 0;
+    float left = 0;
+};
+thread_local Countdown t_countdown;
 
-void reaper_end(const rt::Mem& m) {
+void countdown_begin(const rt::Mem& m, uint32_t at) { t_countdown = {at, ldf(m, at)}; }
+
+// Whether there is time left.
+bool countdown_end(const rt::Mem& m) {
     const uint32_t percent = chosen().reaper_time;
-    const float now = ldf(m, kReaperTime);
-    if (percent > 100 && now < t_reaper) stf(m, kReaperTime, t_reaper - (t_reaper - now) * 100 / float(percent));
+    float now = ldf(m, t_countdown.at);
+    if (percent > 100 && now < t_countdown.left) {
+        now = t_countdown.left - (t_countdown.left - now) * 100 / float(percent);
+        stf(m, t_countdown.at, now);
+    }
+    return now > 0;
 }
 
 // ---- Messages
@@ -156,6 +244,22 @@ void quick_message(const rt::Mem& m) {
     const uint32_t state = rt::ld32(m, kMessage, 0);
     const float left = ldf(m, kMessageTime), step = ldf(m, kTimeStep);
     if ((state == 1 || state == 3) && left > 0.001f && step > 0 && !(ldf(m, kStandstill) > 0)) stf(m, kMessageTime, std::max(left - 2 * step, 0.001f));
+}
+
+// A room that opens shows its name and what is to be done there, as icons that
+// fly to their places. Once all are there (0xD1260) the game counts one more
+// second down at 0x506534 with nothing left to come, and only then opens its
+// message or lets the player go (0xD12E0). With quick_transitions a frame that
+// counted has twice as much again taken off; what is left at the end is the
+// game's, as above.
+constexpr uint32_t kIconsTime = 0x506534;
+thread_local float t_icons = 0;  // as the last frame left it
+
+void quick_icons(const rt::Mem& m) {
+    const float left = ldf(m, kIconsTime), before = std::exchange(t_icons, left);
+    if (!chosen().quick_transitions || !(left > 0.001f) || !(left < before)) return;
+    t_icons = std::max(left - 2 * (before - left), 0.001f);
+    stf(m, kIconsTime, t_icons);
 }
 
 // The text of the page that opens (state 1, set by the same function once it
@@ -191,11 +295,16 @@ std::string tag_words(const rt::Mem& m, std::string_view tag, uint32_t language)
     return {};
 }
 
+// Kept for the menu's list of the last ones: a message of several pages is
+// one line for each.
+constexpr size_t kMessagesKept = 12;
+thread_local std::vector<std::string> t_messages;
+
 void read_page(const rt::Mem& m) {
     if (t_new_page.empty()) return;
     const bool opens = t_new_page.back();
     t_new_page.pop_back();
-    if (!opens || !chosen().read_messages || rt::ld32(m, kMessage, 0) != 1) return;
+    if (!opens || rt::ld32(m, kMessage, 0) != 1) return;
     const uint32_t from = rt::ld32(m, kPageStart, 0), to = rt::ld32(m, kPageEnd, 0);
     if (from < kTexts || to > kTextsEnd || from >= to || (from | to) % 2) return;
     std::u16string text;
@@ -205,8 +314,12 @@ void read_page(const rt::Mem& m) {
         text += letter;
     }
     const uint32_t language = chosen().language;
-    platform::say(spoken_message(text, [&](std::string_view tag) { return tag_words(m, tag, language); }), platform::Say::Now, language,
-                  chosen().reading_speed);
+    const std::string words = spoken_message(text, [&](std::string_view tag) { return tag_words(m, tag, language); });
+    if (words.empty()) return;
+    std::erase(t_messages, words);  // (one shown again is the newest, once)
+    t_messages.insert(t_messages.begin(), words);
+    if (t_messages.size() > kMessagesKept) t_messages.pop_back();
+    if (chosen().read_messages) platform::say(words, platform::Say::Now, language, chosen().reading_speed);
 }
 
 // ---- Cutscenes
@@ -252,8 +365,8 @@ void buttons_end(const rt::Mem& m) {
 }
 
 // 0x86A40 tells whether the right button is pressed, 0x86B30 whether a wrong
-// one is (which locks the right one out for a second). With 0x5122F0 set, a
-// switch the game has and never sets, the first presses the button itself
+// one is (which locks the right one out for a second). With 0x5122F0 set (the
+// Shocker Blocker power-up is on), the first presses the button itself
 // every 0.2 to 0.4 s, and the second always says no.
 constexpr uint32_t kRight = 0x86A40, kWrong = 0x86B30, kPresses = 0x5122F0;
 thread_local uint32_t t_presses = 0;
@@ -291,19 +404,28 @@ constexpr uint32_t kDrawHud = 0x132290, kHudOff = 4, kRoulette = 0x433BE8;
 // control (in_play): a room's opening shot isn't a cutscene to the game, and
 // the marks stood over it, where the ghouls would be. The actors are a list from
 // 0x511B38, each one's node 0x934 into it with the next at +4. Of an actor:
-// +0x197 not 0, not drawn; +0x95C its body, with its health (+0x94, of +0x96
-// at most) and its height (+0x34 of the data at +8, times +0x884). Its place
-// is where 0x412A0 has it: at +8, or, held by something, that point of its
-// own at 0x50DD80 by the matrix at +0x2AC.
+// +0x197 not 0, not drawn; +0x124 its places in the eight lists of what is
+// drawn (0xC bytes each), all 0 while it is out of the picture: 0x3CAE0 puts it
+// in them, 0x3CBB0 takes it out, 0x3CCB0 asks. The Farmyard's giant hands lie
+// in wait so, and a mark would give them away. +0x95C its body, with its
+// health (+0x94, of +0x96 at most) and its height (+0x34 of the data at +8,
+// times +0x884). Its place is where 0x412A0 has it: at +8, or, held by
+// something, that point of its own at 0x50DD80 by the matrix at +0x2AC.
 constexpr uint32_t kLevelOn = 0x5493E0, kCutscene = 0x4E1C34, kBookPage = 0x4DE9AC, kActors = 0x511B38, kNode = 0x934;
-constexpr uint32_t kHidden = 0x197, kBody = 0x95C, kHeldPoint = 0x50DD80;
-// The camera in use: its picture's size (+0x60, +0x64), how much wider than
-// high a unit is on it (+0x40), its focal length (+0x44) and its view matrix
-// (+0x68: three rows of four, z below 0 in front), as 0x13C0B0 reads them.
+constexpr uint32_t kHidden = 0x197, kDrawPlaces = 0x124, kDrawLists = 8, kBody = 0x95C, kHeldPoint = 0x50DD80;
+constexpr uint32_t kPauseMenu = 0x510CE8;
+// Where that is in the picture: screen_place.hpp.
 constexpr uint32_t kCamera = 0x5077A8;
 thread_local std::vector<GhoulMark> t_marks;
 
 using Point = std::array<float, 3>;
+
+bool drawn(const rt::Mem& m, uint32_t actor) {
+    if (rt::ld8(m, actor + kHidden, 0)) return false;
+    for (uint32_t k = 0; k < kDrawLists; ++k)
+        if (rt::ld32(m, actor + kDrawPlaces + 0xC * k, 0)) return true;
+    return false;
+}
 
 Point actor_place(const rt::Mem& m, uint32_t actor) {
     const uint32_t holder = rt::ld32(m, actor + 0x88, 0), joint = rt::ld32(m, actor + 0x918, 0);
@@ -318,40 +440,37 @@ Point actor_place(const rt::Mem& m, uint32_t actor) {
     return at;
 }
 
-void mark_ghouls(const rt::Mem& m) {
+bool marks_wanted(const rt::Mem& m) {
+    return !photo_mode_on() && rt::ld32(m, kLevelOn, 0) && in_play(m) && rt::ld32(m, kCutscene, 0) == ~0u && !rt::ld32(m, kBookPage, 0) &&
+           !(rt::ld32(m, kFlags, 0) & kHudOff);
+}
+
+void mark_ghouls(const rt::Mem& m, bool wanted) {
     t_marks.clear();
-    if (!chosen().mark_ghouls || !rt::ld32(m, kLevelOn, 0) || !in_play(m) || rt::ld32(m, kCutscene, 0) != ~0u ||
-        rt::ld32(m, kBookPage, 0) || (rt::ld32(m, kFlags, 0) & kHudOff))
-        return;
-    const uint32_t camera = rt::ld32(m, kCamera, 0);
-    if (!camera) return;
-    const auto wide = float(int32_t(rt::ld32(m, camera + 0x60, 0))), high = float(int32_t(rt::ld32(m, camera + 0x64, 0)));
-    const float shape = ldf(m, camera + 0x40), focal = ldf(m, camera + 0x44);
-    if (!(wide > 0 && high > 0)) return;
+    if (!wanted || !chosen().mark_ghouls) return;
+    const ScreenPlaces places(m);
+    if (!places.known()) return;
     // (No level has near so many actors: a list that ran in a ring would end.)
     uint32_t left = 256;
     for (uint32_t node = rt::ld32(m, kActors, 0); node && left; node = rt::ld32(m, node + 4, 0), --left) {
         const uint32_t actor = node - kNode, kind = rt::ld16(m, actor + kKind, 0), body = rt::ld32(m, actor + kBody, 0);
-        if ((kind != 1 && kind != 5) || rt::ld32(m, actor + kPlays, 0) || !body || rt::ld8(m, actor + kHidden, 0)) continue;
+        if ((kind != 1 && kind != 5) || rt::ld32(m, actor + kPlays, 0) || !body || !drawn(m, actor)) continue;
         if (!rt::ld16(m, body + 0x94, 0) && rt::ld16(m, body + 0x96, 0)) continue;  // beaten
         Point at = actor_place(m, actor);
         if (const uint32_t data = rt::ld32(m, body + 8, 0)) at[1] += ldf(m, data + 0x34) * ldf(m, body + 0x884);
-        Point seen{};
-        for (uint32_t k = 0; k < 3; ++k) {
-            const uint32_t row = camera + 0x68 + 0x10 * k;
-            seen[k] = ldf(m, row) * at[0] + ldf(m, row + 4) * at[1] + ldf(m, row + 8) * at[2] + ldf(m, row + 12);
-        }
-        if (!(seen[2] < -1)) continue;  // behind the camera, or in it
-        const float x = 0.5f - seen[0] * shape * focal / (seen[2] * wide), y = 0.5f + seen[1] * focal / (seen[2] * high);
-        if (x >= 0 && x <= 1 && y >= -0.25f && y <= 1) t_marks.push_back({x, std::max(y, 0.0f), kind == 5});
+        const auto [x, y, ahead] = places.of(at);
+        if (ahead && x >= 0 && x <= 1 && y >= -0.25f && y <= 1) t_marks.push_back({x, std::max(y, 0.0f), kind == 5});
     }
 }
 thread_local bool t_hud_hidden = false;
 
 void hud_begin(const rt::Mem& m) {
-    mark_ghouls(m);
+    const bool wanted = (chosen().mark_ghouls || chosen().show_way != platform::Settings::ShowWay::Off) && marks_wanted(m);
+    mark_ghouls(m, wanted);
+    way_frame(m, chosen(), wanted);
     const uint32_t flags = rt::ld32(m, kFlags, 0);
-    t_hud_hidden = !chosen().show_hud && !(flags & kHudOff) && !rt::ld32(m, kRoulette, 0);
+    // (The bit leaves the player themselves undrawn too, 0x28050: so only while the HUD is drawn, in photo mode as well.)
+    t_hud_hidden = !(flags & kHudOff) && (photo_mode_on() || (!chosen().show_hud && !rt::ld32(m, kRoulette, 0)));
     if (t_hud_hidden) rt::st32(m, kFlags, flags | kHudOff, 0);
 }
 
@@ -363,6 +482,20 @@ void hud_end(const rt::Mem& m) {
 
 }  // namespace
 
+PlayerView player_view(const rt::Context& c) {
+    PlayerView v;
+    if (japan_layout()) return v;
+    const rt::Mem m{c.mem, c.mem_size};
+    v.in_room = rt::ld32(m, kLevelOn, 0) && !rt::ld32(m, kPauseMenu, 0);
+    v.goes_on = v.in_room && !rt::ld32(m, kBookPage, 0);
+    v.in_play = v.goes_on && in_play(m) && rt::ld32(m, kCutscene, 0) == ~0u;
+    if (const uint32_t camera = rt::ld32(m, kCamera, 0))  // (the view matrix' third row: what is behind the camera)
+        v.turned = std::atan2(ldf(m, camera + 0x88), -ldf(m, camera + 0x90)) * 57.2957795f;
+    return v;
+}
+
+const std::vector<std::string>& last_messages() { return t_messages; }
+
 std::vector<GhoulMark> take_ghoul_marks() { return std::exchange(t_marks, {}); }
 
 // The hooks are in the USA's layout only (Europe's is the same), as
@@ -370,20 +503,23 @@ std::vector<GhoulMark> take_ghoul_marks() { return std::exchange(t_marks, {}); }
 bool comfort_begin(rt::Context& c, uint32_t fn) {
     const rt::Mem m{c.mem, c.mem_size};
     switch (fn) {
-        case kFrameStart: game_speed(m), quick_message(m); return false;  // time_actors.cpp's too
+        case kFrameStart: game_speed(m), quick_message(m), quick_icons(m); return false;  // time_actors.cpp's too
         case kShake:
             if (chosen().camera_shake < 100) stf(m, c.esp + 4, ldf(m, c.esp + 4) * float(chosen().camera_shake) / 100);
             return true;
         case kHealthShown: if (chosen().show_health) stf(m, kHealthTime, 2.0f); return true;
         case kDamage: damage(c, m); return true;
-        case kReaper: t_reaper = ldf(m, kReaperTime); return true;
+        case kDrain: drain_begin(m, c.eax); return true;
+        case kSceneDamage: scene_damage_begin(m, c.ebx, rt::ld32(m, c.esp + 4, 0)); return true;
+        case kReaper: countdown_begin(m, kReaperTime); return true;
+        case kTimeLimit: countdown_begin(m, rt::ld32(m, c.esp + 4, 0) + kLimitLeft); return true;
         case kNextState: {
             const uint32_t to = rt::ld32(m, c.esp + 4, 0), from = rt::ld32(m, kMessage, 0);
             t_opens.push_back(to == 2 && from != 2);
             t_new_page.push_back(to == 1 && from != 1);
             return true;
         }
-        case kButtons: buttons_begin(m, rt::ld32(m, c.esp + 4, 0)); return true;
+        case kButtons: buttons_begin(m, rt::ld32(m, c.esp + 4, 0)), self_play_buttons(m, rt::ld32(m, c.esp + 4, 0)); return true;
         case kRight:
             t_pressing = chosen().button_auto;
             if (!t_pressing) return true;
@@ -414,14 +550,18 @@ bool comfort_end(rt::Context& c, uint32_t fn) {
             if (c.eax && chosen().camera_distance != 100) stf(m, t_distance, ldf(m, t_distance) * float(chosen().camera_distance) / 100);
             return true;
         case kAim: if (std::exchange(t_raised, false)) rt::st32(m, kHeight, t_height, 0); return true;
-        case kReaper: reaper_end(m); return true;
+        case kReaper: countdown_end(m); return true;
+        case kTimeLimit: if (countdown_end(m) && c.eax == 3) c.eax = 2; return true;
         case kNextState: message_end(m), read_page(m); return true;
         case kFirstTime: if (chosen().skip_cutscenes) c.eax = 0; return true;
         case kButtons: buttons_end(m); return true;
         case kRight: if (std::exchange(t_pressing, false)) rt::st32(m, kPresses, t_presses, 0); return true;
         case kWrong: if (chosen().button_auto || !chosen().button_penalty) c.eax = 0; return true;
         case kDrawHud: hud_end(m); return true;
-        case kShake: case kHealthShown: case kDamage: case kEffect: return true;
+        case kDamage: damage_end(m); return true;
+        case kDrain: drain_end(m); return true;
+        case kSceneDamage: scene_damage_end(m); return true;
+        case kShake: case kHealthShown: case kEffect: return true;
         default: return false;
     }
 }

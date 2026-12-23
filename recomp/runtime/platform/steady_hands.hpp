@@ -10,13 +10,14 @@
 
 namespace qilin::platform {
 
-// Presses that count, of those that are held (one bit each, 24 at most): one
+// Presses that count, of those that are held (one bit each, 25 at most): one
 // held for less than `shortest` ms doesn't, nor does one that comes less than
 // `again` ms after the same button was let go. 0 and 0: all count.
 class SteadyPresses {
+    static constexpr uint32_t kButtons = 25;  // (held_bits: 16 buttons, 8 analog ones, and the fighting button)
 public:
     uint32_t taken(uint32_t held, uint64_t now, uint32_t shortest, uint32_t again) {
-        for (uint32_t i = 0; i < 24; ++i) {
+        for (uint32_t i = 0; i < kButtons; ++i) {
             const uint32_t bit = 1u << i;
             Button& b = buttons_[i];
             if (!(held & bit)) {
@@ -37,7 +38,7 @@ private:
     struct Button {
         uint64_t pressed = 0, let_go = 0;
     };
-    std::array<Button, 24> buttons_{};
+    std::array<Button, kButtons> buttons_{};
     uint32_t held_ = 0, taken_ = 0, refused_ = 0;
 };
 

@@ -150,6 +150,18 @@ std::vector<uint8_t> make_xbe() {
     std::memcpy(&d[0x12A0], loop, sizeof loop);
     put32(d, 0x1410, 0x112A0);  // .rdata: the pointer
 
+    // 112C0: a sum on the x87 stack that never pops: each round pushes one
+    // value and frees the one before, so TOP is one lower at the loop's edge.
+    const uint8_t turning[] = {
+        0xD9, 0x44, 0x24, 0x04,  // 112C0 fld dword ptr [esp+4]
+        0xD8, 0xC1,              // 112C4 fadd st0, st1
+        0xDD, 0xC1,              // 112C6 ffree st1
+        0x49,                    // 112C8 dec ecx
+        0x75, 0xF5,              // 112C9 jnz 112C0
+        0xC3,                    // 112CB ret
+    };
+    std::memcpy(&d[0x12C0], turning, sizeof turning);
+    put32(d, 0x142C, 0x112C0);
     // C++ EH: FuncInfo at 12040 with one unwind action (funclet 112E0), and the
     // __ehhandler stub at 112D0: mov eax, &FuncInfo; jmp __CxxFrameHandler.
     put32(d, 0x1440, 0x19930520);  // magic
@@ -996,7 +1008,7 @@ int main(int argc, char** argv) {
     if (f.contains(0x112A0)) CHECK(std::ranges::binary_search(f.at(0x112A0).insns, 0x112B0u));
     CHECK(f.contains(0x112D0) && f.at(0x112D0).origin == Origin::Eh);  // __ehhandler stub
     CHECK(f.contains(0x112E0));  // unwind funclet
-    CHECK(f.size() == 13);  // nothing seeded inside the jump/index tables or the filler
+    CHECK(f.size() == 14);  // nothing seeded inside the jump/index tables or the filler
     if (f.contains(0x11300) && f.at(0x11300).jtabs.size() == 1) {
         auto& t = f.at(0x11300).jtabs[0];  // proven by value ranges, not by a cmp next to the jump
         CHECK(t.how == "range" && t.bounded && t.first == 0);
@@ -1655,14 +1667,18 @@ int main(int argc, char** argv) {
         }
     }
     {
-        // A loop that pushes each time round: the depth isn't known at lift
-        // time, and the stack stays in the Context.
+        // A loop that pushes each time round: TOP is one lower at its edge
+        // back, where the locals and the tags turn to the depth planned at
+        // its head (112C0 in lifted_tests.cpp runs such a loop).
         Function loop;
         loop.start = 0x12070;
         loop.insns = {0x12070, 0x12072, 0x12073, 0x12075};
         auto r = lifter.lift(loop);
-        CHECK(r.has_value() && r->contains("ftop = (ftop - 1u) & 7u; ftag |= 1u << ftop; ST(0u) = v_;") && !r->contains("fb ="));
-        // fsincos pushes only in range: the same.
+        CHECK(r.has_value() && r->contains("goto T_00012073_00012070;") && !r->contains("ST(") &&
+              r->contains("T_00012073_00012070:;\n    { const double t_[8] = {fr0, fr1, fr2, fr3, fr4, fr5, fr6, fr7}; fr0 = t_[7]; fr1 = t_[0]; ") &&
+              r->contains("fb = (fb + 7u) & 7u; rtag = rt::tag_rotr(rtag, 7u); }\n    goto L_00012070;"));
+        // fsincos pushes only in range: the depth isn't known at lift time,
+        // and the stack stays in the Context.
         Function sincos;
         sincos.start = 0x12076;
         sincos.insns = {0x12076, 0x12078};
@@ -1883,6 +1899,16 @@ int main(int argc, char** argv) {
             CHECK(h->contains("    QILIN_FRAME(0x11000u, c.esp);\n    rt::before_entry(c, 0x11000u);\n"));
             CHECK(h->contains("c.esp = esp; rt::after_return(c, 0x11000u); return;"));
         }
+        // Native code that may do the whole function (Conventions::instead).
+        Conventions whole;
+        whole.before_entry = whole.instead = {0x11000u};
+        Lifter asked(dec, &whole);
+        auto w = asked.lift(f.at(0x11000));
+        CHECK(w.has_value());
+        if (w) {
+            CHECK(w->contains("    QILIN_FRAME(0x11000u, c.esp);\n    if (rt::instead_of(c, 0x11000u)) return;\n"));
+            CHECK(!w->contains("rt::before_entry(") && !w->contains("rt::after_return("));
+        }
     }
     {
         // A small leaf run inline (Lifter::set_inline) at a call, a tail
@@ -1990,6 +2016,32 @@ int main(int argc, char** argv) {
         CHECK(rt::movmskps(comparison) == 5u);
         CHECK(rt::minss(nan, one) == one && rt::minss(one, nan) == nan);  // second operand on NaN
         CHECK(rt::minss(pz, nz) == nz && rt::maxss(nz, pz) == pz);        // second operand on ±0
+    }
+    {
+        // The scalar operations: a NaN operand comes out quietened, the first
+        // before the second, and an invalid operation gives the CPU's default
+        // NaN; minss and maxss hand the operand's bits on, signalling or not.
+        const uint32_t nans[] = {0x7F800001u, 0xFFA00005u, 0x7FC00000u, 0xFFC12345u, 0x7FFFFFFFu}, inf = 0x7F800000u, one = rt::u32(1.0f);
+        using Scalar = uint32_t (*)(uint32_t, uint32_t);
+        for (const uint32_t n : nans) {
+            for (const Scalar op : {Scalar(rt::addss), Scalar(rt::subss), Scalar(rt::mulss), Scalar(rt::divss)}) {
+                CHECK(op(n, one) == (n | 0x400000u) && op(one, n) == (n | 0x400000u) && op(n, inf) == (n | 0x400000u));
+                for (const uint32_t o : nans) CHECK(op(n, o) == (n | 0x400000u));
+            }
+            CHECK(rt::sqrtss(n) == (n | 0x400000u));
+            CHECK(rt::minss(one, n) == n && rt::maxss(one, n) == n && rt::minss(n, one) == one && rt::maxss(n, one) == one);
+        }
+        CHECK(rt::subss(inf, inf) == 0xFFC00000u && rt::addss(inf, inf | 0x80000000u) == 0xFFC00000u && rt::mulss(0, inf) == 0xFFC00000u &&
+              rt::divss(0, 0) == 0xFFC00000u && rt::sqrtss(0xBF800000u) == 0xFFC00000u && rt::sqrtss(0x80000000u) == 0x80000000u);
+        const rt::Xmm p{{10, 11, 12, 13}}, q{{20, 21, 22, 23}};
+        auto is = [](const rt::Xmm& r, uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
+            return r.u[0] == a && r.u[1] == b && r.u[2] == c && r.u[3] == d;
+        };
+        CHECK(is(rt::shufps<0x00u>(p, q), 10, 10, 20, 20) && is(rt::shufps<0xE4u>(p, q), 10, 11, 22, 23) &&
+              is(rt::shufps<0x1Bu>(p, q), 13, 12, 21, 20) && is(rt::shufps<0xC9u>(p, p), 11, 12, 10, 13));
+        rt::Xmm own = p;
+        own = rt::shufps<0x4Eu>(own, own);  // the destination as both operands
+        CHECK(is(own, 12, 13, 10, 11));
     }
     {
         // The packed operations (the host's own vector instruction on x86-64)
@@ -2398,6 +2450,15 @@ int main(int argc, char** argv) {
         CHECK(sha256_hex({reinterpret_cast<const uint8_t*>(abc.data()), abc.size()}) ==
               "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
         CHECK(sha256_hex({}) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+        const std::string two = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";  // two blocks
+        CHECK(sha256_hex({reinterpret_cast<const uint8_t*>(two.data()), two.size()}) ==
+              "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+        const std::vector<uint8_t> million(1000000, 'a');
+        CHECK(sha256_hex(million) == "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
+        CHECK(sha256(million) == sha256_plain(million));  // the processor's own instructions and without
+        std::vector<uint8_t> mixed(300);
+        for (size_t k = 0; k < mixed.size(); ++k) mixed[k] = uint8_t(k * 167 + (k >> 3));
+        for (size_t n = 0; n <= mixed.size(); ++n) CHECK(sha256({mixed.data(), n}) == sha256_plain({mixed.data(), n}));
     }
 
     // ---------------------------------------------------------------- disc image

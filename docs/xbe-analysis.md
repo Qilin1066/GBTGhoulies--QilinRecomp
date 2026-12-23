@@ -52,7 +52,7 @@ Many of these exist only for the libraries we're replacing (interrupt hookup, `M
 
 ## Other notes
 - `movie/` assets (hash-named) are presumably Bink videos, given the BINK sections; `xwavebank/` holds XACT wave banks (one is 298 MB, probably music), and the WMADEC section suggests WMA-compressed audio. To be confirmed by inspecting file headers.
-- `cdx.xbe` + `cdxmedia/`, `Videos/` and `Other PNGs/` are the bonus demo/trailer launcher and its content, not part of the game.
+- `cdx.xbe` + `cdxmedia/`, `Videos/` and `Other PNGs/` are the bonus demo/trailer launcher and its content, not part of the game. The features page offers "Play Demos" when `D:\cdxmedia\cdx.inx` is there (`0xD85A0`) and starts `cdx.xbe` for it (`0xD8400`), which the runtime can't: it says the list isn't there (`demo_launcher_list` in `kernel_io.cpp`), and the game leaves the choice out.
 - Asset and folder names are 32-bit hashes; the game's file-loading code will reveal the hash function.
 
 ## Other releases

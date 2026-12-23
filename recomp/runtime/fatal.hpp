@@ -8,6 +8,7 @@
 
 #include <atomic>
 #include <cstddef>
+#include <cstdio>
 
 namespace qilin {
 
@@ -21,6 +22,18 @@ inline void (*g_keep_stop_hook)(const char* message, size_t length) = nullptr;
 // a lost GPU) ends the program: the host's part of the report, and the time
 // a save being written needs (set in host/crash.cpp).
 inline void (*g_before_stop)() = nullptr;
+
+// Set while a thread of its own writes the log (host/log_thread.cpp).
+inline void (*g_finish_log)(bool in_handler) = nullptr;
+// All that stdout and stderr were given is where it goes, and what they are
+// given from now on goes there at once: before a stop's or a crash's report,
+// and before an end without exit's handlers. `in_handler`: from a signal
+// handler, where only the system may be called. A place that takes nothing
+// for three seconds isn't waited for.
+inline void finish_log(bool in_handler = false) {
+    if (g_finish_log) g_finish_log(in_handler);
+    else if (!in_handler) std::fflush(stdout);
+}
 
 // The run's exit code once the game is closing and what the player keeps
 // (saves, settings) is written, -1 before (host::shutdown_player sets it).

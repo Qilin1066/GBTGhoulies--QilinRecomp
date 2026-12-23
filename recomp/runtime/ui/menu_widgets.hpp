@@ -19,6 +19,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -149,6 +150,17 @@ inline bool about_wanted(const char* label) {
     return it->second.has_all(g_state.words_wanted);
 }
 
+// ImGui's small button is as high as a line and cuts what is below: the menu's
+// letters reach lower ("g", "j"), so this one goes down as far as they do.
+inline bool low_button(const char* label) {
+    ImGuiStyle& style = ::ImGui::GetStyle();
+    const float high = ::ImGui::CalcTextSize(label, nullptr, true).y + std::ceil(::ImGui::GetFontSize() * 0.16f);
+    ::ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(style.FramePadding.x, 0));
+    ::ImGui::PushStyleVar(ImGuiStyleVar_ButtonTextAlign, ImVec2(style.ButtonTextAlign.x, 0));
+    const bool pressed = ::ImGui::Button(label, ImVec2(0, high));
+    ::ImGui::PopStyleVar(2);
+    return pressed;
+}
 // The section's name over the first of its settings found, with its page's,
 // and a way there, to `item`.
 inline void aloud(std::string words, std::string value = {}, const char* label = "");
@@ -156,7 +168,7 @@ inline bool section_header(const char* item) {
     State& g = g_state;
     if (!g.section) return false;
     const char* section = std::exchange(g.section, nullptr);
-    const std::string where = std::string(T(g.page)) + ": " + T(section);
+    const std::string where = std::string(T(g.page)) + (g.lang == Lang::French ? "\u00a0: " : ": ") + T(section);
     ::ImGui::SeparatorText(where.c_str());
     const char* go = T("Go there");
     const ImGuiStyle& style = ::ImGui::GetStyle();
@@ -167,7 +179,7 @@ inline bool section_header(const char* item) {
     const auto mix = [&](float a, float b) { return b + (a - b) * over.w; };
     ::ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(mix(over.x, under.x), mix(over.y, under.y), mix(over.z, under.z), 1.0f));
     ::ImGui::PushID(section);
-    if (::ImGui::SmallButton((std::string(go) + "###go").c_str())) g.go_section = section, g.go_item = item, g.go_page = g.page_number;
+    if (low_button((std::string(go) + "###go").c_str())) g.go_section = section, g.go_item = item, g.go_page = g.page_number;
     ::ImGui::PopID();
     ::ImGui::PopStyleColor();
     aloud(where + ", " + go);
@@ -424,7 +436,7 @@ inline void take_same_line() {
 }
 inline bool SmallButton(const char* label) {
     take_same_line();
-    const bool pressed = ::ImGui::SmallButton(named(label, beside_words()).c_str());
+    const bool pressed = low_button(named(label, beside_words()).c_str());
     aloud(T(label));
     return pressed;
 }

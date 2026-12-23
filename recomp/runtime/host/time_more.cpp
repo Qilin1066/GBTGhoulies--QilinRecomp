@@ -27,7 +27,7 @@ constexpr float kConsoleStep = 1.0f / 30.0f;
 bool by_time() {
     static const platform::Settings defaults;
     const auto* settings = host::d3d_config().settings;
-    return !clock::is_virtual() && (settings ? *settings : defaults).frame_rate != platform::Settings::FrameRate::Original;
+    return !clock::is_virtual_console() && (settings ? *settings : defaults).frame_rate != platform::Settings::FrameRate::Original;
 }
 
 // Whether one of the console's frames starts in this one (a tick), as
@@ -76,7 +76,7 @@ thread_local std::vector<std::pair<uint32_t, uint8_t>> t_curtains;
 void curtains_begin(const rt::Mem& m) {
     t_curtains.clear();
     const float at = std::bit_cast<float>(rt::ld32(m, kGameSpeed, 0)), speed = at > 0 && at < 1 ? at : 1.0f;
-    if ((speed == 1 && !by_time()) || clock::is_virtual() || tick(m, t_play_ticks, speed)) return;
+    if ((speed == 1 && !by_time()) || clock::is_virtual_console() || tick(m, t_play_ticks, speed)) return;
     const uint32_t list = rt::ld32(m, kCurtains, 0);
     if (!list) return;
     const uint32_t end = rt::ld32(m, list + 8, 0);

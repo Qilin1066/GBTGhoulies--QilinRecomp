@@ -18,9 +18,13 @@ namespace qilin::host::clock {
 
 using Clock = std::chrono::steady_clock;
 
-// Switches to virtual time; before the runtime starts.
-void use_virtual();
+// Switches to virtual time; before the runtime starts. The game then runs
+// at the console's 30 frames a second, or at `rate`: its steps and all that
+// goes by the frame rate as with the frame_rate settings (--virtual-rate).
+void use_virtual(uint32_t rate = 0);
 bool is_virtual();
+uint32_t virtual_rate();         // 0: the console's, or no virtual time
+bool is_virtual_console();       // virtual time at the console's rate, whatever frame_rate says
 
 // Now: the host's clock, or the virtual time (from where it began).
 Clock::time_point now();

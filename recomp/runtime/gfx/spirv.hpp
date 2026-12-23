@@ -31,6 +31,7 @@ enum : uint16_t {
     LogicalNot = 168, Select = 169, IEqual = 170, INotEqual = 171, ULessThan = 176, SLessThan = 177, FOrdEqual = 180,
     FOrdNotEqual = 182, FOrdLessThan = 184, FOrdGreaterThan = 186, FOrdLessThanEqual = 188, FOrdGreaterThanEqual = 190,
     ShiftRightLogical = 194, ShiftLeftLogical = 196, BitwiseOr = 197, BitwiseAnd = 199, SelectionMerge = 247,
+    Image = 100, ImageQuerySizeLod = 103,
     DPdx = 207, DPdy = 208, Label = 248, Branch = 249, BranchConditional = 250, Kill = 252, Return = 253,
 };
 }  // namespace op
@@ -71,6 +72,8 @@ public:
     Id t_ptr(Storage s, Id type);
     Id t_func(Id ret);
     Id t_sampler2d();  // a combined image sampler, 2D float
+    Id t_image2d();    // its image
+    Id t_ivec2();
     Id t_sampler3d();
     Id t_sampler_cube();
 
@@ -91,6 +94,10 @@ public:
     Id uniform_vec4_array(uint32_t count, uint32_t set, uint32_t binding);
     Id sampler(Id sampler_type, uint32_t set, uint32_t binding);
     void decorate(Id target, uint32_t decoration, std::initializer_list<uint32_t> args = {});
+
+    void image_query() { image_query_ = true; }  // a shader that asks a texture's size (ImageQuerySizeLod)
+    // The image of a loaded t_sampler2d value.
+    Id image2d(Id sampled) { return op(op::Image, t_image2d(), {sampled}); }
 
     // The body: instructions go into main() in order.
     // Floating-point arithmetic from here on exactly as written: no fused
@@ -123,7 +130,7 @@ public:
 private:
     bool exact_ = false;
     void mark_exact(uint16_t opcode, Id r);
-    bool depth_replacing_ = false;
+    bool depth_replacing_ = false, image_query_ = false;
     using Words = std::vector<uint32_t>;
     static void emit(Words& w, uint16_t opcode, std::initializer_list<uint32_t> operands);
     static void emit(Words& w, uint16_t opcode, const std::vector<uint32_t>& operands);

@@ -70,6 +70,16 @@ void background_thread() {
 #endif
 }
 
+void helper_thread() {
+#if defined(_WIN32)
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#elif defined(__APPLE__)
+    pthread_set_qos_class_self_np(QOS_CLASS_DEFAULT, 0);
+#else
+    setpriority(PRIO_PROCESS, id_t(syscall(SYS_gettid)), 4);
+#endif
+}
+
 void game_thread() {
 #if defined(__APPLE__)
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);

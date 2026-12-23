@@ -213,7 +213,8 @@ std::unique_ptr<Window> Window::create(const std::string& title, uint32_t width,
     if (hidden) flags = (flags & ~SDL_WINDOW_FULLSCREEN) | SDL_WINDOW_HIDDEN;
     int w0 = int(width), h0 = int(height);
     SDL_Rect usable{};
-    if (SDL_GetDisplayUsableBounds(SDL_GetPrimaryDisplay(), &usable)) fit_window_size(w0, h0, usable);
+    // A hidden one has the size asked for: the pictures of a check are of that size on every screen.
+    if (!hidden && SDL_GetDisplayUsableBounds(SDL_GetPrimaryDisplay(), &usable)) fit_window_size(w0, h0, usable);
     std::unique_ptr<Window> w(new Window);
     // Where the player left it (window_place.hpp), as far as the screens
     // there are now allow; full screen on the screen it was on.
@@ -268,6 +269,13 @@ std::unique_ptr<Window> Window::create(const std::string& title, uint32_t width,
     }
 #endif
     w->pointer_until_ = SDL_GetTicks() + kPointerRestMs;
+#if !defined(__ANDROID__)
+    if (!hidden) {
+        w->say_window();
+        w->mind_at_ = SDL_GetTicks() + 1000;
+        if (w->fullscreen()) w->sight_.start(SDL_GetTicks());
+    }
+#endif
 #if defined(_WIN32)
     SDL_SetWindowsMessageHook(on_windows_message, w.get());
 #elif defined(__ANDROID__)
@@ -476,6 +484,7 @@ void Window::note_place() {
     if (place_file_.empty()) return;
     const SDL_WindowFlags flags = SDL_GetWindowFlags(window_);
     if (flags & SDL_WINDOW_MINIMIZED) return;
+    if (mind_at_ || home_.away()) return;  // (moved by the system as its screen went: not the player's place)
     WindowPlace now = place_;
     if (flags & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_MAXIMIZED)) {
         // (Full screen keeps what it was before: a window maximised then, or not.)
@@ -508,6 +517,106 @@ void Window::note_place() {
 }
 #endif
 
+#if !defined(QILIN_IOS) && !defined(__ANDROID__)
+void Window::say_window() {
+    const SDL_WindowFlags flags = SDL_GetWindowFlags(window_);
+    const SDL_DisplayID on = SDL_GetDisplayForWindow(window_);
+    int count = 0, x = 0, y = 0, w = 0, h = 0, pw = 0, ph = 0;
+    SDL_free(SDL_GetDisplays(&count));
+    SDL_GetWindowPosition(window_, &x, &y);
+    SDL_GetWindowSize(window_, &w, &h);
+    SDL_GetWindowSizeInPixels(window_, &pw, &ph);
+    SDL_Rect r{};
+    SDL_GetDisplayBounds(on, &r);
+    const char* const name = SDL_GetDisplayName(on);
+    const char* const driver = SDL_GetCurrentVideoDriver();
+    std::string said = flags & SDL_WINDOW_FULLSCREEN ? "full screen" : flags & SDL_WINDOW_MAXIMIZED ? "maximised" : "in a window";
+    for (const auto& [flag, word] : {std::pair{SDL_WINDOW_MINIMIZED, ", minimised"}, {SDL_WINDOW_HIDDEN, ", hidden"},
+                                     {SDL_WINDOW_OCCLUDED, ", covered"}, {SDL_WINDOW_TRANSPARENT, ", see-through"}})
+        if (flags & flag) said += word;
+    char line[320];
+    std::snprintf(line, sizeof line, ", %d,%d %dx%d (%dx%d pixels); screen \"%s\" (%s%d in all), %d,%d %dx%d, scale %.0f%%, %.0f Hz%s; %s", x, y, w, h, pw,
+                  ph, name ? name : "?", on == SDL_GetPrimaryDisplay() ? "the main one, " : "not the main one, ", count, r.x, r.y, r.w, r.h,
+                  double(SDL_GetDisplayContentScale(on)) * 100, double(refresh_rate()),
+                  SDL_GetBooleanProperty(SDL_GetDisplayProperties(on), SDL_PROP_DISPLAY_HDR_ENABLED_BOOLEAN, false) ? ", HDR" : "", driver ? driver : "?");
+    said += line;
+    if (const std::string facts = system_facts(window_); !facts.empty()) said += ", " + facts;
+    if (said == window_said_ || ++window_lines_ > 60) return;
+    window_said_ = said;
+    std::printf("qilin_run: window: %s\n", said.c_str());
+    std::fflush(stdout);
+}
+
+void Window::mind_screen() {
+    if (!mind_at_ || SDL_GetTicks() < mind_at_) return;
+    const SDL_WindowFlags flags = SDL_GetWindowFlags(window_);
+    if (flags & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN)) return;  // (looked at when it's back)
+    mind_at_ = 0;
+    std::vector<HomeScreen::Screen> all;
+    int n = 0;
+    if (SDL_DisplayID* ids = SDL_GetDisplays(&n)) {
+        for (int i = 0; i < n; ++i) {
+            const char* const name = SDL_GetDisplayName(ids[i]);
+            all.push_back({ids[i], name ? name : ""});
+        }
+        SDL_free(ids);
+    }
+    const bool full = (flags & SDL_WINDOW_FULLSCREEN) != 0, was_away = home_.away();
+    const int back = home_.look(all, SDL_GetDisplayForWindow(window_), full);
+    if (home_.away() && !was_away) std::printf("qilin_run: the window's screen \"%s\" is gone: it goes back there when the screen does\n", home_.name().c_str());
+    if (back >= 0) {
+        std::vector<SDL_DisplayID> ids;
+        (void)usable_areas(&ids);
+        const auto at = std::ranges::find(ids, SDL_DisplayID(all[size_t(back)].id));
+        const bool moved = at != ids.end() && move_to_screen(int(at - ids.begin()));
+        std::printf("qilin_run: the screen \"%s\" is back: the window %s\n", all[size_t(back)].name.c_str(), moved ? "goes back to it" : "couldn't be moved to it");
+        (void)home_.look(all, SDL_GetDisplayForWindow(window_), true);
+    }
+#if defined(_WIN32)
+    // Full screen, but not the size of its screen (another resolution or
+    // scaling since): made to cover it again. (SDL does so only as the window
+    // changes screens; elsewhere the system sees to it.)
+    if (SDL_Rect r{}; full && SDL_GetDisplayBounds(SDL_GetDisplayForWindow(window_), &r)) {
+        int w = 0, h = 0;
+        SDL_GetWindowSize(window_, &w, &h);
+        if (w == r.w && h == r.h) {
+            cover_tries_ = 0;
+        } else if (++cover_tries_ <= 3) {
+            std::printf("qilin_run: full screen, but the window is %dx%d on a screen of %dx%d: made to cover it again\n", w, h, r.w, r.h);
+            SDL_SetWindowFullscreenMode(window_, nullptr);  // (borderless, as before: only applied anew)
+            mind_at_ = SDL_GetTicks() + 1000;
+        }
+    }
+#endif
+    say_window();
+    std::fflush(stdout);
+}
+
+void Window::watch_sight() {
+    if (!sight_.due(SDL_GetTicks())) return;
+    const SDL_WindowFlags flags = SDL_GetWindowFlags(window_);
+    if (!(flags & SDL_WINDOW_FULLSCREEN)) return sight_.stop();
+    // (Behind another window it is looked at once it's in front again.)
+    if ((flags & SDL_WINDOW_MINIMIZED) || !(flags & SDL_WINDOW_INPUT_FOCUS)) return;
+    static const bool off = [] {
+        const char* const v = SDL_getenv("QILIN_NO_LOOK");
+        return v && *v == '1';
+    }();
+    if (off) return sight_.stop();
+    std::string figures;
+    const Sight seen = look_at(window_, &figures);
+#if defined(_WIN32)
+    if (sight_.saw(seen, SDL_GetTicks())) {
+        std::printf("qilin_run: full screen: %s%s%s%s\n", sight_text(seen), figures.empty() ? "" : " (", figures.c_str(), figures.empty() ? "" : ")");
+        if (seen != Sight::Seen) say_window();
+        std::fflush(stdout);
+    }
+#else
+    (void)sight_.saw(seen, SDL_GetTicks());  // (nothing is looked at there)
+#endif
+}
+#endif
+
 bool Window::on_battery() {
     static bool battery = false;
     static uint64_t next = 0;
@@ -529,6 +638,14 @@ void Window::pump(Input* input, const std::function<bool(const SDL_Event&)>& hoo
             e.type == SDL_EVENT_MOUSE_WHEEL)
             pointer_until_ = SDL_GetTicks() + kPointerRestMs;
         if ((e.type >= SDL_EVENT_DISPLAY_FIRST && e.type <= SDL_EVENT_DISPLAY_LAST) || e.type == SDL_EVENT_WINDOW_DISPLAY_CHANGED) ++screens_changed_;
+#if !defined(QILIN_IOS) && !defined(__ANDROID__)
+        // What moves the window or changes its screen: looked at once it has settled.
+        if ((e.type >= SDL_EVENT_DISPLAY_FIRST && e.type <= SDL_EVENT_DISPLAY_LAST) || e.type == SDL_EVENT_WINDOW_DISPLAY_CHANGED ||
+            e.type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED || e.type == SDL_EVENT_WINDOW_ENTER_FULLSCREEN || e.type == SDL_EVENT_WINDOW_LEAVE_FULLSCREEN ||
+            e.type == SDL_EVENT_WINDOW_RESTORED)
+            mind_at_ = SDL_GetTicks() + 1000, cover_tries_ = 0;
+        if ((e.type == SDL_EVENT_WINDOW_ENTER_FULLSCREEN || e.type == SDL_EVENT_WINDOW_DISPLAY_CHANGED) && fullscreen()) sight_.start(SDL_GetTicks());
+#endif
         const bool handled = hook && hook(e);
 #if defined(__APPLE__) && !defined(QILIN_IOS)
         // Command+W closes the window, on a Mac: W is a walk key, and Command
@@ -584,6 +701,8 @@ void Window::pump(Input* input, const std::function<bool(const SDL_Event&)>& hoo
     held(false);  // (a drag is over once the pump returns)
 #endif
 #if !defined(QILIN_IOS) && !defined(__ANDROID__)
+    mind_screen();
+    watch_sight();
     note_place();
     // A window opened behind another (Windows refuses the focus to a program
     // started while the player types elsewhere) gets no event saying so, and

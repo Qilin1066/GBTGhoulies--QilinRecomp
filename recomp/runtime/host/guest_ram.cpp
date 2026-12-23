@@ -69,7 +69,7 @@ namespace {
 // The computer has no memory left for the game's: a stop like the others,
 // with the build and a save being written kept (an abort said and kept neither).
 [[noreturn]] void commit_failed(size_t bytes, const std::string& why) {
-    std::fflush(stdout);
+    qilin::finish_log();
     qilin::say_build_line(stderr);
     std::fprintf(stderr, "qilin: stopped: the computer has no %zu KB of memory left for the game (%s): close other programs\n", bytes >> 10, why.c_str());
     const std::string_view report = trouble_report();
@@ -295,6 +295,7 @@ int g_read_only_count = 0;
 [[noreturn]] void stop_at(uintptr_t host_address, uintptr_t pc) {
     static std::atomic<bool> stopping{false};
     if (stopping.exchange(true)) std::_Exit(3);  // a fault in this report: what's written stands
+    qilin::finish_log(true);
     const bool past_4g = uint64_t(host_address - uintptr_t(g_base)) >= k4G;
     const uint32_t guest = uint32_t(host_address - uintptr_t(g_base));
     bool read_only = false;

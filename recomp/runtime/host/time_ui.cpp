@@ -29,7 +29,7 @@ void stf(const rt::Mem& m, uint32_t a, float v) { rt::st32(m, a, std::bit_cast<u
 bool by_time() {
     static const platform::Settings defaults;
     const auto* settings = host::d3d_config().settings;
-    return !clock::is_virtual() && (settings ? *settings : defaults).frame_rate != platform::Settings::FrameRate::Original;
+    return !clock::is_virtual_console() && (settings ? *settings : defaults).frame_rate != platform::Settings::FrameRate::Original;
 }
 
 // The console's frames, counted by time: a frame in which one of them starts

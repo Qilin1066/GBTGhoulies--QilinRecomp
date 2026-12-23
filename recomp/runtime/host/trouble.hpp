@@ -47,7 +47,7 @@ std::string_view trouble_report();
 // A sentence for the player about something that went wrong outside the
 // game's own messages, shown over the next frame. Constant strings (they are
 // translated as the menu's are).
-enum class Notice : int { None, SaveFailed, DiscGone, ImageFailed };
+enum class Notice : int { None, SaveFailed, SaveWaits, SaveWritten, DiscGone, ImageFailed };
 inline std::atomic<Notice> g_notice{Notice::None};
 
 }  // namespace qilin::host

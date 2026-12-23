@@ -9,6 +9,7 @@
 // stops the game with a report naming it and its caller.
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -18,9 +19,12 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
+#include "../ui/medal_reach.hpp"
 #include "guest.hpp"
+#include "spoken_text.hpp"
 
 namespace qilin::platform {
 class Window;
@@ -113,7 +117,7 @@ public:
     uint32_t hi() const { return hi_; }
     uint64_t committed_bytes() const { return committed_; }
     uint64_t uncommitted_bytes(uint32_t base, uint32_t size) const;  // in [base, base + size), of one reservation
-    uint64_t reserved_bytes() const;
+    uint64_t reserved_bytes() const { return reserved_; }
 
 private:
     struct Region {
@@ -124,6 +128,7 @@ private:
     uint32_t lo_ = 0, hi_ = 0;
     bool host_backed_ = false;
     uint64_t committed_ = 0;  // bytes in committed pages, kept as they change: every contiguous allocation asks (physical_room)
+    uint64_t reserved_ = 0;   // bytes in regions_, as well
     std::map<uint32_t, Region> regions_;
     const std::pair<const uint32_t, Region>* find(uint32_t addr) const;
 };
@@ -174,6 +179,19 @@ bool comfort_end(rt::Context& c, uint32_t fn);
 // (loading.cpp): whether fn is one of them.
 bool loading_begin(rt::Context& c, uint32_t fn);
 bool loading_end(rt::Context& c, uint32_t fn);
+// The heaviest loops of a scene's first frame done natively, in place of the
+// lifted functions' own (scene_start.cpp): whether fn is one of them.
+bool scene_start_begin(rt::Context& c, uint32_t fn);
+bool scene_start_end(rt::Context& c, uint32_t fn);
+// Small loops of that frame, each function whole (scene_setup.cpp): whether it
+// was done, its return with it; if not, nothing was touched.
+bool scene_setup_instead(rt::Context& c, uint32_t fn);
+// The unpacking of the game's files likewise (unpack.cpp).
+bool unpack_begin(rt::Context& c, uint32_t fn);
+bool unpack_end(rt::Context& c, uint32_t fn);
+// The cloths' heaviest loops done natively likewise (cloth.cpp).
+bool cloth_begin(rt::Context& c, uint32_t fn);
+bool cloth_end(rt::Context& c, uint32_t fn);
 // A constant 0x64820 chooses the floor's cells by (`edge`, the game's at `address`).
 float shadow_cell_edge(uint32_t address, float edge);
 // The casters whose shadows the last scene drew, a line each, for a capture.
@@ -214,6 +232,7 @@ struct D3dConfig {
     platform::Input* input = nullptr;    // controllers, whose events the window's pump passes on
     platform::Settings* settings = nullptr;  // ghoulies.ini (the settings menu changes and saves it)
     std::string settings_folder;             // where it's kept
+    uint64_t dump_scene_from = 0, dump_scene_frames = 0;  // with dump_dir, and frames not 0: only these of each scene visited (--dump-scene)
 };
 void register_d3d(const D3dConfig& config);
 // The Direct3D device destroyed (the menu, then the renderer: the GPU idle,
@@ -236,6 +255,9 @@ void begin_leaving(int exit_code, bool watch);
 // A file on the hard disk's save partition the game has changed and not
 // closed yet: a save half made.
 bool save_being_written();
+// The player's progress the disk didn't take: kept, and tried again until it
+// is written (kernel_io.cpp's LateSaves).
+bool save_waits_for_disk();
 const D3dConfig& d3d_config();
 
 // The console's audio setting the game reads (ExQueryNonVolatileSetting):
@@ -258,6 +280,8 @@ void camera_distance_begin(rt::Context& c, unsigned multiplier);
 void camera_distance_end(rt::Context& c);
 float game_aspect_ratio(float requested);  // what set_game_aspect makes of it: 0 → 16:9, clamped to 4:3–4
 void set_game_aspect(const rt::Mem& m, float aspect, bool running);
+bool on_pause_page(const rt::Context& c);  // the game's pause menu is up, its picture drawn for the page of its book
+float pause_page_aspect(float camera, float screen);  // the shape of a camera on that page, `camera` on the whole screen
 float cinema_aspect(float aspect, float cinema);  // the cut scenes' shape on a screen of `aspect`, theirs being `cinema`
 float page_widening(float aspect, float wide_aspect, float widening);  // a grabbed comic page's stretch to the frame's width (aspect.cpp)
 // The volume of what's played (0 to 2: over 1 through a limiter), and pausing the sound with the game
@@ -277,7 +301,7 @@ struct SoundOptions {
     float balance = 0;                         // -1 left ... 1 right
     bool mono = false, night = false, headphones = false;
     uint32_t cushion_ms = 60;                  // sound kept ahead of the device
-    bool show = false;                         // sound_marks: where the sounds in the world are
+    bool show = false;                         // sounds_heard: where the sounds in the world are
 };
 void set_sound_options(const SoundOptions& options);
 // A short tone from each speaker in turn, while the sound is paused (the menu).
@@ -292,12 +316,15 @@ struct SoundStatus {
 SoundStatus sound_status();
 // The sounds in the world to be heard now, with SoundOptions::show: degrees
 // from straight ahead (-180 to 180, positive to the right) and how loud, 0-1.
-struct SoundMark {
-    float azimuth, strength;
-    const char* who = "";  // whose it is (spoken_text.hpp's sound_of), "" where not known
-    bool foe = false;      // ... one to look out for
+std::vector<SoundHeard> sounds_heard();
+// Which way the game's camera looks, in degrees, growing to the right, and
+// whether there's a room and no pause menu over it, no page of the book either,
+// and the player is in control (comfort.cpp; Japan's build: these as they stand).
+struct PlayerView {
+    float turned = 0;
+    bool in_room = true, goes_on = false, in_play = false;
 };
-std::vector<SoundMark> sound_marks();
+PlayerView player_view(const rt::Context& c);
 // Where the ghouls' heads were in the game's picture as it drew its last
 // frame, with mark_ghouls (comfort.cpp): given once.
 struct GhoulMark {
@@ -305,11 +332,33 @@ struct GhoulMark {
     bool reaper;   // the Grim Reaper
 };
 std::vector<GhoulMark> take_ghoul_marks();
+// Where what the scene waits for is in the game's picture, with show_way
+// (way.cpp): given once.
+struct WayMark {
+    float x, y;    // 0-1 across and down the picture; past them, the direction to turn to
+    bool outside;  // not in the picture
+};
+std::optional<WayMark> take_way_mark();
+void way_frame(const rt::Mem& m, const platform::Settings& s, bool shown);
+// (self_play.cpp:) a place the scene's script or its rules want the player at,
+// the one that moves it on first; with `stuck` also what gives a hiding place
+// away. And how things stand in it, as a number: another once anything moved on.
+std::optional<std::array<float, 3>> scene_waits_for(const rt::Mem& m, bool stuck);
+uint64_t scene_standing(const rt::Mem& m);
+// The game's last messages in words, the newest first (comfort.cpp; Japan's build: none).
+const std::vector<std::string>& last_messages();
 
 // DirectSound (dsound.cpp), over the software mixer; dump_wav non-empty
 // writes everything mixed there (--dump-audio).
 void shutdown_dsound(); // join the mixer and finalise captures before platform audio is destroyed
 void register_dsound(const std::string& dump_wav, platform::AudioOut* out);
+// For runs that look at the sound: a line in `log` for every sound the game
+// starts (--log-sounds, sound_log.hpp), and in `heard` what the speakers get,
+// the player's settings on it, 2 or 6 channels (--dump-heard; with no device only).
+// Either may be empty. Before DirectSoundCreate.
+void follow_sounds(const std::string& log, const std::string& heard, uint32_t channels);
+// A line in the sound log, at the mix's time (nothing without one).
+void note_sound_log(const std::string& what);
 // Brings the mix up to now (DirectSound calls do this too); Swap calls it, so
 // sound keeps playing while the game doesn't reach DirectSound.
 void pump_audio(rt::Context& c);
@@ -363,6 +412,39 @@ inline std::atomic<void (*)()> g_first_frame{nullptr};  // called with the first
 // A held on any controller (the keyboard's too, and --press's), as the
 // game would read it now.
 bool a_held_anywhere();
+platform::PadState held_anywhere();  // every controller's together, in the same way
+// This scene again, photo mode and the scene's clock (play_tools.cpp), once a
+// frame before it is shown; not while the settings menu is up.
+struct PlayAsk {
+    bool again = false;      // start this scene again (the menu's button, asked about there)
+    bool again_key = false;  // F6: twice within three seconds
+    bool photo = false;      // photo mode, or its end
+};
+struct PlayNow {
+    bool photo = false;         // the game stands still for a picture:
+    bool words = false;         // ... say how it works
+    bool take_picture = false;  // ... this frame is wanted as one
+    const char* said = nullptr;         // for the player (menu_phrases.inc), with {0} and {1} in it:
+    std::array<std::string, 2> values;
+    std::string clock, best;  // "1:23.4": the scene's time so far ("": none to show) and its best
+    bool part_only = false;   // ... entered in its middle: no time to keep
+    MedalShown medal;         // the medal in reach in a challenge
+};
+PlayNow play_frame(rt::Context& c, PlayAsk ask);
+bool photo_mode_on();  // (the HUD isn't drawn then: comfort.cpp)
+// Photo mode let the game go on for a frame: once that is worked out (after
+// 0x48F90, the last of it) the picture is drawn from the photo's camera again.
+void photo_moment_done(const rt::Mem& m);
+// The player is in control and nothing else is up; `standstill`: also while the game holds still for a moment, as a hit lands.
+bool walks_about(const rt::Mem& m, bool standstill = false);
+// A save not yet on the disk: its file open (save_being_written), or waiting
+// for its turn, as the game leaves three seconds between two. One that waits
+// is let go at the game's next frame.
+bool save_unfinished(const rt::Mem& m);
+// The fighting button (PadState::fight): the right stick towards the nearest ghoul (fight_nearest.cpp).
+void fight_nearest(const rt::Mem& m, platform::PadState& s);
+std::vector<std::pair<std::string, uint32_t>> best_scene_times();  // "chapter1_scene2", milliseconds; in the story's order
+bool forget_scene_times();
 // The storybook's skip (story_skip.cpp), once a frame: A three times within
 // a second on a story page shows the prompt, once more skips the story.
 // True while the prompt shows.
@@ -374,6 +456,18 @@ bool set_scene_tour(std::string_view list, const std::filesystem::path& disc, st
 bool scene_tour_frame(rt::Context& c);
 uint64_t scene_tour_frame_number();  // frames the scene visited has run, UINT64_MAX between two
 platform::PadState scene_tour_presses(platform::PadState s);  // with what the tour presses itself on controller 1
+// The scenes visited, played by themselves (self_play.cpp, --play): for so many
+// seconds of the computer's time in all. A scene's start, its end and how, once
+// a frame, what it holds on controller 1, and the button a button scene waits for (comfort.cpp).
+enum class SelfPlay { GoesOn, Stuck, Over, OutOfTime };  // Over: a challenge has its medal
+void self_play(double seconds);
+bool self_playing();
+void self_play_scene(const std::string& name);
+void self_play_ends(const char* how);
+void self_play_report();
+SelfPlay self_play_frame(rt::Context& c);
+platform::PadState self_play_presses(platform::PadState s);
+void self_play_buttons(const rt::Mem& m, uint32_t scene);
 // The calling thread's CPU time in ms (its work, not its waits).
 double thread_cpu_ms();
 // The kernel replacements, registered at kernel_addr(ordinal) (kernel.cpp).
@@ -398,8 +492,19 @@ struct IoConfig {
     std::filesystem::path disc, data;
     bool warm_disc = false;  // read the disc's files through once in the background, so the system has them in memory
     uint64_t warm_limit = UINT64_MAX;  // at most this many bytes of them
+    bool know_disc = false;  // ask for the disc's names and sizes once, in the background, so opening a file asks the system nothing
 };
 void register_kernel_io(const IoConfig& cfg);
+// Whether the game is reading a file, or waited for the disk to within the
+// last 50 ms: what the runtime reads in the background stands aside then.
+bool game_reading();
+bool disc_names_known();  // they are all there
+// The status of the reads other threads have finished, written to guest memory
+// by the calling guest thread, which would come to it at its next preemption.
+void tell_finished_file_reads();
+// A wait on a file's handle, which is over once its reads are: true then.
+// `block` false: false if they aren't yet. Nothing for a handle that is no file's.
+std::optional<bool> wait_for_file(uint32_t handle, bool block);
 // Fills in the object behind a kernel data export (XeImageFileName,
 // HalDiskCachePartitionCount …) at `addr`, which its thunk slot points to.
 void init_kernel_data(rt::Context& c, uint32_t ordinal, uint32_t addr);

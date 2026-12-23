@@ -47,7 +47,9 @@ enum FsUniform : uint32_t {
 // shader (CombinerSetup::shadow; host/d3d.cpp, shadow_look): its alpha times
 // kFsAlphaRef.y, and with Soft its silhouette (stage 0, PROJECT2D) blurred
 // over kFsAlphaRef.z of the picture's width and height each way.
-enum ShadowLook : uint16_t { kShadowPlain = 0, kShadowStrength = 1, kShadowSoft = 2 };
+// kFlatSmooth is no shadow's: a flat picture's (the HUD, text, the pages; the
+// setting smooth_hud), its stage 0 enlarged by a cubic filter, not bilinear.
+enum ShadowLook : uint16_t { kShadowPlain = 0, kShadowStrength = 1, kShadowSoft = 2, kFlatSmooth = 3 };
 inline constexpr float kShadowBlur = 0.04f;  // the radius at the setting's most (shadow_softness 100)
 
 // What decides a fragment shader (the constants are uniforms, so they don't).

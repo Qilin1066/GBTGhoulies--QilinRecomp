@@ -81,10 +81,18 @@ struct Settings {
     // The picture's colours, in percent of the game's own (100: as it has them).
     uint32_t brightness = 100, contrast = 100, gamma = 100;  // 50-150, 50-150, 50-200
     uint32_t saturation = 100;                               // 0 (black and white) to 200
+    // Effects the console's picture doesn't have, 0 (off) to 100: the shade
+    // in corners and where things meet, and the glow around lights.
+    uint32_t ambient_occlusion = 0, glow = 0;
+    // The picture's own colours, soft and darker, beside one narrower than the
+    // window (the storybook's pages, a 4:3 picture on a wide screen): how
+    // bright, 0 (black, as the console has it) to 100.
+    uint32_t beside = 0;
     // Colours that a kind of colour blindness confuses, moved apart.
     enum class ColourAid : uint8_t { Off, Protanopia, Deuteranopia, Tritanopia } colour_aid = ColourAid::Off;
     bool vsync = true;                 // at the display's refresh, no tearing; off: the lowest latency
     bool adaptive_vsync = false;       // with vsync, a late frame shown at once (it may tear), not a refresh later
+    bool exclusive_fullscreen = true;  // Windows: the driver may give a full-screen game the whole screen, past the desktop
     bool own_rotation = false;         // on a phone or tablet, frames drawn the way round its screen is built
     // Frames per second: the console's 30, 60, the display's refresh rate
     // (the game's time step from the clock, not the console's vblanks), or
@@ -133,6 +141,7 @@ struct Settings {
     // insets below from the screen's edges (0: against them), at the size below.
     enum class HudPlacement : uint8_t { Original, Custom } hud_placement = HudPlacement::Original;
     uint32_t hud_inset_x = 0, hud_inset_y = 0;  // percentages of the framebuffer, 0-25
+    bool smooth_hud = false;                    // the HUD, text and pages enlarged by a finer filter than the console's
     uint32_t hud_size = 100;                    // percent of the game's size, 50-200
     // The settings menu's text (and the hint's and the frame times'), in
     // percent of the size the window gives it.
@@ -181,9 +190,11 @@ struct Settings {
     bool stick_shift_stays = false;       // ... from one press to the next instead
     // Help for hands that tremble, tire or can't hold on (steady_hands.hpp).
     Control stick_keep = kControlCount;   // the controller's input that keeps the left stick's push until it's pressed again; kControlCount: none
+    Control fight_button = kControlCount; // the controller's input that pushes the right stick towards the nearest ghoul while held; kControlCount: none
     uint32_t shortest_press = 0;          // ms a button must be held to count, 0-500
     uint32_t ignore_repeats = 0;          // ms after a button is let go in which it doesn't count again, 0-1000
     uint32_t steady_sticks = 0;           // 0-100: how much a stick's trembling is evened out
+    bool own_buttons = false;             // the game's pictures of buttons are the player's own keys and buttons (ui/button_pictures.hpp)
     bool menu_hold = false;               // holding Back alone for a second opens the settings menu too
     // Turning a controller that has a gyroscope pushes a stick, while
     // gyro_button is held (kControlCount: always).
@@ -192,6 +203,7 @@ struct Settings {
     Control gyro_button = kControlCount;
     std::array<Hold, kControlCount> hold{};
     std::vector<std::string> walk_keys;  // held: the keyboard pushes the left stick only half way
+    std::vector<std::string> fight_keys; // held: as fight_button
     std::vector<std::string> keys[kControlCount];  // SDL's key names ("Space", "W")
     // [controller]: the controller's input each control reads (by default its own).
     PadMap pad = default_pad_map();
@@ -201,9 +213,9 @@ struct Settings {
     // [comfort]: the game made easier to see, to play or to sit through
     // (host/comfort.cpp); as they are here, it plays as it was made.
     uint32_t game_speed = 100;         // 50-100 percent, while the player is in control
-    uint32_t damage_taken = 100;       // 25-100 percent of what a hit takes from the player
+    uint32_t damage_taken = 100;       // 0-100 percent of what a hit takes from the player
     uint32_t damage_dealt = 100;       // 100-300 percent of what a hit takes from a ghoul
-    uint32_t reaper_time = 100;        // 100-400: how long the Grim Reaper's countdown lasts, in percent
+    uint32_t reaper_time = 100;        // 100-1000: how long the Grim Reaper's countdown lasts, in percent
     uint32_t message_time = 100;       // 100-400: the same for messages that close by themselves
     uint32_t button_time = 100;        // 100-400: the same for the beats of the scary scenes' buttons
     bool button_penalty = true;        // a wrong button there locks the right one out for a second
@@ -220,6 +232,9 @@ struct Settings {
     bool show_health = false;          // the health stays on the screen
     bool show_hud = true;              // the health, score and countdowns are drawn at all
     bool mark_ghouls = false;          // an arrow over each ghoul in view
+    // An arrow to what the scene waits for (host/way.cpp): never, once nothing
+    // has moved on for a minute, or always.
+    enum class ShowWay : uint8_t { Off, Stuck, Always } show_way = ShowWay::Off;
     bool show_sounds = false;          // sounds out of view marked at the screen's edge
     bool name_sounds = false;          // ... with the name of who makes them
     bool rumble_sounds = false;        // a foe heard out of view gives a pulse on its side of the controller
@@ -227,8 +242,10 @@ struct Settings {
     bool read_messages = false;        // the game's messages read aloud
     uint32_t reading_speed = 100;      // 50-300 percent of the voice's own
     bool skip_cutscenes = false;       // Start skips a cutscene the first time too
-    bool quick_transitions = false;    // the screens between scenes, the book's pages, the pause menu and messages come and go three times as fast
+    bool quick_transitions = false;    // the screens between scenes, the book's pages, the pause menu and messages come and go three times as fast, and a room's start waits less
     bool skip_intro = false;           // the game starts at its book, without the opening
+    bool medal_in_reach = false;       // in a challenge: the next medal, and at which number (host/play_tools.cpp)
+    bool scene_clock = false;          // the time a scene of the story takes on the screen, its best kept (host/play_tools.cpp)
     // [sound]
     uint32_t volume = 100;             // 0-200: over 100 louder than the console's, the peaks held by a limiter
     uint32_t music_volume = 100;       // 0-100 of the game's own: the music,
@@ -267,7 +284,8 @@ struct Settings {
 inline float fsr3_ratio(Settings::Fsr3 f) {
     return f == Settings::Fsr3::Quality ? 1.5f : f == Settings::Fsr3::Balanced ? 1.7f : f == Settings::Fsr3::Performance ? 2.0f : 1.0f;
 }
-// The shape asked for: width over height, or `screen` (the screen's own) for auto.
+// The shape asked for: width over height, or `screen` (the screen's own) for
+// auto and for a shape within 2% of it. `screen` 0: not known.
 float aspect_ratio(const Settings& s, float screen);
 // The render resolution's scale across and down, for a picture `aspect` wide
 // shown `shown_lines` high (auto rounds to the nearest whole multiple of 480).

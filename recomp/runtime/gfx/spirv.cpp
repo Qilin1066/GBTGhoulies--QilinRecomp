@@ -79,9 +79,14 @@ Id Builder::t_struct(std::initializer_list<Id> members) {
 }
 Id Builder::t_ptr(Storage s, Id type) { return type_or_const(op::TypePointer, {0, uint32_t(s), type}); }
 Id Builder::t_func(Id ret) { return type_or_const(op::TypeFunction, {0, ret}); }
+Id Builder::t_image2d() { return type_or_const(op::TypeImage, {0, t_float(), 1, 0, 0, 0, 1, 0}); }  // 2D, sampled, format unknown
 Id Builder::t_sampler2d() {
-    const Id image = type_or_const(op::TypeImage, {0, t_float(), 1, 0, 0, 0, 1, 0});  // 2D, sampled, format unknown
+    const Id image = t_image2d();
     return type_or_const(op::TypeSampledImage, {0, image});
+}
+Id Builder::t_ivec2() {
+    const Id component = t_int();
+    return type_or_const(op::TypeVector, {0, component, 2});
 }
 Id Builder::t_sampler3d() {
     const Id image = type_or_const(op::TypeImage, {0, t_float(), 2, 0, 0, 0, 1, 0});
@@ -241,6 +246,7 @@ std::vector<uint32_t> Builder::finish(const std::vector<Id>& interface) {
     const Id fn_type = t_func(t_void());
     Words out{kMagic, kVersion, 0, 0, 0};
     emit(out, op::Capability, {1});  // Shader
+    if (image_query_) emit(out, op::Capability, {50});  // ImageQuery
     // GLSL.std.450, as a literal string.
     {
         const char name[] = "GLSL.std.450";

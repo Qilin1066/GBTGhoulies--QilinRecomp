@@ -10,6 +10,7 @@
 namespace qilin {
 
 std::array<uint8_t, 32> sha256(std::span<const uint8_t> data);
+std::array<uint8_t, 32> sha256_plain(std::span<const uint8_t> data);  // without the processor's own instructions for it (the tests')
 std::string sha256_hex(std::span<const uint8_t> data);  // lower-case hex
 
 }  // namespace qilin

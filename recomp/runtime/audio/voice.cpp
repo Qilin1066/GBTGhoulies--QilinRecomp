@@ -167,6 +167,7 @@ void Voice::set_data(uint32_t guest_addr, uint32_t bytes) {
     loop_start_ = 0;
     loop_len_.reset();
     pos_ = 0;
+    wrapped_ = false;
 }
 
 void Voice::set_format(const Format& f) {
@@ -195,14 +196,14 @@ void Voice::set_loop_region(uint32_t start, uint32_t length) {
     loop_len_ = length ? std::make_optional(format_.bytes_to_frames(length)) : std::nullopt;
 }
 
-void Voice::set_position(uint32_t bytes) { pos_ = double(format_.bytes_to_frames(bytes)); }
+void Voice::set_position(uint32_t bytes) { pos_ = double(format_.bytes_to_frames(bytes)), wrapped_ = false; }
 
 uint32_t Voice::position_bytes() const { return uint32_t(format_.frames_to_bytes(uint64_t(pos_))); }
 
 void Voice::play(bool looping) {
     looping_ = looping;
     const bool was = playing_;
-    if (!playing_ && (pos_ < double(play_start_) || pos_ >= double(region_end()))) pos_ = double(play_start_);
+    if (!playing_ && (pos_ < double(play_start_) || pos_ >= double(region_end()))) pos_ = double(play_start_), wrapped_ = false;
     playing_ = bytes_ != 0 || submix_;
     if (playing_ && !was) begin();
 }
@@ -630,8 +631,14 @@ void Voice::mix(const uint8_t* mem, size_t mem_size, Bins& out, uint32_t frames,
         for (uint32_t i = ramp; i < frames; ++i) dst[i] += src[i] * g;
         if (measured)
             for (uint32_t i = 0; i < frames; ++i) peak_ = std::max(peak_, std::fabs(src[i] * g));
+        if (followed) follow(src, g, frames);
     }
     fresh_ = false;
+}
+
+void Voice::follow(const float* row, float g, uint32_t frames) {
+    for (uint32_t i = 0; i < frames; ++i) level_now_.loudest = std::max(level_now_.loudest, std::fabs(row[i] * g));
+    if (const float x = row[frames - 1] * g; std::fabs(x) > std::fabs(level_now_.last)) level_now_.last = x;
 }
 
 void Voice::make_submix(uint32_t channels) {
@@ -650,11 +657,13 @@ void Voice::mix_into(const uint8_t* mem, size_t mem_size, Voice& submix, uint32_
 }
 
 // The gain ramps as a route's does (mix): to the hardware the submix is
-// another of the voice's bins. It was applied at once, so a 3D sound (which
-// plays through its source's submix) started, and changed volume, with a step.
+// another of the voice's bins, so its distance volume counts there too (left
+// out, a sound far off or out of earshot played as loud as one close by). It
+// was applied at once, so a 3D sound (which plays through its source's submix)
+// started, and changed volume, with a step.
 void Voice::feed(Voice* target, uint32_t frames) {
     RouteGain& gain = feed_gain_;
-    const float g = gain.level(int64_t(volume) - headroom, listener_gain);
+    const float g = gain.level(int64_t(volume) - headroom + (three_d.active ? three_d.base : 0), listener_gain);
     gain.aim(g, fresh_);
     if (!frames) {
         gain.elapsed = kGainRampFrames;  // settled, as in mix
@@ -675,6 +684,7 @@ void Voice::feed(Voice* target, uint32_t frames) {
             for (uint32_t i = 0; i < ramp; ++i) submix.input_[size_t(i) * dst + d] += row[i] * gain.at(gain.elapsed + i);
             for (uint32_t i = ramp; i < frames; ++i) submix.input_[size_t(i) * dst + d] += row[i] * g;
         }
+        if (followed) follow(row, g, frames);
     }
     gain.elapsed += ramp;
 }
@@ -823,11 +833,17 @@ void Voice::render(const uint8_t* mem, size_t mem_size, float* out, uint32_t dst
             return false;
         }
         pos_ = double(loop_start) + std::fmod(pos_ - double(loop_start), double(loop_end - loop_start));
+        wrapped_ = true;
         return true;
     };
     // The frames around the cursor: past the end a loop wraps, else
-    // silence; before the play region's start, silence.
+    // silence; before the play region's start, silence. Just round a loop,
+    // the frames before its start are its last ones, which sounded before
+    // it: the hardware interpolates over what it played. (They were the ones
+    // before it in the buffer, or silence: at any rate but 48 kHz a tick of
+    // up to an eighth of the wave's height each time round.)
     auto frame_at = [&](int64_t n, float* lr) {
+        if (n < int64_t(loop_start) && wraps && wrapped_) n = int64_t(loop_end) - 1 - (int64_t(loop_start) - 1 - n) % int64_t(loop_end - loop_start);
         if (n >= int64_t(limit) && wraps) n = int64_t(loop_start) + (n - int64_t(loop_start)) % int64_t(loop_end - loop_start);
         if (n < int64_t(play_start_) || n >= int64_t(limit)) lr[0] = lr[1] = 0;
         else decode_frame(mem, mem_size, uint64_t(n), lr);
@@ -1078,7 +1094,7 @@ void Limiter::process(float* io, uint32_t frames) {
 
 // ---------------------------------------------------------------- WAV output
 namespace {
-constexpr uint64_t kWavFrames = (uint64_t(UINT32_MAX) - 36) / 4;
+constexpr uint64_t kWavBytes = uint64_t(UINT32_MAX) - 36;
 bool wav_seek(std::FILE* file, uint64_t offset) {
 #ifdef _WIN32
     return _fseeki64(file, static_cast<int64_t>(offset), SEEK_SET) == 0;
@@ -1088,7 +1104,7 @@ bool wav_seek(std::FILE* file, uint64_t offset) {
 }
 }  // namespace
 
-WavWriter::WavWriter(const std::string& path) {
+WavWriter::WavWriter(const std::string& path, uint32_t channels) : channels_(channels) {
     file_ = qilin::open_file(qilin::native_path(path), "wb");  // a UTF-8 name
     if (!file_) fail("cannot open WAV capture");
     else finish();
@@ -1106,19 +1122,20 @@ bool WavWriter::fail(const char* message) {
 bool WavWriter::finish() {
     if (!file_) return false;
     std::array<uint8_t, 44> header{};
+    const uint32_t frame = channels_ * 2;
     auto word = [&](size_t at, uint32_t value, size_t bytes) {
         for (size_t i = 0; i < bytes; ++i) header[at + i] = uint8_t(value >> (8 * i));
     };
     std::memcpy(header.data(), "RIFF", 4);
-    word(4, uint32_t(36 + frames_ * 4), 4);
+    word(4, uint32_t(36 + frames_ * frame), 4);
     std::memcpy(header.data() + 8, "WAVEfmt ", 8);
-    word(16, 16, 4), word(20, 1, 2), word(22, 2, 2);
-    word(24, kOutputRate, 4), word(28, kOutputRate * 4, 4);
-    word(32, 4, 2), word(34, 16, 2);
+    word(16, 16, 4), word(20, 1, 2), word(22, channels_, 2);
+    word(24, kOutputRate, 4), word(28, kOutputRate * frame, 4);
+    word(32, frame, 2), word(34, 16, 2);
     std::memcpy(header.data() + 36, "data", 4);
-    word(40, uint32_t(frames_ * 4), 4);
+    word(40, uint32_t(frames_ * frame), 4);
     if (!wav_seek(file_, 0) || std::fwrite(header.data(), 1, header.size(), file_) != header.size() ||
-        !wav_seek(file_, 44 + frames_ * 4) || std::fflush(file_) != 0)
+        !wav_seek(file_, 44 + frames_ * frame) || std::fflush(file_) != 0)
         return fail("cannot finalise WAV capture");
     return true;
 }
@@ -1134,21 +1151,22 @@ bool WavWriter::close() {
     return healthy_;
 }
 
-bool WavWriter::write(const float* stereo, uint32_t frames) {
+bool WavWriter::write(const float* interleaved, uint32_t frames) {
     if (!ok()) return false;
-    if (frames > kWavFrames - frames_) return fail("WAV capture reached RIFF's 4 GB size limit");
-    if (frames && !stereo) return fail("WAV capture received no samples");
+    const size_t frame = size_t(channels_) * 2;
+    if (frames > kWavBytes / frame - frames_) return fail("WAV capture reached RIFF's 4 GB size limit");
+    if (frames && !interleaved) return fail("WAV capture received no samples");
     const uint64_t before = frames_;
-    std::array<uint8_t, 4096 * 4> buffer;
+    std::vector<uint8_t> buffer(std::min<size_t>(4096, frames) * frame);
     for (uint32_t offset = 0; offset < frames;) {
         const uint32_t count = std::min<uint32_t>(4096, frames - offset);
-        for (size_t i = 0; i < size_t(count) * 2; ++i) {
-            const float sample = stereo[size_t(offset) * 2 + i];
+        for (size_t i = 0; i < size_t(count) * channels_; ++i) {
+            const float sample = interleaved[size_t(offset) * channels_ + i];
             const int32_t value = std::isnan(sample) ? 0 : int32_t(std::lround(std::clamp(sample, -1.0f, 1.0f) * 32767.0f));
             buffer[2 * i] = uint8_t(value);
             buffer[2 * i + 1] = uint8_t(uint32_t(value) >> 8);
         }
-        const size_t written = std::fwrite(buffer.data(), 4, count, file_);
+        const size_t written = std::fwrite(buffer.data(), frame, count, file_);
         frames_ += written;
         if (written != count) return fail("cannot write WAV capture samples");
         offset += count;

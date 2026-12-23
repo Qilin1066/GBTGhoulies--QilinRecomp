@@ -19,6 +19,8 @@
 #include "gfx.hpp"
 
 #include "nv2a_shaders.hpp"
+#include "pipeline_recipe.hpp"
+#include "spare_batches.hpp"
 #include "texture.hpp"
 #include "vsh.hpp"
 
@@ -56,6 +58,9 @@ constexpr uint32_t kBatchDraws = 32;
 // system call, a fiftieth of the game's thread at 30 to 40 a frame, and it
 // waits because it is the faster of the two.
 constexpr uint32_t kWakingDraws = 96;
+// The most vertices a draw is extended to (Renderer::extend): an eighth of
+// what one buffer of the vertex planes holds.
+constexpr uint32_t kMostExtended = 1u << 14;
 // The most batches waiting: past it the game's thread waits (a loading screen
 // drawing without presenting).
 constexpr size_t kMostQueued = 64;
@@ -64,45 +69,63 @@ constexpr size_t kMostQueued = 64;
 // loading screen's textures, or a texture pack's, tens of megabytes each:
 // 64 batches of 32 were no bound on the memory).
 constexpr size_t kBatchTexels = size_t(32) << 20, kMostTexels = size_t(256) << 20;
+// What the batches done with may keep (spare_batches.hpp): a megabyte, the
+// least, for each of kMostQueued, and room for a few large ones.
+constexpr size_t kMostSpare = size_t(96) << 20;
 
 // Bytes copied for the render thread, each piece 16-byte aligned, the memory
-// kept from batch to batch (not cleared: every byte used is written).
+// kept from batch to batch (not cleared: every byte used is written). In
+// blocks, each as large as all before it (8 MB at the most, unless one piece
+// needs more): what is there stays where it is as more comes. One piece of
+// memory made twice as large and copied over, again and again, was a fifth of
+// a large room's first frame. An offset is a block and a place in it.
 class Bytes {
 public:
     size_t put(const void* src, size_t n) {
-        const size_t at = (size_ + 15) & ~size_t(15);
-        if (at + n > cap_) grow(at + n);
-        if (n) std::memcpy(p_.get() + at, src, n);
-        size_ = at + n;
-        return at;
+        size_t offset = 0;
+        std::byte* const to = take(n, &offset);
+        if (n) std::memcpy(to, src, n);
+        return offset;
     }
     // n bytes, aligned, left as they are for the caller to fill.
     std::byte* take(size_t n, size_t* offset) {
-        const size_t at = (size_ + 15) & ~size_t(15);
-        if (at + n > cap_) grow(at + n);
+        size_t at = (size_ + 15) & ~size_t(15);
+        if (blocks_.empty() || at + n > blocks_[block_].bytes) next(n), at = 0;
         size_ = at + n;
-        *offset = at;
-        return p_.get() + at;
+        *offset = block_ << kPlaceBits | at;
+        return blocks_[block_].p.get() + at;
     }
-    const std::byte* at(size_t offset) const { return p_.get() + offset; }
-    void clear() { size_ = 0; }
+    const std::byte* at(size_t offset) const { return blocks_[offset >> kPlaceBits].p.get() + (offset & kPlace); }
+    std::byte* at(size_t offset) { return blocks_[offset >> kPlaceBits].p.get() + (offset & kPlace); }
+    void clear() { block_ = size_ = 0; }
+    size_t held() const { return held_; }
 
 private:
-    void grow(size_t need) {
-        size_t cap = std::max<size_t>(cap_ * 2, size_t(1) << 20);
-        while (cap < need) cap *= 2;
-        std::unique_ptr<std::byte[]> p(new std::byte[cap]);
-        if (size_) std::memcpy(p.get(), p_.get(), size_);
-        p_ = std::move(p), cap_ = cap;
+    static constexpr uint32_t kPlaceBits = 40;
+    static constexpr size_t kPlace = (size_t(1) << kPlaceBits) - 1;
+    static constexpr size_t kLeast = size_t(1) << 20, kMost = size_t(8) << 20;
+    struct Block {
+        std::unique_ptr<std::byte[]> p;
+        size_t bytes = 0;
+    };
+    // The next block of at least n bytes: one kept from before, or a new one in its place.
+    void next(size_t n) {
+        if (!blocks_.empty()) ++block_;
+        size_ = 0;
+        if (block_ < blocks_.size() && blocks_[block_].bytes >= n) return;
+        const size_t bytes = std::max(n, std::clamp(held_, kLeast, kMost));
+        blocks_.insert(blocks_.begin() + std::ptrdiff_t(block_), Block{std::unique_ptr<std::byte[]>(new std::byte[bytes]), bytes});
+        held_ += bytes;
     }
-    std::unique_ptr<std::byte[]> p_;
-    size_t size_ = 0, cap_ = 0;
+    std::vector<Block> blocks_;
+    size_t block_ = 0, size_ = 0;  // the block being filled, and what of it is
+    size_t held_ = 0;
 };
 
 enum class Op : uint8_t {
     Clear, Present, PresentAgain, ShowFront, SetPicture, SetAnisotropy, SetOverlay, WriteFrameBuffer, WriteFrameBufferRect,
     SetGammaRamp, CreateTexture, UpdateTexture, DestroyTexture, ArenaFree, Draw, CreateRenderTarget, CreateDepthTarget,
-    SetRenderTarget, SetTargetScale, PackDepth, WriteRenderTarget, CopyFrameToTarget, EndScene, Prepare
+    SetRenderTarget, SetTargetScale, PackDepth, WriteRenderTarget, CopyFrameToTarget, EndScene, SceneEffects, Narrow, Prepare
 };
 struct Cmd {
     Op op;
@@ -121,6 +144,7 @@ struct DrawRec {
     uint32_t copied = 0;    // bit n: attributes[n] is set
     size_t attributes[16];  // (only those written)
     size_t indices = kNone, indices_u16 = kNone, vs_uniforms = kNone, vs_uniforms_before = kNone, fs_uniforms = kNone;
+    uint32_t vertex_room = 0, index_room = 0;  // how many there is room for where they are (extend; 0: only its own)
 };
 
 struct Batch {
@@ -140,6 +164,7 @@ struct Batch {
     uint64_t last_fs_id = 0, last_vs_id = 0, same_fs_id = 0, same_vs_id = 0;
     std::array<uint64_t, 4> last_vs_held{};  // the vec4s copied (a bit each)
     std::array<uint64_t, 4> same_vs_held{};  // and of them, those compared for same_vs_id
+    size_t held() const { return bytes.held(); }  // (the lists are small beside it)
     void clear() {
         cmds.clear(), bytes.clear(), draws.clear(), textures.clear(), images.clear(), regions.clear(), overlays.clear();
         presents = draw_count = 0;
@@ -211,6 +236,17 @@ public:
     void end_scene(const SceneEnd& s) override {
         Cmd k{Op::EndScene};
         k.at = cur_->bytes.put(&s, sizeof s);
+        cur_->cmds.push_back(k);
+    }
+    void scene_effects(const SceneEffects& e) override {
+        Cmd k{Op::SceneEffects};
+        k.at = cur_->bytes.put(&e, sizeof e);
+        cur_->cmds.push_back(k);
+    }
+    void narrow(float left, float right, float strength) override {
+        const float values[3] = {left, right, strength};
+        Cmd k{Op::Narrow};
+        k.at = cur_->bytes.put(values, sizeof values);
         cur_->cmds.push_back(k);
     }
     void set_anisotropy(uint32_t level) override { cur_->cmds.push_back({Op::SetAnisotropy, level}); }
@@ -403,6 +439,42 @@ public:
         if (++b.draw_count >= (waiting_.load(std::memory_order_relaxed) ? kWakingDraws : kBatchDraws)) submit();
     }
 
+    bool extends() const override { return true; }
+    bool extend(uint32_t vertices, uint32_t indices, Room& room) override {
+        Batch& b = *cur_;
+        if (b.cmds.empty() || b.cmds.back().op != Op::Draw) return false;
+        DrawRec& rec = b.draws[b.cmds.back().at];
+        DrawCmd& c = rec.cmd;
+        const uint32_t own = c.inputs & ~c.constant_inputs & 0xFFFFu;
+        if (rec.indices == kNone || c.primitive != Primitive::Triangles || !own || (rec.copied & own) != own) return false;
+        const uint32_t to_vertices = c.vertex_count + vertices, to_indices = c.index_count + indices;
+        if (to_vertices > kMostExtended) return false;
+        if (to_vertices > rec.vertex_room || to_indices > rec.index_room) {
+            // Copied to where there is room for twice as many.
+            const uint32_t vertex_room = std::max(256u, 2 * to_vertices), index_room = std::max(512u, 2 * to_indices);
+            const size_t plane = size_t(vertex_room) * 16;
+            size_t at = 0;
+            b.bytes.take(size_t(std::popcount(own)) * plane + size_t(index_room) * 4, &at);
+            for (uint32_t bits = own; bits; bits &= bits - 1, at += plane) {
+                size_t& from = rec.attributes[std::countr_zero(bits)];
+                std::memcpy(b.bytes.at(at), b.bytes.at(from), size_t(c.vertex_count) * 16);
+                from = at;
+            }
+            std::memcpy(b.bytes.at(at), b.bytes.at(rec.indices), size_t(c.index_count) * 4);
+            rec.indices = at, rec.vertex_room = vertex_room, rec.index_room = index_room;
+        }
+        for (uint32_t bits = own; bits; bits &= bits - 1) {
+            const uint32_t n = uint32_t(std::countr_zero(bits));
+            room.attributes[n] = reinterpret_cast<float*>(b.bytes.at(rec.attributes[n])) + size_t(c.vertex_count) * 4;
+        }
+        room.indices = reinterpret_cast<uint32_t*>(b.bytes.at(rec.indices)) + c.index_count;
+        room.first = c.vertex_count;
+        c.vertex_count = to_vertices, c.index_count = to_indices;
+        return true;
+    }
+
+    void make_ahead(std::vector<PipelineRecipe> recipes) override { r_->make_ahead(std::move(recipes)); }  // (its own lock)
+    AheadCount ahead_count() override { return r_->ahead_count(); }
     void prepare(const DrawCmd& c) override {
         DrawRec& rec = cur_->draws.emplace_back(c);
         rec.cmd.vs_code = codes_[0].keep(c.vs_key, c.vs_code);
@@ -538,7 +610,7 @@ private:
             to_producer_.wait(hold, [&] { return queue_.size() < kMostQueued && (!texels_waiting_ || texels_waiting_ + texels <= kMostTexels); });
             texels_waiting_ += texels;
             queue_.push_back(std::move(cur_));
-            if (!spare_.empty()) next = std::move(spare_.back()), spare_.pop_back();
+            next = spare_.take();
         }
         to_worker_.notify_one();
         cur_ = next ? std::move(next) : std::make_unique<Batch>();
@@ -595,6 +667,7 @@ private:
         // other programs (as a yielding thread waited seconds: precise_wait.cpp).
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
 #endif
+        std::vector<std::unique_ptr<Batch>> gone;
         for (;;) {
             std::unique_ptr<Batch> b;
             {
@@ -622,9 +695,10 @@ private:
                 presents_done_ += presents;
                 texels_waiting_ -= texels;
                 busy_ = false;
-                spare_.push_back(std::move(b));
+                spare_.give(std::move(b), gone);
             }
             to_producer_.notify_all();
+            gone.clear();
         }
     }
     uint32_t real(uint32_t id) const {
@@ -659,6 +733,18 @@ private:
                 SceneEnd s;
                 std::memcpy(static_cast<void*>(&s), b.bytes.at(k.at), sizeof s);
                 r_->end_scene(s);
+                break;
+            }
+            case Op::SceneEffects: {
+                Renderer::SceneEffects e;
+                std::memcpy(static_cast<void*>(&e), b.bytes.at(k.at), sizeof e);
+                r_->scene_effects(e);
+                break;
+            }
+            case Op::Narrow: {
+                float values[3];
+                std::memcpy(values, b.bytes.at(k.at), sizeof values);
+                r_->narrow(values[0], values[1], values[2]);
                 break;
             }
             case Op::SetOverlay: r_->set_overlay(std::move(b.overlays[k.at])); break;
@@ -733,7 +819,7 @@ private:
     std::mutex m_;
     std::condition_variable to_worker_, to_producer_;
     std::deque<std::unique_ptr<Batch>> queue_;
-    std::vector<std::unique_ptr<Batch>> spare_;
+    SpareBatches<Batch> spare_{kMostSpare};
     std::atomic<bool> waiting_{false};  // the render thread, for a batch (read without m_: a hint)
     uint64_t presents_done_ = 0;
     size_t texels_waiting_ = 0;  // bytes of texels in the batches queued and the one being done

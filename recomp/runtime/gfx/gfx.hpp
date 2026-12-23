@@ -18,6 +18,7 @@ namespace qilin::gfx {
 
 namespace vsh { struct Program; }
 namespace nv2a { struct CombinerSetup; }
+struct PipelineRecipe;
 
 struct Config {
     uint32_t width = 640, height = 480;  // the frame buffers' size in pixels
@@ -32,6 +33,9 @@ struct Config {
     // Where compiled pipelines are kept between runs (Vulkan's pipeline
     // cache, saved as the driver gives it); empty for none.
     std::string pipeline_cache;
+    // Called on each thread whose work can wait (make_ahead's), to have it
+    // run behind the others; null: as any other.
+    void (*background_thread)() = nullptr;
     // The texture descriptor sets: kept for up to half this many combinations
     // of textures and samplers, made in pools of an eighth of it (16 to
     // 1024); small for the tests, so the map is emptied and its sets reused.
@@ -67,6 +71,12 @@ struct Picture {
     // turned as they are drawn into them. Off, the system turns each finished
     // image, a copy of its own on many. Nothing where the screen isn't turned.
     bool own_rotation = false;
+    // Windows: a window that covers its screen may be given the screen by the
+    // driver, past the desktop ("exclusive"). Off: never, where the driver can
+    // be told so (VK_EXT_full_screen_exclusive). window_anew: counted up, the
+    // window's swapchain is made again.
+    bool exclusive = true;
+    uint32_t window_anew = 0;
     // The picture's colours on their way to the window, after the game's
     // gamma ramp; 1 leaves each as the game has it. Contrast is about the
     // middle grey; gamma above 1 lightens the dark parts; saturation 0 is
@@ -95,6 +105,13 @@ struct Picture {
     // two of the game's and shown between them (twice the frames shown; with
     // vsync, each one refresh).
     bool fsr3_fg = false;
+    // The optional effects on the 3D scene (docs/graphics.md, "Effects on the
+    // scene"; Renderer::scene_effects), 0 (none) to 1: the light that doesn't
+    // reach corners and the feet of things, and the glow around lights.
+    float occlusion = 0.0f, glow = 0.0f;
+    // The picture's own colours, soft and darker, at the window's sides where
+    // the picture is narrower (Renderer::narrow too), 0 (black) to 1.
+    float beside = 0.0f;
     bool operator==(const Picture&) const = default;
 };
 
@@ -368,11 +385,38 @@ public:
 
     // Draws into the back buffer.
     virtual void draw(const DrawCmd& cmd) = 0;
+    // Room for more triangles at the end of the last draw, for the caller to
+    // fill before its next call: `vertices` more of each attribute that isn't
+    // constant, the first of them vertex `first`, and `indices` more indices.
+    // For what would be drawn next with everything else the same: one draw
+    // instead of two, the picture the same (a draw's triangles are drawn in
+    // their order). False, and nothing done, where that isn't possible: the
+    // last thing queued wasn't a draw of triangles by 32-bit indices with
+    // vertices of its own, or it is on its way already. `extends`: whether it
+    // ever is possible (only through make_threaded).
+    struct Room {
+        float* attributes[16] = {};
+        uint32_t* indices = nullptr;
+        uint32_t first = 0;
+    };
+    virtual bool extends() const { return false; }
+    virtual bool extend(uint32_t vertices, uint32_t indices, Room& room) {
+        (void)vertices, (void)indices, (void)room;
+        return false;
+    }
     // Makes ready what a later draw of this shader pair, blending and inputs
     // into a target with depth would wait for (its pipeline), in the
     // background; nothing is drawn, and its vertices, uniforms and textures
     // aren't read.
     virtual void prepare(const DrawCmd& cmd) { (void)cmd; }
+    // Pipelines that draws may want later, made in the background behind all
+    // else (pipeline_recipe.hpp). From any thread. One already known, or that
+    // can't be made, is left out.
+    virtual void make_ahead(std::vector<PipelineRecipe> recipes);
+    struct AheadCount {
+        uint32_t given = 0, made = 0, taken = 0;  // (taken: by a draw)
+    };
+    virtual AheadCount ahead_count() { return {}; }
 
     // Rendering into textures: a texture (an id like create_texture's, which
     // draws can sample and destroy_texture frees) that draws and clears go to
@@ -490,6 +534,22 @@ public:
         float fov_y = 1.0f, near_plane = 0.1f, far_plane = 1000.0f;
     };
     virtual void end_scene(const SceneEnd& s) { (void)s; }
+    // The picture's effects on the 3D scene, over what the back buffer holds
+    // now: the occlusion once everything solid is drawn (before smoke and
+    // flames, which it would darken), the glow once the whole scene is
+    // (before the HUD, and before end_scene).
+    struct SceneEffects {
+        bool occlusion = false, glow = false;
+        Rect view;  // where the scene is drawn, the game's pixels
+        // The camera's lens, the game's pixels: those a unit covers at depth
+        // 1, and the middle; the view's depth is b / (depth - a).
+        float across = 1, down = 1, middle_x = 0, middle_y = 0, a = 1, b = 1;
+    };
+    virtual void scene_effects(const SceneEffects& e) { (void)e; }
+    // The part of the frame, 0 to 1 across, that the frame presented next has
+    // a picture in (a storybook page on a wide screen; 0 and 1: all of it),
+    // and how much of Picture::beside its sides get (it fades in).
+    virtual void narrow(float left, float right, float strength) { (void)left, (void)right, (void)strength; }
 };
 
 // The renderer's work on a thread of its own (threaded_renderer.cpp): the
