@@ -28,10 +28,12 @@
 #include <ctime>
 #include <iterator>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "fatal.hpp"
 #include "host.hpp"
+#include "trouble.hpp"
 #include "build_line.hpp"
 
 #if defined(_WIN32)
@@ -63,6 +65,19 @@ extern "C" __attribute__((weak, visibility("hidden"))) const char __ehdr_start[]
 
 namespace qilin::host {
 namespace {
+
+// The computer has no memory left for the game's: a stop like the others,
+// with the build and a save being written kept (an abort said and kept neither).
+[[noreturn]] void commit_failed(size_t bytes, const std::string& why) {
+    std::fflush(stdout);
+    qilin::say_build_line(stderr);
+    std::fprintf(stderr, "qilin: stopped: the computer has no %zu KB of memory left for the game (%s): close other programs\n", bytes >> 10, why.c_str());
+    const std::string_view report = trouble_report();
+    std::fwrite(report.data(), 1, report.size(), stderr);
+    qilin::report_fatal("The computer has no memory left for the game.");  // shown on iPadOS (fatal.hpp)
+    settle_file_work();
+    std::_Exit(3);
+}
 
 constexpr uint64_t k4G = uint64_t(1) << 32;
 // The wrap view: RAM's first kWrap bytes again at 4 GB. It covers every
@@ -138,8 +153,7 @@ uint8_t* map(uint32_t ram, std::string* error) {
 
 void host_commit(uint8_t* p, size_t n) {
     if (!VirtualAlloc(p, n, MEM_COMMIT, PAGE_READWRITE)) {
-        std::fprintf(stderr, "qilin_run: can't commit %zu bytes of guest virtual memory (%lu)\n", n, GetLastError());
-        std::abort();
+        commit_failed(n, "error " + std::to_string(GetLastError()));
     }
 }
 void host_free(uint8_t* p, size_t n) { VirtualFree(p, n, MEM_DECOMMIT); }
@@ -244,8 +258,7 @@ size_t host_page() {
 }
 void host_commit(uint8_t* p, size_t n) {
     if (mprotect(p, n, PROT_READ | PROT_WRITE) != 0) {
-        std::fprintf(stderr, "qilin_run: can't commit %zu bytes of guest virtual memory: %s\n", n, std::strerror(errno));
-        std::abort();
+        commit_failed(n, std::strerror(errno));
     }
 }
 void host_free(uint8_t* p, size_t n) {  // fresh inaccessible pages, the old ones returned to the host
@@ -306,6 +319,8 @@ int g_read_only_count = 0;
     WriteFile(err, line, DWORD(n), &written, nullptr);
     char where[512];
     WriteFile(err, where, DWORD(describe_fault(where, sizeof where, pc)), &written, nullptr);
+    const std::string_view report = trouble_report();
+    WriteFile(err, report.data(), DWORD(report.size()), &written, nullptr);
 #else
     if (qilin::g_build_line_size) {
         [[maybe_unused]] const ssize_t build = write(2, qilin::g_build_line, qilin::g_build_line_size);
@@ -314,6 +329,8 @@ int g_read_only_count = 0;
     [[maybe_unused]] const ssize_t written = write(2, line, n);
     char where[512];
     [[maybe_unused]] const ssize_t place = write(2, where, describe_fault(where, sizeof where, pc));
+    const std::string_view report = trouble_report();
+    [[maybe_unused]] const ssize_t rest = write(2, report.data(), report.size());
 #endif
     qilin::keep_stop(line + 16, n - 17);  // shown at the next start where nobody sees the log (fatal.hpp): from "guest memory", less the line's end
     settle_file_work();  // a save the game was writing keeps its history's copy, as at rt::trap's stops

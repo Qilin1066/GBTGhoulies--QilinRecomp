@@ -1,5 +1,6 @@
 // Exercise the host Direct3D device lifetime with real Vulkan, synthetic guest
 // RAM and three no-op lifted startup helpers. No disc, drawing or game code.
+#include "../../tests/temp_folder.hpp"
 #include "host.hpp"
 #include "gfx.hpp"
 #include "path.hpp"
@@ -37,7 +38,7 @@ int main() {
     host::vm().init(ram.get(), 0x600000, 0xe00000);
     host::virtual_memory().init(nullptr, 0, 0);
     host::set_memory_map({16 * 1024 * 1024});
-    const auto dir = std::filesystem::temp_directory_path() / "qilin-d3d-lifetime";
+    const auto dir = qilin::test::temp_place("qilin-d3d-lifetime");
     std::filesystem::remove_all(dir); std::filesystem::create_directories(dir);
     host::D3dConfig config;
     config.pipeline_cache = utf8_path(dir / "cache.bin");

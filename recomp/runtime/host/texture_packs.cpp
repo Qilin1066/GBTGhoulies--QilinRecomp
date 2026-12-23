@@ -10,6 +10,7 @@
 #include <charconv>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -144,6 +145,172 @@ bool load_png(const std::filesystem::path& file, uint32_t& width, uint32_t& heig
     return true;
 }
 
+std::string lower_ascii(std::string s) {
+    for (char& ch : s)
+        if (ch >= 'A' && ch <= 'Z') ch = char(ch - 'A' + 'a');
+    return s;
+}
+
+// A decoded picture made ready: no larger than asked, with its levels.
+bool finish_rgba(PackImage& image, bool mipmapped, uint32_t max_size, std::string& error) {
+    const uint32_t longest = std::max(image.width, image.height);
+    uint32_t drop = 0;
+    while (max_size && longest >> drop > max_size) ++drop;
+    const uint32_t levels = mipmapped ? static_cast<uint32_t>(std::bit_width(longest)) : drop + 1;
+    image.levels = 1;
+    if (levels == 1) return true;
+    if (!mip_chain(image.pixels, image.width, image.height, levels)) {
+        if (drop) return error = "there isn't the memory to make it smaller", false;
+        return true;  // (its largest level alone)
+    }
+    size_t above = 0;
+    for (uint32_t l = 0; l < drop; ++l) above += size_t{std::max(image.width >> l, 1u)} * std::max(image.height >> l, 1u);
+    image.pixels.erase(image.pixels.begin(), image.pixels.begin() + static_cast<std::ptrdiff_t>(above));
+    image.width = std::max(image.width >> drop, 1u), image.height = std::max(image.height >> drop, 1u);
+    image.levels = levels - drop;
+    return true;
+}
+
+// One level of blocks as RGBA8 (decode_texture takes whole blocks: cut to the level's size after).
+void append_decoded(gfx::Blocks blocks, const uint8_t* data, uint32_t w, uint32_t h, std::vector<uint32_t>& out) {
+    if (blocks == gfx::Blocks::Bc7) {
+        const size_t start = out.size();
+        out.resize(start + size_t{w} * h);
+        gfx::decode_bc7(data, w, h, reinterpret_cast<uint8_t*>(out.data() + start));
+        return;
+    }
+    gfx::TextureShape shape;
+    shape.color_format = blocks == gfx::Blocks::Bc1 ? 0x0C : blocks == gfx::Blocks::Bc2 ? 0x0E : 0x0F;
+    shape.width = (w + 3) & ~3u, shape.height = (h + 3) & ~3u;
+    shape.compressed = true;
+    const gfx::TextureData t = gfx::decode_texture(shape, data);
+    const size_t from = out.size();
+    out.resize(from + size_t{w} * h);
+    for (uint32_t y = 0; y < h; ++y)
+        std::memcpy(out.data() + from + size_t{y} * w, t.rgba.data() + size_t{y} * shape.width * 4, size_t{w} * 4);
+}
+
+}  // namespace
+
+bool load_dds(const std::string& bytes, bool mipmapped, const PackOptions& options, PackImage& out, std::string& error) {
+    const auto* p = reinterpret_cast<const uint8_t*>(bytes.data());
+    const auto le32 = [&](size_t at) {
+        uint32_t v;
+        std::memcpy(&v, p + at, 4);
+        return v;
+    };
+    if (bytes.size() < 128 || bytes.compare(0, 4, "DDS ") != 0 || le32(4) != 124)
+        return error = "it isn't a DDS file (another kind of picture with a .dds name?)", false;
+    const uint32_t h = le32(12), w = le32(16), flags = le32(80), fourcc = le32(84);
+    if (!w || !h || w > 16384 || h > 16384)
+        return error = "the picture is " + std::to_string(w) + "x" + std::to_string(h) + " (each side must be 1 to 16384 pixels)", false;
+    if (le32(112) & 0x200200u) return error = "it's a cube map or a volume, not a flat picture", false;
+    constexpr const char* kKinds = " (save it as DXT1, DXT3, DXT5, BC7 or 32-bit RGBA, or as a PNG)";
+    gfx::Blocks blocks = gfx::Blocks::None;
+    bool bgra = false, opaque = false;
+    size_t at = 128;
+    if (flags & 4) {
+        const auto code = [](const char (&c)[5]) {
+            return uint32_t{uint8_t(c[0])} | uint32_t{uint8_t(c[1])} << 8 | uint32_t{uint8_t(c[2])} << 16 | uint32_t{uint8_t(c[3])} << 24;
+        };
+        if (fourcc == code("DXT1")) blocks = gfx::Blocks::Bc1;
+        else if (fourcc == code("DXT3")) blocks = gfx::Blocks::Bc2;
+        else if (fourcc == code("DXT5")) blocks = gfx::Blocks::Bc3;
+        else if (fourcc == code("DX10")) {
+            if (bytes.size() < 148) return error = "it's cut short", false;
+            at = 148;
+            if (le32(132) != 3 || le32(140) > 1 || (le32(136) & 4)) return error = "it isn't one flat picture", false;
+            switch (const uint32_t format = le32(128)) {  // DXGI_FORMAT, plain or sRGB (the game's colours are never converted)
+                case 28: case 29: break;
+                case 87: case 91: bgra = true; break;
+                case 88: case 93: bgra = opaque = true; break;
+                case 71: case 72: blocks = gfx::Blocks::Bc1; break;
+                case 74: case 75: blocks = gfx::Blocks::Bc2; break;
+                case 77: case 78: blocks = gfx::Blocks::Bc3; break;
+                case 98: case 99: blocks = gfx::Blocks::Bc7; break;
+                default: return error = "its format, DXGI " + std::to_string(format) + ", isn't read" + kKinds, false;
+            }
+        } else {
+            std::string name;
+            for (size_t i = 84; i < 88; ++i) name += p[i] >= 32 && p[i] < 127 ? char(p[i]) : '?';
+            return error = "its format, " + name + ", isn't read" + kKinds, false;
+        }
+    } else if ((flags & 0x40) && le32(88) == 32 && le32(96) == 0xFF00u &&
+               ((le32(92) == 0xFFu && le32(100) == 0xFF0000u) || (le32(92) == 0xFF0000u && le32(100) == 0xFFu))) {
+        bgra = le32(92) == 0xFF0000u;
+        opaque = !(flags & 1);
+        if (!opaque && le32(104) != 0xFF000000u) return error = std::string("its alpha isn't where it's read") + kKinds, false;
+    } else {
+        return error = std::string("its pixels aren't 32-bit RGBA") + kKinds, false;
+    }
+    const uint32_t all = static_cast<uint32_t>(std::bit_width(std::max(w, h)));
+    uint32_t levels = std::clamp(le32(28), 1u, all);
+    const auto side = [](uint32_t of, uint32_t level) { return std::max(of >> level, 1u); };
+    const auto level_bytes = [&](uint32_t level) {
+        const size_t lw = side(w, level), lh = side(h, level);
+        return blocks == gfx::Blocks::None ? lw * lh * 4 : (lw + 3) / 4 * ((lh + 3) / 4) * (blocks == gfx::Blocks::Bc1 ? 8 : 16);
+    };
+    std::vector<size_t> starts;
+    for (uint32_t l = 0; l < levels; ++l) {
+        if (level_bytes(l) > bytes.size() - at) {
+            if (!l) return error = "it's cut short", false;
+            levels = l;  // (the smaller levels its header promises aren't there: those that are do)
+            break;
+        }
+        starts.push_back(at);
+        at += level_bytes(l);
+    }
+    const bool make_levels = mipmapped && levels == 1 && all > 1;
+    // The levels past the size asked for are left out; blocks go to the GPU
+    // as they are, up to a size every GPU that takes them has images of.
+    constexpr uint32_t kMostBlocks = 8192;
+    uint32_t first = 0;
+    while (first + 1 < levels && options.max_size && side(std::max(w, h), first) > options.max_size) ++first;
+    const uint32_t top = side(std::max(w, h), first);
+    const uint32_t last = mipmapped ? levels : first + 1;
+    out = {};
+    out.width = side(w, first), out.height = side(h, first), out.levels = last - first;
+    const bool too_large = options.max_size && top > options.max_size;
+    const bool taken = blocks == gfx::Blocks::Bc7 ? options.bc7 : options.blocks;
+    if (blocks != gfx::Blocks::None && taken && !make_levels && !too_large && top <= kMostBlocks) {
+        out.blocks = blocks;
+        const size_t end = starts[last - 1] + level_bytes(last - 1);
+        out.block_data.assign(p + starts[first], p + end);
+        return true;
+    }
+    for (uint32_t l = first; l < (too_large ? first + 1 : last); ++l) {
+        if (blocks != gfx::Blocks::None) {
+            append_decoded(blocks, p + starts[l], side(w, l), side(h, l), out.pixels);
+            continue;
+        }
+        const size_t from = out.pixels.size(), count = size_t{side(w, l)} * side(h, l);
+        out.pixels.resize(from + count);
+        std::memcpy(out.pixels.data() + from, p + starts[l], count * 4);
+        for (size_t i = from; i < from + count && (bgra || opaque); ++i) {
+            uint32_t v = out.pixels[i];
+            if (bgra) v = (v & 0xFF00FF00u) | (v >> 16 & 0xFFu) | (v & 0xFFu) << 16;
+            out.pixels[i] = opaque ? v | 0xFF000000u : v;
+        }
+    }
+    return make_levels || too_large ? finish_rgba(out, mipmapped, options.max_size, error) : true;
+}
+
+namespace {
+
+// A replacement's file, made ready to upload (on a worker).
+bool load_picture(const std::filesystem::path& file, bool mipmapped, const PackOptions& options, PackImage& image, std::string& error) try {
+    if (lower_ascii(qilin::utf8_path(file.extension())) == ".dds") {
+        std::string bytes;
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(file, ec) || !qilin::platform::read_file(file, bytes))
+            return error = "the file can't be opened or read", false;
+        return load_dds(bytes, mipmapped, options, image, error);
+    }
+    return load_png(file, image.width, image.height, image.pixels, error) && finish_rgba(image, mipmapped, options.max_size, error);
+} catch (const std::bad_alloc&) {
+    return error = "there isn't the memory for it", false;
+}
+
 }  // namespace
 
 std::string pack_name(uint32_t width, uint32_t height, uint64_t hash) {
@@ -154,9 +321,10 @@ std::string pack_name(uint32_t width, uint32_t height, uint64_t hash) {
 
 bool pack_hash(const std::string& name, uint32_t& width, uint32_t& height, uint64_t& hash) {
     const auto x = name.find('x'), underscore = name.find('_');
-    if (x == 0 || x > 5 || underscore <= x + 1 || underscore > x + 6 ||
-        name.size() - underscore != 21 || (!name.ends_with(".png") && !name.ends_with(".PNG")))
-        return false;
+    if (x == 0 || x > 5 || underscore <= x + 1 || underscore > x + 6 || name.size() < underscore + 21) return false;
+    const std::string kind = lower_ascii(name.substr(name.size() - 4));
+    if (kind != ".png" && kind != ".dds") return false;
+    if (std::string_view(" _-.").find(name[underscore + 17]) == std::string_view::npos) return false;
     const auto parse = [](std::string_view text, auto& value, int base) {
         const auto end = text.data() + text.size();
         const auto result = std::from_chars(text.data(), end, value, base);
@@ -214,24 +382,25 @@ bool mip_chain(std::vector<uint32_t>& px, uint32_t width, uint32_t height, uint3
         const uint32_t w = std::max(width >> (l - 1), 1u), h = std::max(height >> (l - 1), 1u);
         const uint32_t nw = std::max(w / 2, 1u), nh = std::max(h / 2, 1u);
         const size_t to = from + size_t{w} * h;
-        for (uint32_t y = 0; y < nh; ++y)
-            for (uint32_t x = 0; x < nw; ++x) {
-                uint32_t sum[4] = {};
-                for (uint32_t dy = 0; dy < 2; ++dy)
-                    for (uint32_t dx = 0; dx < 2; ++dx) {
-                        const uint32_t v = px[from + size_t{std::min(2 * y + dy, h - 1)} * w + std::min(2 * x + dx, w - 1)];
-                        for (unsigned k = 0; k < 4; ++k) sum[k] += v >> (8 * k) & 0xffu;
-                    }
-                uint32_t v = 0;
-                for (unsigned k = 0; k < 4; ++k) v |= ((sum[k] + 2) / 4) << (8 * k);
-                px[to + size_t{y} * nw + x] = v;
+        // (Two channels to a sum, 16 bits each; a side of 1 takes its one row or column twice.)
+        const size_t right = w > 1, below = h > 1 ? w : 0;
+        for (uint32_t y = 0; y < nh; ++y) {
+            const uint32_t* row = px.data() + from + size_t{2 * y} * w;
+            uint32_t* out = px.data() + to + size_t{y} * nw;
+            for (uint32_t x = 0; x < nw; ++x, row += 2) {
+                const uint32_t a = row[0], b = row[right], c = row[below], d = row[below + right];
+                constexpr uint32_t kTwo = 0x00FF00FFu, kHalf = 0x00020002u;
+                const uint32_t low = (a & kTwo) + (b & kTwo) + (c & kTwo) + (d & kTwo) + kHalf;
+                const uint32_t high = (a >> 8 & kTwo) + (b >> 8 & kTwo) + (c >> 8 & kTwo) + (d >> 8 & kTwo) + kHalf;
+                out[x] = (low >> 2 & kTwo) | (high >> 2 & kTwo) << 8;
             }
+        }
         from = to;
     }
     return true;
 }
 
-TexturePacks::TexturePacks(size_t keep_bytes) : keep_bytes_(keep_bytes), thread_([this] { run(); }) {}
+TexturePacks::TexturePacks(size_t keep_bytes) : keep_bytes_(keep_bytes) {}
 
 TexturePacks::~TexturePacks() {
     {
@@ -241,12 +410,12 @@ TexturePacks::~TexturePacks() {
         stop_ = true;
     }
     work_.notify_all();
-    thread_.join();
+    for (std::thread& thread : threads_) thread.join();
 }
 
-void TexturePacks::configure(const std::filesystem::path& load, const std::filesystem::path& dump) {
+void TexturePacks::configure(const std::filesystem::path& load, const std::filesystem::path& dump, PackOptions options) {
     const std::lock_guard lock(asked_m_);
-    if (load == asked_load_ && dump == asked_dump_) return;  // (the same as asked before: nothing to do)
+    if (load == asked_load_ && dump == asked_dump_ && options == asked_options_) return;  // (the same as asked before: nothing to do)
     if (dump != asked_dump_) {
         const std::lock_guard jobs(m_);
         ++dump_generation_;
@@ -259,13 +428,101 @@ void TexturePacks::configure(const std::filesystem::path& load, const std::files
         dump_config_changed_ = true;
         idle_.notify_all();
     }
-    asked_load_ = load, asked_dump_ = dump, asked_ = true;
+    asked_load_ = load, asked_dump_ = dump, asked_options_ = options, asked_ = true;
 }
 
 void TexturePacks::reload() {
     const std::lock_guard lock(asked_m_);
     asked_ = true;
-    retry_failed_dumps_ = true;
+    reloaded_ = true;
+}
+
+// The load folder's files by the textures they're for. What's there and
+// can't be used is said, the first few of each kind by name: a pack whose
+// files were renamed, or never extracted, did nothing and said nothing.
+void TexturePacks::index_load() {
+    found_ = "Texture packs are off.";
+    if (load_.empty()) return;
+    std::error_code ec;
+    if (reloaded_) std::filesystem::create_directories(load_, ec);  // (somewhere to put them)
+    ec.clear();
+    found_ = "Texture packs: no replacements in " + qilin::utf8_path(load_) + ".";
+    if (!std::filesystem::is_directory(load_, ec)) return;
+    constexpr size_t kNamed = 8;
+    size_t misnamed = 0, archives = 0, other_kinds = 0, twice = 0;
+    const auto say = [&](size_t& count, const std::filesystem::path& file, const char* what) {
+        if (++count <= kNamed) std::fprintf(stderr, "qilin: texture packs: %s %s\n", qilin::utf8_path(file).c_str(), what);
+        else if (count == kNamed + 1) std::fprintf(stderr, "qilin: texture packs: (more like it aren't named)\n");
+    };
+    // Index regular files recursively. For duplicate names, use a
+    // stable relative-path order independent of directory enumeration.
+    for (auto it = std::filesystem::recursive_directory_iterator(load_, std::filesystem::directory_options::skip_permission_denied, ec);
+         !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
+        std::error_code entry_error;
+        const std::string file = qilin::utf8_path(it->path().filename()), lower = lower_ascii(file);
+        if (it->is_directory(entry_error)) {
+            // (".git", "__MACOSX" and the like hold no pictures.)
+            if (lower.ends_with(".off") || lower.starts_with('.') || lower == "__macosx") it.disable_recursion_pending();
+            continue;
+        }
+        if (!it->is_regular_file(entry_error) || lower.starts_with('.')) continue;
+        uint32_t w = 0, h = 0;
+        uint64_t hash = 0;
+        if (!pack_hash(file, w, h, hash)) {
+            const auto is = [&](std::initializer_list<std::string_view> kinds) {
+                return std::ranges::any_of(kinds, [&](std::string_view kind) { return lower.ends_with(kind); });
+            };
+            if (is({".png", ".dds"})) say(misnamed, it->path(), "isn't named as a texture (<width>x<height>_<16 digits>): not used");
+            else if (is({".zip", ".7z", ".rar"})) say(archives, it->path(), "is an archive: extract it here for its pictures to be used");
+            else if (is({".jpg", ".jpeg", ".bmp", ".tga", ".webp", ".gif", ".tif", ".tiff"}))
+                say(other_kinds, it->path(), "isn't a PNG or a DDS picture: not used");
+            continue;
+        }
+        const std::string name = pack_name(w, h, hash);
+        if (const auto [at, fresh] = index_.emplace(name, it->path()); !fresh) {
+            auto ignored = it->path();
+            if (ignored.lexically_relative(load_).generic_u8string() < at->second.lexically_relative(load_).generic_u8string())
+                std::swap(at->second, ignored);
+            if (++twice <= kNamed)
+                std::fprintf(stderr, "qilin: texture packs: using %s for %s; ignoring %s\n",
+                             qilin::utf8_path(at->second).c_str(), name.c_str(), qilin::utf8_path(ignored).c_str());
+        }
+    }
+    if (twice > kNamed) std::fprintf(stderr, "qilin: texture packs: %zu files in all are for textures that have one already\n", twice);
+    // Read ahead where the whole pack would fit in half of what is kept: a
+    // file's size is the least its picture takes.
+    uintmax_t on_disk = 0;
+    for (const auto& [name, file] : index_) {
+        std::error_code size_error;
+        if (const auto size = std::filesystem::file_size(file, size_error); !size_error) on_disk += size;
+        if (on_disk > keep_bytes_ / 2) break;
+    }
+    if (on_disk <= keep_bytes_ / 2)
+        for (const auto& [name, file] : index_) ahead_.push_back(name);
+    if (ec) std::fprintf(stderr, "qilin: texture packs: can't read all of %s: %s\n", qilin::utf8_path(load_).c_str(), ec.message().c_str());
+    std::fprintf(stderr, "qilin: texture packs: %zu replacements in %s\n", index_.size(), qilin::utf8_path(load_).c_str());
+    if (!index_.empty()) found_ = "Texture packs: " + std::to_string(index_.size()) + (index_.size() == 1 ? " replacement." : " replacements.");
+    if (const size_t unused = misnamed + other_kinds)
+        found_ += " " + std::to_string(unused) + (unused == 1 ? " picture isn't" : " pictures aren't") + " named or saved as one (the log says which).";
+    if (archives) found_ += " Archives have to be extracted.";
+}
+
+// What the dump folder has already, from earlier runs: those textures aren't
+// decoded, copied and queued again only for the writer to find them there.
+void TexturePacks::index_dump() {
+    dumped_.clear();
+    if (dump_.empty()) return;
+    std::error_code ec;
+    for (auto it = std::filesystem::directory_iterator(dump_, ec); !ec && it != std::filesystem::directory_iterator(); it.increment(ec)) {
+        std::error_code entry_error;
+        const std::string file = qilin::utf8_path(it->path().filename());
+        uint32_t w = 0, h = 0;
+        uint64_t hash = 0;
+        if (it->is_regular_file(entry_error) && pack_hash(file, w, h, hash)) dumped_.insert(pack_name(w, h, hash));
+    }
+    const std::lock_guard jobs(m_);
+    for (const Job& job : queue_)
+        if (job.save) dumped_.insert(job.name);
 }
 
 bool TexturePacks::update() {
@@ -273,52 +530,30 @@ bool TexturePacks::update() {
         const std::lock_guard lock(asked_m_);
         if (asked_) {
             asked_ = false;
-            if (dump_config_changed_) {
-                dumped_.clear();
-                dump_config_changed_ = false;
-            }
-            load_ = asked_load_, dump_ = asked_dump_;
+            // Dumping switched on or off only: the replacements stay as they
+            // are (all were read again, the game's own textures shown meanwhile).
+            const bool pictures = reloaded_ || load_ != asked_load_ || !(options_ == asked_options_) || !pictures_;
+            load_ = asked_load_, dump_ = asked_dump_, options_ = asked_options_;
             ++generation_;
+            if (pictures) pictures_ = generation_;
             // A reload makes pending replacements obsolete. Keep queued saves for the current dump folder.
             // Stop spending I/O and decode time on the old load generation.
             {
                 const std::lock_guard jobs(m_);
-                if (retry_failed_dumps_) {
+                if (reloaded_) {
                     for (const auto& name : failed_dumps_) dumped_.erase(name);
                     failed_dumps_.clear();
-                    retry_failed_dumps_ = false;
                 }
-                std::erase_if(queue_, [generation = generation_](const Job& job) { return !job.save && job.generation != generation; });
+                std::erase_if(queue_, [generation = pictures_](const Job& job) { return !job.save && job.generation != generation; });
                 if (queue_.empty() && !busy_) idle_.notify_all();
             }
 
-            index_.clear(), ready_.clear(), requested_.clear(), gone_.clear(), ready_bytes_ = 0;
-            // Index regular files recursively. For duplicate names, use a
-            // stable relative-path order independent of directory enumeration.
-            std::error_code ec;
-            if (!load_.empty() && std::filesystem::is_directory(load_, ec)) {
-                for (auto it = std::filesystem::recursive_directory_iterator(load_, std::filesystem::directory_options::skip_permission_denied, ec);
-                     !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
-                    std::error_code entry_error;
-                    if (!it->is_regular_file(entry_error)) continue;
-                    uint32_t w = 0, h = 0;
-                    uint64_t hash = 0;
-                    const std::string file = qilin::utf8_path(it->path().filename());
-                    if (!pack_hash(file, w, h, hash)) continue;
-                    const std::string name = pack_name(w, h, hash);
-                    if (const auto [at, fresh] = index_.emplace(name, it->path()); !fresh) {
-                        auto ignored = it->path();
-                        if (ignored.lexically_relative(load_).generic_u8string() < at->second.lexically_relative(load_).generic_u8string())
-                            std::swap(at->second, ignored);
-                        std::fprintf(stderr, "qilin: texture packs: using %s for %s; ignoring %s\n",
-                                     qilin::utf8_path(at->second).c_str(), name.c_str(), qilin::utf8_path(ignored).c_str());
-                    }
-                }
-                if (ec) std::fprintf(stderr, "qilin: texture packs: can't read all of %s: %s\n", qilin::utf8_path(load_).c_str(), ec.message().c_str());
-                std::fprintf(stderr, "qilin: texture packs: %zu replacements in %s\n", index_.size(), qilin::utf8_path(load_).c_str());
+            if (pictures) {
+                index_.clear(), ready_.clear(), requested_.clear(), gone_.clear(), unreadable_.clear(), ahead_.clear(), ready_bytes_ = 0;
+                index_load();
             }
             if (!dump_.empty()) {
-                ec.clear();
+                std::error_code ec;
                 std::filesystem::create_directories(dump_, ec);
                 if (ec) {
                     std::fprintf(stderr, "qilin: texture packs: can't make %s: %s; not dumping\n", qilin::utf8_path(dump_).c_str(), ec.message().c_str());
@@ -327,6 +562,8 @@ bool TexturePacks::update() {
                     std::fprintf(stderr, "qilin: texture packs: dumping the textures drawn to %s\n", qilin::utf8_path(dump_).c_str());
                 }
             }
+            if (dump_config_changed_ || reloaded_) index_dump();
+            dump_config_changed_ = reloaded_ = false;
             return true;
         }
     }
@@ -337,13 +574,36 @@ bool TexturePacks::update() {
         const std::lock_guard lock(m_);
         done.swap(done_), generations.swap(done_generation_);
     }
-    for (size_t i = 0; i < done.size(); ++i)
-        if (generations[i] == generation_ && done[i].second) {
-            ready_bytes_ += done[i].second->pixels.size() * sizeof(uint32_t);
-            ready_[done[i].first] = Ready{std::move(done[i].second)};
+    for (size_t i = 0; i < done.size(); ++i) {
+        if (generations[i] != pictures_) continue;
+        if (!done[i].second) {
+            unreadable_.insert(done[i].first);
+            continue;
         }
+        ready_bytes_ += done[i].second->bytes();
+        ready_[done[i].first] = Ready{std::move(done[i].second)};
+    }
     let_go();
+    read_ahead();
     return false;
+}
+
+// A pack small enough is read before its textures are drawn, one file at a
+// time while the workers have nothing else to do: each was asked for by its
+// first draw, so every room showed the game's own textures for a moment.
+void TexturePacks::read_ahead() {
+    if (ahead_.empty()) return;
+    if (ready_bytes_ >= keep_bytes_ / 2) return ahead_.clear();  // (the rest as they're drawn)
+    {
+        const std::lock_guard lock(m_);
+        if (busy_ || !queue_.empty()) return;
+    }
+    while (!ahead_.empty()) {
+        const std::string name = std::move(ahead_.back());
+        ahead_.pop_back();
+        if (requested_.contains(name) || gone_.contains(name)) continue;
+        return ask(name, true);
+    }
 }
 
 // Past keep_bytes_: the replacements drawn longest ago dropped (the GPU has
@@ -355,7 +615,7 @@ void TexturePacks::let_go() {
         for (auto it = ready_.begin(); it != ready_.end(); ++it)
             if (it->second.drawn && (oldest == ready_.end() || it->second.drawn < oldest->second.drawn)) oldest = it;
         if (oldest == ready_.end()) return;
-        ready_bytes_ -= oldest->second.image->pixels.size() * sizeof(uint32_t);
+        ready_bytes_ -= oldest->second.image->bytes();
         gone_.insert(requested_.extract(oldest->first));
         ready_.erase(oldest);
     }
@@ -367,43 +627,89 @@ bool TexturePacks::ready(const std::string& name) {
     return false;
 }
 
-const PackImage* TexturePacks::replacement(const std::string& name, bool mipmapped) {
+std::shared_ptr<const PackImage> TexturePacks::replacement(const std::string& name, bool mipmapped) {
     if (const auto it = ready_.find(name); it != ready_.end()) {
         it->second.drawn = ++replaced_;
-        return it->second.image.get();
+        return it->second.image;
     }
     ask(name, mipmapped);
     return nullptr;
 }
 
-// Read on the worker, once (until it's let go, or a reload).
+std::vector<std::string> TexturePacks::status() {
+    std::vector<std::string> lines;
+    if (!index_.empty()) {
+        const size_t known = ready_.size() + unreadable_.size();
+        const size_t reading = requested_.size() > known ? requested_.size() - known : 0;
+        std::string line = "texture packs: " + std::to_string(index_.size()) + " replacements, " + std::to_string(ready_.size() + gone_.size()) + " read";
+        if (reading) line += ", " + std::to_string(reading) + " being read";
+        if (!unreadable_.empty()) line += ", " + std::to_string(unreadable_.size()) + " can't be read";
+        lines.push_back(std::move(line));
+    }
+    if (dumping()) {
+        const std::lock_guard lock(m_);
+        std::string line = "textures saved: " + std::to_string(saved_);
+        if (!failed_dumps_.empty()) line += ", " + std::to_string(failed_dumps_.size()) + " failed";
+        lines.push_back(std::move(line));
+    }
+    return lines;
+}
+
+// One more worker, with m_ held and a job just queued, where those there are
+// all busy: up to four (a pack's pictures take a good part of a second each
+// to decode at 4096 x 4096), and half the processor's threads at most.
+void TexturePacks::start_worker() {
+    const size_t most = std::clamp(std::thread::hardware_concurrency() / 2, 1u, 4u);
+    if (threads_.size() >= most || threads_.size() >= queue_.size() + busy_) return;
+    try {
+        threads_.emplace_back([this] { run(); });
+    } catch (const std::system_error& e) {
+        if (threads_.empty()) std::fprintf(stderr, "qilin: texture packs: can't start a thread to read them: %s\n", e.what());
+    }
+}
+
+// Read on a worker, once (until it's let go, or a reload).
 void TexturePacks::ask(const std::string& name, bool mipmapped) {
     const auto file = index_.find(name);
     if (file == index_.end() || !requested_.emplace(name, mipmapped).second) return;
     {
         const std::lock_guard lock(m_);
-        queue_.push_back(Job{generation_, name, file->second, mipmapped, false, 0, 0, {}});
+        // Before the dumps: those can wait, a texture on the screen shouldn't.
+        const auto dumps = std::find_if(queue_.begin(), queue_.end(), [](const Job& job) { return job.save; });
+        queue_.insert(dumps, Job{pictures_, name, file->second, mipmapped, false, 0, 0, {}, options_});
+        start_worker();
     }
     work_.notify_one();
     gone_.erase(name);  // (last: `name` stays valid as the caller's, not the map's)
 }
 
-void TexturePacks::dump(const std::string& name, uint32_t width, uint32_t height, std::vector<uint32_t> rgba) {
-    const std::lock_guard asked(asked_m_);
-    if (dump_config_changed_) return;
-    if (!want_dump(name) || !width || !height || rgba.size() != uint64_t(width) * height) return;
+namespace {
+constexpr size_t kDumpBacklog = size_t{64} << 20;
+// A single large snapshot can still be written when the queue is empty.
+bool backlog_takes(size_t waiting, size_t bytes) { return !waiting || (waiting < kDumpBacklog && bytes <= kDumpBacklog - waiting); }
+}  // namespace
 
-    static constexpr size_t kDumpBacklog = size_t{64} << 20;
+bool TexturePacks::dump_room(size_t bytes) {
+    const std::lock_guard lock(m_);
+    return backlog_takes(dump_bytes_, bytes);
+}
+
+bool TexturePacks::dump(const std::string& name, uint32_t width, uint32_t height, std::vector<uint32_t> rgba) {
+    const std::lock_guard asked(asked_m_);
+    if (dump_config_changed_) return true;  // (every texture is looked at again once the change is taken up)
+    if (!want_dump(name) || !width || !height || rgba.size() != uint64_t(width) * height) return true;
+
     const size_t bytes = rgba.capacity() * sizeof(uint32_t);
     {
         const std::lock_guard lock(m_);
-        // A single large snapshot can still be written when the queue is empty.
-        if (dump_bytes_ && (dump_bytes_ >= kDumpBacklog || bytes > kDumpBacklog - dump_bytes_)) return;
+        if (!backlog_takes(dump_bytes_, bytes)) return false;
         dumped_.insert(name);
-        queue_.push_back(Job{dump_generation_, name, dump_ / name, false, true, width, height, std::move(rgba)});
+        queue_.push_back(Job{dump_generation_, name, dump_ / name, false, true, width, height, std::move(rgba), {}});
         dump_bytes_ += bytes;
+        start_worker();
     }
     work_.notify_one();
+    return true;
 }
 
 void TexturePacks::wait_idle() {
@@ -412,46 +718,49 @@ void TexturePacks::wait_idle() {
 }
 
 void TexturePacks::run() {
+    std::unique_lock lock(m_);
     for (;;) {
-        Job job;
-        {
-            std::unique_lock lock(m_);
-            busy_ = false;
-            if (queue_.empty()) idle_.notify_all();
-            work_.wait(lock, [&] { return stop_ || !queue_.empty(); });
-            if (stop_ && queue_.empty()) return;
-            job = std::move(queue_.front());
-            queue_.pop_front();
-            busy_ = true;
-        }
+        work_.wait(lock, [&] { return stop_ || !queue_.empty(); });
+        if (queue_.empty()) return;
+        Job job = std::move(queue_.front());
+        queue_.pop_front();
+        ++busy_;
+        lock.unlock();
         std::string error;
         if (job.save) {
             // (A file already there is kept: a pack's author may have edited it in place.)
-            const bool failed = save_new_png(job.file, job.width, job.height, job.pixels.data(), error) == NewPng::failed;
-            if (failed)
+            const NewPng result = save_new_png(job.file, job.width, job.height, job.pixels.data(), error);
+            if (result == NewPng::failed)
                 std::fprintf(stderr, "qilin: texture packs: %s can't be written: %s\n", qilin::utf8_path(job.file).c_str(), error.c_str());
             const size_t bytes = job.pixels.capacity() * sizeof(uint32_t);
             std::vector<uint32_t>().swap(job.pixels);
-            const std::lock_guard lock(m_);
+            lock.lock();
             dump_bytes_ -= bytes;
+            saved_ += result == NewPng::written;
             // An in-flight failure from an old folder must not reopen a dump in the new one.
-            if (failed && job.generation == dump_generation_) failed_dumps_.push_back(std::move(job.name));
-            continue;
-        }
-        auto image = std::make_unique<PackImage>();
-        if (load_png(job.file, image->width, image->height, image->pixels, error)) {
-            const bool halves = !(image->width & (image->width - 1)) && !(image->height & (image->height - 1));
-            image->levels = job.mipmapped && halves ? static_cast<uint32_t>(std::bit_width(std::max(image->width, image->height))) : 1u;
-            if (!mip_chain(image->pixels, image->width, image->height, image->levels)) image->levels = 1;
+            if (result == NewPng::failed && job.generation == dump_generation_) failed_dumps_.push_back(std::move(job.name));
         } else {
-            // (Null: the game's own texture stays.)
-            std::fprintf(stderr, "qilin: texture packs: %s can't be read: %s; the game's own texture is drawn\n", qilin::utf8_path(job.file).c_str(),
-                         error.c_str());
-            image.reset();
+            auto image = std::make_unique<PackImage>();
+            uint64_t hash = 0;
+            if (!load_picture(job.file, job.mipmapped, job.options, *image, error)) {
+                // (Null: the game's own texture stays.)
+                std::fprintf(stderr, "qilin: texture packs: %s can't be read: %s; the game's own texture is drawn\n", qilin::utf8_path(job.file).c_str(),
+                             error.c_str());
+                image.reset();
+            } else if (uint32_t w = 0, h = 0; pack_hash(job.name, w, h, hash)) {
+                // (Drawn all the same: over the whole of the original. By the
+                // sides' cross products, a rounded pixel of either allowed.)
+                const uint64_t across = uint64_t{image->width} * h, down = uint64_t{image->height} * w;
+                if (std::max(across, down) - std::min(across, down) > std::max(w, h))
+                    std::fprintf(stderr, "qilin: texture packs: %s is %ux%u, another shape than the game's %ux%u: it's drawn stretched\n",
+                                 qilin::utf8_path(job.file).c_str(), image->width, image->height, w, h);
+            }
+            lock.lock();
+            done_.emplace_back(std::move(job.name), std::move(image));
+            done_generation_.push_back(job.generation);
         }
-        const std::lock_guard lock(m_);
-        done_.emplace_back(std::move(job.name), std::move(image));
-        done_generation_.push_back(job.generation);
+        --busy_;
+        if (queue_.empty() && !busy_) idle_.notify_all();
     }
 }
 

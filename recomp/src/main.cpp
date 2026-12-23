@@ -13,7 +13,7 @@
 //   qilin align    <game>                     how directly-called functions are aligned, per code section
 //   qilin suspects <game>                     kept functions with problems, for review
 //   qilin insns    <game> [--linear] [-o out] instruction listing for the LLVM cross-check
-//   qilin lift     <game> --out <dir> [--range lo-hi] [--only addr] [--inline n]
+//   qilin lift     <game> --out <dir> [--range lo-hi] [--only addr[,addr...]] [--inline n]
 //                                             lift to C++ (generated code: never commit it)
 //   qilin image    <game> <out.bin>           flat guest image (for the differential tests)
 //   qilin coverage <game> [--list]            byte accounting: code / tables / padding / unknown
@@ -34,11 +34,15 @@
 // Exit status is non-zero on any error; nothing fails silently.
 #include <array>
 #include <algorithm>
+#include <atomic>
 #include <charconv>
 #include <cstdio>
+#include <exception>
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <functional>
+#include <future>
 #include <iterator>
 #include <map>
 #include <set>
@@ -49,6 +53,8 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
+#include <utility>
 #include <vector>
 
 #include "build_facts.hpp"
@@ -159,7 +165,7 @@ int usage() {
                "  qilin align    <game>\n"
                "  qilin suspects <game>\n"
                "  qilin insns    <game> [--linear] [-o out.txt]\n"
-               "  qilin lift     <game> --out <dir> [--range lo-hi] [--only addr] [--inline n]\n"
+               "  qilin lift     <game> --out <dir> [--range lo-hi] [--only addr[,addr...]] [--inline n]\n"
                "  qilin image    <game> <out.bin>\n"
                "  qilin coverage <game> [--list]   (exit 3 while any lifted byte is unaccounted for)\n"
                "  qilin xdk-symbols <game>\n"
@@ -184,6 +190,19 @@ std::optional<uint32_t> parse_hex(std::string_view s) {
     auto [p, ec] = std::from_chars(s.data(), s.data() + s.size(), v, 16);
     if (ec != std::errc{} || p != s.data() + s.size()) return std::nullopt;
     return v;
+}
+
+// Addresses with commas between them; nullopt if any isn't one.
+std::optional<std::vector<uint32_t>> parse_addresses(std::string_view s) {
+    std::vector<uint32_t> out;
+    for (size_t at = 0; at <= s.size();) {
+        const size_t comma = std::min(s.find(',', at), s.size());
+        const auto v = parse_hex(s.substr(at, comma - at));
+        if (!v) return std::nullopt;
+        out.push_back(*v);
+        at = comma + 1;
+    }
+    return out;
 }
 
 std::optional<uint32_t> parse_dec(std::string_view s) {
@@ -215,7 +234,7 @@ std::optional<std::string> validate_command(std::string_view command, std::span<
             if (takes_value) {
                 if (++i >= args.size() || args[i].empty() || args[i].starts_with('-')) return "missing value for " + std::string(a);
                 if (a == "--inline" && !parse_dec(args[i])) return "invalid inline limit";
-                if (a == "--only" && command == "lift" && !parse_hex(args[i])) return "invalid function address";
+                if (a == "--only" && command == "lift" && !parse_addresses(args[i])) return "invalid function address";
                 if (a == "--range") {
                     const auto dash = args[i].find('-');
                     const auto lo = parse_hex(args[i].substr(0, dash));
@@ -442,6 +461,57 @@ std::string dispatch_table(std::span<const uint32_t> fns) {
     return out;
 }
 
+// Functions lift independently of one another, so `qilin lift` works on
+// several at once: each thread has a decoder of its own (Decoder::decode
+// fills a cache) and a Lifter on it, and the caller puts the results
+// together in the functions' order, so the output doesn't depend on the
+// threads. The first worker is the calling thread's.
+struct LiftWorker {
+    std::unique_ptr<Decoder> own;  // none for the first, which uses the command's
+    Lifter lifter;
+};
+
+std::vector<LiftWorker> lift_workers(const Xbe& xbe, Decoder& dec, const Conventions& conv, bool one) {
+    std::vector<LiftWorker> workers;
+    workers.push_back({nullptr, Lifter(dec, &conv)});
+    const unsigned threads = one ? 1u : std::clamp(std::thread::hardware_concurrency(), 1u, 8u);
+    while (workers.size() < threads) {
+        auto own = std::make_unique<Decoder>(xbe);
+        Lifter lifter(*own, &conv);
+        workers.push_back({std::move(own), std::move(lifter)});
+    }
+    return workers;
+}
+
+// work(worker, k) for every k below n. What one throws is thrown here, once
+// all have stopped. Where no thread can be started std::async runs its share
+// when it is waited for, by when the calling thread has done it all.
+template <typename Work>
+void share(std::vector<LiftWorker>& workers, size_t n, const Work& work) {
+    std::atomic<size_t> next{0};
+    auto run = [&](LiftWorker& w) {
+        try {
+            for (size_t k; (k = next.fetch_add(1)) < n;) work(w, k);
+        } catch (...) {
+            next = n;
+            throw;
+        }
+    };
+    std::vector<std::future<void>> others;
+    for (size_t j = 1; j < workers.size() && j < n; ++j) others.push_back(std::async(run, std::ref(workers[j])));
+    std::exception_ptr failed;
+    auto keep = [&](auto&& f) {
+        try {
+            f();
+        } catch (...) {
+            if (!failed) failed = std::current_exception();
+        }
+    };
+    keep([&] { run(workers.front()); });
+    for (auto& o : others) keep([&] { o.get(); });
+    if (failed) std::rethrow_exception(failed);
+}
+
 int cmd_lift(const Xbe& xbe, std::span<const uint8_t> file, const game::SelectedBuild& selected, Decoder& dec, std::span<const std::string_view> args) {
     auto outdir = opt(args, "--out");
     if (!outdir) return usage();
@@ -449,19 +519,15 @@ int cmd_lift(const Xbe& xbe, std::span<const uint8_t> file, const game::Selected
     // anchors and what is derived from them checked against game.hpp; for
     // another (--any-build), its XDK symbols only. The runtime takes them
     // from gen/build.cpp.
-    FoundBuild found;
-    if (g_relocated) {
-        found = *g_relocated;
-    } else if (g_supported) {
-        auto facts = find_build_facts(xbe, file, selected);
-        if (!facts) {
-            std::println(stderr, "qilin: error: {}", facts.error());
-            return 3;
-        }
-        found = std::move(*facts);
-    } else {
-        found.symbols = scan_xdk_symbols(file);
-    }
+    // (Finding them reads only the executable, and takes about as long as the
+    // control flow does: the two run side by side.)
+    std::future<std::expected<FoundBuild, std::string>> finding = std::async([&]() -> std::expected<FoundBuild, std::string> {
+        if (g_relocated) return *g_relocated;
+        if (g_supported) return find_build_facts(xbe, file, selected);
+        FoundBuild symbols_only;
+        symbols_only.symbols = scan_xdk_symbols(file);
+        return symbols_only;
+    });
     // What is lifted whole: the regions the analysis has drawn, or for another build, all of .text.
     std::vector<Range> ranges = lifted_regions();
     if (ranges.empty())
@@ -473,14 +539,15 @@ int cmd_lift(const Xbe& xbe, std::span<const uint8_t> file, const game::Selected
         if (!lo || !hi) return usage();
         ranges = {{*lo, *hi}};
     }
-    std::optional<uint32_t> only;
+    std::vector<uint32_t> only;
     if (auto o = opt(args, "--only")) {
-        only = parse_hex(*o);
-        if (!only) return usage();
+        auto addresses = parse_addresses(*o);
+        if (!addresses) return usage();
+        only = std::move(*addresses);
     }
     auto replaced = [](uint32_t a) { return std::ranges::any_of(replaced_functions(), [&](const Replaced& r) { return r.addr == a; }); };
     auto wanted = [&](uint32_t a) {
-        if (only) return a == *only;
+        if (!only.empty()) return std::ranges::contains(only, a);
         return !replaced(a) && !is_native(a) && std::ranges::any_of(ranges, [&](const Range& r) { return a >= r.lo && a < r.hi; });
     };
 
@@ -495,14 +562,20 @@ int cmd_lift(const Xbe& xbe, std::span<const uint8_t> file, const game::Selected
     }
     Cfg cfg(xbe, dec, cfg_config(xbe));
     cfg.run();
+    auto facts = finding.get();
+    if (!facts) {
+        std::println(stderr, "qilin: error: {}", facts.error());
+        return 3;
+    }
+    const FoundBuild found = std::move(*facts);
     if (auto bad = check_declared_entries(cfg); !bad.empty()) {
         for (auto& b : bad) std::println(stderr, "qilin: error: {}", b);
         return 3;
     }
-    // --only names a function's entry, or nothing would be lifted (and the
-    // output would hold none of it without a word).
-    if (only && !cfg.functions().contains(*only)) {
-        std::println(stderr, "qilin: error: --only {:08X}: no function starts there (`qilin cfg --json` lists them)", *only);
+    // --only names functions' entries, or they wouldn't be lifted (and the
+    // output would hold none of them without a word).
+    if (auto it = std::ranges::find_if(only, [&](uint32_t a) { return !cfg.functions().contains(a); }); it != only.end()) {
+        std::println(stderr, "qilin: error: --only {:08X}: no function starts there (`qilin cfg --json` lists them)", *it);
         return 3;
     }
     Conventions conv = g_supported ? game::conventions() : Conventions{};
@@ -548,10 +621,21 @@ int cmd_lift(const Xbe& xbe, std::span<const uint8_t> file, const game::Selected
             conv.before_entry.insert(address);
             conv.after_return.insert(address);
         }
+        for (const uint32_t address : game::kComfortHooks) {
+            if (!cfg.functions().contains(address)) throw Failure{std::format("no function starts at {:08X}, which game.hpp's kComfortHooks names", address)};
+            conv.before_entry.insert(address);
+            conv.after_return.insert(address);
+        }
+        for (const uint32_t address : game::kLoadingHooks) {
+            if (!cfg.functions().contains(address)) throw Failure{std::format("no function starts at {:08X}, which game.hpp's kLoadingHooks names", address)};
+            conv.before_entry.insert(address);
+            conv.after_return.insert(address);
+        }
         conv.shadow_floor = game::kShadowFloor;
         conv.shadow_cell_edges = game::kShadowCellEdges;
     }
-    Lifter lifter(dec, &conv);
+    std::vector<LiftWorker> workers = lift_workers(xbe, dec, conv, !only.empty());
+    Lifter& lifter = workers.front().lifter;
 
     std::vector<uint32_t> done;
     std::set<uint32_t> called;  // direct call and tail-call targets of lifted code
@@ -580,17 +664,21 @@ int cmd_lift(const Xbe& xbe, std::span<const uint8_t> file, const game::Selected
     // a direct callee can't touch kept in the caller's locals over the call.
     std::vector<Function> lifted;
     std::unordered_map<uint32_t, Lifter::Refs> refs;
-    auto lift_one = [&](uint32_t a, const Function& fn) {
-        ++total;
+    using First = std::expected<Lifter::Refs, LiftFailure>;  // the first pass's result: the text is written by the second
+    auto first_pass = [](Lifter& l, const Function& fn) -> First {
         Lifter::Refs ref;
-        auto r = lifter.lift(fn, &ref);
+        if (auto r = l.lift(fn, &ref); !r) return std::unexpected(std::move(r.error()));
+        return ref;
+    };
+    auto add_lifted = [&](uint32_t a, const Function& fn, First&& r) {
+        ++total;
         if (!r) {
             failures += r.error().message() + '\n';
             buckets[r.error().category()]++;
             return false;
         }
         lifted.push_back(fn);
-        refs[a] = std::move(ref);
+        refs[a] = std::move(*r);
         done.push_back(a);
         called.insert(fn.calls.begin(), fn.calls.end());
         called.insert(fn.tails.begin(), fn.tails.end());
@@ -598,15 +686,28 @@ int cmd_lift(const Xbe& xbe, std::span<const uint8_t> file, const game::Selected
         tail_targets.insert(fn.tails.begin(), fn.tails.end());
         return true;
     };
-    for (auto& [a, fn] : cfg.functions())
-        if (wanted(a)) lift_one(a, fn);
+    auto lift_one = [&](uint32_t a, const Function& fn) { return add_lifted(a, fn, first_pass(lifter, fn)); };
+    auto lift_all = [&](const std::vector<const Function*>& fns) {  // how many didn't lift
+        std::vector<First> results(fns.size());
+        share(workers, fns.size(), [&](LiftWorker& w, size_t k) { results[k] = first_pass(w.lifter, *fns[k]); });
+        int failed = 0;
+        for (size_t k = 0; k < fns.size(); ++k) failed += !add_lifted(fns[k]->start, *fns[k], std::move(results[k]));
+        return failed;
+    };
+    {
+        std::vector<const Function*> fns;
+        for (auto& [a, fn] : cfg.functions())
+            if (wanted(a)) fns.push_back(&fn);
+        lift_all(fns);
+    }
     // The library (CRT, XAPI) functions lifted code can reach, transitively (default run only).
     size_t lib_n = 0;
-    if (!only && !opt(args, "--range")) {
+    if (only.empty() && !opt(args, "--range")) {
         std::vector<uint32_t> lib = library_closure(xbe, dec, cfg, done);
         lib_n = lib.size();
-        for (uint32_t a : lib)
-            if (!lift_one(a, cfg.functions().at(a))) ++lib_failed;
+        std::vector<const Function*> fns;
+        for (uint32_t a : lib) fns.push_back(&cfg.functions().at(a));
+        lib_failed += lift_all(fns);
         // Entries a library's table holds inside a function it lifts
         // (Cfg::table_labels: fmod's special cases sharing a tail).
         for (uint32_t t : cfg.table_labels()) {
@@ -646,11 +747,11 @@ int cmd_lift(const Xbe& xbe, std::span<const uint8_t> file, const game::Selected
         std::ranges::sort(done);
     }
     const std::unordered_map<uint32_t, uint32_t> touched = Lifter::close(refs);
-    lifter.set_touched(&touched);
+    for (LiftWorker& w : workers) w.lifter.set_touched(&touched);
     // What each function adds to esp, where proven: a direct call to one
     // computes esp after it instead of reading it back.
     const std::unordered_map<uint32_t, uint32_t> pops = lifter.stack_effects(lifted);
-    lifter.set_stack(&pops);
+    for (LiftWorker& w : workers) w.lifter.set_stack(&pops);
     // Small leaves run in their callers (Lifter::Inline): each file gets a
     // copy of those its functions call, ahead of them.
     // --inline n: leaves of at most n instructions (0: none).
@@ -670,7 +771,7 @@ int cmd_lift(const Xbe& xbe, std::span<const uint8_t> file, const game::Selected
         }
         inl.emplace(fn.start, std::move(*r));
     }
-    lifter.set_inline(&inl);
+    for (LiftWorker& w : workers) w.lifter.set_inline(&inl);
     std::set<uint32_t> chunk_inl;
     size_t inline_sites = 0;
     std::set<uint32_t> inlined_any;
@@ -682,9 +783,21 @@ int cmd_lift(const Xbe& xbe, std::span<const uint8_t> file, const game::Selected
         chunk_inl.clear();
         flush();
     };
-    for (const Function& fn : lifted) {
+    // A few files' worth of functions at a time, so that the text of only
+    // those is in memory.
+    constexpr size_t kFileFunctions = 200, kAtOnce = 8 * kFileFunctions;
+    struct Second {
+        std::expected<std::string, LiftFailure> text;
         Lifter::Refs used;
-        auto r = lifter.lift(fn, &used);
+    };
+    std::vector<Second> second;
+    for (size_t n = 0; n < lifted.size(); ++n) {
+        if (n % kAtOnce == 0) {
+            second.assign(std::min(kAtOnce, lifted.size() - n), {});
+            share(workers, second.size(), [&](LiftWorker& w, size_t k) { second[k].text = w.lifter.lift(lifted[n + k], &second[k].used); });
+        }
+        const Function& fn = lifted[n];
+        auto& [r, used] = second[n % kAtOnce];
         if (!r) {
             std::println(stderr, "qilin: error: {:08X} lifted, then not with its callees' registers known: {}", fn.start, r.error().message());
             return 3;
@@ -693,7 +806,7 @@ int cmd_lift(const Xbe& xbe, std::span<const uint8_t> file, const game::Selected
         inlined_any.insert(used.inlined.begin(), used.inlined.end());
         inline_sites += used.inlined.size();
         chunk += *r + '\n';
-        if (++in_chunk == 200) flush_fns();
+        if (++in_chunk == int(kFileFunctions)) flush_fns();
     }
     flush_fns();
     // Chunks a bigger lift wrote before (into the same folder) go, or they'd
@@ -781,7 +894,7 @@ int cmd_lift(const Xbe& xbe, std::span<const uint8_t> file, const game::Selected
         std::println(stderr, "qilin: error: {} reachable library functions don't lift (see failures.txt)", lib_failed);
         return 3;
     }
-    if (!only) {
+    if (only.empty()) {
         size_t n = 0;
         for (const Replaced& r : replaced_functions())
             n += std::ranges::any_of(ranges, [&](const Range& g) { return r.addr >= g.lo && r.addr < g.hi; });

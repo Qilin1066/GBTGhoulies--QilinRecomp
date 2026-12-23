@@ -24,6 +24,7 @@ int failures = 0;
 
 constexpr uint32_t kRam = 0x560000, kStep = 0x5096C0, kFrames = 0x4DEA58;
 std::unique_ptr<uint8_t[]> g_ram;
+float g_speed = 1;  // the game's, 0x4312C4
 rt::Context g_c{};
 
 rt::Mem mem() { return {g_c.mem, g_c.mem_size}; }
@@ -36,6 +37,7 @@ void clear() {
     const uint32_t frame = word(kFrames);
     std::fill_n(g_ram.get(), kRam, uint8_t(0));
     set(kFrames, frame);
+    set(0x4312C4, std::bit_cast<uint32_t>(g_speed));
     g_c.esp = 0x8000;
 }
 
@@ -105,10 +107,32 @@ int first_screen(int rate) { return picture(rate, 0xD9640, 0x85C, 2 * 0x2C4, 0x2
 int second_screen(int rate) { return picture(rate, 0xE62F0, 0x850, 2 * 0x2C0, 0x2B0); }
 int third_screen(int rate) { return picture(rate, 0xDDF20, 0, 0, 0xB84); }
 
-// As long as `ticks` of the console's frames, to within one of them.
-bool lasts(int frames, int rate, int ticks) {
+// The frames a screen waits from `count` on, by the update `fn` whose state
+// and count are at these addresses.
+int wait(int rate, uint32_t fn, uint32_t state, uint32_t at, uint32_t count) {
+    clear();
+    g_c.eax = 0x30000;  // 0x475B0's screen
+    set(state, 1), set(at, count);
+    bool under = false;
+    const int frames = frames_until(rate, [&] {
+        run(fn, [&] {
+            if (word(at)) set(at, word(at) - 1);
+            under = !word(at);
+        });
+        CHECK(word(at) <= count);
+    }, [&] { return under; });
+    set(state, 2), set(at, 9);  // another state: its count is left alone
+    for (int i = 0; i < 4; ++i) set(kFrames, word(kFrames) + 1), run(fn, [] {});
+    CHECK(word(at) == 9);
+    return frames;
+}
+int between_scenes(int rate) { return wait(rate, 0x12C340, 0x54632C, 0x546348, 15); }
+int other_screen(int rate) { return wait(rate, 0x475B0, 0x300CC, 0x300F4, 5); }
+
+// As long as `ticks` of the console's frames, to within `by` of them.
+bool lasts(int frames, int rate, int ticks, float by = 1.1f) {
     const float console = float(frames) * 30.0f / float(rate);
-    return console > float(ticks) - 1.1f && console < float(ticks) + 1.1f;
+    return console > float(ticks) - by && console < float(ticks) + by;
 }
 }  // namespace
 
@@ -126,17 +150,27 @@ int main() {
     // The game as it was: as many frames at any rate.
     CHECK(curtains(30) == 101 && curtains(60) == 101);
     for (const auto screen : {first_screen, second_screen, third_screen}) CHECK(screen(30) == 27 && screen(60) == 27);
+    CHECK(between_scenes(30) == 15 && between_scenes(144) == 15 && other_screen(30) == 5 && other_screen(144) == 5);
+    // Slowed by game_speed, the curtains are slower at that rate too.
+    g_speed = 0.5f;
+    CHECK(lasts(curtains(30), 30, 202, 2.1f) && lasts(curtains(60), 60, 202, 2.1f));
+    g_speed = 1;
 
     // By time: the same at the console's step and at a longer one, and as long at any other.
     settings.frame_rate = platform::Settings::FrameRate::Unlimited;
     for (const int rate : {20, 30}) {
         CHECK(curtains(rate) == 101);
         for (const auto screen : {first_screen, second_screen, third_screen}) CHECK(screen(rate) == 27);
+        CHECK(between_scenes(rate) == 15 && other_screen(rate) == 5);
     }
     for (const int rate : {50, 60, 75, 144, 240}) {
-        CHECK(lasts(curtains(rate), rate, 101));
+        // (Their ticks are their own: in the first frame after others' tests one is due, and the next may be close.)
+        CHECK(lasts(curtains(rate), rate, 101, 2.1f));
         for (const auto screen : {first_screen, second_screen, third_screen}) CHECK(lasts(screen(rate), rate, 27));
+        CHECK(lasts(between_scenes(rate), rate, 15) && lasts(other_screen(rate), rate, 5));
     }
+    g_speed = 0.75f;
+    CHECK(lasts(curtains(144), 144, 134, 2.1f) && lasts(first_screen(144), 144, 27));
     CHECK(!host::time_more_begin(g_c, 0x1234) && !host::time_more_end(g_c, 0x1234));
 
     if (failures) std::fprintf(stderr, "%d check(s) failed\n", failures);

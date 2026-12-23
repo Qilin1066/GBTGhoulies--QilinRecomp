@@ -15,6 +15,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace qilin::audio {
@@ -51,7 +52,8 @@ struct MixBinVolume {
 struct Bins {
     std::vector<float> data;
     uint32_t frames = 0;
-    void clear(uint32_t n) { frames = n, data.assign(size_t(kMixBinCount) * n, 0.0f); }
+    uint32_t used = 0;  // bit b: a voice has been mixed into bin b since clear (the others are zeros)
+    void clear(uint32_t n) { frames = n, used = 0, data.assign(size_t(kMixBinCount) * n, 0.0f); }
     float* bin(uint32_t b) { return data.data() + size_t(b) * frames; }
 };
 
@@ -146,6 +148,13 @@ public:
     // headroom: millibels taken off the volume (SetHeadroom). DirectSound
     // starts a voice with 600, or 0 for a 3D or submix voice (dsound.cpp).
     int32_t volume = 0, pitch = 0, headroom = 0;
+    // The player's own volume for this kind of sound (music, effects, movies:
+    // dsound.cpp), on top of the game's; 1 leaves the mix as the console's.
+    float listener_gain = 1.0f;
+    // For showing sounds (dsound.cpp): while `measured`, the loudest sample mix
+    // has put into any bin since it was last taken. The samples are the same.
+    bool measured = false;
+    float take_peak() { return std::exchange(peak_, 0.0f); }
     std::vector<MixBinVolume> mix_bins;  // which bins each channel feeds, in channel order
     bool mix_bins_explicit = false;  // an explicitly empty list routes to no outputs
     Voice3d three_d;
@@ -213,6 +222,9 @@ private:
     // The voice's own signal for the block, one row a channel, through the
     // envelope and the filter, in scratch_; false if it's silent.
     bool process(const uint8_t* mem, size_t mem_size, uint32_t frames);
+    void filter_source(const uint8_t* mem, size_t mem_size, uint32_t frames, bool hrtf3d);  // its parts
+    void head_filter(uint32_t frames);
+    bool settle_filters(uint32_t frames, uint32_t ch);
     void feed(Voice* submix, uint32_t frames);  // the processed signal into a submix's input
     float envelope_step();  // the envelope's level for one frame, advancing it
     void start_envelope();
@@ -239,11 +251,19 @@ private:
         float at(uint32_t frame) const {
             return start + (target - start) * float(frame) / float(kGainRampFrames);
         }
+        // The gain for a level in millibels, worked out again only when the
+        // level changes: it seldom does, and there are some 340 routes a block.
+        float level(int64_t millibels, float listener) {
+            if (millibels != level_for) level_for = millibels, level_gain = float(attenuation_gain(attenuation_for(millibels))) / 16384.0f;
+            return level_gain * listener;
+        }
+        int64_t level_for = INT64_MIN;
+        float level_gain = 0.0f;
         // Towards g from where it is, or from silence for a voice just started.
         void aim(float g, bool fresh) {
             if (!fresh && target == g) return;
             const float from = fresh ? 0.0f : target < 0.0f ? g : elapsed < kGainRampFrames ? at(elapsed) : target;
-            *this = {from, g, from == g ? kGainRampFrames : 0};
+            start = from, target = g, elapsed = from == g ? kGainRampFrames : 0;
         }
     };
     std::vector<RouteGain> route_gain_;
@@ -260,6 +280,11 @@ private:
     int32_t hrtf_itd_ = 0;
     uint32_t hrtf_faded_ = kGainRampFrames;
     float hrtf_from_[2][kHrtfReach] = {};
+    // process() found the block all zeros without working it out: mix only
+    // moves the gains on. And for how many frames the filters have rested.
+    bool quiet_ = false;
+    float peak_ = 0.0f;
+    uint32_t rest_ = kHrtfReach;
     std::vector<float> hrtf_out_;      // process(): the left and right ears' rows
     std::vector<float> hrtf_ext_;      // process(): the history and the block, in a row
     std::vector<float> inter_;         // process(): the resampled source, interleaved
@@ -344,6 +369,9 @@ private:
     float in_lp_ = 0, in_lp_state_ = 0;
     std::vector<float> pre_;  // the input's delay line (reflections and the late reverb read it)
     uint32_t pre_pos_ = 0;
+    // Frames in a row with nothing in or out of any delay line: once as many
+    // as the longest (pre_) holds, they're all zeros.
+    uint32_t silent_ = 0;
     // What a change of parameters would switch in one sample. from_: as they
     // were, while fade_ frames of the change are left.
     struct Shape {
@@ -372,17 +400,91 @@ void saturate(Bins& bins, uint32_t first_bin, uint32_t count);
 // scale it changes nothing, sample for sample (after its 1.5 ms delay);
 // above, the gain comes down to hold the peak at full scale, reached in
 // the delay's time so nothing clips, and recovers over about 50 ms.
+// With more channels than two (Finish) one gain holds them all.
 class Limiter {
 public:
-    void process(float* stereo, uint32_t frames);  // interleaved, in place
+    explicit Limiter(uint32_t channels = 2) : channels_(channels), delay_(size_t(channels) * kLookahead, 0.0f) {}
+    void process(float* io, uint32_t frames);  // interleaved, in place
 
 private:
     static constexpr uint32_t kLookahead = 72;  // 1.5 ms
-    std::vector<float> delay_ = std::vector<float>(2 * kLookahead, 0.0f);
+    uint32_t channels_;
+    std::vector<float> delay_;
     std::vector<float> need_ = std::vector<float>(kLookahead, 1.0f);  // the gain each delayed frame needs
     uint32_t below_ = 0;  // how many of need_ are under 1: none, at unity gain, and the frame passes as it is
     uint32_t pos_ = 0;
     double gain_ = 1.0;  // double: the release's last steps are smaller than a float's near 1
+};
+
+// Night mode: quiet sounds brought up and loud ones down, for playing low.
+// Over -36 dB the level rises a third as fast as the game's, everything 12 dB
+// up with it: -40 dB comes out at -28, -20 at about -19, full scale at -12.
+// The level is the loudest channel's over 32 frames, falling back over about
+// 400 ms so the gain doesn't follow a single wave, and one gain serves every
+// channel, so sounds stay where they are. The sound waits 64 frames (1.3 ms):
+// a bang after a quiet moment would otherwise be out, 12 dB up and past full
+// scale, before its level was known.
+class NightMode {
+public:
+    void process(float* io, uint32_t channels, uint32_t frames);  // interleaved, in place
+
+private:
+    static constexpr uint32_t kHop = 32, kWait = 2 * kHop;
+    std::vector<float> waiting_;  // kWait frames, interleaved
+    uint32_t wait_at_ = 0;
+    float peak_ = 0, level_ = 0;
+    float from_ = 1, to_ = 1;  // the gain over this hop
+    uint32_t at_ = 0;
+    bool first_ = true;
+};
+
+// Headphones: the speakers' signals (not the 3D sounds' binaural ones, which
+// are made for the ears already) as heard from speakers in a room, the front
+// pair 30 degrees and the back pair 110 to the sides: each reaches the far
+// ear a little later, quieter and duller, the back ones duller in both. As
+// they are, a sound on one side is in one ear only, and the back is the same
+// as the front.
+class HeadphoneRoom {
+public:
+    // Adds the five speakers (front left, right, centre, back left, right) into stereo.
+    void process(const float* const speakers[5], float* stereo, uint32_t frames);
+
+private:
+    static constexpr uint32_t kDelay = 32;  // a power of two over the longest delay (29 frames, 0.6 ms)
+    float past_[4][kDelay] = {};            // front left, right, back left, right
+    float far_[4] = {}, near_[2] = {};      // the low-passes: each to its far ear, the back pair to its near one
+    uint32_t at_ = 0;
+};
+
+// What the player asks of the sound on its way to the speakers. As they start,
+// what goes in comes out bit for bit.
+struct FinishOptions {
+    float volume = 1.0f;    // 0-1
+    float boost = 1.0f;     // more than the console's level, the peaks held by a limiter
+    float balance = 0.0f;   // -1 the left side only ... 1 the right only
+    bool mono = false;      // the same in every ear: what one side has is heard on both
+    bool night = false;
+};
+class Finish {
+public:
+    void set(const FinishOptions& o) { want_ = o; }
+    // `channels` interleaved, in place: 2; 4 (the front pair, the back pair);
+    // or 6 in the speaker bins' order.
+    // The volume and balance move to new ones over 10 ms: set at once they
+    // were a click, a crackle as the slider was dragged.
+    void process(float* io, uint32_t channels, uint32_t frames);
+
+private:
+    static constexpr uint32_t kRamp = 480;
+    FinishOptions want_;
+    bool first_ = true;
+    float side_from_[2] = {1, 1}, side_to_[2] = {1, 1};  // the gain of the left and right sides
+    uint32_t ramp_ = 0;        // frames of it left
+    uint32_t channels_ = 0;    // of the limiter
+    bool limiting_ = false;    // the limiter is in the way: once in, it stays (taking its delay out would skip)
+    std::optional<Limiter> limiter_;
+    NightMode night_;
+    bool night_on_ = false;
 };
 
 // Xbox ADPCM: decodes one block (36 bytes per channel, channel headers then

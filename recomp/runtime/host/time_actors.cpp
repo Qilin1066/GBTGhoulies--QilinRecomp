@@ -4,7 +4,8 @@
 // times. The hooks here (game.hpp's kTimeActorHooks) run beside the lifted
 // originals and make each amount the share of it that belongs to the frame's
 // time. For a step of the console's length or longer, and at the original
-// frame rate, they change nothing.
+// frame rate, they change nothing, unless the game is slowed (game_speed,
+// comfort.cpp): then what moves by the frame slows as all else does.
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -26,12 +27,15 @@ constexpr uint32_t kTimeStep = 0x5096C0, kTimeScale = 0x4312C4;
 float ldf(const rt::Mem& m, uint32_t a) { return std::bit_cast<float>(rt::ld32(m, a, 0)); }
 void stf(const rt::Mem& m, uint32_t a, float v) { rt::st32(m, a, std::bit_cast<uint32_t>(v), 0); }
 
-// The frame's time step in the console's (a thirtieth of a second): 1 where
-// nothing is to be changed. Never quite zero, which speeds are divided by.
+// The frame's time step in the console's (a thirtieth of a second), at the
+// speed the game goes: 1 where nothing is to be changed. Never quite zero,
+// which speeds are divided by.
 float frame_steps(const rt::Mem& m) {
+    if (clock::is_virtual()) return 1.0f;
+    const float step = ldf(m, kTimeStep), speed = ldf(m, kTimeScale);
+    if (speed > 0 && speed < 1) return step >= 0 ? std::clamp(step * 30.0f * speed, 0.001f, 1.0f) : 1.0f;
     const auto* settings = d3d_config().settings;
-    if (clock::is_virtual() || (settings && settings->frame_rate == platform::Settings::FrameRate::Original)) return 1.0f;
-    const float step = ldf(m, kTimeStep);
+    if (settings && settings->frame_rate == platform::Settings::FrameRate::Original) return 1.0f;
     return step >= 0 && step < 0.033f ? std::max(step * 30.0f, 0.001f) : 1.0f;
 }
 
@@ -194,9 +198,9 @@ void throw_bit_begin(const rt::Mem& m, uint32_t speed, uint32_t which) {
     const float s = frame_steps(m);
     if (t_bit_steps.size() > 1024) t_bit_steps.clear();  // bits long gone
     t_bit_steps[rt::ld32(m, rt::ld32(m, kRoom, 0) + 0x1C, 0) + kBitSize * which] = s;
-    const float scale = ldf(m, kTimeScale), took = std::min(ldf(m, kTimeStep) * scale, 1.0f / 60.0f);
+    const float took = std::min(ldf(m, kTimeStep) * ldf(m, kTimeScale), 1.0f / 60.0f);
     if (s == 1.0f || !(took > 0)) return;
-    const float share = s * std::min(scale / 30.0f, 1.0f / 60.0f) / took;
+    const float share = s / 60.0f / took;
     t_thrown.speed = speed;
     for (uint32_t k = 0; k < 3; ++k) {
         t_thrown.was[k] = rt::ld32(m, speed + 4 * k, 0);

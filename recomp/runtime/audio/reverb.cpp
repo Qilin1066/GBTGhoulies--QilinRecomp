@@ -74,6 +74,7 @@ void I3dl2Reverb::clear() {
         std::fill(line.buf.begin(), line.buf.end(), 0.0f);
     }
     on_ = closing_ = false;
+    silent_ = uint32_t(pre_.size());
     fade_ = 0;
     next_.reset();
 }
@@ -130,7 +131,15 @@ void I3dl2Reverb::process(Bins& bins) {
     const float* in = bins.bin(kI3dl2);
     float* out[4] = {bins.bin(kFrontLeft), bins.bin(kFrontRight), bins.bin(kBackLeft), bins.bin(kBackRight)};
     const uint32_t size = uint32_t(pre_.size());
-    auto tap = [&](uint32_t back) { return pre_[(pre_pos_ + size - std::min(back, size - 1)) % size]; };
+    auto tap = [&](uint32_t back) {
+        const uint32_t at = pre_pos_ + size - std::min(back, size - 1);
+        return pre_[at >= size ? at - size : at];
+    };
+    // Silence in, and every delay line silent all along: silence out, with
+    // nothing to work out. (The tail does reach zero: flush.)
+    const bool silent_in = std::all_of(in, in + n, [](float x) { return x == 0.0f; });
+    if (silent_in && silent_ >= size && !fade_) return;
+    silent_ = silent_in ? std::min(silent_, size) : 0;
     for (uint32_t i = 0; i < n; ++i) {
         // The old parameters' share while a change comes in: 0 but then.
         const float old = fade_ ? float(fade_) / float(kFade) : 0.0f;
@@ -151,6 +160,7 @@ void I3dl2Reverb::process(Bins& bins) {
         // mix: each line takes its own output less a quarter of the sum).
         const float g = mix(now_.diffusion, from_.diffusion);
         const float x = diffusers_[1].run(diffusers_[0].run(into, g), g);
+        bool sounding = in_lp_state_ != 0.0f || into != 0.0f || x != 0.0f;
         float y[kLines], sum = 0.0f;
         for (uint32_t k = 0; k < kLines; ++k) y[k] = lines_[k].buf[lines_[k].pos], sum += y[k];
         for (uint32_t k = 0; k < kLines; ++k) {
@@ -159,7 +169,9 @@ void I3dl2Reverb::process(Bins& bins) {
             l.state = flush((1.0f - l.lp) * v + l.lp * l.state);  // the high frequencies decay faster
             l.buf[l.pos] = flush(l.state + x);
             l.pos = l.pos + 1 == l.buf.size() ? 0 : l.pos + 1;
+            sounding |= y[k] != 0.0f || l.state != 0.0f;
         }
+        silent_ = sounding ? 0 : silent_ + 1;
         // The late reverb's level: the lines' sum carries about √8 of the input.
         const float late = mix(now_.late_gain, from_.late_gain) * 0.35f;
         o[0] += (y[0] + y[4]) * late;

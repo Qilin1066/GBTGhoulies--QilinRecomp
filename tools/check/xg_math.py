@@ -9,7 +9,7 @@ aligned block of floats: ordinary values at game scales, with zeros,
 negative zeros, subnormals, infinities and NaNs mixed in.
 
 Usage (after a difftest run has built its library in --work):
-  xg_math.py --work /tmp/qilin-difftest [--count 2000] [--seed 1]
+  xg_math.py [--work DIR] [--count 2000] [--seed 1]
 """
 import argparse
 import os
@@ -35,11 +35,11 @@ def rand_float(rng):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--work", default="/tmp/qilin-difftest")
+    ap.add_argument("--work", default=D.DEFAULT_WORK)
     ap.add_argument("--count", type=int, default=2000)
     ap.add_argument("--seed", type=int, default=1)
     args = ap.parse_args()
-    R = D.open_work(args.work)
+    R = D.open_work(args.work, FUNCTIONS)
     rng = random.Random(args.seed)
     fails = 0
     for v in range(2):

@@ -12,7 +12,7 @@
 #                       Resources/AppIcon.icns, LICENSES/
 #                       Resources/kit/  qilin, lib/libghoulies_kit.a, include/,
 #                                       build-flags.txt, game.txt, files.txt,
-#                                       VERSION
+#                                       VERSION, icon.png
 #                       Resources/ios-kit/  the iOS kit, for "Play on iPad"
 #                                       (package-ios-kit.sh, README-ios.txt)
 # No compiler is bundled: Apple's SDK may not be redistributed, so the
@@ -57,7 +57,7 @@ launcher="Play $TITLE"
 # shellcheck disable=SC2086
 cmake -S "$root" -B "$build" -DCMAKE_BUILD_TYPE=Release "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64" \
       -DQILIN_PLAYER_KIT=ON -DQILIN_SYSTEM_SDL=OFF -DQILIN_WERROR=ON ${CMAKE_EXTRA:-}
-cmake --build "$build" --target qilin qilin_launcher ghoulies_kit ghoulies_kit_link_check --parallel
+cmake --build "$build" --target qilin qilin_launcher ghoulies_kit ghoulies_kit_link_check --parallel "$(sysctl -n hw.ncpu)"  # (make takes no number for no limit)
 mkdir -p "$contents/MacOS" "$contents/Frameworks" "$contents/Resources"
 cmake --install "$build" --component player --prefix "$contents/Resources"
 # The iOS kit: built for iPadOS and iOS (a CMake build of its own), as it is.
@@ -71,6 +71,7 @@ cp -R "$ios_kit" "$contents/Resources/ios-kit"
 cp "$build/qilin_launcher" "$contents/MacOS/$launcher"
 cp "$moltenvk/MoltenVK/dynamic/dylib/macOS/libMoltenVK.dylib" "$contents/Frameworks/"
 python3 "$here/launcher/make_icns.py" "$contents/Resources/AppIcon.icns"
+python3 "$here/launcher/make_icon.py" --png "$kit/icon.png"   # the running game's, in the Dock (it is no app of its own)
 
 # The bundle's version: the release's X.Y.Z (an untagged build's describe
 # text starts with the last tag's).

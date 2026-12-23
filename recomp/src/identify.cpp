@@ -349,6 +349,8 @@ Identity identify(const fs::path& input, std::string_view want, const SupportedB
                 }
                 return answer(2, "This is the disc image. " + std::string(kExtract));
             }
+            // An archive, a compressed image, an ordinary DVD's: said, with what to do.
+            if (const std::string kind = Xiso::other_kind(input); !kind.empty()) return answer(2, "This is " + kind + ".");
             return answer(2, "This is a file, not a folder. Choose the folder that holds default.xbe.");
         }
         xbe_path = input;

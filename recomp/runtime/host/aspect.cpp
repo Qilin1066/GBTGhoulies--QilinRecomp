@@ -12,8 +12,10 @@
 // Any other shape is the 16:9 format made wider or narrower: its aspect set
 // to the new one and its film width scaled with it, so every camera keeps
 // 16:9's vertical view and sees more (or less) at the sides; the focal
-// lengths, and the cut scenes' 2.35:1 framing, stay as they are. 4:3 is the
-// console's own 4:3 setting.
+// lengths, and the cut scenes' 2.35:1 framing, stay as they are, but for
+// screens a little wider than the cut scenes (the ones sold as 21:9: 2.37,
+// 2.39, 2.4), whose shape the cut scenes take too, for they'd have a thin
+// black strip down each side. 4:3 is the console's own 4:3 setting.
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -27,9 +29,16 @@ namespace qilin::host {
 namespace {
 
 constexpr uint32_t kFormats = 0x42A460;          // {aspect, film width, focal length} × 3
-constexpr uint32_t kWide = kFormats + 12;        // the 16:9 format
+constexpr uint32_t kWide = 12;                   // the 16:9 format, from the table's start
 constexpr uint32_t kWidescreenFlag = 0x509703;   // byte: the console's widescreen setting, as the game read it
 constexpr uint32_t kFormatInUse = 0x5077F8;      // 0 (4:3) or 1 (16:9); 0 for a moment around the comic pages
+constexpr uint32_t kCinema = 24;                 // the cut scenes' format, from the table's start
+// How much wider the game draws a comic page it has just grabbed from the
+// frame (0x48550): on a wide TV the page is in a 4:3 viewport in the middle,
+// and drawn again this much wider it fills the frame, which is grabbed again
+// as the page's picture for the turning of the book. 4/3 in the image, right
+// for 16:9 alone. (Not known in the Japan/Asia executable.)
+constexpr uint32_t kPageWidening = 0x4231BC;
 constexpr float k43 = 4.0f / 3.0f;
 
 float ldf(const rt::Mem& m, uint32_t a) {
@@ -45,6 +54,8 @@ void stf(const rt::Mem& m, uint32_t a, float f) {
 }
 
 float g_wide_aspect = 0, g_wide_film = 0;  // the image's 16:9 format, read once
+float g_cinema_aspect = 0, g_cinema_film = 0;  // and its format for the cut scenes
+float g_page_widening = 0;                 // and the comic pages' widening for it (0: not in this build)
 float g_applied = 0;                        // the shape the game was last given
 
 }  // namespace
@@ -54,17 +65,34 @@ float game_aspect_ratio(float requested) {
     return std::clamp(requested, k43, kMaxGameAspect);
 }
 
+float cinema_aspect(float aspect, float cinema) {
+    return aspect > cinema && aspect <= cinema * 1.04f ? aspect : cinema;
+}
+
+float page_widening(float aspect, float wide_aspect, float widening) {
+    return aspect == wide_aspect ? widening : aspect / k43;
+}
+
 void set_game_aspect(const rt::Mem& m, float aspect, bool running) {
     aspect = game_aspect_ratio(aspect);
+    const uint32_t wide_format = host::layout_address(kFormats) + kWide;
+    const uint32_t cinema_format = host::layout_address(kFormats) + kCinema;
     if (!g_wide_aspect) {
-        g_wide_aspect = ldf(m, kWide);
-        g_wide_film = ldf(m, kWide + 4);
+        g_wide_aspect = ldf(m, wide_format);
+        g_wide_film = ldf(m, wide_format + 4);
+        g_cinema_aspect = ldf(m, cinema_format);
+        g_cinema_film = ldf(m, cinema_format + 4);
+        if (!japan_layout()) g_page_widening = ldf(m, kPageWidening);
     }
     const bool wide = std::fabs(aspect - k43) > 1e-3f;
     if (running && g_applied == aspect) return;
     const bool was_wide = running && rt::ld8(m, host::layout_address(kWidescreenFlag), 0) != 0;
-    stf(m, kWide, wide ? aspect : g_wide_aspect);
-    stf(m, kWide + 4, wide ? g_wide_film * aspect / g_wide_aspect : g_wide_film);
+    stf(m, wide_format, wide ? aspect : g_wide_aspect);
+    stf(m, wide_format + 4, wide ? g_wide_film * aspect / g_wide_aspect : g_wide_film);
+    const float cinema = cinema_aspect(aspect, g_cinema_aspect);
+    stf(m, cinema_format, cinema);
+    stf(m, cinema_format + 4, cinema == g_cinema_aspect ? g_cinema_film : g_cinema_film * cinema / g_cinema_aspect);
+    if (g_page_widening > 0) stf(m, kPageWidening, wide ? page_widening(aspect, g_wide_aspect, g_page_widening) : g_page_widening);
     set_console_widescreen(wide);
     if (running) {
         // The game read the flag at start; tell it again, and switch the
@@ -142,21 +170,25 @@ void before_entry(Context& c, uint32_t fn) {
         const auto* settings = host::d3d_config().settings;
         return host::camera_distance_begin(c, settings ? settings->draw_distance : 1);
     }
+    if (host::comfort_begin(c, fn)) return;
     if (host::shadow_fix_begin(c, fn)) return;
     if (host::time_world_begin(c, fn)) return;
     if (host::time_actors_begin(c, fn)) return;
     if (host::time_ui_begin(c, fn)) return;
     if (host::time_more_begin(c, fn)) return;
+    if (host::loading_begin(c, fn)) return;
     trap(fn, "unknown game entry hook");
 }
 
 void after_return(Context& c, uint32_t fn) {
     if (fn == host::build_address("camera projection and frustum")) return host::camera_distance_end(c);
+    if (host::comfort_end(c, fn)) return;
     if (host::shadow_fix_end(c, fn)) return;
     if (host::time_world_end(c, fn)) return;
     if (host::time_actors_end(c, fn)) return;
     if (host::time_ui_end(c, fn)) return;
     if (host::time_more_end(c, fn)) return;
+    if (host::loading_end(c, fn)) return;
     trap(fn, "unknown game return hook");
 }
 

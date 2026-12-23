@@ -1,10 +1,13 @@
 // iPadOS and iOS (ios.hpp): QILIN_IOS builds only.
 #include "ios.hpp"
 
+#include <CoreFoundation/CoreFoundation.h>
 #include <SDL3/SDL.h>
 #include <TargetConditionals.h>
 #include <execinfo.h>
 #include <fcntl.h>
+#include <objc/message.h>
+#include <objc/runtime.h>
 #include <pthread.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -15,6 +18,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <system_error>
+#include <vector>
 
 // The Vulkan types only (VK_NO_PROTOTYPES, qilin_volk's): the functions
 // come from MoltenVK's vkGetInstanceProcAddr. Not volk: its pointers share
@@ -25,6 +30,9 @@
 #include "build_line.hpp"
 #include "fatal.hpp"
 #include "path.hpp"
+#include "phone.hpp"
+
+extern "C" signed char UIAccessibilityIsVoiceOverRunning(void);  // UIKit's, whose header is Objective-C's
 
 // Calls fn(arg) with the stack pointer at `top` (rounded down to 16 bytes),
 // and puts the caller's back after it. The frame pointer chain runs on into
@@ -73,13 +81,62 @@ std::string g_game = "qilin", g_title = "Qilin";
 constexpr const char* kLastStop = "last-stop.txt";
 char g_last_stop_file[1024] = "";  // its path, made at the start: keep_stop may run in a fault handler
 
-std::string where_the_log_is() { return "The log is in the Files app: On My iPad, " + g_title + ", qilin, " + g_game + ", log.txt."; }
+std::string where_the_log_is(const char* name = "log.txt") {
+    return text(IosText::LogIs, files_place() + ", " + g_title + ", qilin, " + g_game + ", " + name);
+}
 
 [[noreturn]] void die(const char* text) {
     std::fprintf(stderr, "qilin: %s\n", text);
     std::fflush(nullptr);
     show_fatal(text);
     std::_Exit(3);
+}
+
+const std::string& device_language() {
+    static const std::string language = [] {
+        std::string first = "en";
+        if (self_test()) return first;  // (CI looks for the words)
+        int count = 0;
+        if (SDL_Locale** all = SDL_GetPreferredLocales(&count)) {
+            if (count > 0 && all[0]->language) first = all[0]->language;
+            SDL_free(all);
+        }
+        return first;
+    }();
+    return language;
+}
+
+// AVAudioSession's word that the sound goes another way: the headphones
+// unplugged or out of reach (its reason 2, the old device gone), after which
+// the speaker plays on aloud.
+void on_route_change(CFNotificationCenterRef, void*, CFNotificationName, const void*, CFDictionaryRef info) {
+    if (!info) return;
+    const void* const reason = CFDictionaryGetValue(info, CFSTR("AVAudioSessionRouteChangeReasonKey"));
+    int value = 0;
+    if (reason && CFGetTypeID(reason) == CFNumberGetTypeID() && CFNumberGetValue(static_cast<CFNumberRef>(reason), kCFNumberIntType, &value) &&
+        value == 2)
+        push_phone_event(PhoneEvent::Headphones);
+}
+
+// NSProcessInfo's thermal state: 0 nominal, 1 fair, 2 serious, 3 critical.
+void on_heat(CFNotificationCenterRef, void*, CFNotificationName, const void*, CFDictionaryRef) {
+    const auto send = reinterpret_cast<id (*)(id, SEL)>(objc_msgSend);
+    const id process = send(reinterpret_cast<id>(objc_getClass("NSProcessInfo")), sel_registerName("processInfo"));
+    if (!process) return;
+    const long state = reinterpret_cast<long (*)(id, SEL)>(objc_msgSend)(process, sel_registerName("thermalState"));
+    if (state >= 2 && !phone_hot()) push_phone_event(PhoneEvent::Hot);
+    if (state < 1 && phone_hot()) push_phone_event(PhoneEvent::Cool);
+}
+
+// (The notifications' names are their constants' own. The heat is told from
+// the first look at it on.)
+void watch_phone() {
+    on_heat(nullptr, nullptr, nullptr, nullptr, nullptr);
+    const CFNotificationCenterRef center = CFNotificationCenterGetLocalCenter();
+    CFNotificationCenterAddObserver(center, nullptr, on_route_change, CFSTR("AVAudioSessionRouteChangeNotification"), nullptr,
+                                    CFNotificationSuspensionBehaviorDeliverImmediately);
+    CFNotificationCenterAddObserver(center, nullptr, on_heat, CFSTR("NSProcessInfoThermalStateDidChangeNotification"), nullptr,
+                                    CFNotificationSuspensionBehaviorDeliverImmediately);
 }
 
 }  // namespace
@@ -101,6 +158,41 @@ std::filesystem::path documents() {
 
 std::filesystem::path data_folder() { return documents() / "qilin" / g_game; }
 
+std::string text(IosText which, const std::string& about) { return ios_text(which, device_language(), g_title, about); }
+std::string files_place() { return text(SDL_IsTablet() ? IosText::OnIpad : IosText::OnIphone); }
+
+void pointer_changed(void* window) {
+    const auto get = reinterpret_cast<id (*)(id, SEL)>(objc_msgSend);
+    const auto count = reinterpret_cast<unsigned long (*)(id, SEL)>(objc_msgSend);
+    const auto at = reinterpret_cast<id (*)(id, SEL, unsigned long)>(objc_msgSend);
+    const auto is_a = reinterpret_cast<signed char (*)(id, SEL, Class)>(objc_msgSend);
+    const Class wanted = objc_getClass("UIPointerInteraction");
+    const id ui_window = static_cast<id>(SDL_GetPointerProperty(SDL_GetWindowProperties(static_cast<SDL_Window*>(window)), SDL_PROP_WINDOW_UIKIT_WINDOW_POINTER, nullptr));
+    if (!wanted || !ui_window || !pthread_main_np()) return;
+    std::vector<id> views{ui_window};  // the window, and the views in it (SDL's, which has the interaction)
+    for (size_t k = 0; k < views.size() && views.size() < 100; ++k) {
+        if (const id subviews = get(views[k], sel_registerName("subviews")))
+            for (unsigned long n = 0; n < count(subviews, sel_registerName("count")); ++n) views.push_back(at(subviews, sel_registerName("objectAtIndex:"), n));
+        const id interactions = get(views[k], sel_registerName("interactions"));
+        for (unsigned long n = 0; interactions && n < count(interactions, sel_registerName("count")); ++n)
+            if (const id one = at(interactions, sel_registerName("objectAtIndex:"), n); is_a(one, sel_registerName("isKindOfClass:"), wanted))
+                reinterpret_cast<void (*)(id, SEL)>(objc_msgSend)(one, sel_registerName("invalidate"));
+    }
+}
+
+bool voice_over_runs() { return UIAccessibilityIsVoiceOverRunning(); }
+
+void leave_out_of_backups(const std::filesystem::path& disc) {
+    const std::string path = qilin::utf8_path(disc);
+    std::error_code ec;
+    CFURLRef url = CFURLCreateFromFileSystemRepresentation(kCFAllocatorDefault, reinterpret_cast<const UInt8*>(path.data()),
+                                                           CFIndex(path.size()), std::filesystem::is_directory(disc, ec));
+    if (!url) return;
+    if (!CFURLSetResourcePropertyForKey(url, kCFURLIsExcludedFromBackupKey, kCFBooleanTrue, nullptr))
+        std::fprintf(stderr, "qilin: can't leave the disc out of the iPad's backups\n");
+    CFRelease(url);
+}
+
 void start(const char* game, const char* title) {
     g_game = game;
     g_title = title;
@@ -119,6 +211,7 @@ void start(const char* game, const char* title) {
         std::fprintf(stderr, "qilin: SDL can't start: %s\n", SDL_GetError());
         std::_Exit(3);
     }
+    watch_phone();
     g_fatal_hook = show_fatal;
     g_keep_stop_hook = keep_stop;
     const std::filesystem::path data = data_folder();
@@ -137,10 +230,9 @@ void start(const char* game, const char* title) {
         std::memcpy(g_last_stop_file, file.c_str(), file.size() + 1);
     const auto say_last_stop = [&] {
         if (last_stop.empty()) return;
-        const std::string title = g_title + " stopped last time";
-        // (This start's log has replaced that run's: the message is what's left of it.)
-        const std::string text = last_stop + "\n\nIf it happens again, look at the log before starting the game once more. " + where_the_log_is();
-        tell(title.c_str(), text.c_str());
+        const std::string title = ios::text(IosText::StoppedBefore);
+        const std::string said = last_stop + "\n\n" + where_the_log_is("log-previous.txt");
+        tell(title.c_str(), said.c_str());
     };
     const char* log = std::getenv("QILIN_LOG");
     if (log && std::strcmp(log, "console") == 0) {
@@ -154,6 +246,9 @@ void start(const char* game, const char* title) {
     // other. (Not freopen: failing, it would close the stream all the same,
     // and every later message would be written to a closed one. Opened
     // first, then put under both descriptors; from Billy Hatcher's host.)
+    // The last start's stays as log-previous.txt: a player who starts the
+    // game again after a stop still has what the stopped one said.
+    std::filesystem::rename(data / "log.txt", data / "log-previous.txt", ec);
     const std::string file = qilin::utf8_path(data / "log.txt");
     const int fd = open(file.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, 0644);
     if (fd >= 0) {
@@ -219,10 +314,10 @@ void show_fatal(const char* message) {
         keep_stop(message, std::strlen(message));
         return;
     }
-    std::string text = std::string(message) + "\n\n" + where_the_log_is();
-    if (g_build_line_size) text += std::string("\n\n") + g_build_line;  // which build (build_line.hpp)
-    const std::string title = g_title + " stopped";
-    if (!SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, title.c_str(), text.c_str(), nullptr))
+    std::string said = std::string(message) + "\n\n" + where_the_log_is();
+    if (g_build_line_size) said += std::string("\n\n") + g_build_line;  // which build (build_line.hpp)
+    const std::string title = text(IosText::Stopped);
+    if (!SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, title.c_str(), said.c_str(), nullptr))
         std::fprintf(stderr, "qilin: can't show the message: %s\n", SDL_GetError());
 }
 
@@ -260,13 +355,6 @@ uint64_t create_metal_surface(void* metal_layer, void* instance, std::string* er
         return 0;
     }
     return uint64_t(surface);
-}
-
-bool safe_area(SDL_Window* window, float* x, float* y, float* w, float* h) {
-    SDL_Rect r{};
-    if (!window || !SDL_GetWindowSafeArea(window, &r) || r.w <= 0 || r.h <= 0) return false;
-    *x = float(r.x), *y = float(r.y), *w = float(r.w), *h = float(r.h);
-    return true;
 }
 
 namespace {

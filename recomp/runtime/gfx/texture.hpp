@@ -5,6 +5,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -12,8 +14,9 @@ namespace qilin::gfx {
 
 // DXT1, DXT3 and DXT5 are BC1, BC2 and BC3: the same 4×4 blocks, decoded
 // by the same rules (DXT1's 3-colour mode with transparent black when
-// c0 <= c1, as BC1_RGBA; DXT3 and 5 always 4 colours).
-enum class Blocks : uint8_t { None, Bc1, Bc2, Bc3 };
+// c0 <= c1, as BC1_RGBA; DXT3 and 5 always 4 colours). BC7: a texture
+// pack's only.
+enum class Blocks : uint8_t { None, Bc1, Bc2, Bc3, Bc7 };
 
 struct TextureData {
     uint32_t width = 0, height = 0, depth = 1;
@@ -23,6 +26,11 @@ struct TextureData {
     // RGBA8 (or the blocks), face by face, each face its levels from the
     // largest, each level rows top to bottom (block rows, for blocks).
     std::vector<uint8_t> rgba;
+    // Set: the texels are these instead, kept by their owner too (a texture
+    // pack's picture, tens of megabytes, isn't copied to be handed over).
+    std::shared_ptr<const void> owner;
+    std::span<const uint8_t> borrowed;
+    std::span<const uint8_t> texels() const { return owner ? borrowed : std::span<const uint8_t>(rgba); }
     bool has_complete_data() const;
     size_t level_bytes(uint32_t level) const;
     size_t level_offset(uint32_t face, uint32_t level) const;
@@ -60,6 +68,9 @@ TextureData decode_texture(const TextureShape& shape, const uint8_t* data, const
 // A DXT texture's blocks as they are, for a GPU that decodes BC1-3 (2D
 // and cube textures; the guest stores the blocks in rows, unswizzled).
 TextureData texture_blocks(const TextureShape& shape, const uint8_t* data);
+
+// BC7 blocks of a w x h picture (whole blocks at its edges) as RGBA8 rows.
+void decode_bc7(const uint8_t* blocks, uint32_t w, uint32_t h, uint8_t* rgba);
 
 // The Morton (swizzled) offset of texel (x, y, z) in a power-of-two texture.
 uint32_t swizzle_offset(uint32_t x, uint32_t y, uint32_t z, uint32_t width, uint32_t height, uint32_t depth);

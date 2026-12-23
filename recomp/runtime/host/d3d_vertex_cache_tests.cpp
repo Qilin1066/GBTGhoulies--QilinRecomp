@@ -55,7 +55,7 @@ int main() {
             packs.wait_idle();
             REQUIRE(!packs.update());
             for (const std::string* name : {&name_cut, &name_empty, &name_huge, &name_zero}) REQUIRE(!packs.ready(*name));
-            const host::PackImage* p = packs.replacement(name_good, false);
+            const auto p = packs.replacement(name_good, false);
             REQUIRE(p && p->width == 4 && p->height == 2 && p->levels == 1 && p->pixels.size() == 8);
             REQUIRE(std::memcmp(p->pixels.data(), good.rgba.data(), good.rgba.size()) == 0);
         }
@@ -74,18 +74,169 @@ int main() {
             REQUIRE(!packs.update() && !packs.ready(name_good));  // let go, and asked for again
             packs.wait_idle();
             REQUIRE(!packs.update() && packs.ready(name_good));
-            const host::PackImage* again = packs.replacement(name_good, false);
+            const auto again = packs.replacement(name_good, false);
             REQUIRE(again && std::memcmp(again->pixels.data(), good.rgba.data(), good.rgba.size()) == 0);
+        }
+        // Labels, a folder switched off, a size's limit, and levels for sides
+        // that aren't powers of two.
+        std::error_code ec;
+        fs::remove_all(dir, ec);
+        fs::create_directories(dir / "kitchen.off");
+        gfx::Image wide{6, 4, {}};
+        wide.rgba.assign(6 * 4 * 4, 0x40);
+        const std::string name_wide = host::pack_name(4, 2, 6);
+        REQUIRE(gfx::write_png(utf8_path(dir / (name_wide.substr(0, name_wide.size() - 4) + "_stove.png")), wide));
+        REQUIRE(gfx::write_png(utf8_path(dir / "kitchen.off" / name_good), good));
+        {
+            host::TexturePacks packs;
+            for (const uint32_t most : {0u, 3u}) {
+                packs.configure(dir, {}, {.max_size = most});
+                REQUIRE(packs.update() && packs.has(name_wide) && !packs.has(name_good));
+                REQUIRE(!packs.replacement(name_wide, true));
+                packs.wait_idle();
+                REQUIRE(!packs.update());
+                const auto p = packs.replacement(name_wide, true);
+                REQUIRE(p && p->width == (most ? 3u : 6u) && p->height == (most ? 2u : 4u) && p->levels == (most ? 2u : 3u));
+                REQUIRE(p->pixels.size() == (most ? 6u + 1u : 24u + 6u + 1u) && p->pixels.back() == 0x40404040u);
+            }
+        }
+        // Dumps: what the folder has isn't wanted again, a deleted file is
+        // after a reload; too many waiting are refused, not lost.
+        {
+            const fs::path to = dir / "dump";
+            fs::create_directories(to);
+            std::ofstream(to / name_good, std::ios::binary) << "edited";
+            host::TexturePacks packs;
+            packs.configure({}, to);
+            REQUIRE(packs.update() && !packs.want_dump(name_good) && packs.want_dump(name_wide));
+            fs::remove(to / name_good, ec);
+            packs.reload();
+            REQUIRE(packs.update() && packs.want_dump(name_good));
+            bool refused = false;
+            for (uint64_t k = 0; k < 4 && !refused; ++k) {
+                const std::string name = host::pack_name(2048, 2048, 100 + k);
+                refused = !packs.dump(name, 2048, 2048, std::vector<uint32_t>(size_t{2048} * 2048, 0xFF00FF00u));
+                REQUIRE(packs.want_dump(name) == refused);
+            }
+            packs.wait_idle();
+            REQUIRE(packs.dump_room(size_t{64} << 20));
+        }
+        fs::remove_all(dir, ec);
+    }
+    // DDS replacements: blocks as they are where the GPU takes them, decoded
+    // where it doesn't, their own levels kept; BGRA put in order; others refused.
+    {
+        const auto dds = [](uint32_t w, uint32_t h, uint32_t levels, const char* fourcc, const std::string& data) {
+            std::string file(128, '\0');
+            const auto put = [&](size_t at, uint32_t v) { std::memcpy(file.data() + at, &v, 4); };
+            std::memcpy(file.data(), "DDS ", 4);
+            put(4, 124), put(12, h), put(16, w), put(28, levels), put(76, 32);
+            if (fourcc) put(80, 4), std::memcpy(file.data() + 84, fourcc, 4);
+            else put(80, 0x41), put(88, 32), put(92, 0xFF0000), put(96, 0xFF00), put(100, 0xFF), put(104, 0xFF000000u);
+            return file + data;
+        };
+        const std::string red("\x00\xF8\x00\x00\x00\x00\x00\x00", 8);  // a DXT1 block, all of its first colour
+        const std::string two = dds(8, 4, 2, "DXT1", red + red + red);
+        host::PackImage p;
+        std::string error;
+        REQUIRE(host::load_dds(two, true, {.blocks = true}, p, error) && p.blocks == gfx::Blocks::Bc1 && p.levels == 2 && p.block_data.size() == 24);
+        REQUIRE(host::load_dds(two, false, {.blocks = true}, p, error) && p.levels == 1 && p.block_data.size() == 16);
+        REQUIRE(host::load_dds(two, true, {}, p, error) && p.blocks == gfx::Blocks::None && p.levels == 2 && p.pixels.size() == 32 + 8);
+        REQUIRE(p.pixels.front() == 0xFF0000FFu && p.pixels.back() == 0xFF0000FFu);
+        REQUIRE(host::load_dds(two, true, {.max_size = 4, .blocks = true}, p, error) && p.width == 4 && p.height == 2 && p.levels == 1 && p.block_data.size() == 8);
+        // One level only: the rest made. A side that isn't a multiple of four.
+        REQUIRE(host::load_dds(dds(6, 3, 1, "DXT1", red + red), true, {.blocks = true}, p, error) && p.levels == 3 && p.pixels.size() == 18 + 3 + 1);
+        REQUIRE(host::load_dds(dds(1, 1, 0, nullptr, std::string("\x01\x02\x03\x04", 4)), true, {}, p, error) && p.pixels.size() == 1 && p.pixels[0] == 0x04010203u);
+        REQUIRE(!host::load_dds(dds(8, 4, 1, "DXT1", red), true, {}, p, error) && error.find("cut short") != std::string::npos);
+        REQUIRE(!host::load_dds(dds(4, 4, 1, "ATI2", red + red), true, {}, p, error) && error.find("ATI2") != std::string::npos);
+        REQUIRE(!host::load_dds("not a picture", true, {}, p, error) && !error.empty());
+    }
+    // BC7: a DDS file's blocks as they are where the GPU takes them (its own
+    // answer, not BC1-3's), decoded where it doesn't. A block of mode 6, both
+    // its ends the same: 255 with the shared bit set, one plain colour.
+    {
+        std::string file(148 + 16, '\0');
+        const auto put = [&](size_t at, uint32_t v) { std::memcpy(file.data() + at, &v, 4); };
+        std::memcpy(file.data(), "DDS ", 4);
+        put(4, 124), put(12, 4), put(16, 4), put(28, 1), put(76, 32), put(80, 4);
+        std::memcpy(file.data() + 84, "DX10", 4);
+        put(128, 98), put(132, 3), put(140, 1);
+        // Mode 6's seven bits, then red 127 127, green 0 0, blue 0 0, alpha 127 127, and the two low bits.
+        const uint64_t low = uint64_t(0x40) | uint64_t(0x3FFF) << 7 | uint64_t(0x7F) << 49 | uint64_t(0x7F) << 56 | uint64_t(1) << 63;
+        std::memcpy(file.data() + 148, &low, 8);
+        file[156] = 1;
+        host::PackImage p;
+        std::string error;
+        REQUIRE(host::load_dds(file, false, {.blocks = true, .bc7 = true}, p, error) && p.blocks == gfx::Blocks::Bc7 && p.block_data.size() == 16);
+        REQUIRE(host::load_dds(file, false, {.blocks = true}, p, error) && p.blocks == gfx::Blocks::None && p.pixels.size() == 16);
+        REQUIRE(p.pixels.front() == 0xFF0101FFu && p.pixels.back() == 0xFF0101FFu);
+        REQUIRE(host::load_dds(file, true, {.bc7 = true}, p, error) && p.blocks == gfx::Blocks::None && p.levels == 3 && p.pixels.size() == 21);
+        // Dumping switched on: the replacements read stay read. A small
+        // pack is read before it's asked for.
+        namespace fs = std::filesystem;
+        const fs::path dir = fs::temp_directory_path() /
+                             ("qilin-pack-bc7-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        fs::create_directories(dir / "load");
+        std::string name = host::pack_name(4, 4, 9);
+        std::ofstream(dir / "load" / (name.substr(0, name.size() - 4) + ".dds"), std::ios::binary) << file;
+        {
+            host::TexturePacks packs;
+            packs.configure(dir / "load", {}, {.bc7 = true});
+            REQUIRE(packs.update() && !packs.update());  // (asks for it, unasked)
+            packs.wait_idle();
+            REQUIRE(!packs.update() && packs.ready(name));
+            const uint64_t pictures = packs.pictures(), generation = packs.generation();
+            packs.configure(dir / "load", dir / "dump", {.bc7 = true});
+            REQUIRE(packs.update() && packs.ready(name) && packs.pictures() == pictures && packs.generation() != generation);
+            packs.reload();
+            REQUIRE(packs.update() && !packs.ready(name) && packs.pictures() != pictures);
+            packs.wait_idle();
         }
         std::error_code ec;
         fs::remove_all(dir, ec);
+    }
+    // Vertex runs seen once: a candidate until a later frame within sixteen;
+    // more than the table holds only lose the oldest. The runs' index finds
+    // every run left after others are erased.
+    {
+        host::Device::RunCandidates seen;
+        REQUIRE(!seen.again(77, 5) && !seen.again(77, 5) && seen.waiting(5) == 1 && seen.again(77, 6) && seen.waiting(6) == 0);
+        REQUIRE(!seen.again(77, 7) && !seen.again(77, 40) && seen.again(77, 41));
+        const auto key = [](uint64_t k) { return (k + 1) * 0x9E3779B97F4A7C15ull; };
+        for (uint64_t k = 0; k < 200000; ++k) (void)seen.again(key(k), 100);
+        REQUIRE(seen.waiting(100) <= 65536 && !seen.again(key(200001), 101) && seen.again(key(200001), 102));
+        host::Device::RunIndex index;
+        std::vector<host::Device::VertexRun> runs(3000);
+        for (size_t k = 0; k < runs.size(); ++k) index.add(key(k), &runs[k]);
+        for (size_t k = 0; k < runs.size(); k += 3) index.erase(key(k));
+        index.erase(key(5000));  // not there
+        for (size_t k = 0; k < runs.size(); ++k) REQUIRE(index.find(key(k)) == (k % 3 ? &runs[k] : nullptr));
+        REQUIRE(index.used == 2000);
+    }
+    // The rate the clock keeps, with and without a limit.
+    {
+        using Rate = platform::Settings::FrameRate;
+        REQUIRE(host::clock_rate(Rate::Display, true, 144, 0) == 0 && host::clock_rate(Rate::Display, false, 144, 0) == 144);
+        REQUIRE(host::clock_rate(Rate::Display, true, 144, 144) == 0 && host::clock_rate(Rate::Display, true, 144, 100) == 100);
+        REQUIRE(host::clock_rate(Rate::Unlimited, false, 60, 0) == 0 && host::clock_rate(Rate::Unlimited, false, 60, 200) == 200);
+        REQUIRE(host::clock_rate(Rate::Sixty, false, 144, 30) == 30 && host::clock_rate(Rate::Sixty, false, 50, 60) == 50);
+        // Which limit holds: the smallest, the battery's only on it, and none ever at the console's rate.
+        platform::Settings s;
+        s.frame_rate = Rate::Display;
+        REQUIRE(host::limit_now(s, false, true) == 0);
+        s.frame_limit = 120, s.unfocused_limit = 60, s.battery_limit = 40;
+        REQUIRE(host::limit_now(s, true, false) == 120 && host::limit_now(s, false, false) == 60 && host::limit_now(s, false, true) == 40);
+        s.frame_rate = Rate::Sixty;
+        REQUIRE(host::limit_now(s, true, false) == 0 && host::limit_now(s, true, true) == 40);
+        s.frame_rate = Rate::Original;
+        REQUIRE(host::limit_now(s, false, true) == 0);
     }
     // A run converted at once is bit for bit each vertex converted alone:
     // floats of every size, both colour orders, the signed and packed kinds.
     {
         std::vector<uint8_t> bytes(64 * 7);
         for (size_t i = 0; i < bytes.size(); ++i) bytes[i] = uint8_t(i * 37 + 11);
-        for (uint32_t format : {0x12u, 0x22u, 0x32u, 0x42u, 0x72u, 0x40u, 0x30u, 0x44u, 0x21u, 0x31u, 0x25u, 0x16u}) {
+        for (uint32_t format : {0x12u, 0x22u, 0x32u, 0x42u, 0x72u, 0x40u, 0x30u, 0x44u, 0x21u, 0x31u, 0x41u, 0x15u, 0x35u, 0x25u, 0x16u}) {
             const uint32_t stride = 28, count = 13;
             std::vector<float> run(count * 4, -7.0f), one(4);
             host::convert_attribute_run(bytes.data() + 3, stride, count, format, run.data());
@@ -148,11 +299,80 @@ int main() {
     rt::Context c{};
     c.mem = ram.get(); c.mem_size = 16u << 20;
     rt::g_ram_aliases = false;
-    std::array<host::Slot, 16> slots{};
-    slots[0] = {0, 0, 0x42, 16};  // FLOAT4 positions
+    // A shader object's slots by stream; made again when its words change
+    // where it stands (D3D writes one object over for every FVF).
+    host::g_device_storage = 0xE00000;
+    const uint32_t shader = 0xE10000, slot_words = shader + 0x14;
+    host::st(c, host::g_device_storage + host::device_offset(host::kDevVertexShader), shader);
+    const auto slot = [&](uint32_t n, uint32_t from, uint32_t offset, uint32_t format) {
+        host::st(c, slot_words + 16 * n, from), host::st(c, slot_words + 16 * n + 4, offset), host::st(c, slot_words + 16 * n + 8, format);
+    };
+    for (uint32_t n = 0; n < 16; ++n) slot(n, 0, 0, 2);
+    slot(0, 0, 0, 0x32), slot(3, 1, 4, 0x40), slot(9, 0, 16, 0x22);
+    {
+        const host::VertexLayout& l = host::vertex_layout(c, "test");
+        REQUIRE(l.used == 3 && l.streams[0].slots == (1u | 1u << 9) && l.streams[1].slots == 1u << 3);
+        REQUIRE(l.streams[0].lo == 0 && l.streams[0].hi == 24 && l.streams[1].lo == 4 && l.streams[1].hi == 8);
+        const uint64_t hash = l.streams[0].hash, other = l.streams[1].hash;
+        slot(9, 0, 16, 0x32);
+        const host::VertexLayout& again = host::vertex_layout(c, "test");
+        REQUIRE(again.streams[0].hi == 28 && again.streams[0].hash != hash && again.streams[1].hash == other);
+    }
+    slot(3, 0, 0, 2), slot(9, 0, 0, 2);
+    slot(0, 0, 0, 0x42);  // FLOAT4 positions
+    const host::VertexLayout layout = host::vertex_layout(c, "test");
+    REQUIRE(layout.used == 1 && layout.slots[0].bytes == 16);
+    // A vertex program's hash is its words' whether hashed or found among
+    // those hashed before, and follows every load that changes them.
+    {
+        for (uint32_t i = 0; i < 6; ++i)
+            for (uint32_t k = 0; k < 4; ++k) d.vs_program[10 + i][k] = (i * 4 + k + 1) * 0x01234566u & ~1u;
+        d.vs_program[15][3] |= 1;  // the final instruction
+        const auto hashed = [&] {
+            std::vector<uint32_t> words;
+            host::program_words(d, 10, host::program_length(d, 10), words);
+            return host::hash_bytes(reinterpret_cast<const uint8_t*>(words.data()), words.size() * 4);
+        };
+        REQUIRE(host::program_length(d, 10) == 6);
+        ++d.vs_program_writes;
+        const uint64_t first = host::program_hash(d, 10);
+        REQUIRE(first == hashed());
+        for (const uint32_t word : {0u, 5u, 23u}) {
+            d.vs_program[10 + word / 4][word % 4] ^= 0x100, ++d.vs_program_writes;
+            REQUIRE(host::program_hash(d, 10) == hashed() && hashed() != first);
+            d.vs_program[10 + word / 4][word % 4] ^= 0x100, ++d.vs_program_writes;
+            REQUIRE(host::program_hash(d, 10) == first);
+        }
+        d.vs_program[12][3] |= 1, ++d.vs_program_writes;  // ends sooner
+        REQUIRE(host::program_length(d, 10) == 3 && host::program_hash(d, 10) == hashed());
+    }
+    // The translations kept: found by all they were made from, the one
+    // unused longest given up.
+    {
+        auto cache = std::make_unique<host::StateCache>();
+        host::StateWords words;
+        std::memset(&words, 0, sizeof words);
+        std::array<uint8_t, host::kStateTablesBytes> tables{};
+        REQUIRE(!cache->find(words, tables.data()));
+        for (uint32_t k = 0; k < 9; ++k) {
+            words.prim = k + 1;
+            host::StateCache::Entry& e = cache->oldest();
+            REQUIRE(e.valid == (k == 8) && (k < 8 || e.in.words.prim == 1));
+            e.valid = true, e.used = k + 1, e.in.words = words;
+            std::memcpy(e.in.tables, tables.data(), tables.size());
+            cache->last = size_t(&e - cache->entries.data());
+            REQUIRE(cache->find(words, tables.data()) == &e);
+        }
+        words.prim = 3;
+        REQUIRE(cache->find(words, tables.data()) && cache->find(words, tables.data())->in.words.prim == 3);
+        tables.back() = 1;
+        REQUIRE(!cache->find(words, tables.data()));
+        tables.back() = 0, words.program[1] = 1;
+        REQUIRE(!cache->find(words, tables.data()));
+    }
     auto stream = [&](uint32_t at, uint32_t count) {
         host::Vertices vertices;
-        return host::stream_from_arena(c, d, slots, 0, at, at, 16, count, vertices);
+        return host::stream_from_arena(c, d, layout, 0, at, at, 16, count, vertices);
     };
     // A run takes room in the arena only when it's drawn again in a later
     // frame than its first: before that it's converted for its draw alone.
@@ -165,7 +385,7 @@ int main() {
         // From the arena, the guest's positions come with it (issue_draw
         // places flat draws by them: the floats left in `attr` are another draw's).
         host::Vertices vertices;
-        REQUIRE(host::stream_from_arena(c, d, slots, 0, live_at, live_at, 16, 256, vertices));
+        REQUIRE(host::stream_from_arena(c, d, layout, 0, live_at, live_at, 16, 256, vertices));
         REQUIRE(vertices.arena[0] != gfx::DrawCmd::kNoArena && vertices.positions == ram.get() + live_at);
         REQUIRE(vertices.position_stride == 16 && vertices.position_format == 0x42);
     }

@@ -2,16 +2,68 @@
     <uses-feature android:name="android.hardware.vulkan.version" android:version="0x00403000" android:required="true" />
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
     <uses-feature android:name="android.hardware.gamepad" android:required="false" />
-    <application android:label="Grabbed by the Ghoulies" android:theme="@android:style/Theme.Material.Light.NoActionBar" android:allowBackup="false" android:hasCode="true">
-        <activity android:name=".LauncherActivity" android:exported="true"
-            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|uiMode">
+    <uses-feature android:name="android.software.leanback" android:required="false" />
+    <!-- JobService: a copy or a build that goes on with the app out of the front, and its notification. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- The game's rumble, by the phone itself while it is played with the on-screen controls. -->
+    <uses-permission android:name="android.permission.VIBRATE" />
+    <!-- LauncherActivity.choose looks at what would open these. -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.OPEN_DOCUMENT" />
+            <category android:name="android.intent.category.OPENABLE" />
+            <data android:mimeType="*/*" />
+        </intent>
+        <intent><action android:name="android.intent.action.OPEN_DOCUMENT_TREE" /></intent>
+        <intent>
+            <action android:name="android.intent.action.CREATE_DOCUMENT" />
+            <category android:name="android.intent.category.OPENABLE" />
+            <data android:mimeType="*/*" />
+        </intent>
+        <intent><action android:name="android.intent.action.TTS_SERVICE" /></intent>  <!-- Voice -->
+    </queries>
+    <!-- hasFragileUserData: Android offers to keep the saves when the app is uninstalled. -->
+    <application android:label="@string/app_name" android:icon="@mipmap/ic_launcher" android:banner="@drawable/banner" android:theme="@style/App"
+        android:appCategory="game" android:localeConfig="@xml/languages" android:allowBackup="false" android:hasFragileUserData="true" android:hasCode="true">
+        <activity android:name=".LauncherActivity" android:exported="true" android:launchMode="singleTop"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
+                <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
+            </intent-filter>
+            <!-- A disc image opened with the app from a file manager, or shared to it. -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="application/x-iso9660-image" />
+                <data android:mimeType="application/x-cd-image" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="application/octet-stream" />
             </intent-filter>
         </activity>
+        <activity android:name=".TouchLayoutActivity" android:exported="false" android:screenOrientation="sensorLandscape"
+            android:theme="@android:style/Theme.NoTitleBar.Fullscreen"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation" />
+        <!-- Every change of the device's set-up that SDL's own activity handles: one that isn't here
+             makes the activity again, which ends the game. -->
         <activity android:name=".GameActivity" android:exported="false" android:screenOrientation="sensorLandscape" android:process=":game"
-            android:configChanges="keyboard|keyboardHidden|orientation|screenLayout|screenSize|smallestScreenSize|uiMode|navigation|density"
+            android:configChanges="keyboard|keyboardHidden|orientation|screenLayout|screenSize|smallestScreenSize|uiMode|navigation|density|layoutDirection|locale|fontScale|fontWeightAdjustment|grammaticalGender|touchscreen|colorMode|mcc|mnc"
+            android:preferMinimalPostProcessing="true"
             android:theme="@android:style/Theme.NoTitleBar.Fullscreen" />
+        <service android:name=".JobService" android:exported="false" android:foregroundServiceType="dataSync" />
+        <provider android:name=".GameFiles" android:authorities="${applicationId}.files" android:exported="true"
+            android:grantUriPermissions="true" android:permission="android.permission.MANAGE_DOCUMENTS">
+            <intent-filter>
+                <action android:name="android.content.action.DOCUMENTS_PROVIDER" />
+            </intent-filter>
+        </provider>
     </application>
 </manifest>

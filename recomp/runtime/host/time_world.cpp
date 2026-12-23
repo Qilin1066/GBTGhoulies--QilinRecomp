@@ -2,7 +2,7 @@
 // for what goes by the frame instead of by time in the game's scenes and
 // their characters, and so changes with the frame rate. qilin lift hooks
 // the functions from game.hpp's kTimeWorldHooks. At the original frame rate
-// nothing here acts.
+// nothing here acts but the camera_shake setting.
 #include <algorithm>
 #include <bit>
 #include <cstdint>
@@ -79,6 +79,32 @@ void beat_camera_end(const rt::Mem& m) {
     j.left = ldf(m, j.scene + kJoltLeft);
 }
 
+// The jolt made weaker (camera_shake). Its strength is four times what is left
+// of its time once the frame's step is off it, so the call is given as much
+// time as leaves that share of it, and the scene its own time back after.
+constexpr uint32_t kTimeScale = 0x4312C4, kStopped = 0x4312DC;  // the game's speed; above 0: its time stands still
+struct Softer {
+    uint32_t scene = 0;
+    float left = 0;  // what the original leaves
+};
+thread_local Softer t_softer;
+
+void soften_begin(const rt::Mem& m, uint32_t scene) {
+    t_softer = {};
+    const auto* settings = host::d3d_config().settings;
+    const float left = ldf(m, scene + kJoltLeft);
+    if (!settings || settings->camera_shake >= 100 || !(left > 0)) return;
+    const float step = ldf(m, kStopped) > 0 ? 0.0f : ldf(m, kTimeStep) * ldf(m, kTimeScale);
+    t_softer = {scene, left - step};
+    const float share = std::max(left - step, 0.0f) * float(settings->camera_shake) / 100;
+    rt::st32(m, scene + kJoltLeft, std::bit_cast<uint32_t>(step + share), 0);
+}
+
+void soften_end(const rt::Mem& m) {
+    const Softer was = std::exchange(t_softer, {});
+    if (was.scene) rt::st32(m, was.scene + kJoltLeft, std::bit_cast<uint32_t>(was.left), 0);
+}
+
 }  // namespace
 
 // The hooks are in the USA's layout only (Europe's is the same), as the
@@ -86,11 +112,13 @@ void beat_camera_end(const rt::Mem& m) {
 bool time_world_begin(rt::Context& c, uint32_t fn) {
     if (fn != kBeatCamera) return false;
     beat_camera_begin(rt::Mem{c.mem, c.mem_size}, c.eax);
+    soften_begin(rt::Mem{c.mem, c.mem_size}, c.eax);
     return true;
 }
 
 bool time_world_end(rt::Context& c, uint32_t fn) {
     if (fn != kBeatCamera) return false;
+    soften_end(rt::Mem{c.mem, c.mem_size});
     beat_camera_end(rt::Mem{c.mem, c.mem_size});
     return true;
 }

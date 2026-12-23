@@ -36,11 +36,13 @@ void stf(const rt::Mem& m, uint32_t a, float v) { rt::st32(m, a, std::bit_cast<u
 // step that equals what's left does (the transition opened at 0x12BD2C
 // starts at 1/60, so a first step of 1/60 left the game on its loading
 // screen). Landing on zero counts as just past it here, which is what a step
-// a hair larger would give; nothing else changes.
+// a hair larger would give; nothing else changes. With quick_transitions it
+// runs down three times as fast.
 float count_down(const rt::Mem& m, uint32_t obj) {
     float t = ldf(m, obj + 8);
     if (t > 0.0f) {
-        t -= ldf(m, host::layout_address(kTimeStep));
+        const auto* settings = host::d3d_config().settings;
+        t -= ldf(m, host::layout_address(kTimeStep)) * (settings && settings->quick_transitions ? 3.0f : 1.0f);
         if (t == 0.0f) t = -1e-20f;
         stf(m, obj + 8, t);
     }
@@ -547,10 +549,14 @@ void camera_viewport(rt::Context& c, const rt::Mem& m) {
 // its hundredth, what that much time shouldn't have cost it.
 constexpr uint32_t kFadeMarks = 0x1162F0, kMarkCount = 0x5462F0, kFirstMark = 0x5462F8, kMarkLoss = 0x32B124;
 
+constexpr uint32_t kGameSpeed = 0x4312C4;  // what the game multiplies the step by
+
 // The frame's time step in the console's (a thirtieth of a second): 1 for
 // one that long or longer, which the game's own numbers are right for.
 float console_steps(const rt::Mem& m) {
-    const float step = ldf(m, kTimeStep);
+    const float step = ldf(m, kTimeStep), speed = ldf(m, kGameSpeed);
+    // (Slower than its own by game_speed only: comfort.cpp.)
+    if (speed > 0 && speed < 1) return step >= 0 ? std::min(step * 30.0f * speed, 1.0f) : 1.0f;
     return step >= 0 && step < 0.033f ? step * 30.0f : 1.0f;
 }
 
@@ -595,7 +601,7 @@ void step_cloths_begin(const rt::Mem& m, uint32_t esp) {
     if (t_cloth_steps == 1.0f) return;
     // The step as the original's caller makes it, for the console's time
     // step (none while the game's time is stopped).
-    if (ldf(m, esp + 4) != 0) stf(m, esp + 4, std::min(ldf(m, 0x4312C4) / 30.0f, 1.0f / 60.0f) * 7.2f * t_cloth_steps);
+    if (ldf(m, esp + 4) != 0) stf(m, esp + 4, 7.2f / 60.0f * t_cloth_steps);
 }
 
 void move_cloth_begin(const rt::Mem& m, uint32_t cloth) {

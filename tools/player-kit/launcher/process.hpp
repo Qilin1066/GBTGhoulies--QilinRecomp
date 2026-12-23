@@ -7,6 +7,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <expected>
 #include <filesystem>
 #include <string>
@@ -84,8 +85,15 @@ public:
     // Waits for the end; the exit code (on Linux and macOS a death by a
     // signal is 128 + the signal, as shells report it).
     unsigned long wait();
+    // After wait(): the most memory it (and what it started) used at once, in
+    // bytes; 0 where the system didn't say. Windows: build tools only.
+    std::uint64_t peak_memory() const;
     // Ends it now (and, for a build tool, what it started).
     void terminate();
+#if !defined(_WIN32)
+    // Asks it to end by itself (SIGTERM): the game closes as from its window, its saves settled.
+    void ask_to_end();
+#endif
 
 private:
 #if defined(_WIN32)
@@ -98,15 +106,17 @@ private:
     int pid_ = -1;
     bool done_ = false;
     unsigned long code_ = 0;
+    std::uint64_t peak_ = 0;
 #endif
 };
 
-// Starts and waits: the exit code, or why it couldn't start.
-std::expected<unsigned long, std::string> run(const Command& command);
+// Starts and waits: the exit code, or why it couldn't start. `peak`: its
+// peak_memory(), if wanted.
+std::expected<unsigned long, std::string> run(const Command& command, std::uint64_t* peak = nullptr);
 
 // Reap the child before returning, so the caller can remove its staging files.
 inline std::expected<unsigned long, std::string> run(const Command& command, const std::atomic<bool>* cancel) {
-    if (!cancel) return run(command);
+    if (!cancel) return run(command, static_cast<std::uint64_t*>(nullptr));
     if (cancel->load()) return std::unexpected("stopped");
     auto process = Process::start(command);
     if (!process) return std::unexpected(process.error());

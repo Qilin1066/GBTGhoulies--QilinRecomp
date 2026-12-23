@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <initializer_list>
 #include <set>
+#include <string_view>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -21,6 +22,12 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#endif
+#if defined(__linux__) && !defined(__ANDROID__)
+#include <cerrno>
+#include <unistd.h>
+
+#include "linux_pads.hpp"
 #endif
 
 namespace qilin::platform {
@@ -50,6 +57,8 @@ struct XInputApi {
     bool present[4] = {};
     std::chrono::steady_clock::time_point checked[4] = {};
     bool said[4] = {};
+    XiVibration sent[4] = {};
+    bool sent_any[4] = {};  // `sent` is what the slot's motors have (not after a new connection)
     XInputApi() {
         for (const char* dll : {"XInput1_4.dll", "XInput1_3.dll", "XInput9_1_0.dll"}) {
             const HMODULE lib = LoadLibraryExA(dll, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -75,6 +84,7 @@ struct XInputApi {
             std::printf("qilin_run: controller %u: Windows' XInput slot %u, read directly (SDL didn't list it)\n", slot + 1, slot + 1);
         } else if (was && !present[slot]) {
             said[slot] = false;
+            sent_any[slot] = false;
             std::printf("qilin_run: controller %u removed\n", slot + 1);
         }
         return present[slot];
@@ -84,9 +94,13 @@ struct XInputApi {
         if (!set_state || slot >= 4) return false;
         XiState state{};
         if (!present[slot] && !read(slot, &state)) return false;
+        // The game sets its motors every frame: only a change is a command to the controller.
+        if (sent_any[slot] && sent[slot].left == left && sent[slot].right == right) return true;
         XiVibration vibration{left, right};
         const DWORD result = set_state(slot, &vibration);
         if (result == ERROR_DEVICE_NOT_CONNECTED) present[slot] = false;
+        sent[slot] = vibration;
+        sent_any[slot] = result == ERROR_SUCCESS;
         return result == ERROR_SUCCESS;
     }
 
@@ -94,7 +108,7 @@ struct XInputApi {
         if (!set_state) return;
         XiVibration zero{};
         for (uint32_t slot = 0; slot < 4; ++slot)
-            if (present[slot]) set_state(slot, &zero);
+            if (present[slot]) set_state(slot, &zero), sent_any[slot] = false;
     }
 };
 XInputApi& xinput() {
@@ -106,8 +120,18 @@ XInputApi& xinput() {
 // Two inputs on one stick axis (controller and keyboard): the larger push wins.
 int16_t stronger(int16_t a, int16_t b) { return std::abs(int(a)) >= std::abs(int(b)) ? a : b; }
 
+// Another device's state added to `s`: a button on either, the larger push.
+void merge(PadState& s, const PadState& other) {
+    s.buttons |= other.buttons;
+    for (int i = 0; i < 8; ++i) s.analog[i] = std::max(s.analog[i], other.analog[i]);
+    for (int i = 0; i < 4; ++i) s.thumbs[i] = stronger(s.thumbs[i], other.thumbs[i]);
+    s.connected = s.connected || other.connected;
+}
+
 // Keys a test run holds (hold_key), by scancode.
 std::array<bool, SDL_SCANCODE_COUNT> g_held{};
+
+constexpr std::string_view kTouchName = "On-screen controls";  // TouchPad.java's
 
 // The controls that are the Xbox controller's digital buttons, and its analog ones.
 constexpr std::pair<Control, uint16_t> kButtons[] = {
@@ -124,7 +148,9 @@ void halves(PadInputs& in, Control negative, Control positive, int v) {
 }
 
 // The keyboard, as a controller, by the settings' keys (docs/input.md has the defaults).
-PadState keyboard(const std::array<std::vector<int>, kControlCount>& keys, bool focused, std::atomic<bool>& alt_enter) {
+// `mouse`: the mouse's buttons down, which the keys can name too (key_code).
+PadState keyboard(const std::array<std::vector<int>, kControlCount>& keys, const std::vector<int>& walk, uint32_t mouse, bool focused,
+                  std::atomic<bool>& alt_enter) {
     PadState k;
     int key_count = 0;
     const bool* key = focused ? SDL_GetKeyboardState(&key_count) : nullptr;
@@ -138,13 +164,15 @@ PadState keyboard(const std::array<std::vector<int>, kControlCount>& keys, bool 
     if (!enter) alt_enter.store(false, std::memory_order_relaxed);
     else if (alt) alt_enter.store(true, std::memory_order_relaxed);
     const bool not_start = alt_enter.load(std::memory_order_relaxed);
-    auto down = [&](Control c) {
-        return std::ranges::any_of(keys[c], [&](int s) {
+    auto any_down = [&](const std::vector<int>& list) {
+        return std::ranges::any_of(list, [&](int s) {
+            if (s > SDL_SCANCODE_COUNT && s < SDL_SCANCODE_COUNT + 32) return focused && (mouse >> (s - SDL_SCANCODE_COUNT) & 1) != 0;
             if (s <= SDL_SCANCODE_UNKNOWN || s >= SDL_SCANCODE_COUNT) return false;
             if (not_start && s == SDL_SCANCODE_RETURN && !g_held[static_cast<size_t>(s)]) return false;
             return (key && s < key_count && key[s]) || g_held[static_cast<size_t>(s)];
         });
     };
+    auto down = [&](Control c) { return any_down(keys[c]); };
     auto axis = [&](Control neg, Control pos) { return int16_t((down(pos) ? 32767 : 0) - (down(neg) ? 32767 : 0)); };
     for (const auto& [c, bit] : kButtons)
         if (down(c)) k.buttons |= bit;
@@ -154,7 +182,25 @@ PadState keyboard(const std::array<std::vector<int>, kControlCount>& keys, bool 
     k.thumbs[1] = axis(kCtlLeftStickDown, kCtlLeftStickUp);
     k.thumbs[2] = axis(kCtlRightStickLeft, kCtlRightStickRight);
     k.thumbs[3] = axis(kCtlRightStickDown, kCtlRightStickUp);
+    if ((k.thumbs[0] || k.thumbs[1]) && any_down(walk)) k.thumbs[0] /= 2, k.thumbs[1] /= 2;
     return k;
+}
+
+// A key's name as a scancode, or past them (SDL_SCANCODE_COUNT + n) the
+// mouse's button n; 0 for no key.
+int key_code(const std::string& name) {
+    if (const uint32_t button = mouse_button_from_name(name)) return SDL_SCANCODE_COUNT + int(button);
+    return int(SDL_GetScancodeFromName(name.c_str()));
+}
+
+// What is pressed in `s`: the digital buttons' bits and above them (16 up)
+// the analog ones'. (Above 30 of 255: XInput's own trigger threshold, so a
+// trigger resting a little pressed counts as let go.)
+uint32_t held_bits(const PadState& s) {
+    uint32_t held = s.buttons;
+    for (uint32_t i = 0; i < 8; ++i)
+        if (s.analog[i] > 30) held |= 0x10000u << i;
+    return held;
 }
 
 #ifdef _WIN32
@@ -185,7 +231,7 @@ bool xinput_inputs(uint32_t port, PadInputs& in) {
 
 PadState map_pad(const PadInputs& in, const PadMap& pad, uint16_t held) {
     PadState s;
-    auto value = [&](Control c) { return pad[c] < kControlCount ? std::clamp(in[pad[c]], 0, 32768) : 0; };
+    auto value = [&](Control c) { return uint32_t(pad[c]) < kPadInputCount ? std::clamp(in[pad[c]], 0, 32768) : 0; };
     // Pressed from halfway, let go below three eighths (a stick or trigger
     // given a button): at one line, one resting near it pressed and let go
     // from frame to frame and skipped a menu's cursor along.
@@ -234,13 +280,43 @@ bool Input::start() {
         else say_unknown(uint32_t(sticks[k]));
     }
     SDL_free(sticks);
+#if defined(__linux__) && !defined(__ANDROID__)
+    for (const std::string& name : refused_pads())
+        std::printf("qilin_run: %s is connected, but this account may not read it, so it isn't used; the steam-devices package has the udev "
+                    "rules that allow it\n", name.c_str());
+#endif
     return true;
 }
+
+#if defined(__linux__) && !defined(__ANDROID__)
+const std::vector<std::string>& Input::refused_pads() {
+    if (const uint64_t now = SDL_GetTicks(); refused_at_ && now - refused_at_ < 3000) return refused_;
+    refused_at_ = std::max<uint64_t>(SDL_GetTicks(), 1);
+    refused_.clear();
+    std::string list;
+    if (std::FILE* const f = std::fopen("/proc/bus/input/devices", "r")) {  // (no size to read it by)
+        char part[4096];
+        for (size_t got; (got = std::fread(part, 1, sizeof part, f)) > 0;) list.append(part, got);
+        std::fclose(f);
+    }
+    for (const ListedPad& pad : listed_pads(list))
+        if (access(("/dev/input/" + pad.event).c_str(), R_OK) != 0 && errno == EACCES && std::ranges::find(refused_, pad.name) == refused_.end())
+            refused_.push_back(pad.name);
+    if (refused_.empty()) return refused_;
+    // (One SDL reads another way, through its hidraw device, is there all the same.)
+    int count = 0;
+    SDL_JoystickID* const sticks = SDL_GetJoysticks(&count);
+    if (count > 0) refused_.clear();
+    SDL_free(sticks);
+    return refused_;
+}
+#endif
 
 Input::~Input() {
     stop_rumble();
     for (Port& p : ports_)
         if (p.pad) SDL_CloseGamepad(p.pad);
+    if (touch_) SDL_CloseGamepad(touch_);
     if (started_) SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
 }
 
@@ -265,6 +341,15 @@ int Input::add_mappings(const std::filesystem::path& file) {
 }
 
 void Input::attach(uint32_t id) {
+    if (const char* name = SDL_GetJoystickNameForID(SDL_JoystickID(id)); name && std::string_view(name) == kTouchName) {
+        if (touch_) return;
+        touch_ = SDL_OpenGamepad(SDL_JoystickID(id));
+        if (!touch_) return;
+        touch_id_ = id;
+        ports_[0].sent_left = ports_[0].sent_right = 0;
+        std::printf("qilin_run: on-screen controls, with controller 1\n");
+        return;
+    }
     for (const Port& p : ports_)
         if (p.id == id) return;
     for (uint32_t n = 0; n < kPorts; ++n) {
@@ -281,9 +366,14 @@ void Input::attach(uint32_t id) {
 #ifdef _WIN32
         if (switching_from_fallback) xinput().stop_rumble();
 #endif
+        if (n == 0 && touch_) SDL_RumbleGamepad(touch_, 0, 0, 0);  // the controller's motors now, not the phone's
         p.id = id;
         std::erase(unused_, id);
         p.left = p.right = 0;
+        char kind[16];
+        std::snprintf(kind, sizeof kind, "%04x:%04x", unsigned(SDL_GetGamepadVendor(p.pad)), unsigned(SDL_GetGamepadProduct(p.pad)));
+        p.kind = SDL_GetGamepadVendor(p.pad) ? kind : "";
+        if (gyro_ != Settings::Gyro::Off) listen_to_gyro(p.pad);
         SDL_SetGamepadPlayerIndex(p.pad, int(n));  // the player light, where the controller has one
         const char* name = SDL_GetGamepadName(p.pad);
         std::printf("qilin_run: controller %u: %s\n", n + 1, name ? name : "(unnamed)");
@@ -298,6 +388,11 @@ void Input::attach(uint32_t id) {
 }
 
 void Input::detach(uint32_t id) {
+    if (touch_ && id == touch_id_) {
+        SDL_CloseGamepad(touch_);
+        touch_ = nullptr, touch_id_ = 0;
+        return;
+    }
     std::erase(unused_, id);
     for (uint32_t n = 0; n < kPorts; ++n) {
         Port& p = ports_[n];
@@ -305,6 +400,9 @@ void Input::detach(uint32_t id) {
         SDL_RumbleGamepad(p.pad, 0, 0, 0);
         SDL_CloseGamepad(p.pad);
         p = Port{};
+        // A control it had switched to stay on stayed on without it, and for
+        // the next controller. (Port 1's may be the keyboard's: pressed again there.)
+        forget_buttons(n);
         std::printf("qilin_run: controller %u removed\n", n + 1);
         // A pad ignored while all four ports were occupied can now take the
         // vacancy. Existing pads keep their ports; no replug is required.
@@ -324,12 +422,101 @@ void Input::on_event(const SDL_Event& e) {
     if (e.type == SDL_EVENT_WINDOW_FOCUS_GAINED || e.type == SDL_EVENT_WINDOW_FOCUS_LOST) {
         focused_ = e.type == SDL_EVENT_WINDOW_FOCUS_GAINED;
         for (uint32_t n = 0; n < kPorts; ++n) apply_rumble(n);
+        if (!focused_) mouse_buttons_.store(0, std::memory_order_relaxed);
+    }
+    // The mouse's (a finger's on a touch screen, which SDL gives as the
+    // mouse's too, isn't: it works the menu).
+    if ((e.type == SDL_EVENT_MOUSE_BUTTON_DOWN || e.type == SDL_EVENT_MOUSE_BUTTON_UP) && e.button.which != SDL_TOUCH_MOUSEID && e.button.button < 32) {
+        const uint32_t bit = 1u << e.button.button;
+        if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN) mouse_buttons_.fetch_or(bit, std::memory_order_relaxed);
+        else mouse_buttons_.fetch_and(~bit, std::memory_order_relaxed);
+    }
+    if (e.type == SDL_EVENT_MOUSE_MOTION && mouse_stick_ && e.motion.which != SDL_TOUCH_MOUSEID) {
+        // 60 counts of quick movement are a full push at 100%.
+        const float gain = float(mouse_speed_) / 100.0f / 60.0f;
+        const std::lock_guard lock(mouse_mutex_);
+        settle_mouse(SDL_GetTicks());
+        mouse_x_ += e.motion.xrel * gain;
+        mouse_y_ -= e.motion.yrel * gain;
+        if (const float length = std::sqrt(mouse_x_ * mouse_x_ + mouse_y_ * mouse_y_); length > 1.0f) mouse_x_ /= length, mouse_y_ /= length;
     }
     if (!started_) return;
+    if (e.type == SDL_EVENT_GAMEPAD_SENSOR_UPDATE && e.gsensor.sensor == SDL_SENSOR_GYRO) {
+        const std::lock_guard lock(mouse_mutex_);
+        for (Port& p : ports_) {
+            if (!p.id || p.id != uint32_t(e.gsensor.which)) continue;
+            // SDL's axes: x to the right, y up, z towards the player; turning
+            // left and tilting up are positive.
+            const float now[2] = {-e.gsensor.data[1], e.gsensor.data[0]};
+            const uint64_t at = e.gsensor.timestamp;
+            const float passed = p.turned_at && at > p.turned_at ? std::min(float(at - p.turned_at) * 1e-9f, 0.1f) : 0.0f;
+            p.turned_at = std::max<uint64_t>(at, 1);
+            // Lying nearly still, what it reads is its own error, learnt over some seconds.
+            const bool still = std::abs(now[0] - p.still[0]) < 0.05f && std::abs(now[1] - p.still[1]) < 0.05f;
+            for (int i = 0; i < 2; ++i) {
+                if (still) p.still[i] = std::clamp(p.still[i] + (now[i] - p.still[i]) * std::min(passed / 3.0f, 1.0f), -0.2f, 0.2f);
+                p.turn[i] += (now[i] - p.still[i] - p.turn[i]) * (1.0f - std::exp(-passed / 0.015f));
+            }
+        }
+        return;
+    }
     if (e.type == SDL_EVENT_GAMEPAD_ADDED) attach(uint32_t(e.gdevice.which));
     else if (e.type == SDL_EVENT_JOYSTICK_ADDED) SDL_IsGamepad(e.jdevice.which) ? attach(uint32_t(e.jdevice.which)) : say_unknown(uint32_t(e.jdevice.which));
     else if (e.type == SDL_EVENT_GAMEPAD_REMOVED) detach(uint32_t(e.gdevice.which));
     else if (e.type == SDL_EVENT_JOYSTICK_REMOVED) std::erase(unknown_, uint32_t(e.jdevice.which)), detach(uint32_t(e.jdevice.which));
+}
+
+// The mouse's push since the last look: held for a moment, then let go
+// (kept, a mouse at rest would hold the stick where it last moved).
+void Input::settle_mouse(uint64_t now) const {
+    const float left = std::exp(-float(now - std::min(mouse_at_, now)) / 80.0f);
+    mouse_at_ = now;
+    mouse_x_ *= left, mouse_y_ *= left;
+    if (std::abs(mouse_x_) < 0.02f && std::abs(mouse_y_) < 0.02f) mouse_x_ = mouse_y_ = 0;
+}
+
+void Input::configure(const Settings& s) {
+    response_.own_right_zone = s.right_stick_deadzone.has_value();
+    response_.right_zone = std::min(s.right_stick_deadzone.value_or(0), 50u);
+    response_.outer = std::min(s.stick_outer, 30u);
+    response_.curve = std::clamp(s.stick_curve, 50u, 200u);
+    response_.trigger_zone = std::min(s.trigger_deadzone, 50u);
+    response_.trigger_full = std::clamp(s.trigger_full, 10u, 100u);
+    response_.direct = s.stick_direct;
+    stick_shift_ = s.stick_shift, gyro_button_ = s.gyro_button;
+    {
+        const std::lock_guard lock(hands_mutex_);
+        if (stick_keep_ != s.stick_keep || shift_stays_ != s.stick_shift_stays)  // (nothing stays on that no button ends)
+            for (SteadyHands& h : hands_) h.push = {}, h.shift = {};
+        stick_keep_ = s.stick_keep, shift_stays_ = s.stick_shift_stays;
+        shortest_press_ = std::min(s.shortest_press, 500u), ignore_repeats_ = std::min(s.ignore_repeats, 1000u);
+        steady_sticks_ = std::min(s.steady_sticks, 100u);
+    }
+    gyro_speed_ = std::clamp(s.gyro_speed, 10u, 400u);
+    own_pads_ = s.own_pads;
+    if (std::exchange(gyro_, s.gyro) != s.gyro)
+        for (const Port& p : ports_)
+            if (p.pad) listen_to_gyro(p.pad);
+    if (std::exchange(shared_, s.shared_controllers) != s.shared_controllers)
+        for (uint32_t n = 0; n < kPorts; ++n) forget_buttons(n), apply_rumble(n);
+    mouse_speed_ = std::clamp(s.mouse_speed, 10u, 400u);
+    if (std::exchange(mouse_stick_, s.mouse_stick) != s.mouse_stick) {
+        const std::lock_guard lock(mouse_mutex_);
+        mouse_x_ = mouse_y_ = 0;
+    }
+    walk_keys_.clear();
+    for (const std::string& name : s.walk_keys)
+        if (const int code = key_code(name)) walk_keys_.push_back(code);
+    uint32_t toggled = 0, repeated = 0;
+    const auto add = [&](Control c, uint32_t bit) {
+        if (s.hold[c] == Hold::Toggle) toggled |= bit;
+        if (s.hold[c] == Hold::Repeat) repeated |= bit;
+    };
+    for (const auto& [c, bit] : kButtons) add(c, bit);
+    for (const auto& [c, a] : kAnalog) add(c, 0x10000u << a);
+    // (A control no longer kept on is let go with the setting.)
+    for (auto& on : kept_on_) on.fetch_and(toggled, std::memory_order_relaxed);
+    toggled_ = toggled, repeated_ = repeated;
 }
 
 bool Input::any_sdl_pad() const {
@@ -339,13 +526,50 @@ bool Input::any_sdl_pad() const {
 }
 
 std::string Input::pad_name(uint32_t port) const {
-    if (port >= kPorts || !ports_[port].pad) return {};
-    const char* name = SDL_GetGamepadName(ports_[port].pad);
+    SDL_Gamepad* const pad = motors(port);
+    if (!pad) return {};
+    const char* name = SDL_GetGamepadName(pad);
     return name && *name ? name : "a controller";
 }
 
+std::string Input::pad_kind(uint32_t port) const { return port < kPorts ? ports_[port].kind : std::string(); }
+
+uint32_t Input::first_port() const {
+    for (uint32_t n = 0; n < kPorts; ++n)
+        if (ports_[n].pad) return n;
+    return 0;
+}
+
+const PadMap& Input::layout(uint32_t port) const {
+    const auto own = own_pads_.find(ports_[port].kind);
+    return own == own_pads_.end() ? pad_ : own->second;
+}
+
+void Input::forget_buttons(uint32_t port) {
+    pad_held_[port].store(0, std::memory_order_relaxed);
+    kept_on_[port].store(0, std::memory_order_relaxed);
+    toggle_down_[port].store(0, std::memory_order_relaxed);
+    const std::lock_guard lock(hands_mutex_);
+    hands_[port] = {};
+}
+
+void Input::listen_to_gyro(SDL_Gamepad* pad) const {
+    if (SDL_GamepadHasSensor(pad, SDL_SENSOR_GYRO)) SDL_SetGamepadSensorEnabled(pad, SDL_SENSOR_GYRO, gyro_ != Settings::Gyro::Off);
+}
+
+SDL_Gamepad* Input::motors(uint32_t port) const {
+    if (port >= kPorts) return nullptr;
+    return ports_[port].pad || port ? ports_[port].pad : touch_;
+}
+
 bool Input::uses(uint32_t id) const {
-    return std::ranges::any_of(ports_, [&](const Port& p) { return p.pad && p.id == id; });
+    return (touch_ && id == touch_id_) || std::ranges::any_of(ports_, [&](const Port& p) { return p.pad && p.id == id; });
+}
+
+void Input::touch(const PadInputs& pressed) {
+    const std::lock_guard lock(touched_mutex_);
+    touched_ = pressed;
+    touching_ = std::ranges::any_of(pressed, [](int32_t v) { return v != 0; });
 }
 
 uint32_t Input::connected_ports() const {
@@ -358,6 +582,7 @@ uint32_t Input::connected_ports() const {
 uint64_t Input::connection_id(uint32_t port) const {
     if (port >= kPorts) return 0;
     if (port == 0) return uint64_t(1) << 32;  // the keyboard is always on port 1, with whatever pad joins it
+    if (shared_) return 0;                    // (they are all on port 1)
     const Port& slot = ports_[port];
     if (slot.pad && SDL_GamepadConnected(slot.pad)) return slot.id;
 #ifdef _WIN32
@@ -369,10 +594,10 @@ uint64_t Input::connection_id(uint32_t port) const {
     return 0;
 }
 
-PadState Input::state(uint32_t port) const {
-    PadState s;
-    if (port >= kPorts) return s;
-    if (SDL_Gamepad* g = ports_[port].pad; g && SDL_GamepadConnected(g)) {
+namespace {
+// An SDL gamepad's own inputs, or false with none there.
+bool gamepad_inputs(SDL_Gamepad* g, PadInputs& in) {
+    if (g && SDL_GamepadConnected(g)) {
         auto axis = [&](SDL_GamepadAxis a) { return int(SDL_GetGamepadAxis(g, a)); };
         // Face buttons by position (SDL's south, east, west, north), so the
         // layout is the Xbox's on every controller; on Xbox pads they're A B X Y.
@@ -385,7 +610,13 @@ PadState Input::state(uint32_t port) const {
             {kCtlBack, SDL_GAMEPAD_BUTTON_BACK}, {kCtlUp, SDL_GAMEPAD_BUTTON_DPAD_UP}, {kCtlDown, SDL_GAMEPAD_BUTTON_DPAD_DOWN},
             {kCtlLeft, SDL_GAMEPAD_BUTTON_DPAD_LEFT}, {kCtlRight, SDL_GAMEPAD_BUTTON_DPAD_RIGHT},
             {kCtlLeftThumb, SDL_GAMEPAD_BUTTON_LEFT_STICK}, {kCtlRightThumb, SDL_GAMEPAD_BUTTON_RIGHT_STICK}};
-        PadInputs in{};
+        in = PadInputs{};
+        // The buttons an Xbox controller has none for, by ExtraInput.
+        static constexpr std::pair<uint32_t, SDL_GamepadButton> kSdlExtras[] = {
+            {kExtraPaddle1, SDL_GAMEPAD_BUTTON_RIGHT_PADDLE1}, {kExtraPaddle2, SDL_GAMEPAD_BUTTON_LEFT_PADDLE1},
+            {kExtraPaddle3, SDL_GAMEPAD_BUTTON_RIGHT_PADDLE2}, {kExtraPaddle4, SDL_GAMEPAD_BUTTON_LEFT_PADDLE2},
+            {kExtraTouchpad, SDL_GAMEPAD_BUTTON_TOUCHPAD}, {kExtraMisc, SDL_GAMEPAD_BUTTON_MISC1}};
+        for (const auto& [c, b] : kSdlExtras) in[c] = SDL_GetGamepadButton(g, b) ? 32767 : 0;
         for (const auto& [c, b] : kSdlButtons) in[c] = SDL_GetGamepadButton(g, b) ? 32767 : 0;
         in[kCtlLeftTrigger] = axis(SDL_GAMEPAD_AXIS_LEFT_TRIGGER);
         in[kCtlRightTrigger] = axis(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER);
@@ -394,45 +625,215 @@ PadState Input::state(uint32_t port) const {
         halves(in, kCtlLeftStickUp, kCtlLeftStickDown, axis(SDL_GAMEPAD_AXIS_LEFTY));
         halves(in, kCtlRightStickLeft, kCtlRightStickRight, axis(SDL_GAMEPAD_AXIS_RIGHTX));
         halves(in, kCtlRightStickUp, kCtlRightStickDown, axis(SDL_GAMEPAD_AXIS_RIGHTY));
-        s = map_pad(in, pad_, pad_held_[port].load(std::memory_order_relaxed));
-        s.connected = true;
+        return true;
     }
+    return false;
+}
+}  // namespace
+
+bool Input::own_inputs(uint32_t port, PadInputs& in) const {
+    if (port >= kPorts) return false;
+    const bool there = gamepad_inputs(ports_[port].pad, in);
+    if (PadInputs touched{}; port == 0 && gamepad_inputs(touch_, touched)) {  // the on-screen controls beside it: the stronger of the two
+        for (size_t i = 0; i < in.size(); ++i) in[i] = there ? std::max(in[i], touched[i]) : touched[i];
+        return true;
+    }
+    if (port == 0) {
+        const std::lock_guard lock(touched_mutex_);
+        if (touching_) {
+            for (size_t i = 0; i < in.size(); ++i) in[i] = there ? std::max(in[i], touched_[i]) : touched_[i];
+            return true;
+        }
+    }
+    if (there) return true;
 #ifdef _WIN32
     // No controller through SDL: Windows' XInput slot of the same number.
-    if (PadInputs in{}; !any_sdl_pad() && xinput_inputs(port, in)) {
-        s = map_pad(in, pad_, pad_held_[port].load(std::memory_order_relaxed));
-        s.connected = true;
-    }
+    if (!any_sdl_pad() && xinput_inputs(port, in)) return true;
 #endif
-    pad_held_[port].store(s.buttons, std::memory_order_relaxed);
-    if (stick_deadzone_) {  // the controller's sticks (not the keyboard's, added below)
-        stick_dead_zone(&s.thumbs[0], &s.thumbs[1], stick_deadzone_);
-        stick_dead_zone(&s.thumbs[2], &s.thumbs[3], stick_deadzone_);
+    return false;
+}
+
+PadState Input::respond(PadInputs in, uint16_t held, const PadMap& pad) const {
+    for (const Control c : {kCtlLeftTrigger, kCtlRightTrigger}) in[c] = trigger_response(in[c], response_.trigger_zone, response_.trigger_full);
+    // The controller's own sticks, before the layout: after it, with the
+    // sticks swapped, a worn right stick's dead zone was the left one's.
+    const auto stick = [&](Control up, uint32_t zone) {  // (each up, down, left, right)
+        const auto side = [&](uint32_t neg, uint32_t pos) { return int16_t(std::clamp(in[pos] - in[neg], -32768, 32767)); };
+        int16_t x = side(up + 2, up + 3), y = side(up + 1, up);
+        stick_response(&x, &y, response_.direct ? std::max(zone, 8u) : zone, response_.outer, response_.curve);
+        halves(in, Control(up + 2), Control(up + 3), x);
+        halves(in, Control(up + 1), up, y);
+    };
+    stick(kCtlLeftStickUp, stick_deadzone_);
+    stick(kCtlRightStickUp, response_.own_right_zone ? response_.right_zone : stick_deadzone_);
+    // One-handed: with the button held the left stick is the right one, and
+    // the button isn't also the control it would press.
+    if (stick_shift_ != kControlCount) {
+        const bool shifted = in[stick_shift_] >= 16384;
+        in[stick_shift_] = 0;
+        for (uint32_t way = 0; shifted && way < 4; ++way)
+            in[kCtlRightStickUp + way] = std::max(in[kCtlRightStickUp + way], std::exchange(in[kCtlLeftStickUp + way], 0));
     }
+    PadState s = map_pad(in, pad, held);
+    if (response_.direct)
+        for (int16_t& v : s.thumbs) v = past_game_zone(v);
+    return s;
+}
+
+PadState Input::mouse_and_keys() const {
+    PadState k = keyboard(keys_, walk_keys_, mouse_buttons_.load(std::memory_order_relaxed), focused_, alt_enter_);
+    if (mouse_stick_ && focused_) {
+        const std::lock_guard lock(mouse_mutex_);
+        settle_mouse(SDL_GetTicks());
+        // From 30% on, as the game takes it, but the way the mouse went: its
+        // dead zone on each axis bent a slanting move to the nearer one.
+        int16_t x = int16_t(std::lround(mouse_x_ * 32767.0f)), y = int16_t(std::lround(mouse_y_ * 32767.0f));
+        stick_dead_zone(&x, &y, 30);
+        k.thumbs[2] = stronger(k.thumbs[2], past_game_zone(x));
+        k.thumbs[3] = stronger(k.thumbs[3], past_game_zone(y));
+    }
+    return k;
+}
+
+bool Input::look(uint32_t port, PadInputs* own, PadState* read) const {
+    PadInputs in{};
+    if (!own_inputs(port, in)) return false;
+    if (own) *own = in;
+    if (read) *read = respond(in, 0, layout(port)), read->connected = true;
+    return true;
+}
+
+int Input::battery(uint32_t port) const {
+    if (port >= kPorts || !ports_[port].pad) return -1;
+    int percent = -1;
+    return SDL_GetGamepadPowerInfo(ports_[port].pad, &percent) == SDL_POWERSTATE_ON_BATTERY ? percent : -1;
+}
+
+void Input::make_first(uint32_t port) {
+    if (port == 0 || port >= kPorts || !ports_[port].pad) return;
+    std::swap(ports_[0], ports_[port]);
+    for (const uint32_t n : {0u, port}) {
+        forget_buttons(n);
+        if (!ports_[n].pad) continue;
+        SDL_SetGamepadPlayerIndex(ports_[n].pad, int(n));
+        std::printf("qilin_run: controller %u: %s now\n", n + 1, pad_name(n).c_str());
+    }
+    // The rumble asked for belongs to the port, not to the controller that was on it.
+    std::swap(ports_[0].left, ports_[port].left), std::swap(ports_[0].right, ports_[port].right);
+    apply_rumble(0), apply_rumble(port);
+}
+
+uint32_t Input::sticks_rest_at() const {
+    float most = 0;
+    for (uint32_t port = 0; port < kPorts; ++port) {
+        PadInputs in{};
+        if (!own_inputs(port, in)) continue;
+        for (const uint32_t first : {uint32_t(kCtlLeftStickUp), uint32_t(kCtlRightStickUp)}) {  // each up, down, left, right
+            const float x = float(in[first + 3] - in[first + 2]), y = float(in[first] - in[first + 1]);
+            most = std::max(most, std::sqrt(x * x + y * y));
+        }
+    }
+    return uint32_t(std::ceil(std::min(most / 32767.0f, 1.0f) * 100.0f));
+}
+
+// The controls set to stay on or to repeat. Without the focus nothing is
+// pressed and nothing changes: one that is on is on again with it.
+void Input::keep_and_repeat(uint32_t port, PadState& s) const {
+    if (!(toggled_ | repeated_) || !focused_) return;
+    const uint32_t held = held_bits(s);
+    uint32_t on = held;
+    if (toggled_) {
+        const uint32_t down = held & toggled_, pressed = down & ~toggle_down_[port].exchange(down, std::memory_order_relaxed);
+        on = (on & ~toggled_) | (kept_on_[port].fetch_xor(pressed, std::memory_order_relaxed) ^ pressed);
+    }
+    // Ten presses a second: 50 ms are at least one of the game's frames, at 30 a second too.
+    if (SDL_GetTicks() / 50 & 1) on &= ~repeated_;
+    const uint32_t changed = held ^ on;
+    s.buttons = uint16_t(s.buttons ^ (changed & 0xFFFF));
+    for (uint32_t i = 0; i < 8; ++i)
+        if (changed & (0x10000u << i)) s.analog[i] = (on & (0x10000u << i)) ? 255 : 0;
+}
+
+// The gyroscope's push on its stick, the larger of the two on each axis.
+void Input::add_turning(uint32_t port, bool wanted, PadState& s) const {
+    float x = 0, y = 0;
+    {
+        const std::lock_guard lock(mouse_mutex_);
+        const Port& p = ports_[port];
+        // (Readings that have stopped are no turning.)
+        if (!wanted || !p.turned_at || SDL_GetTicksNS() > p.turned_at + 100'000'000) return;
+        x = p.turn[0], y = p.turn[1];
+    }
+    if (std::sqrt(x * x + y * y) < 0.05f) return;  // (a hand's tremble)
+    // Three radians a second are a full push at 100%.
+    const float gain = float(gyro_speed_) / 100.0f / 3.0f;
+    x *= gain, y *= gain;
+    if (const float length = std::sqrt(x * x + y * y); length > 1.0f) x /= length, y /= length;
+    const int first = gyro_ == Settings::Gyro::Right ? 2 : 0;
+    s.thumbs[first] = stronger(s.thumbs[first], past_game_zone(int16_t(std::lround(x * 32767.0f))));
+    s.thumbs[first + 1] = stronger(s.thumbs[first + 1], past_game_zone(int16_t(std::lround(y * 32767.0f))));
+}
+
+PadState Input::pad_state(uint32_t port) const {
+    PadState s;
+    if (PadInputs in{}; own_inputs(port, in)) {
+        const std::lock_guard lock(hands_mutex_);
+        SteadyHands& hands = hands_[port];
+        if (steady_sticks_) {
+            const uint64_t now = SDL_GetTicks();
+            for (const auto& [up, stick] : {std::pair{kCtlLeftStickUp, &hands.left}, std::pair{kCtlRightStickUp, &hands.right}}) {
+                float x = float(in[up + 3] - in[up + 2]) / 32767.0f, y = float(in[up] - in[up + 1]) / 32767.0f;
+                stick->follow(&x, &y, now, steady_sticks_);
+                const auto whole = [](float v) { return int16_t(std::lround(std::clamp(v, -1.0f, 1.0f) * 32767.0f)); };
+                halves(in, Control(up + 2), Control(up + 3), whole(x));
+                halves(in, Control(up + 1), up, whole(y));
+            }
+        }
+        if (shift_stays_ && stick_shift_ != kControlCount) in[stick_shift_] = hands.shift.apply(in[stick_shift_] >= 16384) ? 32767 : 0;
+        // (The button that keeps the push isn't also the control it would press.)
+        const bool keep = stick_keep_ != kControlCount && std::exchange(in[stick_keep_], 0) >= 16384;
+        s = respond(in, pad_held_[port].load(std::memory_order_relaxed), layout(port));
+        s.connected = true;
+        pad_held_[port].store(s.buttons, std::memory_order_relaxed);
+        if (stick_keep_ != kControlCount) hands.push.apply(keep, &s.thumbs[0], &s.thumbs[1]);
+        if (gyro_ != Settings::Gyro::Off) add_turning(port, gyro_button_ == kControlCount || in[gyro_button_] >= 16384, s);
+    } else {
+        pad_held_[port].store(0, std::memory_order_relaxed);
+    }
+    return s;
+}
+
+PadState Input::state(uint32_t port) const {
+    PadState s;
+    if (port >= kPorts || (shared_ && port)) return s;
+    s = pad_state(port);
+    if (shared_)
+        for (uint32_t n = 1; n < kPorts; ++n) merge(s, pad_state(n));
+    if (!s.connected && port) kept_on_[port].store(0, std::memory_order_relaxed);  // (port 1's may be the keyboard's)
     if (!focused_) {  // connected, with nothing held (the keyboard's keys SDL has already let go)
         const bool connected = s.connected;
         s = PadState{};
         s.connected = connected;
     }
     if (port == 0) {
-        const PadState k = keyboard(keys_, focused_, alt_enter_);
+        merge(s, mouse_and_keys());
         s.connected = true;
-        s.buttons |= k.buttons;
-        for (int i = 0; i < 8; ++i) s.analog[i] = std::max(s.analog[i], k.analog[i]);
-        for (int i = 0; i < 4; ++i) s.thumbs[i] = stronger(s.thumbs[i], k.thumbs[i]);
     }
     if (uint32_t wait = wait_release_[port].load(std::memory_order_relaxed)) {
-        // (Above 30 of 255: XInput's own trigger threshold, so a trigger
-        // resting a little pressed counts as let go.)
-        uint32_t held = s.buttons;
-        for (uint32_t i = 0; i < 8; ++i)
-            if (s.analog[i] > 30) held |= 0x10000u << i;
-        wait &= held;
+        wait &= held_bits(s);
         wait_release_[port].store(wait, std::memory_order_relaxed);
         s.buttons = uint16_t(s.buttons & ~wait);
         for (uint32_t i = 0; i < 8; ++i)
             if (wait & (0x10000u << i)) s.analog[i] = 0;
     }
+    if (shortest_press_ || ignore_repeats_) {
+        const std::lock_guard lock(hands_mutex_);
+        const uint32_t refused = held_bits(s) & ~hands_[port].presses.taken(held_bits(s), SDL_GetTicks(), shortest_press_, ignore_repeats_);
+        s.buttons = uint16_t(s.buttons & ~refused);
+        for (uint32_t i = 0; i < 8; ++i)
+            if (refused & (0x10000u << i)) s.analog[i] = 0;
+    }
+    keep_and_repeat(port, s);
     return s;
 }
 
@@ -444,9 +845,8 @@ void Input::set_keys(const std::vector<std::string> (&names)[kControlCount]) {
     for (uint32_t c = 0; c < kControlCount; ++c) {
         keys_[c].clear();
         for (const std::string& n : names[c]) {
-            const SDL_Scancode s = SDL_GetScancodeFromName(n.c_str());
-            if (s != SDL_SCANCODE_UNKNOWN) {
-                keys_[c].push_back(int(s));
+            if (const int code = key_code(n)) {
+                keys_[c].push_back(code);
                 continue;
             }
             // Said once a name and control: the keys are set again with every
@@ -462,6 +862,7 @@ void Input::set_keys(const std::vector<std::string> (&names)[kControlCount]) {
 void Input::stop_rumble() {
     for (uint32_t n = 0; n < kPorts; ++n) {
         ports_[n].left = ports_[n].right = 0;
+        pulse_left_ = pulse_right_ = 0;
         apply_rumble(n, true);
     }
 #ifdef _WIN32
@@ -485,8 +886,12 @@ void Input::keep_rumbling() {
         test_until_ = 0;
         for (uint32_t n = 0; n < kPorts; ++n) apply_rumble(n);
     }
+    if (pulse_until_ && now >= pulse_until_) {
+        pulse_until_ = 0, pulse_left_ = pulse_right_ = 0;
+        for (uint32_t n = 0; n < kPorts; ++n) apply_rumble(n);
+    }
     for (uint32_t n = 0; n < kPorts; ++n)
-        if (const Port& p = ports_[n]; p.pad && p.sent_at && now - p.sent_at >= 30000) apply_rumble(n, true);
+        if (const Port& p = ports_[n]; motors(n) && p.sent_at && now - p.sent_at >= 30000) apply_rumble(n, true);
 }
 
 void Input::test_rumble() {
@@ -500,12 +905,20 @@ void Input::test_rumble() {
         return;
     }
 #endif
-    for (Port& p : ports_) {
-        if (!p.pad) continue;
-        SDL_RumbleGamepad(p.pad, speed, speed, kFor);
+    for (uint32_t n = 0; n < kPorts; ++n) {
+        Port& p = ports_[n];
+        SDL_Gamepad* const pad = motors(n);
+        if (!pad) continue;
+        SDL_RumbleGamepad(pad, speed, speed, kFor);
         p.sent_left = p.sent_right = 0;  // (it ends by itself: as at rest after)
         p.sent_at = 0;
     }
+}
+
+void Input::pulse(uint16_t left, uint16_t right, uint32_t ms) {
+    pulse_left_ = left, pulse_right_ = right;
+    pulse_until_ = SDL_GetTicks() + ms;
+    for (uint32_t n = 0; n < kPorts; ++n) apply_rumble(n);
 }
 
 bool Input::direct_pad(uint32_t port, PadInputs* out) const {
@@ -537,6 +950,33 @@ void stick_dead_zone(int16_t* x, int16_t* y, uint32_t percent) {
     *x = axis(fx), *y = axis(fy);
 }
 
+void stick_response(int16_t* x, int16_t* y, uint32_t percent, uint32_t outer, uint32_t curve) {
+    if (percent) stick_dead_zone(x, y, percent);
+    if ((!outer && curve == 100) || (!*x && !*y)) return;
+    // The outer zone is a part of the whole travel: of what is left past the inner one, more.
+    const float zone = float(std::min(percent, 50u)) / 100.0f, end = (1.0f - float(std::min(outer, 30u)) / 100.0f - zone) / (1.0f - zone);
+    const float fx = float(*x) / 32767.0f, fy = float(*y) / 32767.0f, length = std::sqrt(fx * fx + fy * fy);
+    // (A corner reaches past 1 on controllers whose sticks move in a square: left as far out as it was.)
+    float to = length / end;
+    if (to < 1.0f) to = std::pow(to, float(std::clamp(curve, 50u, 200u)) / 100.0f);
+    else to = std::max(1.0f, length);
+    const auto axis = [&](float v) { return int16_t(std::lround(std::clamp(v * to / length * 32767.0f, -32768.0f, 32767.0f))); };
+    *x = axis(fx), *y = axis(fy);
+}
+
+int16_t past_game_zone(int16_t v) {
+    if (!v) return 0;
+    const int32_t sent = 9800 + std::min(std::abs(int32_t(v)), 32767) * (32700 - 9800) / 32767;
+    return int16_t(v < 0 ? -sent : sent);
+}
+
+int32_t trigger_response(int32_t value, uint32_t zone, uint32_t full) {
+    if (!zone && full >= 100) return value;
+    const int32_t from = int32_t(std::min(zone, 50u)) * 32767 / 100;
+    const int32_t to = std::max(from + 32767 / 20, int32_t(std::clamp(full, 10u, 100u)) * 32767 / 100);  // (5% between them at least)
+    return int32_t(int64_t(std::clamp(value, from, to) - from) * 32767 / (to - from));
+}
+
 void Input::set_rumble(bool on) {
     if (rumble_on_ == on) return;
     rumble_on_ = on;
@@ -548,13 +988,17 @@ void Input::rumble(uint32_t port, uint16_t left, uint16_t right) {
     ports_[port].left = left;
     ports_[port].right = right;
     apply_rumble(port);
+    for (uint32_t n = 1; shared_ && !port && n < kPorts; ++n) apply_rumble(n);
 }
 
 void Input::apply_rumble(uint32_t port, bool again) {
     Port& slot = ports_[port];
     const bool rest = !rumble_on_ || !focused_ || rumble_paused_ != 0;
     const auto scale = [&](uint16_t speed) { return rest ? uint16_t(0) : uint16_t(uint32_t(speed) * rumble_strength_ / 100); };
-    const uint16_t left = scale(slot.left), right = scale(slot.right);
+    const Port& asked = shared_ ? ports_[0] : slot;  // (sharing, each feels what controller 1 does)
+    const bool first = &asked == &ports_[0];  // (a pulse is controller 1's)
+    const uint16_t left = scale(first ? std::max(asked.left, pulse_left_) : asked.left);
+    const uint16_t right = scale(first ? std::max(asked.right, pulse_right_) : asked.right);
 #ifdef _WIN32
     if (!any_sdl_pad()) {
         (void)again;  // (XInput's motors run until changed: nothing to ask again)
@@ -562,14 +1006,15 @@ void Input::apply_rumble(uint32_t port, bool again) {
         return;
     }
 #endif
-    if (!slot.pad || (!again && left == slot.sent_left && right == slot.sent_right)) return;
+    SDL_Gamepad* const pad = motors(port);
+    if (!pad || (!again && left == slot.sent_left && right == slot.sent_right)) return;
     // XInputSetState's motors run until the game sets them again (as the
     // XInput path above has them), so the rumble is held as long as SDL
     // allows (its longest, about 65 s), and asked for again before that
     // ends (keep_rumbling), rather than ending after 250 ms: a game that
     // starts the motors and stops them later felt only a tap.
     constexpr uint32_t kUntilChanged = 0xFFFF;
-    if (SDL_RumbleGamepad(slot.pad, left, right, kUntilChanged)) {
+    if (SDL_RumbleGamepad(pad, left, right, kUntilChanged)) {
         slot.sent_left = left;
         slot.sent_right = right;
         slot.sent_at = left || right ? std::max<uint64_t>(SDL_GetTicks(), 1) : 0;

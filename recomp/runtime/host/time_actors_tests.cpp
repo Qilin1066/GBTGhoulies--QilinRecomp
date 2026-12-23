@@ -272,6 +272,20 @@ void test_ripple(int rate) {
     CHECK(near(get(0x5462B0), 0.3f, 0.001f));
 }
 
+// Slowed to half by game_speed: what a second did takes two, at the original
+// frame rate as at any other.
+void test_slowed(int rate) {
+    broken_thing();
+    put(0x4312C4, 0.5f);
+    frames(2 * rate, rate, [] { run(0x3FB80, [] { fly(kPieces); }); });
+    CHECK(near(get(kPieces + 0x30), 15.0f, 0.01f) && near(get(kPieces + 0x34), 21.0f - 21.75f, 0.01f));
+    clear();
+    put(0x4312C4, 0.5f);
+    rt::st32(mem(), g_c.esp + 4, kThing, 0);
+    frames(2 * rate, rate, [] { run(0x6EA00, [] { add(kThing + 0x18, 0.06f), add(kThing + 0xC, 0.2f); }); });
+    CHECK(near(get(kThing + 0xC), 6.0f, 0.001f));
+}
+
 // At the console's step, and at any step with the original frame rate, the
 // originals' numbers stay to the bit.
 void test_untouched(float step) {
@@ -316,10 +330,12 @@ int main() {
         test_keys(rate);
         test_chances(rate);
         test_ripple(rate);
+        test_slowed(rate);
     }
     test_untouched(1.0f / 30.0f);
     test_untouched(1.0f / 15.0f);
     settings.frame_rate = platform::Settings::FrameRate::Original;
+    test_slowed(30);
     test_untouched(1.0f / 60.0f);
     if (failures) std::fprintf(stderr, "%d check(s) failed\n", failures);
     else std::printf("all time_actors tests passed\n");

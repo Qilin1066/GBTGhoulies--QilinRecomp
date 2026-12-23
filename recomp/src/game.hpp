@@ -214,6 +214,35 @@ inline const std::vector<uint32_t> kTimeMoreHooks = {
     0x0D9640,  // a menu screen drawn, with a picture that fades in once loaded
     0x0E62F0,  // another
     0x0DDF20,  // another
+    0x12C340,  // the screen between scenes, its wait before the picture goes under the text
+    0x0475B0,  // another screen, with the same wait
+};
+// The functions the comfort settings act at (comfort.cpp), in this layout
+// only too. (Its game speed is set at 0x33C80, one of kTimeActorHooks.)
+inline const std::vector<uint32_t> kComfortHooks = {
+    0x049650,  // one shake added to the camera's place or aim
+    0x13DD00,  // how far the triggers turn the camera
+    0x078840,  // where the camera has to be, round the player
+    0x0783A0,  // how far away, there
+    0x0784B0,  // how far it swings round by itself, there
+    0x130710,  // the player's health on the screen
+    0x021120,  // a hit's damage taken from someone's health
+    0x0F2920,  // the Grim Reaper's countdown
+    0x0584D0,  // a message's next state
+    0x0F2BB0,  // whether this is the story's first time through, asked by a cutscene that starts
+    0x084960,  // the scenes where buttons are pressed in time
+    0x086A40,  // whether the right button is pressed there
+    0x086B30,  // whether a wrong one is
+    0x03DF40,  // an effect started by its name: a scare's red flash
+    0x132290,  // the health, score and countdowns drawn
+};
+// The functions loading.cpp acts at: the reads, the disc-error screen, movies
+// and the opening, in this layout only too.
+inline const std::vector<uint32_t> kLoadingHooks = {
+    0x0E9E60,  // which file reads are done, once a frame
+    0x032700,  // the disc-error screen, which never ends
+    0x1071A0,  // a movie opened
+    0x1431B0,  // whether Start was pressed in the opening sequence
 };
 // A library's own data section holding tables of its functions: Bink's
 // blitter tables in BINKDATA point into the BINK… sections.
@@ -381,7 +410,7 @@ inline const std::vector<PinnedOnly> kRuntimePinned = {
     {"d3d.cpp: D3D's data (dirty-bit and state tables, push-buffer sizes, viewports, fog, shader constants)",
      {0x17F798, 0x17FAB8, 0x17FB78, 0x17FC28, 0x17FCF8, 0x17FD10, 0x17FD90, 0x180144, 0x180D50, 0x184360, 0x184478, 0x1845AC, 0x1845B0,
       0x203730, 0x203734, 0x20A148, 0x20A260, 0x32CF41, 0x32CF60, 0x32CF70, 0x32CF80, 0x434240}},
-    {"d3d.cpp, aspect.cpp: the game's display formats and widescreen flag", {0x42A460, 0x5077F8, 0x509703}},
+    {"d3d.cpp, aspect.cpp: the game's display formats and widescreen flag, the comic pages' widening", {0x42A460, 0x5077F8, 0x509703, 0x4231BC}},
     {"dsound.cpp: the HRTF lookup and DirectSound's stream vtables", {0x1E3B88, 0x1E34AC, 0x32B100, 0x20A028, 0x20A038}},
     {"game_fixes.cpp: the screen transitions' globals and calls", {0x12C830, 0x32B244, 0x39510, 0x431370, 0x5096C0, 0x510F80}},
     {"game_fixes.cpp: the projected shadows' functions and casters",
@@ -395,9 +424,15 @@ inline const std::vector<PinnedOnly> kRuntimePinned = {
       0x511B20, 0x4E60B8, 0x4E60BC, 0x5462B0}},
     {"time_ui.cpp: what goes by the frame, and its data",
      {0x109810, 0x1185E0, 0xFDDA0, 0xEE560, 0x11B7F0, 0x1301A0, 0x11E9C9, 0x5096C0, 0x4DEA58, 0x50E944, 0x50E94C, 0x509B7C, 0x510648,
-      0x51064C, 0x32B314, 0x433BE8, 0x433C60}},
+      0x51064C, 0x32B314, 0x433BE8, 0x433C60, 0x50E950, 0x50E948, 0x509B3C}},
     {"time_more.cpp: what counts frames, and its data",
-     {0x1137E0, 0xD9640, 0xE62F0, 0xDDF20, 0x5096C0, 0x4DEA58, 0x50E388}},
+     {0x1137E0, 0xD9640, 0xE62F0, 0xDDF20, 0x12C340, 0x475B0, 0x5096C0, 0x4312C4, 0x4DEA58, 0x50E388, 0x54632C, 0x546348}},
+    {"comfort.cpp: the functions the comfort settings act at, and their data",
+     {0x49650, 0x13DD00, 0x130710, 0x21120, 0x22089, 0xF2920, 0x584D0, 0xF2BB0, 0x84960, 0x86A40, 0x86B30, 0x3DF40, 0x132290, 0x33C80, 0x4312C4,
+      0x78840, 0x783A0, 0x784B0, 0x434014, 0x5493E0, 0x4E1C34, 0x4DE9AC, 0x511B38, 0x50DD80, 0x5077A8,
+      0x30F144, 0x50EA9C, 0x433BE8, 0x51248C, 0x50E768, 0x4EE1EC, 0x4EE1F0, 0x506C60, 0x433C14, 0x5122F0}},
+    {"loading.cpp: the reads, the disc-error screen, movies and the opening",
+     {0xE9E60, 0x32700, 0x1071A0, 0x1431B0, 0xF72D0, 0x506624, 0x4DEDAC, 0x54632C, 0x4DD8F8, 0x50E0B4, 0x510F5C}},
     {"story_skip.cpp: the scene loader's globals", {0x50E788, 0x510E58, 0x510ED9, 0x510F5C}},
 };
 

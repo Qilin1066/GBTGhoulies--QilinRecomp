@@ -3,7 +3,6 @@ package io.github.qilin1066.ghoulies;
 import android.content.Context;
 import java.io.File;
 import java.io.IOException;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import org.json.JSONException;
@@ -29,7 +28,7 @@ final class DeviceRecipe {
     // What the check said of the disc (another game, a part of it missing): the
     // message of its JSON answer, the log's last; empty when it gave none.
     private static String answer(Context context) throws IOException {
-        List<String> lines = Files.readAllLines(DeviceBuild.log(context).toPath());
+        List<String> lines = DeviceBuild.readLog(context);
         for (int i = lines.size() - 1; i >= 0; --i) {
             if (!lines.get(i).startsWith("{")) continue;
             try {

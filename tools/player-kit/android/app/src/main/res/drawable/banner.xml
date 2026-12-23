@@ -1,0 +1,14 @@
+<!-- Android TV's home screen shows this in place of the icon and the name. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="320dp" android:height="180dp" android:viewportWidth="320" android:viewportHeight="180">
+    <path android:fillColor="#1F4CA8" android:pathData="M0,0 H320 V180 H0 Z" />
+    <path android:fillColor="#F4F7FF" android:pathData="M34,56 L34,124 L88,90 Z" />
+    <path android:strokeColor="#F4F7FF" android:strokeWidth="4" android:pathData="M119.6,73 L106.6,73 L106.6,105 L119.6,105 L119.6,89 L113.1,89" />
+    <path android:strokeColor="#F4F7FF" android:strokeWidth="4" android:pathData="M130.6,71 L130.6,107 M143.6,71 L143.6,107 M130.6,89 L143.6,89" />
+    <path android:strokeColor="#F4F7FF" android:strokeWidth="4" android:pathData="M154.6,73 L167.6,73 L167.6,105 L154.6,105 Z" />
+    <path android:strokeColor="#F4F7FF" android:strokeWidth="4" android:pathData="M178.6,71 L178.6,105 L191.6,105 L191.6,71" />
+    <path android:strokeColor="#F4F7FF" android:strokeWidth="4" android:pathData="M202.6,71 L202.6,105 L215.6,105" />
+    <path android:strokeColor="#F4F7FF" android:strokeWidth="4" android:pathData="M233.1,71 L233.1,107" />
+    <path android:strokeColor="#F4F7FF" android:strokeWidth="4" android:pathData="M263.6,73 L250.6,73 L250.6,105 L263.6,105 M250.6,89 L261,89" />
+    <path android:strokeColor="#F4F7FF" android:strokeWidth="4" android:pathData="M287.6,73 L274.6,73 L274.6,89 L287.6,89 L287.6,105 L274.6,105" />
+</vector>

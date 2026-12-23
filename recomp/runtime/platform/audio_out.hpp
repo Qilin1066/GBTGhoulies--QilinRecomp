@@ -10,6 +10,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -19,17 +20,16 @@ namespace qilin::platform {
 
 class AudioOut {
 public:
-    AudioOut() = default;
+    AudioOut();
     AudioOut(const AudioOut&) = delete;
     AudioOut& operator=(const AudioOut&) = delete;
     // Opens a playback device for `channels` channels at `rate`:
-    // 2 (stereo) or 6 (5.1: front left, right, centre, LFE, back left,
-    // right), or 0 for the device's own (6 where it has that many). False
+    // 2 (stereo), or 0 or 6 for as many as the device has (channels()). False
     // (with a message printed) where there's no sound device; the game then
     // runs silent and retries during mixing.
     // `device` names a playback device (as playback_devices lists them).
     // An empty or unavailable selection uses the system's default. SDL
-    // follows changes to that default. Retries keep the mixer's layout.
+    // follows changes to that default, and the layout follows the device.
     // An active stream accepts repeated requests only for the same configuration.
     bool start(uint32_t rate, uint32_t channels, const std::string& device = {});
     // Another device or layout (as start's) from now on, for the settings
@@ -41,19 +41,47 @@ public:
     static std::vector<std::string> playback_devices();
     ~AudioOut();
 
-    // Interleaved float frames, in the channel order given to start().
+    // Interleaved float frames of channels() channels.
     void push(const float* frames, uint32_t count);
 
-    // Before a mixer catch-up: after a long stall, discard stale output and
-    // play only the last cushion of newly mixed frames. Captures are separate.
+    // The device lost, back, changed or slow to open is dealt with here, so
+    // before each mix; channels() may be another after it. Opening one never
+    // holds the caller up.
+    void look_after();
+    // Before a mixer catch-up of so many frames: looks after the device, and
+    // after a long stall discards stale output and plays only the last
+    // cushion of newly mixed frames. Captures are separate.
     void prepare_catch_up(uint64_t frames);
+    // The sound stops here for a while (the menu opens): the last frame
+    // brought down to silence behind what's queued. Cut off where the wave
+    // happened to be, it was a click.
+    void settle();
+    // How long a cushion is held queued, 20-200 ms: less is a shorter delay,
+    // more rides out a busy computer.
+    void select_cushion(uint32_t ms);
+    // The calling thread ahead of ordinary ones: the mixer's, which misses
+    // its turn otherwise when every processor is busy.
+    static void raise_thread_priority();
     // Silence up to the cushion, where the queue has run short of it: when
     // the mix starts (DirectSoundCreate, seconds after the device opened)
     // and resumes after a pause, so the first blocks after don't arrive at
     // an empty queue and crackle while the slow trim rebuilds it.
     void prime();
 
+    // The layout to push: 2; 4 (front left, right, back left, right); 6 (front
+    // left, right, centre, LFE, back left, right); or 8, 5.1 with the side
+    // pair after it.
     uint32_t channels() const { return channels_; }
+    // Whether the game is to place its sounds for speakers all round.
+    bool surround() const { return asked_channels_ == 6 || channels_ >= 4; }
+    // For the settings menu: the device playing (empty: none), its own rate
+    // and channels (0: not known), and how it's going.
+    struct Status {
+        std::string device;
+        uint32_t rate = 0, channels = 0, kept_ms = 0;
+        uint64_t ran_dry = 0;
+    };
+    Status status() const;
     // For the sound log: frames queued for the device (-1 if unknown), and
     // the playback-rate trim.
     int queued_frames() const;
@@ -62,13 +90,23 @@ public:
     // output was unavailable, its queue was full, or a catch-up was stale.
     uint64_t pushed() const { return pushed_; }
     uint64_t dropped() const { return dropped_; }
+    // Times the device ran out of sound in the middle of it.
+    uint64_t ran_dry() const { return dry_; }
+    static constexpr uint32_t kNormalCushionMs = 60;  // two of the game's 30 Hz frames, with room
 
 private:
-    bool open(bool auto_layout);
-    void reopen();
-    bool open_device(uint32_t id, bool auto_layout);
+    struct Opening;
+    std::unique_ptr<Opening> opening_;  // an attempt under way, or just made
+    void ask(bool named_only);          // what to open, by the settings and what failed before
+    void ask_aside(bool named_only);    // ... opened on a thread of its own
+    void drop_opening();
+    bool take_opening();
+    bool reopen();
+    void note_device();
+    void follow_device();
     void close_device();
     void failed();
+    void note_dry(uint64_t now);
     uint64_t retry_at_ = 0, full_since_ = 0;
     uint64_t next_device_check_ = 0;
     uint32_t selected_device_id_ = 0;
@@ -79,11 +117,23 @@ private:
     std::string device_;
     ::SDL_AudioStream* stream_ = nullptr;
     uint32_t rate_ = 0, channels_ = 0;
+    std::string device_name_;
+    uint32_t device_rate_ = 0, device_channels_ = 0;
+    uint64_t opened_at_ = 0;
+    uint32_t stalls_ = 0;  // devices in a row that failed soon after they opened
     uint32_t asked_channels_ = 0;  // 0: the device's own
     uint32_t target_frames_ = 0;  // the cushion held queued
     float ratio_ = 1.0f;
     uint64_t pushed_ = 0, dropped_ = 0;
     uint64_t discard_ = 0;
+    uint64_t coming_ = 0;  // frames of this catch-up still to be pushed
+    uint32_t cushion_ms_ = kNormalCushionMs;
+    bool flowing_ = false;          // frames were pushed since the queue last began with silence: an empty one ran dry
+    uint32_t fade_in_ = 0;          // frames still to come in from silence
+    std::vector<float> last_;       // the last frame queued
+    std::vector<float> faded_;      // push's working copy
+    uint64_t dry_ = 0, dry_since_ = 0;
+    uint32_t dry_lately_ = 0;
 };
 
 }  // namespace qilin::platform

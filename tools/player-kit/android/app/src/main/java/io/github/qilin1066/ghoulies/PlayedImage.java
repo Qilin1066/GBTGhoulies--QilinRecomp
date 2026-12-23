@@ -1,0 +1,93 @@
+package io.github.qilin1066.ghoulies;
+
+import android.content.ContentResolver;
+import android.content.Context;
+import android.content.Intent;
+import android.content.UriPermission;
+import android.net.Uri;
+import android.os.ParcelFileDescriptor;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.util.List;
+
+// The disc played from the player's own image, without the gigabytes of a copy: the app's folder
+// for the disc then holds default.xbe (what the build reads), the disc's folders, empty, and a file
+// that says which document the rest is read from (the runtime's --game-image-fd).
+final class PlayedImage {
+    private static final String NAME = "played-from.image";
+
+    // Android's own providers of files on the device: their documents are plain files, which can be
+    // read anywhere at any time. An online storage's may be neither.
+    private static final List<String> LOCAL = List.of("com.android.externalstorage.documents",
+        "com.android.providers.downloads.documents", "com.android.providers.media.documents");
+
+    private PlayedImage() {}
+
+    static boolean local(Uri uri) {
+        return "file".equals(uri.getScheme()) || "content".equals(uri.getScheme()) && LOCAL.contains(uri.getAuthority());
+    }
+
+    // The document the disc in `folder` is read from; null for a disc that is all there.
+    static Uri of(File folder) {
+        Path file = folder.toPath().resolve(NAME);
+        if (!Files.isRegularFile(file)) return null;
+        try {
+            return Uri.parse(new String(Files.readAllBytes(file), StandardCharsets.UTF_8));
+        } catch (IOException e) {
+            return Uri.EMPTY;  // (not a copy all the same)
+        }
+    }
+
+    static ParcelFileDescriptor open(Context context, Uri uri) throws IOException {
+        try {
+            ParcelFileDescriptor file = context.getContentResolver().openFileDescriptor(uri, "r");
+            if (file != null && file.getStatSize() > 0) return file;
+            if (file != null) file.close();
+        } catch (RuntimeException e) {  // the permission taken back, a provider that fell over
+            throw new IOException(e);
+        }
+        throw new IOException(context.getString(R.string.image_unreadable));
+    }
+
+    // Whether that image is gone: deleted, renamed, or on a drive that isn't there.
+    static boolean missing(Context context, File folder) {
+        Uri uri = of(folder);
+        if (uri == null) return false;
+        try (ParcelFileDescriptor file = open(context, uri)) {
+            return false;
+        } catch (IOException e) {
+            return true;
+        }
+    }
+
+    // DiscImport.copy's counterpart: default.xbe and the empty folders.
+    static void link(Context context, Uri uri, File target, Job.Progress progress) throws IOException, InterruptedException {
+        progress.show(context.getString(R.string.reading_disc), -1);
+        try (ParcelFileDescriptor file = open(context, uri);
+             FileInputStream input = new FileInputStream(file.getFileDescriptor())) {
+            DiscSource disc = new XboxDisc(input.getChannel());
+            DiscImport.bootOnly(context, disc, target, progress);
+        }
+        Files.write(target.toPath().resolve(NAME), uri.toString().getBytes(StandardCharsets.UTF_8), StandardOpenOption.CREATE_NEW);
+    }
+
+    // The right to read a document again after a restart is kept for the one played from and no
+    // other: Android keeps a limited number of them. Not while a copy reads another.
+    static void dropOthers(Context context) {
+        Uri used = of(LauncherActivity.gameFolder(context));
+        ContentResolver resolver = context.getContentResolver();
+        for (UriPermission kept : resolver.getPersistedUriPermissions()) {
+            if (kept.getUri().equals(used)) continue;
+            try {
+                resolver.releasePersistableUriPermission(kept.getUri(), Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            } catch (SecurityException e) {
+                // Gone already.
+            }
+        }
+    }
+}

@@ -123,4 +123,18 @@ std::expected<void, std::string> make_desktop_shortcut(const Kit& kit) {
     return {};
 }
 
+void remove_desktop_shortcut(const Kit& kit) {
+    std::error_code ec;
+    if (has_desktop_shortcut(kit)) fs::remove(desktop_shortcut(kit), ec);
+}
+
+void repair_desktop_shortcut(const Kit& kit) {
+    const fs::path link = desktop_shortcut(kit);
+    std::error_code ec;
+    if (link.empty() || !fs::is_regular_file(link, ec)) return;
+    const Target target = target_of(link);
+    if (target.path.empty() || target.arguments != arguments_for(kit)) return;
+    if (fs::status(target.path, ec).type() == fs::file_type::not_found) (void)make_desktop_shortcut(kit);
+}
+
 }  // namespace qilin::launcher

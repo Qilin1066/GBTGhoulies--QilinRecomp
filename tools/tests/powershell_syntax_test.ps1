@@ -49,11 +49,16 @@ $tokens = $null
 $parseErrors = $null
 $script = [System.Management.Automation.Language.Parser]::ParseFile(
     (Join-Path $root "tools/build-ghoulies.ps1"), [ref]$tokens, [ref]$parseErrors)
-$helpers = @("Quote-GamePath", "Get-VsGenerator", "Test-DiscImage", "Read-GameSelection", "Test-SameFile", "Get-StaleCacheReason", "Invoke-Quietly", "Resolve-DiscFolder")
+$helpers = @("Quote-GamePath", "Get-VsGenerator", "Test-DiscImage", "Read-GameSelection", "Test-SameFile", "Test-Within", "Get-StaleCacheReason", "Invoke-Quietly", "Resolve-Disc", "Get-FailureHint", "Get-FirstErrors", "Get-PullFailure")
 foreach ($name in $helpers) {
     $definition = $script.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name }, $true)
     if (-not $definition) { throw "build-ghoulies.ps1 has no function $name" }
     . ([scriptblock]::Create($definition.Extent.Text))
+}
+# What -Clean and an extraction must leave alone: the disc, wherever under the folder it is.
+foreach ($case in @(@("a/b/disc.iso", "a/b", $true), @("a/b/", "a/b", $true), @("a/bc/disc.iso", "a/b", $false), @("a", "a/b", $false))) {
+    $at = [IO.Path]::GetTempPath()
+    if ((Test-Within (Join-Path $at $case[0]) (Join-Path $at $case[1])) -ne $case[2]) { throw "Test-Within $($case[0]) in $($case[1]) isn't $($case[2])" }
 }
 function Assert-Same($what, $got, $want) {
     if ($got -cne $want) { throw "${what}: got [$got], want [$want]" }
@@ -65,6 +70,15 @@ Assert-Same "Quote-GamePath folder" (Quote-GamePath 'D:\My Games\Ghoulies [USA]'
 Assert-Same "Get-VsGenerator 2022" (Get-VsGenerator "2022") "Visual Studio 17 2022"
 Assert-Same "Get-VsGenerator 2026" (Get-VsGenerator "2026") "Visual Studio 18 2026"
 Assert-Same "Get-VsGenerator unknown" (Get-VsGenerator "2019") ""
+# A failed step is told by its cause, and by its first error among other files' progress.
+$output = @("  chunk_01.cpp", "D:\g\chunk_07.cpp(12,3): fatal error C1060: compiler is out of heap space [D:\g\qilin_run.vcxproj]", "  chunk_08.cpp", "  0 errors: none")
+if (-not (Get-FailureHint ($output -join "`n")).Contains("memory")) { throw "Get-FailureHint: out of memory isn't told" }
+if (-not (Get-FailureHint "LINK : fatal error LNK1104: cannot open file 'D:\g\Release\qilin_run.exe'").Contains("in use")) { throw "Get-FailureHint: a file in use isn't told" }
+Assert-Same "Get-FailureHint unknown" (Get-FailureHint "chunk.cpp(1): error C2065: undeclared") ""
+Assert-Same "Get-FirstErrors" ((Get-FirstErrors $output 5) -join "|") $output[1]
+if (-not (Get-PullFailure "fatal: unable to access 'https://github.com/': Could not resolve host: github.com").Contains("internet")) { throw "Get-PullFailure: no connection isn't told" }
+if (-not (Get-PullFailure "error: Your local changes to the following files would be overwritten by merge:").Contains("changed")) { throw "Get-PullFailure: changed files aren't told" }
+if (-not (Get-PullFailure "fatal: Not possible to fast-forward, aborting.").Contains("commits")) { throw "Get-PullFailure: own commits aren't told" }
 $scratch = Join-Path ([IO.Path]::GetTempPath()) ("qilin-ps-test-" + [guid]::NewGuid().ToString("N") + " [1]")
 [IO.Directory]::CreateDirectory($scratch) | Out-Null
 try {
@@ -84,7 +98,8 @@ try {
     # default.xbe itself, given for its folder.
     $xbe = Join-Path $scratch "default.xbe"
     [IO.File]::WriteAllBytes($xbe, [byte[]]@(0))
-    Assert-Same "Resolve-DiscFolder default.xbe" (Resolve-DiscFolder $xbe) (Resolve-DiscFolder $scratch)
+    Assert-Same "Resolve-Disc default.xbe" (Resolve-Disc $xbe) (Resolve-Disc $scratch)
+    Assert-Same "Resolve-Disc image" (Resolve-Disc $image) $image
     # A build folder CMake would refuse: moved, or its Visual Studio gone.
     $cache = Join-Path $scratch "CMakeCache.txt"
     Assert-Same "Get-StaleCacheReason none" (Get-StaleCacheReason $scratch "C:\Ghoulies") ""

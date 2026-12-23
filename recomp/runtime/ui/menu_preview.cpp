@@ -6,11 +6,16 @@
 // BarbieWildHorseRescue-QilinRecomp's (the same in SimpsonsRoadRage--QilinRecomp).
 //
 //   qilin_menu_preview [--data-dir DIR] [--frames N] [--open-menu] [--hidden] [--gpu N]
+//                      [--size WxH] [--pictures DIR [--find WORDS]]
 //
 // --frames N stops after N frames (for checks without a person);
 // --open-menu opens the menu at start, as F1 would; --hidden never shows the
 // window (ctest's run: drawn and presented all the same, nothing on screen,
 // the focus left where it is).
+// --pictures DIR writes every page as the menu draws it, from its top to its
+// foot, to DIR as PNG files and stops: with the text size and language of the
+// settings file, in a window of --size, hidden. --find: the Find page alone,
+// with these words in it.
 #include <SDL3/SDL.h>
 
 #include <chrono>
@@ -27,6 +32,7 @@
 #include "gfx.hpp"
 #include "input.hpp"
 #include "menu.hpp"
+#include "menu_picture.hpp"
 #include "path.hpp"
 #include "settings.hpp"
 #include "window.hpp"
@@ -51,7 +57,12 @@ void apply(gfx::Renderer& r, platform::Input& input, const platform::Settings& s
     p.look = gfx::Picture::Look(uint8_t(s.look));
     p.scanlines = float(s.scanlines) / 100.0f;
     p.mask = float(s.mask) / 100.0f;
+    p.brightness = float(s.brightness) / 100.0f, p.contrast = float(s.contrast) / 100.0f, p.gamma = float(s.gamma) / 100.0f;
+    p.saturation = float(s.saturation) / 100.0f;
+    p.colour_aid = gfx::Picture::ColourAid(uint8_t(s.colour_aid));
     p.vsync = s.vsync;
+    p.adaptive_vsync = s.adaptive_vsync;
+    p.own_rotation = s.own_rotation;
     p.low_latency = s.low_latency;
     p.aspect = aspect;
     r.set_picture(p);
@@ -114,15 +125,21 @@ int main(int argc, char** argv) {
     long frames = -1;
     bool open_menu = false, hidden = false;
     int gpu = -1;
+    unsigned size_w = 0, size_h = 0;
+    std::filesystem::path pictures;
+    std::string find;
     for (int k = 1; k < argc; ++k) {
         const std::string a = argv[k];
         if (a == "--data-dir" && k + 1 < argc) folder = qilin::native_path(argv[++k]);
         else if (a == "--frames" && k + 1 < argc) frames = std::atol(argv[++k]);
         else if (a == "--gpu" && k + 1 < argc) gpu = std::atoi(argv[++k]);
         else if (a == "--open-menu") open_menu = true;
+        else if (a == "--size" && k + 1 < argc && std::sscanf(argv[k + 1], "%ux%u", &size_w, &size_h) == 2 && size_w && size_h) ++k;
+        else if (a == "--pictures" && k + 1 < argc) pictures = qilin::native_path(argv[++k]), open_menu = hidden = true;
+        else if (a == "--find" && k + 1 < argc) find = argv[++k];
         else if (a == "--hidden") hidden = true;
         else {
-            std::fprintf(stderr, "usage: qilin_menu_preview [--data-dir DIR] [--frames N] [--open-menu] [--hidden] [--gpu N]\n");
+            std::fprintf(stderr, "usage: qilin_menu_preview [--data-dir DIR] [--frames N] [--open-menu] [--hidden] [--gpu N] [--size WxH] [--pictures DIR [--find WORDS]]\n");
             return 2;
         }
     }
@@ -132,7 +149,8 @@ int main(int argc, char** argv) {
     const float aspect = platform::aspect_ratio(settings, platform::Window::main_screen_aspect());
     std::string why;
     std::unique_ptr<platform::Window> window = platform::Window::create(
-        "Grabbed by the Ghoulies", uint32_t(480.0f * (aspect > 0 ? aspect : 4.0f / 3.0f) + 0.5f), 480, settings.fullscreen, &why, hidden);
+        "Grabbed by the Ghoulies", size_w ? size_w : uint32_t(480.0f * (aspect > 0 ? aspect : 4.0f / 3.0f) + 0.5f), size_w ? size_h : 480,
+        settings.fullscreen && pictures.empty(), &why, hidden);
     if (!window) {
         std::fprintf(stderr, "qilin_menu_preview: no window: %s\n", why.c_str());
         return 77;  // nothing to show it on: skipped, not failed
@@ -166,6 +184,7 @@ int main(int argc, char** argv) {
 
     std::unique_ptr<ui::Menu> menu;
     auto last = std::chrono::steady_clock::now();
+    int shot_page = find.empty() ? 0 : ui::Menu::kPageCount - 1, shot_part = 0, shot_wait = 0;  // --pictures: which is next
     for (uint64_t frame = 0; frames < 0 || frame < uint64_t(frames); ++frame) {
         if (menu) window->pump(&input, [&](const SDL_Event& e) { return menu->handle(e); });
         else window->pump(&input);
@@ -175,8 +194,39 @@ int main(int argc, char** argv) {
             break;
         }
         draw_card(*renderer, frame);
-        // Each page drawn in turn in a check without a person.
-        if (menu && open_menu && frames > 0 && frame % 8 == 7) menu->show_page(int(frame / 8 % 3));
+        // Each page drawn in turn in a check without a person, each in
+        // another of the menu's languages; Find with something to find.
+        if (menu && menu->open() && !pictures.empty()) {
+            // A few frames for the page to be turned to and for its size to settle, then its picture.
+            if (shot_wait == 0 && shot_part == 0) {
+                if (find.empty()) menu->show_page(shot_page);
+                else menu->look_for(find);
+            }
+            if (++shot_wait == 5) {
+                shot_wait = 0;
+                const ImDrawData* drawn = ImGui::GetDrawData();
+                std::error_code ec;
+                std::filesystem::create_directories(pictures, ec);
+                const std::filesystem::path file = pictures / ("page" + std::to_string(shot_page + 1) + "-" + std::to_string(shot_part + 1) + ".png");
+                if (!drawn || !gfx::write_png(qilin::utf8_path(file), ui::menu_picture(*drawn, uint32_t(drawn->DisplaySize.x), uint32_t(drawn->DisplaySize.y)))) {
+                    std::fprintf(stderr, "qilin_menu_preview: can't write %s\n", qilin::utf8_path(file).c_str());
+                    return 5;
+                }
+                ++shot_part;
+                if (!menu->scroll_page(shot_part)) {
+                    shot_part = 0;
+                    if (++shot_page >= ui::Menu::kPageCount || !find.empty()) break;
+                }
+            }
+        }
+        if (menu && open_menu && pictures.empty() && frames > 0 && frame % 8 == 7) {
+            const int page = int(frame / 8 % ui::Menu::kPageCount);
+            static constexpr uint32_t kLanguages[ui::Menu::kPageCount] = {3, 4, 5, 6, 3, 4};
+            settings.menu_language = kLanguages[page];
+            settings.menu_contrast = page == 2;
+            if (page == ui::Menu::kPageCount - 1) menu->look_for("hud");
+            else menu->show_page(page);
+        }
         if (menu) menu->tick();
         renderer->present();
         const auto now = std::chrono::steady_clock::now();

@@ -1,9 +1,11 @@
 // Reliability checks without a game disc, window or physical controller.
+#include "../../tests/temp_folder.hpp"
 #include "settings.hpp"
 #include "file_store.hpp"
 #include "input.hpp"
 #include "audio_out.hpp"
 #include "window_place.hpp"
+#include "linux_pads.hpp"
 #include <SDL3/SDL.h>
 #include <algorithm>
 #include <utility>
@@ -16,7 +18,7 @@
 
 namespace {
 int failures = 0;
-#define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "%d: %s\n", __LINE__, #x); ++failures; } } while (0)
+#define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #x); ++failures; } } while (0)
 struct Motors { Uint16 left = 0, right = 0; };
 bool SDLCALL rumble(void* user, Uint16 left, Uint16 right) {
     *static_cast<Motors*>(user) = {left, right}; return true;
@@ -29,16 +31,27 @@ bool no_temporaries(const std::filesystem::path& folder) {
 }
 }
 int main() {
+    // Linux's list of input devices: a gamepad, and a keyboard that says it is a joystick too.
+    {
+        const auto pads = qilin::platform::listed_pads(
+            "I: Bus=0003 Vendor=045e Product=028e Version=0114\nN: Name=\"Microsoft X-Box 360 pad\"\nH: Handlers=event7 js0 \n"
+            "B: EV=20000b\nB: KEY=7cdb000000000000 0 0 0 0\n\n"
+            "I: Bus=0003 Vendor=1b1c Product=1b13 Version=0111\nN: Name=\"A \"gaming\" keyboard\"\nH: Handlers=sysrq kbd event3 js1 \n"
+            "B: KEY=1000000000007 ff9f207ac14057ff febeffdfffefffff fffffffffffffffe\n\n"
+            "I: Bus=0003 Vendor=046d Product=c52b Version=0111\nN: Name=\"A mouse\"\nH: Handlers=mouse0 event5 \nB: KEY=ffff0000 0 0 0 0\n");
+        CHECK(pads.size() == 1 && pads[0].name == "Microsoft X-Box 360 pad" && pads[0].event == "event7");
+        CHECK(qilin::platform::listed_pads("").empty());
+    }
     using namespace qilin::platform;
     namespace fs = std::filesystem;
-    const auto root = fs::temp_directory_path() / fs::path(u8"ghoulies-settings-é-保存");
+    const auto root = qilin::test::temp_place(fs::path(u8"ghoulies-settings-é-保存"));
     fs::remove_all(root);
     fs::create_directories(root);
     {
         // One copy of the game at a time on a data folder (run.cpp): a second
         // lock on it is refused while it's held; let go, the lock file is gone
         // on Windows (none left behind after a run) and it can be taken again.
-        const fs::path held = fs::temp_directory_path() / "qilin-ghoulies-lock-test";
+        const fs::path held = qilin::test::temp_place("qilin-ghoulies-lock-test");
         fs::create_directories(held);
         std::string why;
         CHECK(lock_folder(held, "test.lock", 0, &why) && why.empty());
@@ -140,6 +153,23 @@ int main() {
         CHECK((zoned(0, -32767, 20) == std::array<int16_t, 2>{0, -32767}));
         CHECK((zoned(16384, 0, 20) == std::array<int16_t, 2>{12288, 0}));
         CHECK((zoned(1234, -4321, 0) == std::array<int16_t, 2>{1234, -4321}));
+    }
+    // The sticks' response: untouched at its defaults; the far end's own zone
+    // reaching full early; the curve leaving both ends where they are.
+    {
+        auto answered = [](int16_t x, int16_t y, uint32_t zone, uint32_t outer, uint32_t curve) {
+            stick_response(&x, &y, zone, outer, curve);
+            return std::array<int16_t, 2>{x, y};
+        };
+        CHECK((answered(1234, -4321, 0, 0, 100) == std::array<int16_t, 2>{1234, -4321}));
+        CHECK((answered(16384, 0, 20, 0, 100) == std::array<int16_t, 2>{12288, 0}));
+        CHECK((answered(29491, 0, 0, 10, 100) == std::array<int16_t, 2>{32767, 0}));
+        CHECK((answered(26214, 0, 20, 20, 100) == std::array<int16_t, 2>{32767, 0}));
+        CHECK((answered(16384, 0, 0, 0, 200) == std::array<int16_t, 2>{8192, 0}) && answered(16384, 0, 0, 0, 50)[0] > 23000);
+        CHECK((answered(-32768, 0, 0, 0, 200) == std::array<int16_t, 2>{-32768, 0}) || answered(-32768, 0, 0, 0, 200)[0] == -32767);
+        CHECK((answered(0, 0, 10, 10, 150) == std::array<int16_t, 2>{0, 0}));
+        CHECK(trigger_response(1234, 0, 100) == 1234 && trigger_response(3000, 10, 100) == 0 && trigger_response(32767, 10, 100) == 32767);
+        CHECK(trigger_response(16384, 0, 50) == 32767 && trigger_response(20000, 50, 10) == 32767);  // (full below the zone: just past it)
     }
     // Sound and controls: muting without the focus, the rumble's strength and
     // the sticks' dead zone, kept by the file; out of range named and left at the default.
@@ -266,12 +296,47 @@ int main() {
         input.rumble(0, 12345, 23456);
     }
     CHECK(!motors.left && !motors.right); // shutdown
+    // Android's on-screen controls join port 1 beside the player's controller
+    // and take no port of their own; the motors are the controller's while it
+    // is there, and the phone's without it.
+    {
+        Motors phone;
+        SDL_VirtualJoystickDesc screen = desc;
+        screen.name = "On-screen controls";
+        screen.userdata = &phone;
+        const auto touch = SDL_AttachVirtualJoystick(&screen);
+        CHECK(touch != 0);
+        Input input;
+        CHECK(input.start() && input.connected_ports() == 1 && input.uses(uint32_t(touch)) && input.uses(uint32_t(id)));
+        SDL_Joystick* finger = SDL_OpenJoystick(touch);
+        CHECK(finger != nullptr);
+        if (finger) {
+            CHECK(SDL_SetJoystickVirtualButton(finger, SDL_GAMEPAD_BUTTON_SOUTH, true));
+            SDL_UpdateJoysticks();
+            CHECK(input.state(0).analog[kPadA] == 255 && !input.state(1).connected);
+        }
+        input.rumble(0, 100, 200);
+        CHECK(motors.left == 100 && !phone.left);
+        if (finger) SDL_CloseJoystick(finger);
+        CHECK(SDL_DetachVirtualJoystick(touch));
+        for (SDL_Event e; SDL_PollEvent(&e);) input.on_event(e);
+        CHECK(!input.uses(uint32_t(touch)) && input.uses(uint32_t(id)) && input.state(0).analog[kPadA] == 0);
+    }
     // A pad ignored at the four-port limit is promoted when a port opens.
     {
         std::array<SDL_JoystickID, 4> extra{};
         for (auto& joystick : extra) joystick = SDL_AttachVirtualJoystick(&desc);
         Input input;
         CHECK(input.start() && input.connected_ports() == 15);
+        // The one on port 3 made controller 1: it takes the player's light and
+        // the place, and the other its; again, and all is as it was.
+        const uint64_t was_third = input.connection_id(2);
+        input.make_first(2);
+        CHECK(input.connection_id(2) == uint64_t(id) && input.uses(uint32_t(was_third)));
+        input.make_first(2);
+        CHECK(input.connection_id(2) == was_third);
+        input.make_first(0), input.make_first(4);  // nothing to do
+        CHECK(input.sticks_rest_at() <= 1);
         // Each port's connection has an identity until its device leaves;
         // port 1's is the keyboard's, whatever pad is there too.
         const uint64_t second = input.connection_id(1);
@@ -338,6 +403,46 @@ int main() {
             CHECK(input.state(0).analog[kPadA] == 0 && input.state(0).analog[kPadB] == 255);
             input.set_pad(default_pad_map());
             CHECK(input.state(0).analog[kPadA] == 255 && input.state(0).analog[kPadB] == 0);
+            // A paddle, which an Xbox controller has none of, given to X.
+            PadMap paddles = default_pad_map();
+            paddles[kCtlX] = Control(kExtraPaddle1);
+            input.set_pad(paddles);
+            CHECK(input.state(0).analog[kPadX] == 0);
+            CHECK(SDL_SetJoystickVirtualButton(fifth, SDL_GAMEPAD_BUTTON_RIGHT_PADDLE1, true));
+            SDL_UpdateJoysticks(); pump();
+            CHECK(input.state(0).analog[kPadX] == 255);
+            CHECK(SDL_SetJoystickVirtualButton(fifth, SDL_GAMEPAD_BUTTON_RIGHT_PADDLE1, false));
+            input.set_pad(default_pad_map());
+            // A set to stay on: on with the first press, still on let go,
+            // off with the next; looked at without changing it.
+            {
+                const auto press = [&](bool down) {
+                    CHECK(SDL_SetJoystickVirtualButton(fifth, SDL_GAMEPAD_BUTTON_SOUTH, down));
+                    SDL_UpdateJoysticks(); pump();
+                    return input.state(0).analog[kPadA];
+                };
+                CHECK(press(false) == 0);
+                Settings held = default_settings();
+                held.hold[kCtlA] = Hold::Toggle;
+                input.configure(held);
+                CHECK(press(true) == 255 && press(false) == 255 && input.state(0).analog[kPadA] == 255);
+                PadState seen;
+                CHECK(input.look(0, nullptr, &seen) && seen.analog[kPadA] == 0);
+                CHECK(press(true) == 0 && press(false) == 0);
+                CHECK(press(true) == 255 && press(false) == 255);
+                input.configure(default_settings());  // the setting gone: let go
+                CHECK(input.state(0).analog[kPadA] == 0);
+                // Set to repeat: pressed and let go by turns while held.
+                held.hold[kCtlA] = Hold::Repeat;
+                input.configure(held);
+                CHECK(SDL_SetJoystickVirtualButton(fifth, SDL_GAMEPAD_BUTTON_SOUTH, true));
+                SDL_UpdateJoysticks(); pump();
+                bool on = false, off = false;
+                for (int k = 0; k < 15; ++k, SDL_Delay(10)) (input.state(0).analog[kPadA] ? on : off) = true;
+                CHECK(on && off);
+                input.configure(default_settings());
+                CHECK(input.state(0).analog[kPadA] == 255);
+            }
             // The settings menu closed with A still down (on its Close
             // button): the game doesn't see it until it's let go and
             // pressed again; the sticks read as they are meanwhile.
@@ -403,7 +508,7 @@ int main() {
         CHECK(input.start() && !input.uses(uint32_t(odd_id)));
         char guid[33] = "";
         SDL_GUIDToString(SDL_GetJoystickGUIDForID(odd_id), guid, int(sizeof guid));
-        const auto file = fs::temp_directory_path() / fs::path(u8"ghoulies-gamecontrollerdb-é.txt");
+        const auto file = qilin::test::temp_place(fs::path(u8"ghoulies-gamecontrollerdb-é.txt"));
         CHECK(atomic_write(file, std::string("# a comment\n") + guid + ",Ghoulies odd pad,a:b1,start:b0,platform:" + SDL_GetPlatform() + ",\n"));
         input.add_mappings(file.parent_path() / "ghoulies-no-such-file.txt");  // none: nothing changes
         CHECK(!input.uses(uint32_t(odd_id)));
@@ -415,6 +520,164 @@ int main() {
         fs::remove(file, file_ec);
         CHECK(SDL_DetachVirtualJoystick(odd_id));
         while (SDL_PollEvent(&e)) input.on_event(e);
+    }
+    {
+        // Two controllers of different kinds: a layout of one's own, sharing
+        // controller 1, one hand's stick, the sticks' own zones, the gyroscope.
+        // As the game reads an axis (0xFA4F0): 9800 to 32700 for 0 to 1.
+        const auto game = [](int16_t v) { return std::clamp((std::abs(float(v)) - 9800.0f) / 22900.0f, 0.0f, 1.0f); };
+        CHECK(past_game_zone(0) == 0 && past_game_zone(-32768) == -32700 && game(past_game_zone(32767)) == 1.0f);
+        CHECK(std::abs(game(past_game_zone(3277)) - 0.1f) < 0.01f && std::abs(game(past_game_zone(-16384)) - 0.5f) < 0.01f);
+        const SDL_VirtualJoystickSensorDesc sensor{SDL_SENSOR_GYRO, 250.0f};
+        SDL_VirtualJoystickDesc kinds[2] = {desc, desc};
+        Motors felt[2];
+        for (int k = 0; k < 2; ++k) kinds[k].vendor_id = 0x1209, kinds[k].product_id = Uint16(0x7701 + k), kinds[k].userdata = &felt[k];
+        kinds[0].nsensors = 1, kinds[0].sensors = &sensor;
+        const SDL_JoystickID ids[2] = {SDL_AttachVirtualJoystick(&kinds[0]), SDL_AttachVirtualJoystick(&kinds[1])};
+        Input input;
+        CHECK(input.start());
+        SDL_Joystick* sticks[2] = {SDL_OpenJoystick(ids[0]), SDL_OpenJoystick(ids[1])};
+        CHECK(sticks[0] && sticks[1]);
+        // (The first test's controller may still be there, on another port.)
+        uint32_t at[2] = {};
+        for (uint32_t n = 0; n < Input::kPorts; ++n)
+            for (int k = 0; k < 2; ++k)
+                if (input.pad_kind(n) == (k ? "1209:7702" : "1209:7701")) at[k] = n;
+        input.make_first(at[0]);
+        for (uint32_t n = 1; n < Input::kPorts; ++n)
+            if (input.pad_kind(n) == "1209:7702") at[1] = n;
+        CHECK(input.pad_kind(0) == "1209:7701" && at[1] > 0 && input.first_port() == 0 && input.pad_kind(4).empty());
+        const auto events = [&] {
+            SDL_UpdateJoysticks();
+            for (SDL_Event e; SDL_PollEvent(&e);) input.on_event(e);
+        };
+        const auto axis = [&](int k, SDL_GamepadAxis which, int v) { CHECK(SDL_SetJoystickVirtualAxis(sticks[k], which, Sint16(v))); events(); };
+        const auto button = [&](int k, SDL_GamepadButton which, bool down) { CHECK(SDL_SetJoystickVirtualButton(sticks[k], which, down)); events(); };
+        for (int k = 0; k < 2; ++k)  // (a virtual trigger rests half way otherwise)
+            axis(k, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, -32768), axis(k, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, -32768);
+        Settings set = default_settings();
+        set.own_pads["1209:7702"] = default_pad_map();
+        change_pad(set.own_pads["1209:7702"], PadChange::SwapFaces);
+        input.configure(set);
+        button(0, SDL_GAMEPAD_BUTTON_SOUTH, true), button(1, SDL_GAMEPAD_BUTTON_SOUTH, true);
+        CHECK(input.state(0).analog[kPadA] == 255 && input.state(at[1]).analog[kPadA] == 0 && input.state(at[1]).analog[kPadB] == 255);
+        // Shared: both on port 1, the other ports empty, and both feel its rumble.
+        set.shared_controllers = true;
+        input.configure(set);
+        CHECK(input.state(0).analog[kPadA] == 255 && input.state(0).analog[kPadB] == 255 && !input.state(at[1]).connected);
+        CHECK(input.connected_ports() == 1 && input.connection_id(at[1]) == 0);
+        input.rumble(0, 500, 600);
+        CHECK(felt[0].left == 500 && felt[1].left == 500 && felt[1].right == 600);
+        input.rumble(0, 0, 0);
+        set.shared_controllers = false;
+        input.configure(set);
+        CHECK(input.connection_id(at[1]) != 0 && !felt[1].left);
+        button(0, SDL_GAMEPAD_BUTTON_SOUTH, false), button(1, SDL_GAMEPAD_BUTTON_SOUTH, false);
+        // A stick's dead zone is that stick's, whatever the layout: with the
+        // sticks swapped the right one's went to the left one.
+        set = default_settings();
+        set.right_stick_deadzone = 40;
+        change_pad(set.pad, PadChange::SwapSticks);
+        input.set_pad(set.pad), input.configure(set);
+        axis(0, SDL_GAMEPAD_AXIS_RIGHTX, 10000);
+        CHECK(input.state(0).thumbs[0] == 0);
+        axis(0, SDL_GAMEPAD_AXIS_RIGHTX, 0), axis(0, SDL_GAMEPAD_AXIS_LEFTX, 10000);
+        CHECK(input.state(0).thumbs[2] == 10000 && input.state(0).thumbs[0] == 0);
+        // Held, White makes the left stick the right one, and isn't pressed.
+        set = default_settings();
+        set.stick_shift = kCtlWhite;
+        input.set_pad(set.pad), input.configure(set);
+        CHECK(input.state(0).thumbs[0] == 10000 && input.state(0).thumbs[2] == 0);
+        button(0, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, true);
+        CHECK(input.state(0).thumbs[0] == 0 && input.state(0).thumbs[2] == 10000 && input.state(0).analog[kPadWhite] == 0);
+        button(0, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, false);
+        // Without the game's own dead zone: a slanting push keeps its slant.
+        set = default_settings();
+        set.stick_direct = true;
+        input.configure(set);
+        axis(0, SDL_GAMEPAD_AXIS_LEFTX, 29000), axis(0, SDL_GAMEPAD_AXIS_LEFTY, 7250);
+        const PadState slanting = input.state(0);
+        CHECK(game(slanting.thumbs[0]) > 0.8f && std::abs(game(slanting.thumbs[1]) / game(slanting.thumbs[0]) - 0.25f) < 0.01f);
+        axis(0, SDL_GAMEPAD_AXIS_LEFTX, 1500), axis(0, SDL_GAMEPAD_AXIS_LEFTY, 0);
+        CHECK(input.state(0).thumbs[0] == 0);
+        axis(0, SDL_GAMEPAD_AXIS_LEFTX, 0);
+        // The gyroscope: nothing until it's set; then turning right pushes
+        // right, only with its button held, and no longer than it's told of.
+        set = default_settings();
+        const auto turn = [&](float left) {
+            SDL_Event e{};
+            e.type = SDL_EVENT_GAMEPAD_SENSOR_UPDATE;
+            e.gsensor.which = ids[0], e.gsensor.sensor = SDL_SENSOR_GYRO;
+            for (const Uint64 before : {Uint64(40'000'000), Uint64(0)}) {
+                e.gsensor.timestamp = SDL_GetTicksNS() - before;
+                e.gsensor.data[1] = left;
+                input.on_event(e);
+            }
+        };
+        input.configure(set);
+        turn(-2.0f);
+        CHECK(input.state(0).thumbs[2] == 0);
+        set.gyro = Settings::Gyro::Right, set.gyro_button = kCtlLeftThumb;
+        input.configure(set);
+        CHECK(input.state(0).thumbs[2] == 0);
+        button(0, SDL_GAMEPAD_BUTTON_LEFT_STICK, true);
+        turn(-2.0f);
+        CHECK(game(input.state(0).thumbs[2]) > 0.4f && input.state(0).thumbs[2] > 0 && input.state(0).thumbs[3] == 0);
+        SDL_Delay(130);
+        CHECK(input.state(0).thumbs[2] == 0);
+        button(0, SDL_GAMEPAD_BUTTON_LEFT_STICK, false);
+        // A control switched to stay on is let go as its controller leaves.
+        set = default_settings();
+        set.hold[kCtlA] = Hold::Toggle;
+        input.configure(set);
+        (void)input.state(0);
+        button(0, SDL_GAMEPAD_BUTTON_SOUTH, true);
+        CHECK(input.state(0).analog[kPadA] == 255);
+        SDL_CloseJoystick(sticks[0]);
+        CHECK(SDL_DetachVirtualJoystick(ids[0]));
+        events();
+        CHECK(input.state(0).analog[kPadA] == 0);
+        SDL_CloseJoystick(sticks[1]);
+        CHECK(SDL_DetachVirtualJoystick(ids[1]));
+        events();
+    }
+    {
+        // The mouse: its buttons as keys, its movement as the right stick's
+        // push, which falls back; neither without the focus. The walk key.
+        Input mouse;
+        Settings with = default_settings();
+        with.keys[kCtlB] = {"Mouse Left"};
+        with.mouse_stick = true;
+        with.walk_keys = {"C"};
+        mouse.set_keys(with.keys);
+        mouse.configure(with);
+        SDL_Event e{};
+        e.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
+        e.button.button = SDL_BUTTON_LEFT;
+        mouse.on_event(e);
+        CHECK(mouse.state(0).analog[kPadB] == 255);
+        e.type = SDL_EVENT_MOUSE_BUTTON_UP;
+        mouse.on_event(e);
+        CHECK(mouse.state(0).analog[kPadB] == 0);
+        SDL_Event move{};
+        move.type = SDL_EVENT_MOUSE_MOTION;
+        move.motion.xrel = 200.0f;
+        mouse.on_event(move);
+        CHECK(mouse.state(0).thumbs[2] > 20000 && mouse.state(0).thumbs[3] == 0);
+        move.motion.xrel = 0, move.motion.yrel = -200.0f;  // up
+        mouse.on_event(move);
+        CHECK(mouse.state(0).thumbs[3] > 16000);
+        SDL_Delay(500);
+        CHECK(mouse.state(0).thumbs[2] == 0 && mouse.state(0).thumbs[3] == 0);
+        CHECK(hold_key("W", true) && mouse.state(0).thumbs[1] == 32767);
+        CHECK(hold_key("C", true) && mouse.state(0).thumbs[1] == 16383);
+        CHECK(hold_key("W", false) && hold_key("C", false));
+        e.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
+        mouse.on_event(e);
+        SDL_Event away{};
+        away.type = SDL_EVENT_WINDOW_FOCUS_LOST;
+        mouse.on_event(away);
+        CHECK(mouse.state(0).analog[kPadB] == 0);
     }
     {
         // Focus events still reach the keyboard when gamepad support did not start.
@@ -437,6 +700,9 @@ int main() {
         CHECK(!output.start(48000, 2)); // initial device outage
         SDL_SetHint(SDL_HINT_AUDIO_DRIVER, "dummy");
         SDL_Delay(1100);
+        // Opened again beside the caller, not under it: the mixer's next looks pick it up.
+        for (int k = 0; k < 200 && output.queued_frames() < 0; ++k) output.look_after(), SDL_Delay(5);
+        CHECK(output.queued_frames() >= 0 && !output.status().device.empty() && output.status().kept_ms == 60);
 
         float samples[960] = {};
         output.push(samples, 480);
@@ -450,6 +716,7 @@ int main() {
             output.push(catch_up.data() + at * 2, std::min(256u, 48000 - at));
         CHECK(output.pushed() - pushed == 2880);
         CHECK(output.dropped() - dropped >= 45120);
+        CHECK(output.ran_dry() == 1);  // (the device had nothing for most of that second)
         CHECK(output.queued_frames() >= 0 && output.queued_frames() <= 2880);
         output.prepare_catch_up(480);
         output.push(samples, 480);
@@ -462,16 +729,44 @@ int main() {
         output.prime();
         CHECK(output.queued_frames() <= 2880 && output.pushed() - pushed == 3360);
         // Another layout and device while it plays: open at once, taking
-        // frames of the new layout; a device that isn't there plays on the default.
+        // frames of the new layout, which is the device's as far as it has
+        // the speakers; a device that isn't there plays on the default.
         output.select_channels(6);
-        CHECK(output.channels() == 6 && output.queued_frames() >= 0);
-        const std::vector<float> speakers(480 * 6, 0.0f);
+        CHECK(output.surround() && output.queued_frames() >= 0);
+        const uint32_t layout = output.channels();
+        CHECK(layout == 2 || layout == 4 || layout == 6 || layout == 8);
+        const std::vector<float> speakers(size_t(480) * layout, 0.0f);
         output.push(speakers.data(), 480);
         CHECK(output.pushed() - pushed == 3840);
         output.select_device("no such device");
-        CHECK(output.channels() == 6 && output.queued_frames() >= 0);
+        CHECK(output.channels() == layout && output.queued_frames() >= 0);
         output.select_channels(2);
-        CHECK(output.channels() == 2 && output.queued_frames() >= 0);
+        CHECK(output.channels() == 2 && !output.surround() && output.queued_frames() >= 0);
+        // The sound stopping while it's loud leaves a short way down to
+        // silence behind it, once, and the queue running out after that isn't a fault.
+        const std::vector<float> loud(480 * 2, 0.5f);
+        output.push(loud.data(), 480);
+        const uint64_t before = output.pushed();
+        output.settle();
+        const int settled = output.queued_frames();
+        output.settle();
+        CHECK(output.queued_frames() <= settled && output.pushed() == before);
+        SDL_Delay(200);
+        output.push(loud.data(), 480);
+        CHECK(output.ran_dry() == 1);
+        // Running out in the middle of it is counted, and the third time
+        // within ten seconds the cushion grows.
+        for (uint64_t k = 1; k <= 3; ++k) {
+            SDL_Delay(100);
+            output.push(loud.data(), 480);
+            CHECK(output.ran_dry() == k + 1);
+            CHECK(output.queued_frames() > 2400);  // back at the cushion at once, not by the trim
+        }
+        CHECK(output.queued_frames() > 480);
+        SDL_Delay(100);
+        output.select_cushion(120);
+        output.prime();
+        CHECK(output.queued_frames() > 2880 && output.queued_frames() <= 5760);
     }
     CHECK(!SDL_WasInit(SDL_INIT_AUDIO)); // balanced subsystem ownership
     return failures ? 1 : 0;

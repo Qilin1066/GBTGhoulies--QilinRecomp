@@ -18,6 +18,18 @@ ABIS = {
 }
 
 
+def toolchain_id(compiler, folders):
+    """What the compiler and its headers are, for the names of the objects kept on the device
+    (DeviceBuild.java): a release that changes neither compiles only the game code it changed."""
+    digest = hashlib.sha256(compiler.encode())
+    for folder in folders:
+        for path in sorted(p for p in folder.rglob("*") if p.is_file()):
+            contents = path.read_bytes()
+            digest.update(f"{path.relative_to(folder).as_posix()}:{len(contents)}\n".encode())
+            digest.update(contents)
+    return digest.hexdigest()
+
+
 def package_device_builder(kit, build, compiler, ndk, abi="arm64-v8a"):
     spec = ABIS[abi]
     with compiler.open("rb") as source:
@@ -57,6 +69,7 @@ def package_device_builder(kit, build, compiler, ndk, abi="arm64-v8a"):
             for path in sorted(source.rglob("*")):
                 if path.is_file():
                     archive.write(path, prefix + "/" + path.relative_to(source).as_posix())
+        archive.writestr("toolchain-id", toolchain_id(spec["zig"], (headers, sysroot / "usr/include")))
         archive.write(build / "kit/libghoulies_kit.a", "runtime.a")
         # The self-test's stand-in for the generated code (DeviceBuild.selfTest).
         archive.write(Path(__file__).with_name("link_check.cpp"), "selftest/link_check.cpp")
@@ -97,7 +110,8 @@ def main():
         for name in ("guest.hpp", "x87_math.hpp"):
             shutil.copy2(root / "recomp/runtime" / name, kit / "include")
         project = args.sdl / "android-project"
-        shutil.copytree(project / "app/src/main/java/org", kit / "app/src/main/java/org")
+        # (dirs_exist_ok: the app has a class of its own in SDL's package, TouchPad)
+        shutil.copytree(project / "app/src/main/java/org", kit / "app/src/main/java/org", dirs_exist_ok=True)
         shutil.copytree(project / "gradle", kit / "gradle")
         (kit / "gradle/wrapper/gradle-wrapper.properties").write_text(
             "distributionBase=GRADLE_USER_HOME\ndistributionPath=wrapper/dists\n"

@@ -40,7 +40,7 @@ ios_kit="$contents/Resources/ios-kit"
 
 # The layout.
 for f in "$mnt/README.txt" "$contents/Info.plist" "$contents/MacOS/Play $TITLE" "$contents/Frameworks/libMoltenVK.dylib" \
-         "$contents/Resources/AppIcon.icns" "$kit/qilin" "$kit/lib/libghoulies_kit.a" "$kit/include/guest.hpp" \
+         "$contents/Resources/AppIcon.icns" "$kit/icon.png" "$kit/qilin" "$kit/lib/libghoulies_kit.a" "$kit/include/guest.hpp" \
          "$kit/include/x87_math.hpp" "$kit/build-flags.txt" "$kit/game.txt" "$kit/files.txt" "$kit/VERSION" \
          "$lic/$PACKAGE/LICENSE.txt" "$lic/SDL3/LICENSE.txt" "$lic/Dear ImGui/LICENSE.txt" "$lic/volk/LICENSE.md" \
          "$lic/Vulkan-Headers/LICENSE.md" "$lic/Zydis/LICENSE.txt" "$lic/FidelityFX FSR/LICENSE.txt" "$lic/FidelityFX FSR 3/LICENSE.txt" "$lic/SMAA/LICENSE.txt" \

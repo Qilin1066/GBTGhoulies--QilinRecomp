@@ -12,6 +12,7 @@
 #include <iterator>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #if defined(_WIN32)
 #include <process.h>
@@ -19,6 +20,7 @@
 #include <unistd.h>
 #endif
 
+#include "fsr3/fsr3_upscale.hpp"
 #include "gfx.hpp"
 #include "nv2a_shaders.hpp"
 #include "spirv.hpp"
@@ -194,6 +196,7 @@ bool read_png_back(const std::string& file, gfx::Image& out, std::array<uint32_t
     if (file.size() < 8 || file.compare(0, 8, "\x89PNG\r\n\x1A\n") != 0) return false;
     std::vector<uint8_t> zdata;
     uint32_t width = 0, height = 0;
+    size_t channels = 4;  // RGB or RGBA
     bool ended = false;
     for (size_t at = 8; !ended;) {
         if (file.size() - at < 12) return false;
@@ -203,8 +206,10 @@ bool read_png_back(const std::string& file, gfx::Image& out, std::array<uint32_t
         if (test_crc32(p + at + 4, size_t(length) + 4) != be32(at + 8 + length)) return false;
         const uint8_t* data = p + at + 8;
         if (type == "IHDR") {
-            if (length != 13 || data[8] != 8 || data[9] != 6 || data[10] || data[11] || data[12]) return false;
-            width = be32(at + 8), height = be32(at + 12);
+            if (length != 13 || data[8] != 8 || (data[9] != 2 && data[9] != 6) || data[10] || data[11] || data[12]) return false;
+            width = be32(at + 8), height = be32(at + 12), channels = data[9] == 2 ? 3 : 4;
+        } else if (type == "sRGB") {
+            if (length != 1 || data[0] != 0 || !width || !zdata.empty()) return false;
         } else if (type == "IDAT") {
             zdata.insert(zdata.end(), data, data + length);
         } else if (type == "IEND") {
@@ -225,17 +230,16 @@ bool read_png_back(const std::string& file, gfx::Image& out, std::array<uint32_t
     for (uint8_t byte : raw) a = (a + byte) % 65521, b = (b + a) % 65521;
     const size_t end = 2 + inflate.at();
     if ((b << 16 | a) != (uint32_t(zdata[end]) << 24 | uint32_t(zdata[end + 1]) << 16 | uint32_t(zdata[end + 2]) << 8 | zdata[end + 3])) return false;
-    const size_t row = size_t(width) * 4;
+    const size_t row = size_t(width) * channels;
     if (raw.size() != (row + 1) * height) return false;
-    out.width = width, out.height = height;
-    out.rgba.assign(row * height, 0);
+    std::vector<uint8_t> pixels(row * height, 0);
     for (uint32_t y = 0; y < height; ++y) {
         const uint8_t filter = raw[y * (row + 1)];
         const uint8_t* in = &raw[y * (row + 1) + 1];
-        uint8_t* cur = &out.rgba[y * row];
+        uint8_t* cur = &pixels[y * row];
         const uint8_t* up = y ? cur - row : nullptr;
         for (size_t i = 0; i < row; ++i) {
-            const int left = i >= 4 ? cur[i - 4] : 0, above = up ? up[i] : 0, corner = up && i >= 4 ? up[i - 4] : 0;
+            const int left = i >= channels ? cur[i - channels] : 0, above = up ? up[i] : 0, corner = up && i >= channels ? up[i - channels] : 0;
             int pred = 0;
             switch (filter) {
                 case 0: break;
@@ -252,6 +256,9 @@ bool read_png_back(const std::string& file, gfx::Image& out, std::array<uint32_t
             cur[i] = uint8_t(in[i] + pred);
         }
     }
+    out.width = width, out.height = height;
+    out.rgba.assign(size_t(width) * height * 4, 255);
+    for (size_t i = 0; i < size_t(width) * height; ++i) std::copy_n(&pixels[i * channels], channels, &out.rgba[i * 4]);
     return true;
 }
 
@@ -441,6 +448,69 @@ void graphics_regressions(gfx::Renderer& r, const gfx::Config& cfg) {
         check(cs, one.rgba[0], one.rgba[1], one.rgba[2], 255);  // the same set again
         r.destroy_texture(t);
     }
+    // Textures drawn into between two parts of the frame's picture (the
+    // characters' silhouettes) take one pass each and leave the back
+    // buffer's open, one texture drawn again and again too, each draw that
+    // samples it seeing what was in it then. What can't run before the
+    // frame's draws (a texture that keeps what it held) still comes in order.
+    {
+        const auto pixel = [&](const gfx::Image& shot, uint32_t x) {
+            const auto* p = &shot.rgba[(5 * shot.width + x) * 4];
+            return std::array<int, 3>{p[0], p[1], p[2]};
+        };
+        const float red[4] = {1, 0, 0, 1}, green[4] = {0, 1, 0, 1}, blue[4] = {0, 0, 1, 1};
+        const auto target = r.create_render_target(32, 32);
+        d.textures[0] = target;
+        const auto into = [&](const float* colour, const gfx::Rect* part) {
+            r.set_render_target(target, 0);
+            r.clear(part, part ? 1 : 0, gfx::kClearColor, colour, 1, 0);
+            r.set_render_target(0, gfx::Renderer::kDeviceDepth);
+        };
+        const auto column = [&](int32_t x) { d.scissor = {x, 5, 1, 1}, draw(cs); };
+        r.clear(nullptr, 0, gfx::kClearColor, black, 1, 0);
+        d.textures[0] = 0, column(0), d.textures[0] = target;  // (the back buffer's pass begun)
+        const auto before = r.counts();
+        into(red, nullptr), column(1);
+        into(green, nullptr), column(2);
+        into(blue, nullptr), column(3);
+        const auto after = r.counts();
+        if (std::getenv("QILIN_TEST_THREADED") == nullptr) CHECK(after.passes - before.passes == 3 && after.early_passes - before.early_passes == 3);
+        const gfx::Rect all_but_uv{0, 0, 32, 8};
+        into(red, &all_but_uv), column(4);  // (blue where it's sampled, kept)
+        for (int k = 0; k < 6; ++k) into(k & 1 ? green : red, nullptr), column(5 + k);  // more than run ahead in one submission
+        const auto shot = r.read_back_buffer();
+        const std::array<int, 3> R{255, 0, 0}, G{0, 255, 0}, B{0, 0, 255};
+        CHECK(pixel(shot, 1) == R && pixel(shot, 2) == G && pixel(shot, 3) == B && pixel(shot, 4) == B);
+        for (uint32_t k = 0; k < 6; ++k) CHECK(pixel(shot, 5 + k) == (k & 1 ? G : R));
+
+        // New texels for a texture no draw has sampled in this submission
+        // leave the pass open; after a draw that has, they come after it.
+        gfx::TextureData one;
+        one.width = one.height = 1, one.rgba = {255, 0, 0, 255};
+        const auto film = r.create_texture(one);
+        d.textures[0] = film;
+        r.clear(nullptr, 0, gfx::kClearColor, black, 1, 0), column(0);
+        (void)r.read_back_buffer();
+        r.clear(nullptr, 0, gfx::kClearColor, black, 1, 0);
+        d.textures[0] = 0, column(0), d.textures[0] = film;
+        const auto open = r.counts();
+        one.rgba = {0, 255, 0, 255};
+        CHECK(r.update_texture(film, one));
+        column(1);
+        if (std::getenv("QILIN_TEST_THREADED") == nullptr) CHECK(r.counts().passes == open.passes);
+        one.rgba = {0, 0, 255, 255};
+        CHECK(r.update_texture(film, one));
+        column(2);
+        // Sampled by a texture's pass, its texels written by the frame's commands just before.
+        r.set_render_target(target, 0), r.clear(nullptr, 0, gfx::kClearColor, black, 1, 0);
+        d.scissor = {0, 0, 32, 32}, draw(cs);
+        r.set_render_target(0, gfx::Renderer::kDeviceDepth);
+        d.textures[0] = target, column(3);
+        const auto filmed = r.read_back_buffer();
+        CHECK(pixel(filmed, 1) == G && pixel(filmed, 2) == B && pixel(filmed, 3) == B);
+        r.destroy_texture(film), r.destroy_texture(target);
+        d.scissor = {0, 0, cfg.width, cfg.height};
+    }
     d.textures[0] = 0;
 
     // The vertex block is put in the ring again only when a constant the
@@ -528,19 +598,19 @@ void graphics_regressions(gfx::Renderer& r, const gfx::Config& cfg) {
         }
         d.indices_u16 = nullptr, d.index_count = 0, d.base_vertex = 0;
         // 280,000 vertices of the draw's own (the first three the triangle):
-        // more than a slot's, so in arena vertices given back with the submission.
+        // more than a piece of the planes holds, so in buffers of their own.
         std::vector<float> many_pos(280000 * 4, 0.0f), many_col(280000 * 4, 0.0f);
         for (size_t v = 0; v < 280000; ++v) std::copy_n(positions[v < 3 ? v : 0], 4, &many_pos[v * 4]), std::copy_n(colours[2], 4, &many_col[v * 4]);
         d.arena[0] = d.arena[3] = gfx::DrawCmd::kNoArena, d.attributes[0] = many_pos.data(), d.attributes[3] = many_col.data();
         d.vertex_count = 280000;
         for (int k = 0; k < 2; ++k) draw_one(), expect(0, 255, 0);
-        CHECK(r.counts().arena_peak >= 280000 + 13);
         // With the arena full, draws of 120,000 vertices: the third finds the
         // slot's vertices used and no room in the arena, so the next
         // submission's slot takes it.
         std::vector<std::pair<uint32_t, uint32_t>> taken;
         for (uint32_t size = 1u << 16, at = 0; size; size /= 2)
             while (r.arena_alloc(size, &at)) taken.push_back({at, size});
+        CHECK(r.counts().arena_peak >= 1u << 19);  // (all of it, within its pieces)
         d.vertex_count = 120000;
         r.clear(nullptr, 0, gfx::kClearColor, black, 1, 0);
         for (int k = 0; k < 3; ++k) r.draw(d);
@@ -869,13 +939,8 @@ void shadow_regressions(gfx::Renderer& r, const gfx::Config& cfg) {
     std::puts("projected shadows: on the floor whole at every scale and in every command buffer, each with its own silhouette");
 }
 
-int main(int argc, char** argv) {
-    // The direct and threaded test processes run at the same time in CTest.
-#if defined(_WIN32)
-    const std::string fixture_id = std::to_string(_getpid());
-#else
-    const std::string fixture_id = std::to_string(getpid());
-#endif
+// Everything that needs no GPU: the file writers, the shader translators, the texture decoders.
+void format_checks(const std::string& fixture_id) {
     state_guard_checks();
 
     // The PNG writer (no GPU needed): a picture with flat, smooth and noisy
@@ -902,6 +967,7 @@ int main(int argc, char** argv) {
         gfx::finish_png_writes();
         const std::string a = file(dir / "scene.png"), b = file(dir / "noise.png");
         CHECK(a.size() > 8 && a.compare(0, 8, "\x89PNG\r\n\x1A\n") == 0 && a.size() < scene.rgba.size() / 3);
+        CHECK(a[25] == 2 && b[25] == 6);  // an opaque picture has no alpha channel, one with any transparency keeps it
         CHECK(b.size() > noise.rgba.size() && b.size() < noise.rgba.size() + noise.height + 200);
         for (int i = 0; i < 4; ++i) CHECK(file(dir / ("later" + std::to_string(i) + ".png")) == (i % 2 ? b : a));
         CHECK(!gfx::write_png((dir / "none" / "x.png").string(), scene));  // no such folder
@@ -1480,6 +1546,25 @@ mad oPos.xyz, oPos.xyzz, r1.x, c-37.xyzz
         CHECK(missing.rgba.size() == texture.rgba.size());
         CHECK(std::all_of(missing.rgba.begin(), missing.rgba.end(), [](uint8_t byte) { return byte == 0; }));
     }
+}
+
+// `--no-gpu`: only the checks that need none; `--gpu`: only the others, which
+// are skipped (exit 77) where there is no Vulkan device; neither: all. Another
+// argument: a file the front buffer is written to as a PNG.
+int main(int argc, char** argv) {
+    // The direct and threaded test processes run at the same time in CTest.
+#if defined(_WIN32)
+    const std::string fixture_id = std::to_string(_getpid());
+#else
+    const std::string fixture_id = std::to_string(getpid());
+#endif
+    const std::string_view part = argc > 1 ? argv[1] : "";
+    if (part != "--gpu") format_checks(fixture_id);
+    if (part == "--no-gpu") {
+        if (failures) std::fprintf(stderr, "%d check(s) failed\n", failures);
+        else std::printf("all checks without a GPU passed\n");
+        return failures != 0;
+    }
 
     gfx::Config cfg;
     cfg.width = 64;
@@ -1711,7 +1796,7 @@ mad oPos.xyz, oPos.xyzz, r1.x, c-37.xyzz
     }
     r->set_resolution_scale(1, 1);
 
-    if (argc > 1) CHECK(gfx::write_png(argv[1], front));
+    if (argc > 1 && !part.starts_with("--")) CHECK(gfx::write_png(argv[1], front));
     CHECK(r->validation_errors() == 0);
     // A draw: a vertex program (oPos = v0, oD0 = v3) and the final combiner
     // passing v0 through, a triangle over the top-left of the buffer.
@@ -1958,7 +2043,7 @@ mad oPos.xyz, oPos.xyzz, r1.x, c-37.xyzz
     // The present pass without a window (read_presented): the frame
     // stretched to twice its size, sharp, is each texel as a 2×2 block,
     // through the identity gamma ramp; fitted into a wider window (4:3, a
-    // width of 96 × 1.333 = 127), black bars at the sides; the CRT look and
+    // width of 96 × 4/3 = 128), black bars at the sides; the CRT look and
     // smooth scaling change it.
     {
         gfx::Image frame{cfg.width, cfg.height, {}};
@@ -1981,8 +2066,41 @@ mad oPos.xyz, oPos.xyzz, r1.x, c-37.xyzz
         pic.scaling = gfx::Picture::Scaling::Fit;
         r->set_picture(pic);
         const gfx::Image wide = r->read_presented(cfg.width * 2 + 40, cfg.height * 2);
-        CHECK(wide.width == cfg.width * 2 + 40 && pixel_is(wide, 19, 10, 0, 0, 0, 0) && pixel_is(wide, 147, 10, 0, 0, 0, 0) &&
-              pixel_is(wide, 20, 10, 0, 25, 15, 255) && pixel_is(wide, 146, 10, 252, 25, 200, 255));
+        CHECK(wide.width == cfg.width * 2 + 40 && pixel_is(wide, 19, 10, 0, 0, 0, 0) && pixel_is(wide, 148, 10, 0, 0, 0, 0) &&
+              pixel_is(wide, 20, 10, 0, 25, 15, 255) && pixel_is(wide, 147, 10, 252, 25, 200, 255));
+        // A 16:9 window's every line is the picture's, and whole multiples
+        // reach the last that fits (three times 48 lines in 256 x 144, as 480
+        // in 2560 x 1440).
+        pic.aspect = 16.0f / 9.0f;
+        for (const auto scaling : {gfx::Picture::Scaling::Fit, gfx::Picture::Scaling::Integer}) {
+            pic.scaling = scaling;
+            r->set_picture(pic);
+            const gfx::Image full = r->read_presented(cfg.height * 3 * 16 / 9, cfg.height * 3);
+            CHECK(pixel_is(full, 128, 0, 128, 0, 224, 255) && pixel_is(full, 128, cfg.height * 3 - 1, 128, 235, 109, 255) &&
+                  pixel_is(full, 0, 1, 0, 0, 0, 255) && pixel_is(full, full.width - 1, 1, 252, 0, 185, 255));
+        }
+        pic.aspect = 4.0f / 3.0f;
+        pic.scaling = gfx::Picture::Scaling::Fit;
+        r->set_picture(pic);
+        // Drawn for a screen turned one to three quarters round: the same
+        // picture, bars and all, turned clockwise as often; larger, and
+        // shrunk to a quarter of its width (samples averaged along the frame's own x).
+        for (const uint32_t width : {cfg.width * 2 + 40, cfg.width / 4}) {
+            const gfx::Image upright = r->read_presented(width, cfg.height * 2);
+            for (uint32_t turn = 1; turn < 4; ++turn) {
+                const gfx::Image turned = r->read_presented(width, cfg.height * 2, turn);
+                const uint32_t w = upright.width, h = upright.height;
+                CHECK(turned.width == (turn & 1 ? h : w) && turned.height == (turn & 1 ? w : h));
+                int most = 0;
+                for (uint32_t y = 0; y < h && turned.rgba.size() == upright.rgba.size(); ++y)
+                    for (uint32_t x = 0; x < w; ++x) {
+                        const uint32_t tx = turn == 1 ? h - 1 - y : turn == 2 ? w - 1 - x : y, ty = turn == 1 ? x : turn == 2 ? h - 1 - y : w - 1 - x;
+                        for (uint32_t k = 0; k < 3; ++k)
+                            most = std::max(most, std::abs(int(upright.rgba[(size_t(y) * w + x) * 4 + k]) - int(turned.rgba[(size_t(ty) * turned.width + tx) * 4 + k])));
+                    }
+                CHECK(turned.rgba.size() == upright.rgba.size() && most <= 1);
+            }
+        }
         pic.scaling = gfx::Picture::Scaling::Stretch;
         for (int change = 0; change < 2; ++change) {
             gfx::Picture other = pic;
@@ -2015,6 +2133,61 @@ mad oPos.xyz, oPos.xyzz, r1.x, c-37.xyzz
         for (auto& channel : gamma)
             for (unsigned i = 0; i < 256; ++i) channel[i] = uint8_t(i);
         r->set_gamma_ramp(gamma);
+
+        // Shown at a quarter of its width: each window pixel is the average
+        // of the four it covers, so one white column in four is an even
+        // quarter grey (a single sample between the middle two saw none).
+        for (size_t i = 0; i < frame.rgba.size(); i += 4) frame.rgba[i] = frame.rgba[i + 1] = frame.rgba[i + 2] = uint8_t(i / 4 % cfg.width % 4 ? 0 : 255);
+        r->write_frame_buffer(r->front_index(), frame);
+        for (const bool smooth : {false, true}) {
+            pic.smooth = smooth;
+            r->set_picture(pic);
+            const gfx::Image quarter = r->read_presented(cfg.width / 4, cfg.height);
+            for (uint32_t x = 0; x < quarter.width; ++x) CHECK(std::abs(int(quarter.rgba[(size_t(10) * quarter.width + x) * 4]) - 64) <= 2);
+        }
+
+        // The colour settings, on a frame of one colour: brightness halves
+        // it, gamma lightens the middle, no saturation leaves its lightness,
+        // a colour aid changes red but no grey; and all of them back at 1
+        // give the frame's own bytes.
+        auto shown = [&](const gfx::Picture& p, uint8_t cr, uint8_t cg, uint8_t cb) {
+            for (size_t i = 0; i < frame.rgba.size(); i += 4) frame.rgba[i] = cr, frame.rgba[i + 1] = cg, frame.rgba[i + 2] = cb;
+            r->write_frame_buffer(r->front_index(), frame);
+            r->set_picture(p);
+            const gfx::Image im = r->read_presented(cfg.width, cfg.height);
+            return std::array<int, 3>{im.rgba.at(400), im.rgba.at(401), im.rgba.at(402)};
+        };
+        auto near = [](const std::array<int, 3>& a, int x, int y, int z) { return std::abs(a[0] - x) <= 2 && std::abs(a[1] - y) <= 2 && std::abs(a[2] - z) <= 2; };
+        pic.smooth = false;
+        gfx::Picture p = pic;
+        p.brightness = 0.5f;
+        CHECK(near(shown(p, 200, 100, 0), 100, 50, 0));
+        p = pic, p.contrast = 0.5f;
+        CHECK(near(shown(p, 255, 0, 128), 191, 64, 128));
+        p = pic, p.gamma = 2.0f;
+        CHECK(near(shown(p, 64, 255, 0), 128, 255, 0));
+        p = pic, p.saturation = 0;
+        CHECK(near(shown(p, 255, 0, 0), 76, 76, 76));
+        for (const auto aid : {gfx::Picture::ColourAid::Protanopia, gfx::Picture::ColourAid::Deuteranopia, gfx::Picture::ColourAid::Tritanopia}) {
+            p = pic, p.colour_aid = aid;
+            CHECK(near(shown(p, 90, 90, 90), 90, 90, 90));
+            const auto rose = shown(p, 180, 60, 60);
+            CHECK(aid == gfx::Picture::ColourAid::Tritanopia || rose[1] > 70 || rose[2] > 70);
+        }
+        CHECK((shown(pic, 200, 100, 3) == std::array<int, 3>{200, 100, 3}));
+        // SMAA's and FSR's images go at the present after they are turned off;
+        // turned on again, they give the same picture.
+        gfx::Picture smoothed = pic;
+        smoothed.smaa = smoothed.fsr = true;
+        gfx::Image with[2];
+        for (gfx::Image& image : with) {
+            r->write_frame_buffer(r->front_index(), frame);
+            r->set_picture(smoothed);
+            image = r->read_shown(cfg.width * 2, cfg.height * 2);
+            r->set_picture(pic);
+            for (int k = 0; k < 2; ++k) r->present();
+        }
+        CHECK(with[0].width == cfg.width * 2 && !with[0].rgba.empty() && with[0].rgba == with[1].rgba);
         r->set_picture({});
         std::puts("present pass drawn without a window: blocks at twice the size, bars, the CRT look and smooth scaling");
         CHECK(r->validation_errors() == 0);
@@ -2120,6 +2293,79 @@ mad oPos.xyz, oPos.xyzz, r1.x, c-37.xyzz
             CHECK(drawn(plain, cpu2) == 0);
             r->destroy_texture(plain);
             std::printf("DXT format %#x as BC on the GPU: within %d of the decoder\n", kd.code, worst);
+        }
+        // BC7 (texture packs'): pseudo-random blocks of each of its eight
+        // modes, sixteen a picture, and the reserved one: the GPU's texels
+        // are the decoder's to the bit, as the format has it.
+        const auto square = [&](uint32_t tex, float side, bool mipmaps) {
+            const float at[4][4] = {{0, 0, 0.5f, 1}, {side, 0, 0.5f, 1}, {0, side, 0.5f, 1}, {side, side, 0.5f, 1}};
+            gfx::DrawCmd d;
+            d.vs_key = 900, d.fs_key = 901, d.vs_code = &vs, d.fs_code = &fs;
+            d.inputs = 1u | 1u << 9, d.vertex_count = 4;
+            d.primitive = gfx::Primitive::TriangleStrip;
+            d.attributes[0] = &at[0][0], d.attributes[9] = &uv_v[0][0];
+            d.vs_uniforms = vsu.data(), d.fs_uniforms = fsu.data();
+            d.scissor = {0, 0, cfg.width, cfg.height};
+            d.textures[0] = tex;
+            d.samplers[0].mag = d.samplers[0].min = gfx::Filter::Nearest;
+            d.samplers[0].mipmaps = mipmaps, d.samplers[0].max_level = mipmaps ? 8 : 0;
+            const float clear[4] = {0, 0, 0, 0};
+            r->clear(nullptr, 0, gfx::kClearColor | gfx::kClearDepth, clear, 1, 0);
+            r->draw(d);
+        };
+        if (r->takes_bc7()) {
+            int wrong = 0;
+            for (uint32_t mode = 0; mode <= 8; ++mode)
+                for (int picture = 0; picture < 6; ++picture) {
+                    gfx::TextureData t;
+                    t.width = t.height = 16, t.blocks = gfx::Blocks::Bc7;
+                    t.rgba.resize(256);
+                    for (auto& b : t.rgba) b = rnd();
+                    for (size_t b = 0; b < 256; b += 16) t.rgba[b] = uint8_t((t.rgba[b] << 1 | 1) << mode);
+                    std::vector<uint8_t> want(16 * 16 * 4);
+                    gfx::decode_bc7(t.rgba.data(), 16, 16, want.data());
+                    const uint32_t tex = r->create_texture(t);
+                    CHECK(tex != 0);
+                    square(tex, 16, false);
+                    const gfx::Image im = r->read_back_buffer();
+                    int off = 0;
+                    for (size_t y = 0; y < 16; ++y) off += std::memcmp(&im.rgba[y * im.width * 4], &want[y * 64], 64) != 0;
+                    if (off) std::fprintf(stderr, "BC7 mode %u, picture %d: %d rows differ from the decoder's\n", mode, picture, off);
+                    wrong += off;
+                    r->destroy_texture(tex);
+                }
+            CHECK(wrong == 0);
+            std::printf("BC7 on the GPU: the decoder's texels, %d rows apart\n", wrong);
+        }
+        // FSR 3's scene samples sharper levels: a 256x256 texture with a
+        // colour to each level on 64 pixels shows its third; in a scene FSR 3
+        // makes whole, at its own size, the second (the formula's -1). (Through
+        // the render thread only: FSR 3's shaders take seconds to be made.)
+        if (threaded) {
+            gfx::TextureData t;
+            t.width = t.height = 256, t.levels = 9;
+            for (uint32_t l = 0; l < 9; ++l)
+                for (uint32_t n = (256u >> l) * (256u >> l); n; --n)
+                    for (const uint8_t v : {uint8_t(l == 0 || l > 2 ? 255 : 0), uint8_t(l == 1 || l > 2 ? 255 : 0), uint8_t(l >= 2 ? 255 : 0), uint8_t(255)})
+                        t.rgba.push_back(v);
+            const uint32_t tex = r->create_texture(t);
+            square(tex, 64, true);
+            CHECK(pixel_is(r->read_back_buffer(), 32, 32, 0, 0, 255, 255));
+            const gfx::Picture was = r->picture();
+            gfx::Picture p = was;
+            p.fsr3 = true, p.fsr3_ratio = 1.0f;
+            r->set_picture(p);
+            r->end_scene({});
+            r->present();
+            square(tex, 64, true);
+            r->end_scene({});
+            const gfx::Image im = r->read_back_buffer();
+            const uint8_t* at = &im.rgba[(size_t(32) * im.width + 32) * 4];
+            std::printf("FSR 3's scene: the texel shown is %d %d %d\n", at[0], at[1], at[2]);
+            if (qilin::gfx::fsr3_upscale_available()) CHECK(at[1] > 200 && at[2] < 50);
+            r->set_picture(was);
+            r->present();
+            r->destroy_texture(tex);
         }
     }
 
@@ -2271,6 +2517,72 @@ mad oPos.xyz, oPos.xyzz, r1.x, c-37.xyzz
     }
 
     shadow_regressions(*r, cfg);
+
+    // The pipeline library: two pipelines drawn with are kept in it; one's
+    // blend factor damaged in the file, the next run leaves that one out
+    // (it went to the driver as it was) and draws both the same. (Not again
+    // through the render thread: it's the renderer's own, and each device
+    // made and destroyed is a second on some drivers.)
+    if (!threaded) {
+        r.reset();
+        const std::filesystem::path dir = std::filesystem::temp_directory_path() / ("qilin_library_" + fixture_id);
+        std::filesystem::create_directories(dir);
+        gfx::Config kept = cfg;
+        kept.pipeline_cache = (dir / "cache.bin").string();
+        const auto library = dir / "pipeline_library.bin";
+        gfx::vsh::Program prog;
+        gfx::vsh::Instruction to_pos;
+        to_pos.mac = gfx::vsh::Mac::Mov;
+        to_pos.a.kind = gfx::vsh::Src::Input;
+        to_pos.out_mask = 0xF;
+        to_pos.out_address = gfx::vsh::kPos;
+        gfx::vsh::Instruction to_d0 = to_pos;
+        to_d0.a.index = 3;
+        to_d0.out_address = gfx::vsh::kD0;
+        to_d0.final = true;
+        prog.code = {to_pos, to_d0};
+        gfx::nv2a::CombinerSetup setup{};
+        setup.final_abcd = 0x00000004u, setup.final_efgh = 0x00001400u;
+        const auto vs = gfx::nv2a::vertex_program(prog, 0b1001), fs = gfx::nv2a::combiners(setup);
+        const float pos[3][4] = {{0, 0, 0.5f, 1}, {40, 0, 0.5f, 1}, {0, 40, 0.5f, 1}}, col[3][4] = {{0, 1, 1, 1}, {0, 1, 1, 1}, {0, 1, 1, 1}};
+        std::vector<float> vsu(gfx::nv2a::kVsUniformVec4s * 4, 0.0f), fsu(gfx::nv2a::kFsUniformVec4s * 4, 0.0f);
+        vsu[gfx::nv2a::kVsPixels * 4] = vsu[gfx::nv2a::kVsPixels * 4 + 1] = 1.0f;
+        vsu[gfx::nv2a::kVsScreen * 4] = 2.0f / float(cfg.width), vsu[gfx::nv2a::kVsScreen * 4 + 1] = 2.0f / float(cfg.height);
+        vsu[gfx::nv2a::kVsScreen * 4 + 2] = 1.0f;
+        gfx::DrawCmd d;
+        d.vs_key = 1, d.fs_key = 2, d.vs_code = &vs, d.fs_code = &fs, d.vs_program = &prog, d.fs_setup = &setup;
+        d.inputs = 0b1001, d.vertex_count = 3;
+        d.attributes[0] = &pos[0][0], d.attributes[3] = &col[0][0];
+        d.vs_uniforms = vsu.data(), d.fs_uniforms = fsu.data();
+        d.scissor = {0, 0, cfg.width, cfg.height};
+        std::uintmax_t sizes[2] = {};
+        for (int run = 0; run < 2; ++run) {
+            std::string why;
+            auto again = gfx::Renderer::create(kept, &why);
+            CHECK(again != nullptr);
+            if (!again) break;
+            const std::uintmax_t at_start = std::filesystem::file_size(library);
+            CHECK(at_start == (run ? 16 + (sizes[0] - 16) / 2 : 16));
+            const float black[4] = {0, 0, 0, 1};
+            for (const uint8_t mask : {uint8_t(0xF), uint8_t(0xB)}) {  // all of it, then without blue
+                again->clear(nullptr, 0, gfx::kClearColor, black, 1, 0);
+                d.write_mask = mask;
+                again->draw(d);
+                CHECK(pixel_is(again->read_back_buffer(), 5, 5, 0, 255, mask == 0xF ? 255 : 0, 255));
+            }
+            CHECK(again->validation_errors() == 0);
+            again.reset();
+            sizes[run] = std::filesystem::file_size(library);
+            if (run) continue;
+            std::fstream damage(library, std::ios::binary | std::ios::in | std::ios::out);
+            damage.seekp(16 + 27);  // the first entry's source factor
+            damage.put('\xFA');
+        }
+        CHECK(sizes[0] > 16 && sizes[1] == sizes[0]);
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+        std::puts("pipeline library: a damaged entry is left out and made again");
+    }
 
     if (failures) std::fprintf(stderr, "%d check(s) failed\n", failures);
     else std::printf("all renderer tests passed\n");

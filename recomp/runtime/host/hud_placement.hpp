@@ -47,6 +47,37 @@ inline Rect alpha_extent(const std::array<Vertex, 4>& quad, const Rect& alpha) {
     return bounds;
 }
 
+// A flat picture over the whole frame (a fade, a screen transition, a page's
+// background) can stop part of a game pixel short of its viewport's edge: at
+// the game's 640x480 no pixel's centre is in that part, at a higher render
+// resolution several of the picture's rows and columns are. An edge that
+// ends less than a pixel inside [from, to) goes out to it: x becomes
+// x * scale + offset. Nothing for a piece too small to be such a picture.
+struct Cover {
+    float scale = 1, offset = 0;
+};
+inline bool spans(float lo, float hi, float from, float to) { return lo < from + 1 && hi > to - 1; }
+inline Cover cover_edges(float lo, float hi, float from, float to) {
+    if (!(hi - lo >= 16)) return {};
+    const float left = lo > from && lo < from + 1 ? from : lo, right = hi < to && hi > to - 1 ? to : hi;
+    if (left == lo && right == hi) return {};
+    const float scale = (right - left) / (hi - lo);
+    return {scale, left - lo * scale};
+}
+
+// The part of a window, 0-1 of each side, that a picture of this aspect has
+// when its shape is kept, in the middle; `lines` not 0: at whole multiples of
+// that many lines (as the renderer's fit).
+struct Share {
+    float x = 1, y = 1;
+};
+inline Share picture_share(float width, float height, float aspect, float lines = 0) {
+    if (!(width > 0 && height > 0 && aspect > 0)) return {};
+    float w = std::min(width, height * aspect), h = std::min(height, width / aspect);
+    if (lines > 0 && h >= lines) h = lines * std::floor(h / lines), w = std::min(width, h * aspect);
+    return {w / width, h / height};
+}
+
 inline bool gui_projection(float cotangent, float aspect, bool depth_test, bool alpha_blend) {
     // Scrooby's native 90-degree 4:3 overlay, including in native 16:9 mode.
     return !depth_test && alpha_blend && std::fabs(cotangent - 1) < 1e-3f && std::fabs(aspect - 4.0f / 3.0f) < 1e-3f;
@@ -101,7 +132,9 @@ inline Offset corner_inset(Rect group, std::span<const Rect> layout, float width
 // `squeeze` about its own side of the screen (`about`: 0 or `width`) and
 // moved so that the corner sits `inset_x` and `inset_y` percent of the frame
 // (0-25) from its edges (0: against them). `offset` is in the frame's pixels
-// after the squeeze. Nothing for a piece in the middle third across, or a
+// after the squeeze. At `size` times the game's size (its width comes in with
+// `squeeze`), the frame's top is what it grows from, which `offset` makes up
+// for. Nothing for a piece in the middle third across, or a
 // corner whose middle is in the middle third down: messages, and pieces
 // halfway down a side, keep their place.
 struct Placement {
@@ -109,8 +142,8 @@ struct Placement {
     Offset offset;
 };
 inline bool corner_placement(Rect group, std::span<const Rect> layout, float width, float height, float squeeze,
-                             unsigned inset_x, unsigned inset_y, Placement* out) {
-    if (!(width > 0 && height > 0 && squeeze > 0) || !usable(group, width, height)) return false;
+                             unsigned inset_x, unsigned inset_y, Placement* out, float size = 1) {
+    if (!(width > 0 && height > 0 && squeeze > 0 && size > 0) || !usable(group, width, height)) return false;
     const float centre_x = (group[0] + group[1]) * 0.5f;
     const bool left = centre_x < width / 3, right = centre_x > width * 2 / 3;
     if (!left && !right) return false;
@@ -134,7 +167,7 @@ inline bool corner_placement(Rect group, std::span<const Rect> layout, float wid
     const float margin_y = std::max(2.0f, height * float(std::min(inset_y, 25u)) / 100);
     out->about = left ? 0.0f : width;
     const float side = out->about + ((left ? group[0] : group[1]) - out->about) * squeeze;  // on screen
-    out->offset = {left ? margin_x - side : width - margin_x - side, top ? margin_y - group[2] : height - margin_y - group[3]};
+    out->offset = {left ? margin_x - side : width - margin_x - side, top ? margin_y - group[2] * size : height - margin_y - group[3] * size};
     return true;
 }
 

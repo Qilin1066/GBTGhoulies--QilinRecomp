@@ -18,7 +18,8 @@ that no Pentium III could run (mov to CS, EVEX), and an F2/F3 prefix on a
 packed-single SSE instruction that has no form with it (F3 0F 55, F2 0F 53:
 Intel defines none; Zydis rejects them, LLVM drops the prefix). Anything else
 fails.
-Exit status 1 on failure, so this can gate CI.
+Exit status 1 on failure, so this can gate CI; 3 if there is no libLLVM to
+check against.
 
 Needs libLLVM (any version >= 15) with the X86 target; found automatically
 under /usr/lib/llvm-*/lib, or set LIBLLVM=/path/to/libLLVM.so (on Windows, a
@@ -56,7 +57,8 @@ def llvm_version(path):
 def llvm():
     path = os.environ.get("LIBLLVM") or max(glob.glob("/usr/lib/llvm-*/lib/libLLVM*.so*"), key=llvm_version, default=None)
     if not path:
-        sys.exit("libLLVM not found; set LIBLLVM")
+        print("libLLVM not found; set LIBLLVM", file=sys.stderr)
+        sys.exit(3)
     if os.name == "nt":  # the DLLs it links against (libc++, libunwind) sit beside it
         os.add_dll_directory(os.path.dirname(os.path.abspath(path)))
     L = C.CDLL(path)

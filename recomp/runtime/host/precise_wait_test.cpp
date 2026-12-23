@@ -31,6 +31,21 @@ int main() {
     precise_wait_until(deadline);
     if (Clock::now() < deadline) return 1;
 
+    // Sparing the processor: never early, and the spin follows the lateness.
+    qilin::host::sched::spare_processor(true);
+    for (int i = 0; i < 8; ++i) {
+        const auto end = Clock::now() + 5ms;
+        precise_wait_until(end);
+        if (Clock::now() < end) return 1;
+    }
+    qilin::host::sched::spare_processor(false);
+    using qilin::host::sched::next_spin;
+    auto spin = next_spin(2000us, 50us, 300us);
+    if (spin >= 2000us || spin < 1800us) return 1;
+    for (int i = 0; i < 200; ++i) spin = next_spin(spin, 50us, 300us);
+    if (spin < 300us || spin > 320us) return 1;
+    if (next_spin(spin, 700us, 300us) != 1400us || next_spin(spin, 9000us, 300us) != 2000us) return 1;
+
     qilin::host::clock::use_virtual();
     const auto long_deadline = Clock::now() + 2s;
     precise_wait_until(long_deadline);

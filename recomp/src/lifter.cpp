@@ -104,7 +104,13 @@ bool is_shift(ZydisMnemonic m) {
 // from a cmp, sub, test, and, or or xor reads a bool its producers compute
 // from their operands (`int32_t(a) < int32_t(b)` for cmp then jl) instead of
 // sf, of and zf, which the host compiler doesn't put back together.
-constexpr std::array<const char*, 6> kFused = {"be", "nbe", "l", "nl", "le", "nle"};
+// The floating-point compares (comiss, fcomi and the rest) make the first two
+// as well: a NaN operand sets CF and ZF, so below-or-equal is !(a > b).
+// The last, feq, is a == b (neither a NaN), for MSVC's test of float equality,
+// `ucomiss; lahf; test ah, 0x44; jp`: PF there is the parity of ZF and PF,
+// even when the compare found unequal (neither set) or unordered (both).
+constexpr std::array<const char*, 7> kFused = {"be", "nbe", "l", "nl", "le", "nle", "feq"};
+constexpr int kFeq = 6;
 
 int fused_kind(ZydisMnemonic m) {
     const auto c = cond_of(m);
@@ -119,6 +125,16 @@ int fused_kind(ZydisMnemonic m) {
 // The condition `kind` after producer p, from the a, b and r (width w,
 // masked) that the arithmetic emitter declares; nullopt: p doesn't make one.
 std::optional<std::string> fused_expr(const Insn& p, int kind) {
+    switch (p.mnem) {  // from the floats a and b (the x87's a_ and b_) of the emitter's compare
+        case ZYDIS_MNEMONIC_COMISS: case ZYDIS_MNEMONIC_UCOMISS:
+            if (kind == kFeq) return "a == b";
+            return kind == 0 ? std::optional<std::string>("!(a > b)") : kind == 1 ? std::optional<std::string>("a > b") : std::nullopt;
+        case ZYDIS_MNEMONIC_FCOMI: case ZYDIS_MNEMONIC_FCOMIP: case ZYDIS_MNEMONIC_FUCOMI: case ZYDIS_MNEMONIC_FUCOMIP:
+            if (kind == kFeq) return "a_ == b_";
+            return kind == 0 ? std::optional<std::string>("!(a_ > b_)") : kind == 1 ? std::optional<std::string>("a_ > b_") : std::nullopt;
+        default: break;
+    }
+    if (kind == kFeq) return std::nullopt;
     const int w = p.nops >= 1 ? p.op[0].size : 0;
     if (w != 8 && w != 16 && w != 32) return std::nullopt;
     auto sx = [&](const char* v) { return std::format("int{}_t({})", w, v); };
@@ -468,6 +484,10 @@ private:
     // any reader (fused conditions included), for the undefined-flag check.
     void emit(const Insn& i, uint8_t live_out, uint8_t check_out);
     void plan_fusion(const std::vector<std::vector<size_t>>& succ);
+    void emit_fused(const Insn& i) {  // the conditions plan_fusion asks of producer i
+        for (int k = 0; k < int(kFused.size()); ++k)
+            if (pfuse_[cur_] & (1u << k)) line(std::format("k_{} = {};", kFused[size_t(k)], *fused_expr(i, k)));
+    }
     std::vector<uint8_t> pfuse_;   // per producer: the fused conditions (bit kind) it computes
     std::vector<int8_t> cfuse_;    // per consumer: the fused condition it reads, or -1
     uint8_t fused_any_ = 0;        // the fused conditions declared
@@ -893,9 +913,13 @@ void FnEmitter::emit(const Insn& i, uint8_t live_out, uint8_t check_out) {
                 if (need & CF) line("cf = false;");
                 if (need & OF) line("of = false;");
             }
-            emit_szp(need, w);
-            for (int k = 0; k < int(kFused.size()); ++k)
-                if (pfuse_[cur_] & (1u << k)) line(std::format("k_{} = {};", kFused[size_t(k)], *fused_expr(i, k)));
+            if (cfuse_[cur_] == kFeq) {  // test ah, 0x44 after lahf (plan_fusion)
+                emit_szp(need & uint8_t(~PF), w);
+                if (need & PF) line("pf = !k_feq;");
+            } else {
+                emit_szp(need, w);
+            }
+            emit_fused(i);
             if (M != ZYDIS_MNEMONIC_CMP && M != ZYDIS_MNEMONIC_TEST) line(write(i, d, w, "r"));
             line("}");
             return;
@@ -1033,25 +1057,25 @@ void FnEmitter::emit(const Insn& i, uint8_t live_out, uint8_t check_out) {
             const bool signed_divide = M == ZYDIS_MNEMONIC_IDIV;
             mark(EAX);
             if (w != 8) mark(EDX);
+            if (w == 32) {
+                line(std::format("rt::{}(eax, edx, {}, 0x{:X}u);", signed_divide ? "idiv32" : "div32", read(i, d, 32), i.addr));
+                return;
+            }
             line("{");
             line(std::format("const uint32_t dv = {};", read(i, d, w)));
             line(std::format("if (dv == 0) rt::trap(0x{:X}u, \"divide by zero (#DE)\");", i.addr));
-            const char* dividend = w == 8 ? "uint16_t(eax)" : w == 16 ? "((edx & 0xFFFFu) << 16) | (eax & 0xFFFFu)"
-                                                                 : "(uint64_t(edx) << 32) | eax";
+            const char* dividend = w == 8 ? "uint16_t(eax)" : "((edx & 0xFFFFu) << 16) | (eax & 0xFFFFu)";
             const char* divisor = signed_divide ? "sd" : "dv";
             if (!signed_divide) {
                 line(std::format("const uint64_t n = {}; const uint64_t q = n / dv;", dividend));
                 line(std::format("if (q > UINT{}_MAX) rt::trap(0x{:X}u, \"divide overflow (#DE)\");", w, i.addr));
             } else {
                 line(std::format("const int64_t n = int{}_t({}); const int64_t sd = int{}_t(dv);", 2 * w, dividend, w));
-                if (w == 32)
-                    line(std::format("if (n == INT64_MIN && sd == -1) rt::trap(0x{:X}u, \"divide overflow (#DE)\");", i.addr));
                 line("const int64_t q = n / sd;");
                 line(std::format("if (q > INT{0}_MAX || q < INT{0}_MIN) rt::trap(0x{1:X}u, \"divide overflow (#DE)\");", w, i.addr));
             }
             if (w == 8) line(std::format("rt::set_lo16(eax, uint8_t(q) | (uint32_t(uint8_t(n % {})) << 8));", divisor));
-            else if (w == 16) line(std::format("rt::set_lo16(eax, uint32_t(q)); rt::set_lo16(edx, uint32_t(n % {}));", divisor));
-            else line(std::format("eax = uint32_t(q); edx = uint32_t(n % {});", divisor));
+            else line(std::format("rt::set_lo16(eax, uint32_t(q)); rt::set_lo16(edx, uint32_t(n % {}));", divisor));
             line("}");
             return;
         }
@@ -1693,10 +1717,11 @@ void FnEmitter::emit(const Insn& i, uint8_t live_out, uint8_t check_out) {
             line("  [[maybe_unused]] const bool un = a != a || b != b;");
             if (need & ZF) line("  zf = un || a == b;");
             if (need & PF) line("  pf = un;");
-            if (need & CF) line("  cf = un || a < b;");
+            if (need & CF) line("  cf = !(a >= b);");  // unordered too
             if (need & OF) line("  of = false;");
             if (need & SF) line("  sf = false;");
             if (need & AF) line("  af = false;");
+            emit_fused(i);
             line("}");
             return;
         }
@@ -2062,10 +2087,11 @@ bool FnEmitter::emit_x87(const Insn& i, uint8_t need) {
             line(std::format("{{ const double a_ = {}, b_ = {}; [[maybe_unused]] const bool un_ = a_ != a_ || b_ != b_;", a, b));
             if (need & ZF) line("zf = un_ || a_ == b_;");
             if (need & PF) line("pf = un_;");
-            if (need & CF) line("cf = un_ || a_ < b_;");
+            if (need & CF) line("cf = !(a_ >= b_);");  // unordered too
             if (need & OF) line("of = false;");
             if (need & SF) line("sf = false;");
             if (need & AF) line("af = false;");
+            emit_fused(i);
             line("}");
             if (M == ZYDIS_MNEMONIC_FCOMIP || M == ZYDIS_MNEMONIC_FUCOMIP) fpop();
             return true;
@@ -2398,7 +2424,19 @@ void FnEmitter::plan_fusion(const std::vector<std::vector<size_t>>& succ) {
     const size_t n = ins_.size();
     pfuse_.assign(n, 0);
     cfuse_.assign(n, -1);
-    if (std::ranges::none_of(ins_, [](const Insn* i) { return fused_kind(i->mnem) >= 0; })) return;
+    // test ah, 0x44 straight after a lahf, the only way to it: its PF asks for feq.
+    std::vector<int> preds(n, 0);
+    for (size_t k = 0; k < n; ++k)
+        for (const size_t t : succ[k]) ++preds[t];
+    auto equality_test = [&](size_t k) {
+        const Insn& i = *ins_[k];
+        return i.mnem == ZYDIS_MNEMONIC_TEST && i.nops >= 2 && i.op[0].is_reg(ZYDIS_REGISTER_AH) &&
+               i.op[1].kind == Operand::Kind::Imm && (i.op[1].imm & 0xFF) == 0x44 && k > 0 && i.addr != f_.start && preds[k] == 1 &&
+               ins_[k - 1]->mnem == ZYDIS_MNEMONIC_LAHF && ins_[k - 1]->end() == i.addr;
+    };
+    bool any = false;
+    for (size_t k = 0; k < n && !any; ++k) any = fused_kind(ins_[k]->mnem) >= 0 || equality_test(k);
+    if (!any) return;
     using Sources = std::array<std::vector<int>, 6>;  // per flag (CF PF AF ZF SF OF), sorted
     constexpr size_t kMaxSources = 16;
     auto add = [](std::vector<int>& v, int p) {
@@ -2407,12 +2445,10 @@ void FnEmitter::plan_fusion(const std::vector<std::vector<size_t>>& succ) {
     };
     auto producer = [&](const Insn& i) { return fused_expr(i, 0).has_value(); };
     std::vector<Sources> in(n);
-    std::vector<bool> seen(n, false), has_pred(n, false);
-    for (size_t k = 0; k < n; ++k)
-        for (const size_t t : succ[k]) has_pred[t] = true;
+    std::vector<bool> seen(n, false);
     std::vector<size_t> work;
     for (size_t k = 0; k < n; ++k)
-        if (!has_pred[k] || ins_[k]->addr == f_.start) {
+        if (!preds[k] || ins_[k]->addr == f_.start) {
             for (auto& v : in[k]) v = {-1};
             seen[k] = true;
             work.push_back(k);
@@ -2444,14 +2480,16 @@ void FnEmitter::plan_fusion(const std::vector<std::vector<size_t>>& succ) {
         }
     }
     for (size_t k = 0; k < n; ++k) {
-        const int kind = fused_kind(ins_[k]->mnem);
+        const bool equality = equality_test(k);  // its flags are those the lahf before it reads
+        const int kind = equality ? kFeq : fused_kind(ins_[k]->mnem);
         if (kind < 0 || !seen[k]) continue;
-        const uint8_t uses = cond_of(ins_[k]->mnem)->use;
+        const uint8_t uses = equality ? uint8_t(ZF | PF) : cond_of(ins_[k]->mnem)->use;
+        const Sources& reach = in[equality ? k - 1 : k];
         std::vector<int> from;
         bool ok = true;
         for (size_t f = 0; f < 6 && ok; ++f)
             if (uses & (1u << f))
-                for (const int p : in[k][f]) {
+                for (const int p : reach[f]) {
                     if (p < 0 || (fx_of(*ins_[size_t(p)]).kill & uses) != uses || !fused_expr(*ins_[size_t(p)], kind)) ok = false;
                     else add(from, p);
                 }

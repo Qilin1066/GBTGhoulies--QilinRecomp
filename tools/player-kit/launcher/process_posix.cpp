@@ -211,13 +211,14 @@ std::expected<Process, std::string> Process::start(const Command& command) {
     return p;
 }
 
-Process::Process(Process&& other) noexcept : pid_(other.pid_), done_(other.done_), code_(other.code_) { other.pid_ = -1; }
+Process::Process(Process&& other) noexcept : pid_(other.pid_), done_(other.done_), code_(other.code_), peak_(other.peak_) { other.pid_ = -1; }
 
 Process& Process::operator=(Process&& other) noexcept {
     if (this != &other) {
         pid_ = other.pid_;
         done_ = other.done_;
         code_ = other.code_;
+        peak_ = other.peak_;
         other.pid_ = -1;
     }
     return *this;
@@ -233,6 +234,16 @@ unsigned long exit_code(int status) {
     return 255;
 }
 
+// The largest of its own and its finished children's resident sizes (Linux: KiB, macOS: bytes).
+std::uint64_t peak_of(const rusage& used) {
+    const auto most = static_cast<std::uint64_t>(used.ru_maxrss > 0 ? used.ru_maxrss : 0);
+#if defined(__APPLE__)
+    return most;
+#else
+    return most * 1024;
+#endif
+}
+
 void forget_tool(int pid) {
     const std::lock_guard lock(g_mutex);
     g_tools.erase(pid);
@@ -244,11 +255,13 @@ bool Process::running() {
     if (pid_ < 0 || done_) return false;
     int status = 0;
     pid_t r;
-    do r = waitpid(pid_, &status, WNOHANG);
+    rusage used{};
+    do r = wait4(pid_, &status, WNOHANG, &used);
     while (r < 0 && errno == EINTR);  // a signal isn't its end (as wait() has it)
     if (r == 0) return true;
     done_ = true;
     code_ = r == pid_ ? exit_code(status) : 255;
+    if (r == pid_) peak_ = peak_of(used);
     forget_tool(pid_);
     return false;
 }
@@ -258,14 +271,18 @@ unsigned long Process::wait() {
     if (!done_) {
         int status = 0;
         pid_t r;
-        do r = waitpid(pid_, &status, 0);
+        rusage used{};
+        do r = wait4(pid_, &status, 0, &used);
         while (r < 0 && errno == EINTR);
         done_ = true;
         code_ = r == pid_ ? exit_code(status) : 255;
+        if (r == pid_) peak_ = peak_of(used);
         forget_tool(pid_);
     }
     return code_;
 }
+
+std::uint64_t Process::peak_memory() const { return peak_; }
 
 void Process::terminate() {
     if (pid_ < 0 || done_) return;
@@ -277,10 +294,16 @@ void Process::terminate() {
     kill(tool ? -pid_ : pid_, SIGKILL);
 }
 
-std::expected<unsigned long, std::string> run(const Command& command) {
+void Process::ask_to_end() {
+    if (pid_ >= 0 && !done_) kill(pid_, SIGTERM);
+}
+
+std::expected<unsigned long, std::string> run(const Command& command, std::uint64_t* peak) {
     auto p = Process::start(command);
     if (!p) return std::unexpected(p.error());
-    return p->wait();
+    const unsigned long code = p->wait();
+    if (peak) *peak = p->peak_memory();
+    return code;
 }
 
 void stop_build_tools() {

@@ -59,6 +59,22 @@ struct Picture {
     float mask = 0.3f;       // CRT: the phosphor stripes' strength, 0..1
     bool vsync = true;       // at the display's refresh, no tearing; off: the lowest latency
     bool low_latency = true; // with vsync, the fewest swapchain images: at most one frame queued
+    // With vsync, a frame that missed its refresh is shown at once (it may
+    // tear) instead of at the next one, where the display can (FIFO_RELAXED).
+    bool adaptive_vsync = false;
+    // A phone or tablet held another way than its screen is built: the
+    // window's images made the way the screen is, the picture and the menu
+    // turned as they are drawn into them. Off, the system turns each finished
+    // image, a copy of its own on many. Nothing where the screen isn't turned.
+    bool own_rotation = false;
+    // The picture's colours on their way to the window, after the game's
+    // gamma ramp; 1 leaves each as the game has it. Contrast is about the
+    // middle grey; gamma above 1 lightens the dark parts; saturation 0 is
+    // black and white.
+    float brightness = 1.0f, contrast = 1.0f, gamma = 1.0f, saturation = 1.0f;
+    // Colours that a kind of colour blindness confuses, moved apart: what of
+    // the picture that eye can't see goes into the colours it can.
+    enum class ColourAid : uint8_t { Off, Protanopia, Deuteranopia, Tritanopia } colour_aid = ColourAid::Off;
     // The shape the frame is shown at, width over height: 4:3, or 16:9 for a
     // game drawing for a widescreen TV (squeezed into the same frame).
     float aspect = 4.0f / 3.0f;
@@ -92,6 +108,16 @@ struct Overlay {
     void* queue = nullptr;            // VkQueue
     uint32_t format = 0;              // the window images' VkFormat
     uint32_t min_images = 2, images = 2;
+    bool software = false;            // drawn by the processor (llvmpipe): there is no graphics card, or no driver for it
+};
+
+// The pass a UI is drawn over the window in, as set_overlay's callback gets it.
+struct OverlayPass {
+    void* command_buffer = nullptr;  // VkCommandBuffer
+    // The window images' VkFormat now: another than Overlay's once the
+    // window's surface was lost and made again on another display.
+    uint32_t format = 0;
+    uint32_t turn = 0;  // quarter turns clockwise what is drawn must be given (Picture::own_rotation)
 };
 
 struct Rect {
@@ -242,9 +268,9 @@ public:
     // The window's Vulkan objects for a UI drawn over it; false without a
     // window (or before the first frame shown).
     virtual bool overlay(Overlay& out) const = 0;
-    // Called with the command buffer (a VkCommandBuffer) inside the pass that
-    // draws the frame into the window, after the frame; empty for none.
-    virtual void set_overlay(std::function<void(void* command_buffer)> draw) = 0;
+    // Called inside the pass that draws the frame into the window, after the
+    // frame; empty for none.
+    virtual void set_overlay(std::function<void(const OverlayPass& pass)> draw) = 0;
 
     // The frame buffers are numbered 0 … back_buffers; these say which is which now.
     virtual uint32_t back_index() const = 0;
@@ -264,8 +290,10 @@ public:
     virtual Image read_shown(uint32_t width, uint32_t height) = 0;
     // The front buffer as the present pass shows it in a window of width ×
     // height, without one: read_shown's SMAA and FSR, then the scaling, the
-    // CRT look and the gamma ramp, with the bars around it.
-    virtual Image read_presented(uint32_t width, uint32_t height) { return read_shown(width, height); }
+    // CRT look and the gamma ramp, with the bars around it. `turn`: as it is
+    // drawn for a screen that many quarter turns round (Picture::own_rotation),
+    // the image then height × width for one or three.
+    virtual Image read_presented(uint32_t width, uint32_t height, uint32_t turn = 0) = 0;
     // Frame buffer `index` (0 … back_buffers, as back_index and front_index
     // number them), read back or written from the CPU: on the Xbox they're
     // memory the title can lock and write. show_front shows the front
@@ -287,6 +315,14 @@ public:
     // Whether create_texture takes BC1-3 blocks (TextureData::blocks): the
     // GPU samples them (desktop GPUs, Apple's); else they're decoded first.
     virtual bool takes_blocks() const = 0;
+    // The same for BC7 blocks.
+    virtual bool takes_bc7() const { return false; }
+    // How much of the GPU's own memory this program uses and the driver
+    // allows it at the moment, in megabytes; false where it doesn't say. Any thread.
+    virtual bool gpu_memory(uint32_t* used, uint32_t* allowed) const {
+        (void)used, (void)allowed;
+        return false;
+    }
     // Whether lines wider than a pixel are drawn (Vulkan's wideLines).
     virtual bool wide_lines() const = 0;
     // New texels for a texture made by create_texture, of the same shape,
@@ -317,6 +353,9 @@ public:
     // attribute n (0-15) of vertex `first` is written, the run's others
     // after it; arena_free gives them back once the GPU is done with what
     // was submitted so far. Vertices just allocated aren't in use by the GPU.
+    // arena_alloc and arena_attribute may be called on one thread while
+    // everything else runs on another (make_threaded): their bookkeeping is
+    // under locks.
     virtual bool arena_alloc(uint32_t vertices, uint32_t* first) = 0;
     virtual float* arena_attribute(uint32_t attribute, uint32_t first) = 0;
     virtual void arena_free(uint32_t first, uint32_t vertices) = 0;
@@ -372,12 +411,13 @@ public:
     // What the draws have bound so far, for measuring (QILIN_DRAW_STATS=1
     // prints them): the draws recorded, the pipeline and descriptor-set
     // binds among them, the vertex-buffer bind calls and the draws that made
-    // any, the most arena vertices in use at once and the attributes' planes
-    // made.
+    // any, the most arena vertices in use at once and the pieces of the
+    // attributes' planes made (each 131,072 vertices of one attribute), and the render passes.
     struct Counts {
         uint64_t draws = 0, pipeline_binds = 0, set_binds = 0, vertex_binds = 0, vertex_bind_draws = 0;
         uint32_t arena_peak = 0, planes = 0;
         uint32_t own_in_arena = 0, room_submissions = 0;
+        uint64_t passes = 0, early_passes = 0;  // render passes, and those of them run before the frame's others
     };
     virtual Counts counts() const = 0;
     // Validation messages of error severity so far (0 without the layers),
@@ -403,10 +443,13 @@ public:
     virtual std::vector<RecordedDraw> take_recorded() { return {}; }
     // What the renderer spent since the last call on work a frame can't
     // count on: pipelines made for draws (the GPU's compiler) and textures
-    // made or written. For the long-frame log.
+    // made or written; and how long it waited, for the GPU to finish an
+    // earlier frame and for the display to give an image back. For the
+    // long-frame log.
     struct Costs {
         uint32_t pipelines = 0, textures = 0;
         double pipeline_ms = 0, texture_ms = 0;
+        double gpu_wait_ms = 0, display_wait_ms = 0;
     };
     virtual Costs take_costs() = 0;
     // The render resolution (Config's scale_x, scale_y): every frame buffer
@@ -419,11 +462,6 @@ public:
     virtual uint32_t resolution_scale_x() const = 0;
     virtual uint32_t resolution_scale_y() const = 0;
 
-    // For make_threaded, before its render thread starts: from then on
-    // arena_alloc and arena_attribute may be called on one thread while
-    // everything else runs on another (the arena's bookkeeping under a lock,
-    // every attribute's plane made now).
-    virtual void prepare_threads() {}
     // Returns once every overlay callback of the frames presented so far has
     // run: what it draws from (the menu's draw data) can change after that.
     // At once where presenting happens in the call itself.
@@ -466,7 +504,10 @@ bool write_png(const std::string& path, const Image& image);
 // The same on a worker thread, in the order queued; a write that fails is
 // reported on stderr. finish_png_writes returns once every queued image is
 // written; whatever is still queued at exit is written then.
-void write_png_later(std::string path, Image image);
+// `done`, if given, is told whether it was written, on the worker's thread.
+void write_png_later(std::string path, Image image, std::function<void(bool written)> done = {});
 void finish_png_writes();
+// How many of those queued couldn't be written so far (a full disk).
+uint64_t png_failures();
 
 }  // namespace qilin::gfx

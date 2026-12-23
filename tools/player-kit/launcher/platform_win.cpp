@@ -19,6 +19,7 @@
 #include <functional>
 #include <span>
 
+#include "bring_forward.hpp"
 #include "kit.hpp"
 #include "process.hpp"
 #include "hash.hpp"
@@ -98,6 +99,23 @@ fs::path system_fonts_folder() {
     return fs::path(buffer) / L"Fonts";
 }
 
+int system_text_percent() {
+    // Settings, Accessibility, Text size (100 to 225): only the registry says it to a program without the Windows Runtime.
+    DWORD percent = 0;
+    DWORD size = sizeof percent;
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Accessibility", L"TextScaleFactor", RRF_RT_REG_DWORD, nullptr, &percent, &size) !=
+            ERROR_SUCCESS ||
+        percent < 100 || percent > 225)
+        return 100;
+    return static_cast<int>(percent);
+}
+
+bool system_high_contrast() {
+    HIGHCONTRASTW contrast{};
+    contrast.cbSize = sizeof contrast;
+    return SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof contrast, &contrast, 0) && (contrast.dwFlags & HCF_HIGHCONTRASTON);
+}
+
 fs::path own_path() {
     std::wstring buffer(MAX_PATH, L'\0');
     for (;;) {
@@ -110,14 +128,33 @@ fs::path own_path() {
     }
 }
 
+namespace {
+// MoveFileExW, tried again for half a second while an antivirus or the search
+// indexer has one of the two open: the file was only just written. 0, or the error.
+DWORD move_file(const fs::path& from, const fs::path& to, DWORD flags) {
+    for (const DWORD wait_ms : {20ul, 40ul, 80ul, 160ul, 200ul, 0ul}) {
+        if (MoveFileExW(from.c_str(), to.c_str(), flags)) return 0;
+        const DWORD error = GetLastError();
+        // (A folder in the file's place answers "access denied" too, and always will.)
+        const DWORD there = GetFileAttributesW(to.c_str());
+        const bool held = error == ERROR_SHARING_VIOLATION || error == ERROR_LOCK_VIOLATION ||
+                          (error == ERROR_ACCESS_DENIED && !(there != INVALID_FILE_ATTRIBUTES && (there & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY))));
+        if (!held || !wait_ms) return error;
+        Sleep(wait_ms);
+    }
+    return ERROR_ACCESS_DENIED;
+}
+}  // namespace
+
 std::expected<void, std::string> rename_over(const fs::path& from, const fs::path& to) {
-    if (MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return {};
-    return std::unexpected(system_message(GetLastError()));
+    const DWORD error = move_file(from, to, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+    if (!error) return {};
+    return std::unexpected(system_message(error));
 }
 
 std::expected<bool, std::string> publish_new_file(const fs::path& from, const fs::path& to) {
-    if (MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_WRITE_THROUGH)) return true;
-    const DWORD error = GetLastError();
+    const DWORD error = move_file(from, to, MOVEFILE_WRITE_THROUGH);
+    if (!error) return true;
     if (error == ERROR_FILE_EXISTS || error == ERROR_ALREADY_EXISTS ||
         GetFileAttributesW(to.c_str()) != INVALID_FILE_ATTRIBUTES) return false;
     return std::unexpected(system_message(error));
@@ -160,6 +197,38 @@ bool claim_folder(const Kit& kit) {
     CloseHandle(mutex);
     return false;
 }
+
+bool on_network(const fs::path& path) {
+    const std::wstring text = plain_path(path).wstring();
+    if (text.starts_with(L"\\\\") && !text.starts_with(L"\\\\?\\") && !text.starts_with(L"\\\\.\\")) return true;  // \\server\share
+    std::error_code ec;
+    const fs::path root = fs::absolute(path, ec).root_path();
+    return !ec && GetDriveTypeW(plain_path(root).c_str()) == DRIVE_REMOTE;
+}
+
+bool same_drive(const fs::path& a, const fs::path& b) {
+    // (Not by the letter: a folder can be another drive's mount point.)
+    const auto volume = [](const fs::path& path) {
+        std::wstring out(32768, L'\0');
+        if (!GetVolumePathNameW(long_path(path).c_str(), out.data(), static_cast<DWORD>(out.size()))) return std::wstring();
+        out.resize(std::wcslen(out.c_str()));
+        for (wchar_t& c : out) c = static_cast<wchar_t>(towlower(c));
+        return out;
+    };
+    const std::wstring first = volume(a);
+    return !first.empty() && first == volume(b);
+}
+
+std::int64_t awake_ms() {
+    ULONGLONG ticks = 0;  // of 100 ns, without the time asleep
+    QueryUnbiasedInterruptTime(&ticks);
+    return static_cast<std::int64_t>(ticks / 10000);
+}
+
+StayAwake::StayAwake() { before_ = SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED); }
+StayAwake::~StayAwake() { SetThreadExecutionState(before_ ? static_cast<EXECUTION_STATE>(before_) : ES_CONTINUOUS); }
+
+bool bring_window_forward(const fs::path& exe) { return bring_forward(exe); }
 
 std::string cpu_identity() { return environment("PROCESSOR_IDENTIFIER"); }
 
@@ -210,8 +279,11 @@ std::string network_error(DWORD code) {
 
 // An HTTPS GET; the body goes to `sink` piece by piece (false from it stops).
 // Redirects (GitHub's downloads go to its file servers) are followed.
+// `resumed`: for a request with a Range header, whether the answer is that
+// range (206) rather than the whole file again (200).
 std::expected<void, std::string> http_get(const std::string& url, const std::vector<std::string>& headers,
-                                          const std::function<bool(const char*, std::size_t)>& sink) {
+                                          const std::function<bool(const char*, std::size_t)>& sink,
+                                          const std::function<bool(bool resumed)>& begin = {}) {
     const std::wstring wide = widen(url);
     URL_COMPONENTS parts{};
     parts.dwStructSize = sizeof parts;
@@ -255,7 +327,8 @@ std::expected<void, std::string> http_get(const std::string& url, const std::vec
     }
     if (status == 404) return std::unexpected(std::string("the server has no such page or file (404)"));
     if (status >= 500 && status < 600) return std::unexpected("the server is having trouble (" + std::to_string(status) + "): try again later");
-    if (status != 200) return std::unexpected("the server answered " + std::to_string(status));
+    if (status != 200 && !(begin && status == 206)) return std::unexpected("the server answered " + std::to_string(status));
+    if (begin && !begin(status == 206)) return std::unexpected(std::string("stopped"));
 
     std::vector<char> buffer(1 << 16);
     for (;;) {
@@ -275,12 +348,12 @@ fs::path system_tool(const wchar_t* name) {
 
 }  // namespace
 
-std::expected<std::string, std::string> fetch_text(const std::string& url, const std::vector<std::string>& headers) {
+std::expected<std::string, std::string> fetch_text(const std::string& url, const std::vector<std::string>& headers, const std::atomic<bool>* cancel) {
     std::string body;
     bool oversized = false;
     const auto got = http_get(url, headers, [&](const char* p, std::size_t n) {
         oversized = n > kMaxFetchedTextBytes - body.size();
-        if (oversized) return false;
+        if (oversized || (cancel && *cancel)) return false;
         body.append(p, n);
         return true;
     });
@@ -294,13 +367,32 @@ std::expected<void, std::string> download(const std::string& url, const fs::path
     if (cancel.load()) return std::unexpected("stopped");
     std::ofstream out(long_path(to), std::ios::binary | std::ios::trunc);
     if (!out) return std::unexpected("can't write " + show(to));
-    const auto got = http_get(url, {}, [&](const char* p, std::size_t n) {
-        if (cancel) return false;
-        out.write(p, static_cast<std::streamsize>(n));
-        if (!out) return false;
-        received += n;
-        return true;
-    });
+    std::uint64_t written = 0;
+    std::expected<void, std::string> got;
+    // A connection broken on the way: the rest is asked for (a Range), as long as each try brought something.
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        const std::uint64_t before = written;
+        std::vector<std::string> headers;
+        if (written) headers.push_back("Range: bytes=" + std::to_string(written) + "-");
+        got = http_get(url, headers, [&](const char* p, std::size_t n) {
+            if (cancel) return false;
+            out.write(p, static_cast<std::streamsize>(n));
+            if (!out) return false;
+            written += n;
+            received = written;
+            return true;
+        }, [&](bool resumed) {
+            if (!resumed && written) {  // the whole file again
+                out.close();
+                out.open(long_path(to), std::ios::binary | std::ios::trunc);
+                written = 0;
+                received = 0;
+            }
+            return static_cast<bool>(out);
+        });
+        if (got || cancel || !out || written <= before) break;
+        for (int i = 0; i < 20 && !cancel; ++i) Sleep(100);
+    }
     out.close();
     if (cancel) return std::unexpected(std::string("stopped"));
     if (!out) return std::unexpected(std::string("can't write the download (is the drive full?)"));

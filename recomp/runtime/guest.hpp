@@ -18,7 +18,9 @@
 //                         address is (a tail-called callee returns there)
 #pragma once
 
-#include <algorithm>
+// Every lifted file includes this one, so what is included here is compiled
+// some forty times on the player's computer: <algorithm> alone was a tenth of
+// the smaller files' time.
 #include <bit>
 #include <cmath>
 #include <cstddef>
@@ -590,9 +592,11 @@ inline uint32_t g_ram_size = 0;  // RAM's size, which is the windows' size when 
 // once committed: guest memory is [0, kVirtualLimit) in one piece.
 inline constexpr uint32_t kVirtualLimit = 0x7FFF0000u;
 
+constexpr uint64_t lesser(uint64_t a, uint64_t b) { return a < b ? a : b; }
+
 inline void check(const Mem& m, uint32_t a, uint64_t n, uint32_t at) {
 #if defined(QILIN_CHECKED_MEMORY)
-    auto inside = [&](uint32_t lo, uint64_t limit) { return a >= lo && uint64_t(a - lo) + n <= std::min<uint64_t>(g_ram_size, limit); };
+    auto inside = [&](uint32_t lo, uint64_t limit) { return a >= lo && uint64_t(a - lo) + n <= lesser(g_ram_size, limit); };
     if (uint64_t(a) + n > m.size &&
         !(g_ram_aliases && (inside(kRamCachedAlias, kMmioLo - kRamCachedAlias) ||
                             inside(kRamWriteCombinedAlias, kMmioLo - kRamWriteCombinedAlias))))
@@ -677,9 +681,22 @@ inline void rep_guard(uint32_t a, uint64_t bytes, uint32_t at) {
 // An early-out scan may be given a count far beyond the accessible string.
 // Keep each bulk read inside one page of the main memory view.
 inline uint32_t rep_scan_chunk(const Mem& m, uint32_t address, uint32_t count) {
-    const uint64_t limit = std::min<uint64_t>(m.size, kVirtualLimit);
+    const uint64_t limit = lesser(m.size, kVirtualLimit);
     if (address >= limit) return 0;
-    return uint32_t(std::min<uint64_t>({count, 0x1000u - (address & 0xFFFu), limit - address}));
+    return uint32_t(lesser(lesser(count, 0x1000u - (address & 0xFFFu)), limit - address));
+}
+
+// How many bytes are alike from the start: count if all are.
+inline uint32_t alike_bytes(const uint8_t* a, const uint8_t* b, uint32_t count) {
+    uint32_t i = 0;
+    for (; count - i >= 8; i += 8) {
+        uint64_t x, y;
+        std::memcpy(&x, a + i, 8);
+        std::memcpy(&y, b + i, 8);
+        if (x != y) return i + uint32_t(std::countr_zero(x ^ y)) / 8;
+    }
+    while (i < count && a[i] == b[i]) ++i;
+    return i;
 }
 
 inline uint8_t rep_scan8_tail(const Mem& m, uint32_t& edi, uint32_t& ecx, uint8_t needle, uint8_t last, uint32_t at) {
@@ -727,14 +744,14 @@ QILIN_HOT void rep_compare8(const Mem& m, uint32_t& esi, uint32_t& edi, uint32_t
         --ecx;
         if (lhs != rhs) return;
         if (ecx < 16) continue;
-        const uint32_t count = std::min(rep_scan_chunk(m, esi, ecx), rep_scan_chunk(m, edi, ecx));
+        const uint32_t count = uint32_t(lesser(rep_scan_chunk(m, esi, ecx), rep_scan_chunk(m, edi, ecx)));
         if (count < 16) continue;
         const uint8_t* const source = m.base + esi;
         const uint8_t* const destination = m.base + edi;
         uint32_t consumed = count;
         if (std::memcmp(source, destination, count) != 0) {
-            const auto diff = std::mismatch(source, source + count, destination);
-            if (diff.first != source + count) consumed = uint32_t(diff.first - source) + 1;
+            const uint32_t alike = alike_bytes(source, destination, count);
+            if (alike != count) consumed = alike + 1;
         }
         lhs = source[consumed - 1];
         rhs = destination[consumed - 1];
@@ -797,6 +814,25 @@ inline void rep_stos_back(const Mem& m, uint32_t& edi, uint32_t& ecx, uint32_t e
     edi -= uint32_t(bytes);
 }
 
+// n elements copied one at a time, each `step` bytes on from the one before,
+// for runs that overlap so that a copy replicates what earlier ones wrote.
+// Each is read whole before it is written (it may overlap itself), as a load
+// and a store of its size: with the size known only at run time, memmove was
+// a call for every element.
+template <typename E>
+inline void overlap_copy(uint8_t* d, const uint8_t* s, int64_t step, uint64_t n) {
+    for (; n; --n, d += step, s += step) {
+        E v;
+        std::memcpy(&v, s, sizeof v);
+        std::memcpy(d, &v, sizeof v);
+    }
+}
+inline void overlap_copy(uint8_t* d, const uint8_t* s, int64_t step, uint64_t n, uint32_t size) {
+    if (size == 1) overlap_copy<uint8_t>(d, s, step, n);
+    else if (size == 2) overlap_copy<uint16_t>(d, s, step, n);
+    else overlap_copy<uint32_t>(d, s, step, n);
+}
+
 // Element-wise forward copy. When the destination starts inside the source
 // run (dst > src, overlapping) this replicates the pattern exactly as the CPU
 // does; otherwise it is an ordinary memmove.
@@ -814,7 +850,7 @@ inline void rep_movs(const Mem& m, uint32_t& esi, uint32_t& edi, uint32_t& ecx, 
     if (edi <= esi || uint64_t(edi) >= uint64_t(esi) + bytes) {
         std::memmove(d, s, size_t(bytes));
     } else {
-        for (uint64_t k = 0; k < bytes; k += size) std::memmove(d + k, s + k, size);  // one element may overlap itself
+        overlap_copy(d, s, int64_t(size), n, size);
     }
     esi += uint32_t(bytes);
     edi += uint32_t(bytes);
@@ -840,8 +876,7 @@ inline void rep_movs_back(const Mem& m, uint32_t& esi, uint32_t& edi, uint32_t& 
     if (d0 >= s0 || uint64_t(d0) + bytes <= s0) {
         std::memmove(m.base + d0, m.base + s0, size_t(bytes));
     } else {
-        for (uint64_t k = 0; k < n; ++k)  // overlapping, destination below: highest element first
-            std::memmove(m.base + edi - k * size, m.base + esi - k * size, size);  // one element may overlap itself
+        overlap_copy(m.base + edi, m.base + esi, -int64_t(size), n, size);  // overlapping, destination below: highest element first
     }
     esi -= uint32_t(bytes);
     edi -= uint32_t(bytes);
@@ -868,11 +903,56 @@ inline void set_lo16(uint32_t& r, uint32_t v) { v &= 0xFFFFu; QILIN_MERGE_OPAQUE
 // x86 PF: set when the low byte of the result has an even number of 1 bits.
 QILIN_HOT bool parity8(uint32_t v) { return (std::popcount(v & 0xFFu) & 1) == 0; }
 
+// ---------------------------------------------------------------- divide
+// div and idiv r/m32: edx:eax by dv, trapping as the CPU does (#DE) on a zero
+// divisor and a quotient past 32 bits. Compilers extend eax into edx first
+// (cdq, or xor edx, edx), and then a 32-bit division gives the same quotient
+// and remainder, sooner on many hosts than a 64-bit one.
+// Where the extension stands beside the division, the host compiler sees
+// that the first test holds and leaves the 64-bit form out.
+QILIN_HOT void div32(uint32_t& eax, uint32_t& edx, uint32_t dv, uint32_t at) {
+    if (dv == 0) [[unlikely]] trap(at, "divide by zero (#DE)");
+    if (edx == 0u) {
+        const uint32_t n = eax;
+        eax = n / dv;
+        edx = n % dv;
+        return;
+    }
+    if (edx >= dv) [[unlikely]] trap(at, "divide overflow (#DE)");
+    const uint64_t n = (uint64_t(edx) << 32) | eax;
+    eax = uint32_t(n / dv);
+    edx = uint32_t(n % dv);
+}
+QILIN_HOT void idiv32(uint32_t& eax, uint32_t& edx, uint32_t dv, uint32_t at) {
+    if (dv == 0) [[unlikely]] trap(at, "divide by zero (#DE)");
+    if (edx == uint32_t(int32_t(eax) >> 31)) {
+        if (eax == 0x80000000u && dv == 0xFFFFFFFFu) [[unlikely]] trap(at, "divide overflow (#DE)");
+        const int32_t n = int32_t(eax), sd = int32_t(dv);
+        eax = uint32_t(n / sd);
+        edx = uint32_t(n % sd);
+        return;
+    }
+    const int64_t n = int64_t((uint64_t(edx) << 32) | eax);
+    const int64_t sd = int32_t(dv);
+    if (n == std::numeric_limits<int64_t>::min() && sd == -1) [[unlikely]] trap(at, "divide overflow (#DE)");
+    const int64_t q = n / sd;
+    if (q > std::numeric_limits<int32_t>::max() || q < std::numeric_limits<int32_t>::min()) [[unlikely]]
+        trap(at, "divide overflow (#DE)");
+    eax = uint32_t(q);
+    edx = uint32_t(n % sd);
+}
+
 // ---------------------------------------------------------------- floats
 QILIN_HOT float f32(uint32_t u) { return std::bit_cast<float>(u); }
 QILIN_HOT uint32_t u32(float f) { return std::bit_cast<uint32_t>(f); }
 
 // cvttss2si: truncate; NaN or out of range gives the "integer indefinite" 0x80000000.
+// (On x86-64 the host's own instruction, which has the same rule; elsewhere
+// the range is tested first.)
+#if defined(QILIN_MMX_SSE2)
+QILIN_HOT uint32_t cvtt_f32_i32(float f) { return uint32_t(_mm_cvttss_si32(_mm_set_ss(f))); }
+QILIN_HOT uint32_t cvt_f32_i32(float f) { return uint32_t(_mm_cvtss_si32(_mm_set_ss(f))); }  // the host's mode is nearest
+#else
 inline uint32_t cvtt_f32_i32(float f) {
     if (!(f > -2147483904.0f && f < 2147483648.0f)) return 0x80000000u;
     return uint32_t(int32_t(f));
@@ -882,6 +962,19 @@ inline uint32_t cvt_f32_i32(float f) {
     if (!(f >= -2147483648.0f && f < 2147483648.0f)) return 0x80000000u;
     return uint32_t(int32_t(std::nearbyint(f)));
 }
+#endif
+// The host's square root instruction: std::sqrt, where the C library sets
+// errno, also tests its operand and calls the library for a negative one.
+#if defined(QILIN_MMX_SSE2)
+QILIN_HOT float host_sqrt(float f) { return _mm_cvtss_f32(_mm_sqrt_ss(_mm_set_ss(f))); }
+QILIN_HOT double host_sqrt(double d) { const __m128d v = _mm_set_sd(d); return _mm_cvtsd_f64(_mm_sqrt_sd(v, v)); }
+#elif defined(QILIN_MMX_NEON)
+QILIN_HOT float host_sqrt(float f) { return vget_lane_f32(vsqrt_f32(vdup_n_f32(f)), 0); }
+QILIN_HOT double host_sqrt(double d) { return vget_lane_f64(vsqrt_f64(vdup_n_f64(d)), 0); }
+#else
+inline float host_sqrt(float f) { return std::sqrt(f); }
+inline double host_sqrt(double d) { return std::sqrt(d); }
+#endif
 // Scalar SSE arithmetic with x86's NaN results, whatever the host CPU or the
 // compiler's operand order: a NaN operand propagates, quietened (the first
 // operand's if both are NaN); an invalid operation on non-NaN operands
@@ -905,7 +998,7 @@ inline uint32_t divss(uint32_t a, uint32_t b) { const float r = f32(a) / f32(b);
 #if defined(_MSC_VER)
 #pragma warning(pop)
 #endif
-inline uint32_t sqrtss(uint32_t a) { const float r = std::sqrt(f32(a)); return r == r ? u32(r) : sse_nan(a, a); }
+inline uint32_t sqrtss(uint32_t a) { const float r = host_sqrt(f32(a)); return r == r ? u32(r) : sse_nan(a, a); }
 
 // ---------------------------------------------------------------- x87
 // Registers hold doubles. That is exact for what the game does:
@@ -989,7 +1082,9 @@ QILIN_HOT uint32_t fst32(double d) {
 #pragma warning(pop)
 #endif
 
-inline uint32_t fst32(uint32_t cw, double d) {
+// The same by the control word's rounding mode. Nearest, which the game runs
+// with, is the conversion itself; the other modes are out of line.
+QILIN_COLD inline uint32_t fst32_directed(uint32_t cw, double d) {
     const uint32_t bits = fst32(d);
     const float rounded = f32(bits);
     const unsigned mode = (cw >> 10) & 3u;
@@ -999,6 +1094,7 @@ inline uint32_t fst32(uint32_t cw, double d) {
         return u32(std::nextafter(rounded, std::numeric_limits<float>::infinity()));
     return bits;
 }
+QILIN_HOT uint32_t fst32(uint32_t cw, double d) { return (cw & 0x0C00u) == 0u ? fst32(d) : fst32_directed(cw, d); }
 
 // Round to a 24-bit significand, ties to even, keeping double's exponent range.
 QILIN_HOT double round24(double x) {
@@ -1190,7 +1286,7 @@ QILIN_COLD inline double fsqrt_all(uint32_t cw, double a, double r) {
 }
 template <unsigned N = 0>
 QILIN_HOT double fsqrt(uint32_t cw, double a) {
-    const double r = std::sqrt(a);
+    const double r = host_sqrt(a);
     if (x87_pc(cw) == 0u) [[likely]] {
         if (x87_narrow<N | kNarrowB>(a, 0.0)) [[likely]] {
             if (float_rounds(r)) [[likely]] return double(float(r));
@@ -1261,22 +1357,45 @@ inline double x87_round(uint32_t cw, double a) {
     }
 }
 // fist/fistp: round by the control word's rounding mode; out of range (or
-// NaN) gives the integer indefinite.
-inline uint16_t fist16(uint32_t cw, double a) {
+// NaN) gives the integer indefinite. Nearest and truncation (what a C++ cast
+// to int sets) are one host instruction each on x86-64, with the same
+// indefinite; elsewhere a truncation is the host's conversion once the range
+// is tested. The two directed modes round first.
+QILIN_COLD inline uint64_t fist64_directed(uint32_t cw, double a) {
     const double r = x87_round(cw, a);
-    if (!(r >= -32768.0 && r <= 32767.0)) return 0x8000u;
-    return uint16_t(int16_t(r));
+    if (!(r >= -9223372036854775808.0 && r < 9223372036854775808.0)) return 0x8000000000000000ull;
+    return uint64_t(int64_t(r));
 }
-inline uint32_t fist32(uint32_t cw, double a) {
+QILIN_COLD inline uint32_t fist32_directed(uint32_t cw, double a) {
     const double r = x87_round(cw, a);
     if (!(r >= -2147483648.0 && r <= 2147483647.0)) return 0x80000000u;
     return uint32_t(int32_t(r));
 }
+#if defined(QILIN_MMX_SSE2)
+QILIN_HOT uint32_t cvtt_f64_i32(double a) { return uint32_t(_mm_cvttsd_si32(_mm_set_sd(a))); }
+QILIN_HOT uint32_t cvt_f64_i32(double a) { return uint32_t(_mm_cvtsd_si32(_mm_set_sd(a))); }
+QILIN_HOT uint64_t cvtt_f64_i64(double a) { return uint64_t(_mm_cvttsd_si64(_mm_set_sd(a))); }
+QILIN_HOT uint64_t cvt_f64_i64(double a) { return uint64_t(_mm_cvtsd_si64(_mm_set_sd(a))); }
+#else
+QILIN_HOT uint32_t cvtt_f64_i32(double a) { return a > -2147483649.0 && a < 2147483648.0 ? uint32_t(int32_t(a)) : 0x80000000u; }
+QILIN_HOT uint32_t cvt_f64_i32(double a) { return cvtt_f64_i32(std::nearbyint(a)); }  // the host's mode is nearest
+QILIN_HOT uint64_t cvtt_f64_i64(double a) {
+    return a >= -9223372036854775808.0 && a < 9223372036854775808.0 ? uint64_t(int64_t(a)) : 0x8000000000000000ull;
+}
+QILIN_HOT uint64_t cvt_f64_i64(double a) { return cvtt_f64_i64(std::nearbyint(a)); }
+#endif
+QILIN_HOT uint32_t fist32(uint32_t cw, double a) {
+    const uint32_t mode = cw & 0x0C00u;
+    return mode == 0x0C00u ? cvtt_f64_i32(a) : mode == 0u ? cvt_f64_i32(a) : fist32_directed(cw, a);
+}
+inline uint16_t fist16(uint32_t cw, double a) {
+    const int32_t r = int32_t(fist32(cw, a));
+    return r >= -32768 && r <= 32767 ? uint16_t(int16_t(r)) : uint16_t(0x8000u);
+}
 // fistp m64: the integer indefinite 0x8000000000000000 on overflow or NaN.
-inline uint64_t fist64(uint32_t cw, double a) {
-    const double r = x87_round(cw, a);
-    if (!(r >= -9223372036854775808.0 && r < 9223372036854775808.0)) return 0x8000000000000000ull;
-    return uint64_t(int64_t(r));
+QILIN_HOT uint64_t fist64(uint32_t cw, double a) {
+    const uint32_t mode = cw & 0x0C00u;
+    return mode == 0x0C00u ? cvtt_f64_i64(a) : mode == 0u ? cvt_f64_i64(a) : fist64_directed(cw, a);
 }
 // frndint: NaNs quietened, infinities and zeros unchanged.
 inline double frndint(uint32_t cw, double a) {
@@ -1486,13 +1605,26 @@ inline uint32_t minss(uint32_t a, uint32_t b) { return f32(a) < f32(b) ? a : b; 
 inline uint32_t maxss(uint32_t a, uint32_t b) { return f32(a) > f32(b) ? a : b; }
 
 // ---- packed SSE (addps, subps, mulps, divps, minps, maxps): each lane as
-// the scalar operation above. On x86-64 hosts the host's own instruction
+// the scalar operation above. On x86-64 and ARM64 the host's own instruction
 // does the four lanes at once, its result taken unless a lane of it is a
 // NaN (for min and max: unless an operand's is), where the scalar
 // operations pick the NaN as the x86 does whatever order the compiler gave
 // the operands. Other results are IEEE's exact ones, the same either way.
 // (Lane by lane, each a branch on its NaN test, the game's matrix code ran
 // four times the instructions.)
+// The four lanes by the scalar operation: the definition, and the rare case
+// of a NaN, out of line so that each use is the vector instruction and a test.
+#define QILIN_LANES(name, scalar)                                                                          \
+    QILIN_COLD inline Xmm name##_lanes(const Xmm& a, const Xmm& b) {                                       \
+        return Xmm{{scalar(a.u[0], b.u[0]), scalar(a.u[1], b.u[1]), scalar(a.u[2], b.u[2]), scalar(a.u[3], b.u[3])}}; \
+    }
+QILIN_LANES(addps, addss)
+QILIN_LANES(subps, subss)
+QILIN_LANES(mulps, mulss)
+QILIN_LANES(divps, divss)
+QILIN_LANES(minps, minss)
+QILIN_LANES(maxps, maxss)
+#undef QILIN_LANES
 #if defined(QILIN_MMX_SSE2)
 QILIN_HOT __m128 xmm_ps(const Xmm& x) { return _mm_castsi128_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(x.u))); }
 QILIN_HOT Xmm ps_xmm(__m128 v) {
@@ -1500,7 +1632,7 @@ QILIN_HOT Xmm ps_xmm(__m128 v) {
     _mm_storeu_si128(reinterpret_cast<__m128i*>(x.u), _mm_castps_si128(v));
     return x;
 }
-#define QILIN_PACKED(name, scalar, host, check_operands)                                                   \
+#define QILIN_PACKED(name, host, neon, check_operands)                                                     \
     inline Xmm name(const Xmm& a, const Xmm& b) {                                                         \
         const __m128 va = xmm_ps(a), vb = xmm_ps(b);                                                      \
         if (check_operands) {                                                                             \
@@ -1509,20 +1641,35 @@ QILIN_HOT Xmm ps_xmm(__m128 v) {
             const __m128 r = host(va, vb);                                                                \
             if (!_mm_movemask_ps(_mm_cmpunord_ps(r, r))) [[likely]] return ps_xmm(r);                     \
         }                                                                                                 \
-        return Xmm{{scalar(a.u[0], b.u[0]), scalar(a.u[1], b.u[1]), scalar(a.u[2], b.u[2]), scalar(a.u[3], b.u[3])}}; \
+        return name##_lanes(a, b);                                                                        \
+    }
+#elif defined(QILIN_MMX_NEON)
+// NEON's minimum and maximum order the zeros, which minss and maxss don't:
+// those two compare and select, as the scalar forms do (a NaN compares false).
+QILIN_HOT float32x4_t neon_min(float32x4_t a, float32x4_t b) { return vbslq_f32(vcltq_f32(a, b), a, b); }
+QILIN_HOT float32x4_t neon_max(float32x4_t a, float32x4_t b) { return vbslq_f32(vcgtq_f32(a, b), a, b); }
+#define QILIN_PACKED(name, host, neon, check_operands)                                                     \
+    inline Xmm name(const Xmm& a, const Xmm& b) {                                                         \
+        const float32x4_t r = neon(vreinterpretq_f32_u32(vld1q_u32(a.u)), vreinterpretq_f32_u32(vld1q_u32(b.u))); \
+        if ((check_operands) || vminvq_u32(vceqq_f32(r, r)) != 0u) [[likely]] {                           \
+            Xmm x;                                                                                        \
+            vst1q_u32(x.u, vreinterpretq_u32_f32(r));                                                     \
+            return x;                                                                                     \
+        }                                                                                                 \
+        return name##_lanes(a, b);                                                                        \
     }
 #else
-#define QILIN_PACKED(name, scalar, host, check_operands)                                                   \
+#define QILIN_PACKED(name, host, neon, check_operands)                                                           \
     inline Xmm name(const Xmm& a, const Xmm& b) {                                                         \
-        return Xmm{{scalar(a.u[0], b.u[0]), scalar(a.u[1], b.u[1]), scalar(a.u[2], b.u[2]), scalar(a.u[3], b.u[3])}}; \
+        return name##_lanes(a, b);                                                                        \
     }
 #endif
-QILIN_PACKED(addps, addss, _mm_add_ps, false)
-QILIN_PACKED(subps, subss, _mm_sub_ps, false)
-QILIN_PACKED(mulps, mulss, _mm_mul_ps, false)
-QILIN_PACKED(divps, divss, _mm_div_ps, false)
-QILIN_PACKED(minps, minss, _mm_min_ps, true)
-QILIN_PACKED(maxps, maxss, _mm_max_ps, true)
+QILIN_PACKED(addps, _mm_add_ps, vaddq_f32, false)
+QILIN_PACKED(subps, _mm_sub_ps, vsubq_f32, false)
+QILIN_PACKED(mulps, _mm_mul_ps, vmulq_f32, false)
+QILIN_PACKED(divps, _mm_div_ps, vdivq_f32, false)
+QILIN_PACKED(minps, _mm_min_ps, neon_min, true)
+QILIN_PACKED(maxps, _mm_max_ps, neon_max, true)
 #undef QILIN_PACKED
 
 }  // namespace qilin::rt

@@ -8,12 +8,18 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <string>
+#include <system_error>
 #include <vector>
 
 #include "path.hpp"
 #include "platform/file_store.hpp"
 
 namespace qilin::gfx::capture {
+
+// What a capture needs free to begin: its pictures and render targets, and
+// their .tar while both are there. (A scene with many targets can take more.)
+inline constexpr uint64_t kRoom = uint64_t(128) << 20;
 
 inline std::filesystem::path archive_for(const std::filesystem::path& folder) {
     return std::filesystem::path(folder).concat(".tar");
@@ -89,14 +95,27 @@ inline bool add_file(std::FILE* out, const std::filesystem::path& file, uint64_t
 
 // Only remove files after the archive has been synced and published. A pre-existing
 // archive, a failed read, or a short write leaves the capture folder intact.
-inline bool pack_flat_capture(const std::filesystem::path& folder) {
+// `why`, if given, says what kept it from being packed.
+inline bool pack_flat_capture(const std::filesystem::path& folder, std::string* why = nullptr) {
     std::vector<std::filesystem::path> files;
+    uint64_t size = 0;
     std::error_code ec;
+    if (why) *why = "its files can't be read or the archive can't be written";
     for (std::filesystem::directory_iterator dir(folder, ec), end; dir != end && !ec; dir.increment(ec)) {
         if (!std::filesystem::is_regular_file(dir->symlink_status(ec)) || ec) return false;
         files.push_back(dir->path());
+        size += 1024 + dir->file_size(ec);
+        if (ec) return false;
     }
     if (ec) return false;
+    // Without room for a second copy, not begun: the game stood still while
+    // the disk filled to its last byte, to no end (and saves need some).
+    std::error_code space_ec;
+    const auto space = std::filesystem::space(folder, space_ec);
+    if (!space_ec && space.available < size + (uint64_t(16) << 20)) {
+        if (why) *why = "the disk has no room for the archive";
+        return false;
+    }
     std::sort(files.begin(), files.end(), [](const auto& a, const auto& b) {
         return qilin::utf8_path(a.filename()) < qilin::utf8_path(b.filename());
     });

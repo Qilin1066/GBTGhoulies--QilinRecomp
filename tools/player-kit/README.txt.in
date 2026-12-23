@@ -35,7 +35,10 @@ build's in work\build.log. Send them when reporting a problem. If the
 picture is wrong (something flickers, a shadow or an effect looks off),
 press F9 while it shows: the next 12 frames and what the game drew in them
 are saved to a file in the data folder's captures folder (the game says
-where). Send that file too.
+where). Send that file too. What the messages mean and what helps:
+https://github.com/@REPO@/blob/main/docs/troubleshooting.md
+
+F10 saves a screenshot to the data folder's screenshots folder.
 
 If Windows says "Windows protected your PC": More info, then Run anyway.
 (The download isn't signed.) Or before unpacking, right-click the zip,
@@ -62,24 +65,31 @@ as the Xbox controller, or the keyboard as controller 1:
   stick clicks         F, H
 
 F1 or Esc, or Back and Start together on a controller: the settings menu
-(the game pauses): the display (full screen, the aspect ratio, the HUD on
-wide screens and where its corners sit, the render resolution, SMAA, AMD
-FSR 1, AMD FSR 3 and its frame generation, a CRT look, vsync, the frame
-rate, frame times on F3, the characters' shadows, texture filtering,
-texture packs and saving the game's textures, the graphics card in use;
-the menu's text size, pausing when another window takes the focus;
-"Original" shows the console's picture for comparison), the controls
+(the game pauses), in English, German, French, Spanish or Italian. Its foot
+says what the chosen setting does and what it costs. Its pages: the display
+(a quality for slower computers, full screen, the aspect ratio, the HUD on
+wide screens and where its corners sit, the render resolution, SMAA, AMD FSR
+1, AMD FSR 3 and its frame generation, a CRT look, brightness, contrast,
+gamma, saturation and an aid for colour blindness, vsync, the frame rate and
+limits on it, frame times on F3, the characters' shadows, texture filtering,
+texture packs and saving the game's textures, the graphics card in use; the
+menu's text size and high contrast, pausing when another window takes the
+focus; "Original" shows the console's picture for comparison), the controls
 (rumble and its strength, the sticks' dead zone, pausing when a controller
-is disconnected, the keyboard's keys and the controller's buttons, each set
-by pressing it) and the game (volume, muting while another window is in
-front, stereo or 5.1, the sound device, the language). A controller's
-shoulder buttons turn the menu's pages.
+is disconnected, the mouse, the keyboard's keys and the controller's
+buttons, each set by pressing it), the game (the volumes, night mode, mono
+and balance, muting while another window is in front, stereo or 5.1, the
+sound device, the language, copies of the saves, three profiles), comfort (a
+slower game, softer hits, more time for the scary scenes' buttons, steadier
+lights and camera, cutscenes skipped) and Find, which looks for a setting by
+a word. A controller's shoulder buttons turn the menu's pages.
 Back and Start are View and Menu on newer Xbox controllers, Create (or
 Share) and Options on PlayStation's, - and + on Nintendo's.
 A controller the menu lists as not known: put a gamecontrollerdb.txt with
 its mapping (SDL's community list on GitHub has thousands) in the folder of
-the settings, below, and start the game again.
-If shadows slow the game down, lower Shadow resolution, Shadow softness,
+the settings, below, and press "Read gamecontrollerdb.txt again" there.
+If the game is slow, choose a lower Quality on the Display page. If only
+shadows slow it down, lower Shadow resolution, Shadow softness,
 Shadow distance or Most shadows at once on the Display page.
 F11 or Alt+Enter: full screen. The window can be resized: the picture keeps
 its shape.
@@ -105,6 +115,32 @@ work\               made when building: the game (@EXE@), built from your
 LICENSES\           the licences of everything included
 
 Source, changes and issues: https://github.com/@REPO@
+
+
+Moving, going back and removing
+-------------------------------
+The folder can be moved or renamed: the disc, the saves and the compiled
+files are found again, and a shortcut to the old place is put right.
+
+"More" in the launcher has, among others:
+- The language, text size and high contrast (Ctrl and + or - change the text
+  anywhere).
+- "Read this window aloud" (F2 anywhere in the launcher): the system's voice
+  reads what is new and the button you are on. The keyboard's arrows, Enter
+  and Esc, or a controller's D-pad, A and B, reach everything the mouse does.
+- How the game starts: full screen or in a window, without sound, with the
+  default settings, or any option of its own.
+- The saves folder, a copy of the saves in your Documents (a .zip), taking
+  saves in from such a copy, and going back to older ones.
+- Looking for a newer version each time this opens (off unless you tick it).
+- The room taken on the disk, and buttons to free it.
+- "Repair this download", when files are missing or damaged (an antivirus
+  may take some), and "Go back to the version before".
+- "Remove the game": the built game, its unpacked disc and its shortcut go;
+  saves and settings stay.
+
+To remove everything: "Remove the game", then delete this folder and
+%LOCALAPPDATA%\qilin\@GAME@ (your saves).
 
 
 Updates and recovery
@@ -137,3 +173,11 @@ refused. To restore one: quit the game, keep a separate copy of the current
 partition1, and copy the chosen snapshot back to partition1\<relative
 file>. Restore related files together if the game saved them as a group.
 This is file-level history, not a whole-disk transaction.
+
+The game also copies all your saves into one .zip file as it starts, if they
+changed since the last: save-backups in the data folder, 30 of them (the
+newest 20, then the last of each day before those). In the
+game's settings menu, Game page, Saves: "At the next start" goes back to one of
+them, and "Folder for the copies" can be a folder your cloud service syncs. To
+take your saves to another computer, press "Back up the saves" in the launcher
+(More) here and "Take in saves..." there.

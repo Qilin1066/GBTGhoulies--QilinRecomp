@@ -34,6 +34,9 @@ android {
         buildTypes.release.signingConfig signingConfigs.release
     }
     buildFeatures { buildConfig true }
+    // app_name and qilin_game, above, are the same in every language, which lint would stop the
+    // release build for; tools/tests/android_check.py checks the other texts.
+    lint { disable.add('MissingTranslation') }
     sourceSets.main.assets.srcDir rootProject.file("${deviceBuilder}/assets")
     sourceSets.main.jniLibs.srcDir rootProject.file("${deviceBuilder}/jniLibs")
     packaging {

@@ -27,6 +27,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <utility>
 
 #include "vsh.hpp"
 
@@ -100,7 +101,7 @@ inline bool carry(const Mat& r, double x, double y, double z, double* px, double
 
 struct Camera {
     bool found = false;
-    bool cut = false;  // the camera jumped (a quarter of the screen and more)
+    bool cut = false;  // the camera jumped (find_camera)
     Mat reproject{};
     float fov_y = 1.0f, near_plane = 0.1f, far_plane = 1000.0f;
 };
@@ -128,7 +129,10 @@ inline void lens(const Mat& clip, Camera* cam) {
 
 // The camera's motion from last frame's screen matrix to this one's (clip:
 // this frame's camera matrix, for its lens): none where this one has no
-// inverse, a cut where the screen's middle moved a quarter of its width.
+// inverse, a cut where the screen's middle moved a quarter of its width, or
+// where what is around it grew or shrank by half or was turned by 45 degrees: a
+// cut straight in on what the camera already looked at, as from a room to a
+// face, leaves the middle where it was.
 inline Camera find_camera(const Mat& before, const Mat& now, const Mat& clip, double width, double height) {
     Camera cam;
     if (!(width > 0) || !(height > 0) || !std::isfinite(width) || !std::isfinite(height)) return cam;
@@ -142,6 +146,17 @@ inline Camera find_camera(const Mat& before, const Mat& now, const Mat& clip, do
     }
     cam.found = true;
     cam.cut = std::hypot(cx - 0.5 * width, cy - 0.5 * height) > 0.25 * width;
+    const double side = 0.25 * height;  // the points this far right of and above the middle
+    for (const auto& [dx, dy] : {std::pair{side, 0.0}, std::pair{0.0, -side}}) {
+        double px = 0, py = 0;
+        if (cam.cut) break;
+        if (!carry(cam.reproject, 0.5 * width + dx, 0.5 * height + dy, 0.95, &px, &py)) {
+            cam.cut = true;
+            break;
+        }
+        const double x = px - cx, y = py - cy, size = std::hypot(x, y) / side;
+        cam.cut = size > 1.5 || size < 1 / 1.5 || x * dx + y * dy < 0.7 * std::hypot(x, y) * side;  // (0.7: 45 degrees)
+    }
     lens(clip, &cam);
     return cam;
 }

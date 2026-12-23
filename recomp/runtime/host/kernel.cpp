@@ -1086,8 +1086,9 @@ void hal_return_to_firmware(rt::Context& c) {
     std::printf("qilin_run: the game left (HalReturnToFirmware: %s); the console would restart now\n",
                 routine < std::size(kRoutines) ? kRoutines[routine] : "unknown routine");
     std::fflush(stdout);
-    shutdown_player();
-    std::exit(routine == 4 ? 1 : 0);
+    const int code = routine == 4 ? 1 : 0;
+    shutdown_player(code);
+    std::exit(code);
 }
 
 // AvGetSavedDataAddress (2), AvSetSavedDataAddress (4): the display data a

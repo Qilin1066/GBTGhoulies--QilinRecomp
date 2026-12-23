@@ -56,6 +56,13 @@ namespace qilin::rt {
 void trap(uint32_t guest_addr, const char* why) { throw Trap{guest_addr, why}; }
 // One thread here: nothing ever asks for a switch (g_preempt stays false).
 void preempt() {}
+// The runtime's hooks around some lifted functions (game.hpp), and the game's
+// constants it answers for them: the lifted code is compared as the original
+// is, so the hooks do nothing and the constants are what memory holds.
+void before_entry(Context& c, uint32_t fn) { (void)c; (void)fn; }
+void after_return(Context& c, uint32_t fn) { (void)c; (void)fn; }
+uint32_t camera_far_limit(const Mem& m, uint32_t address, uint32_t pc) { return ld32(m, address, pc); }
+uint32_t shadow_cell_edge(const Mem& m, uint32_t address, uint32_t pc) { return ld32(m, address, pc); }
 // Device registers aren't mapped in the emulator either, so the original
 // faults on them: the lifted code traps, and the trial counts as faulting in both.
 uint32_t mmio_read32(uint32_t addr, uint32_t at) { (void)addr; trap(at, "device register read"); }

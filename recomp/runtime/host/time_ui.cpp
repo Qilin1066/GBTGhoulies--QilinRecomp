@@ -3,7 +3,8 @@
 // the console's 30 a second. The fixes run beside the lifted originals
 // (rt::before_entry, rt::after_return), which qilin lift hooks from
 // game.hpp's kTimeUiHooks. At a step of 1/30 s or longer, and with
-// frame_rate = original, nothing here changes anything.
+// frame_rate = original, nothing here changes anything but the settings
+// hold_to_shake and steady_lights, which act at any rate.
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -119,6 +120,16 @@ void shaking_end(const rt::Mem& m) {
     for (uint32_t k = 0; k < 6; ++k) rt::st32(m, was.at + 4 * k, was.state[k], 0);
 }
 
+// hold_to_shake: a stick held more than halfway counts as moved. The place
+// it had is put opposite where it is, twice as far as the stick is out; the
+// call leaves the stick's own there as ever, so letting go stops it.
+void held_stick(const rt::Mem& m, uint32_t state, uint32_t stick) {
+    const float x = ldf(m, stick), y = ldf(m, stick + 4);
+    if (!(x * x + y * y > 0.25f)) return;
+    stf(m, state, -x);
+    stf(m, state + 4, -y);
+}
+
 // ---- Flickering light
 
 // 0x1185E0, while a scene's script has the level's light flicker (0x50E944),
@@ -133,10 +144,27 @@ void level_light_begin(const rt::Mem& m) {
     if (int32_t(left) > 0) rt::st32(m, kFlickerCount, left + 1, 0);
 }
 
+// steady_lights: the flicker held in the middle of its range, its count never
+// at 0, and a quarter of the light lightning throws on the level: with neither
+// the flicker nor the slow pulse (0x50E950) on, that is all 0x1185E0 leaves in
+// the three colours at 0x509B3C, anew each frame.
+constexpr uint32_t kPulses = 0x50E950, kFlickerLight = 0x50E948, kSceneLight = 0x509B3C;
+
+void steady_light_begin(const rt::Mem& m) {
+    if (!rt::ld32(m, kFlickers, 0)) return;
+    stf(m, kFlickerLight, 0.85f);
+    rt::st32(m, kFlickerCount, 5, 0);
+}
+
+void steady_light_end(const rt::Mem& m) {
+    if (rt::ld32(m, kFlickers, 0) || rt::ld32(m, kPulses, 0)) return;
+    for (uint32_t a = kSceneLight; a < kSceneLight + 12; a += 4) stf(m, a, ldf(m, a) * 0.25f);
+}
+
 // 0xFDDA0 goes over the room's lamps (40 pointers at 0x509B7C): those with
 // 0x40 at +0x66 get a new random colour, with 0x80 a new random reach, in the
 // frames whose number has none of the bits at +0x94. The number is now the
-// tick's, and between ticks the two flags are off.
+// tick's, and between ticks (with steady_lights, always) the two flags are off.
 constexpr uint32_t kLamps = 0xFDDA0, kLampList = 0x509B7C, kMostLamps = 40;
 constexpr uint32_t kLampFlags = 0x66;
 constexpr uint8_t kLampRandom = 0xC0;
@@ -155,9 +183,9 @@ void frames_end(const rt::Mem& m) {
     if (std::exchange(t_frames_set, false)) rt::st32(m, kFrames, t_frames, 0);
 }
 
-void lamps_begin(const rt::Mem& m) {
+void lamps_begin(const rt::Mem& m, bool steady) {
     t_lamp_count = 0;
-    if (ticks(m).due) return frames_begin(m);
+    if (!steady && ticks(m).due) return frames_begin(m);
     for (uint32_t i = 0; i < kMostLamps; ++i) {
         const uint32_t lamp = rt::ld32(m, kLampList + 4 * i, 0);
         if (!lamp) continue;
@@ -225,10 +253,18 @@ void roulette_end(const rt::Mem& m) {
 bool time_ui_begin(rt::Context& c, uint32_t fn) {
     const rt::Mem m{c.mem, c.mem_size};
     const bool on = by_time();
+    const auto* settings = host::d3d_config().settings;
+    const bool steady = settings && settings->steady_lights;
     switch (fn) {
-        case kShaking: if (on) shaking_begin(m, c.esi, c.eax); return true;
-        case kLevelLight: if (on) level_light_begin(m); return true;
-        case kLamps: if (on) lamps_begin(m); return true;
+        case kShaking:
+            if (settings && settings->hold_to_shake) held_stick(m, c.esi, c.eax);
+            if (on) shaking_begin(m, c.esi, c.eax);
+            return true;
+        case kLevelLight:
+            if (steady) steady_light_begin(m);
+            else if (on) level_light_begin(m);
+            return true;
+        case kLamps: if (on || steady) lamps_begin(m, steady); return true;
         case kLandingSound: if (on) frames_begin(m); return true;
         case kShimmer: if (on) shimmer_begin(m, c.esp); return true;
         case kRoulette: if (on) roulette_begin(m); return true;
@@ -243,7 +279,12 @@ bool time_ui_end(rt::Context& c, uint32_t fn) {
         case kLamps: lamps_end(m); return true;
         case kLandingSound: frames_end(m); return true;
         case kRoulette: roulette_end(m); return true;
-        case kLevelLight: case kShimmer: return true;
+        case kLevelLight: {
+            const auto* settings = host::d3d_config().settings;
+            if (settings && settings->steady_lights) steady_light_end(m);
+            return true;
+        }
+        case kShimmer: return true;
         default: return false;
     }
 }

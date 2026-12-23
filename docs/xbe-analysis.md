@@ -1,7 +1,7 @@
 # default.xbe — first analysis
 
 Source: `Grabbed by the Ghoulies (USA) (En,Fr,De,Es,It)` dump, `default.xbe` (4,554,752 bytes).
-Generated with `tools/xbeinfo.py`; raw output in `analysis/xbeinfo.json`.
+Generated with `tools/analysis/xbeinfo.py`; raw output in `analysis/xbeinfo.json`.
 
 ## Identity
 - **Type:** retail XBE (entry point and kernel thunk decode with the retail XOR keys)

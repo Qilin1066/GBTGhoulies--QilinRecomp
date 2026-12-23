@@ -4,6 +4,7 @@
 #include "fatal.hpp"
 #include "japan_layout.hpp"
 #include "strf.hpp"
+#include "trouble.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -14,6 +15,7 @@
 #include <cstring>
 #include <deque>
 #include <map>
+#include <string_view>
 #include <vector>
 #include <span>
 
@@ -274,7 +276,6 @@ struct BuildTables {
     std::deque<std::string> names;  // the tests' made-up symbols' names
     std::vector<BuildAddress> addresses;
     bool test = false;
-    bool japan_layout = false;
 };
 BuildTables& build_tables() {
     static BuildTables t;
@@ -287,12 +288,12 @@ void set_build_tables(std::vector<XdkSymbol> symbols, std::vector<BuildAddress> 
     t.symbols.assign(symbols.begin(), symbols.end());
     t.addresses = std::move(addresses);
     t.test = false;
-    t.japan_layout = japan_layout;
+    g_japan_layout = japan_layout;
 }
 
+bool g_japan_layout = false;
 namespace {
 uint32_t layout_lookup(uint32_t reference, std::span<const std::pair<uint32_t, uint32_t>> values) {
-    if (!build_tables().japan_layout) return reference;
     const auto it = std::ranges::lower_bound(values, reference, {}, &std::pair<uint32_t, uint32_t>::first);
     if (it == values.end() || it->first != reference)
         rt::trap(reference, "no Japan/Asia runtime layout entry for this reference");
@@ -300,8 +301,9 @@ uint32_t layout_lookup(uint32_t reference, std::span<const std::pair<uint32_t, u
 }
 }  // namespace
 
-uint32_t layout_address(uint32_t reference) { return layout_lookup(reference, kJapanAddresses); }
-uint32_t device_offset(uint32_t reference) { return layout_lookup(reference, kJapanDeviceOffsets); }
+bool japan_layout() { return g_japan_layout; }
+uint32_t japan_layout_address(uint32_t reference) { return layout_lookup(reference, kJapanAddresses); }
+uint32_t japan_device_offset(uint32_t reference) { return layout_lookup(reference, kJapanDeviceOffsets); }
 
 void use_test_build_tables() {
     BuildTables& t = build_tables();
@@ -315,7 +317,7 @@ void use_test_build_tables() {
     t.names.clear();
     t.addresses.clear();
     t.test = true;
-    t.japan_layout = false;
+    g_japan_layout = false;
 }
 
 uint32_t build_address(std::string_view name) {
@@ -364,7 +366,10 @@ namespace {
 std::atomic<uint64_t> g_frames_shown{0};
 }
 uint64_t frames_shown() { return g_frames_shown.load(std::memory_order_relaxed); }
-void frame_shown() { g_frames_shown.fetch_add(1, std::memory_order_relaxed); }
+void frame_shown() {
+    if (g_frames_shown.fetch_add(1, std::memory_order_relaxed)) return;
+    if (void (*const first)() = g_first_frame.load()) first();
+}
 
 int xdk_ret_bytes(std::string_view name) {
     struct Pops {
@@ -411,6 +416,7 @@ void call_unlifted(Context& c, uint32_t target) {
         if (const auto it = r.find(target); it != r.end()) hle = &it->second, slot = {target, hle};
     }
     if (hle) {
+        host::g_last_call.store(hle->name, std::memory_order_relaxed);
         if (trace_hle()) [[unlikely]] {
             const Mem m{c.mem, c.mem_size};
             std::fprintf(stderr, "hle %08X %s(%08X %08X %08X %08X %08X %08X)", ld32(m, c.esp, 0), hle->name,
@@ -465,6 +471,8 @@ void mmio_write32(uint32_t addr, uint32_t value, uint32_t at) {
         if (c->fs_base && word(c->fs_base + 0x28, thread) && thread && word(thread + 0x12C, id) && id)
             std::fprintf(stderr, "  on guest thread %u\n", id);
     }
+    const std::string_view report = host::trouble_report();
+    std::fwrite(report.data(), 1, report.size(), stderr);
     std::fflush(stderr);
     qilin::report_fatal(strf("Stopped at %08X: %s", guest_addr, why).c_str());  // shown on iPadOS (fatal.hpp)
     // The files the game wrote, closed, and the save history's copies still

@@ -1060,6 +1060,217 @@ int main() {
         CHECK(hash == expected);
     }
 
+    // Streams and submixes bit for bit too, as they were before their work
+    // was cut down (the resampler's window, a silent submix left alone):
+    // packets of odd lengths at pitches down and up, starving and fed again;
+    // and a 3D submix that sounds, falls silent, is turned while silent and
+    // sounds again.
+    {
+        std::vector<uint8_t> noise(0x4000);
+        uint32_t seed = 54321;
+        for (uint8_t& x : noise) seed = seed * 1103515245u + 12345u, x = uint8_t(seed >> 16);
+        std::memcpy(mem.data() + 0x1000, noise.data(), noise.size());
+        uint64_t hash = 0xCBF29CE484222325ull;
+        auto add = [&](const audio::Bins& bins) {
+            for (float x : bins.data) {
+                uint32_t u;
+                std::memcpy(&u, &x, 4);
+                for (int k = 0; k < 4; ++k) hash = (hash ^ (u >> (8 * k) & 0xFF)) * 0x100000001B3ull;
+            }
+        };
+        const uint32_t sizes[] = {256, 37, 1, 100, 255, 3};
+        for (const auto codec : {audio::Format::Codec::Pcm, audio::Format::Codec::XboxAdpcm})
+            for (uint32_t channels = 1; channels <= 2; ++channels)
+                for (int32_t pitch : {audio::pitch_for_rate(22050), 0, 1000, 4096, -8000}) {
+                    audio::Voice s;
+                    s.set_format({codec, channels, 48000, codec == audio::Format::Codec::Pcm ? 16u : 4u});
+                    s.make_stream();
+                    s.pitch = pitch;
+                    const uint32_t unit = s.format().block_bytes();
+                    uint32_t id = 0;
+                    for (uint32_t b = 0; b < 40; ++b) {
+                        if (b % 9 == 0)  // (starved for a while before most of these)
+                            for (uint32_t k = 0; k < 3; ++k) s.queue_packet(0x1000 + 0x400 * ((b + k) % 8), unit * (3 + (b + k) % 5), ++id);
+                        const uint32_t n = sizes[b % 6];
+                        audio::Bins bins;
+                        bins.clear(n);
+                        s.mix(mem.data(), mem.size(), bins, n);
+                        add(bins);
+                        for (const auto& done : s.take_completed()) hash = (hash ^ done.id) * 0x100000001B3ull;
+                    }
+                }
+        audio::Voice sub;
+        sub.make_submix(1);
+        sub.mix_bins = {{6, 0}, {7, -300}, {10, -100}};
+        sub.three_d.active = sub.three_d.hrtf = true;
+        for (uint32_t b = 0; b < 120; ++b) {
+            const uint32_t n = sizes[b % 6];
+            if (b % 17 == 0) {
+                sub.three_d.itd = int32_t(b % 60) - 30;
+                for (uint32_t e = 0; e < 2; ++e)
+                    for (uint32_t t = 0; t < 31; ++t) sub.three_d.taps[e][t] = noise[e * 31 + t + b];
+            }
+            if (b % 23 == 0) sub.mix_bins[1].volume = -100 * int32_t(b);
+            sub.clear_input(n);
+            if (b % 40 < 10) {
+                audio::Voice src;
+                src.set_format(audio::Format{});
+                src.set_data(0x1000 + 2 * b, 2 * n);
+                src.play(false);
+                src.mix_into(mem.data(), mem.size(), sub, n);
+            }
+            audio::Bins bins;
+            bins.clear(n);
+            sub.mix(mem.data(), mem.size(), bins, n);
+            add(bins);
+        }
+        const uint64_t expected = 0x10ccbd1d85e6d6eeull;
+        if (hash != expected) std::printf("stream battery hash %016llx\n", (unsigned long long)hash);
+        CHECK(hash == expected);
+    }
+
+    // The player's options (output.cpp). As they start, not a bit changes.
+    {
+        std::vector<float> x(2 * 9600);
+        for (size_t i = 0; i < 9600; ++i) x[2 * i] = 0.8f * float(std::sin(0.03 * double(i))), x[2 * i + 1] = 0.3f * float(std::sin(0.05 * double(i)));
+        const auto run = [&](const audio::FinishOptions& o, std::vector<float> y, uint32_t channels) {
+            audio::Finish finish;
+            finish.set(o);
+            const uint32_t frames = uint32_t(y.size() / channels);
+            for (uint32_t at = 0; at < frames; at += 256) finish.process(&y[size_t(at) * channels], channels, std::min(256u, frames - at));
+            return y;
+        };
+        CHECK(run({}, x, 2) == x);
+        audio::FinishOptions o;
+        o.mono = true;
+        auto y = run(o, x, 2);
+        bool ok = true;
+        for (size_t i = 0; i < 9600; ++i) ok &= y[2 * i] == y[2 * i + 1] && y[2 * i] == 0.5f * (x[2 * i] + x[2 * i + 1]);
+        CHECK(ok);
+        o = {}, o.balance = -1.0f;
+        y = run(o, x, 2), ok = true;
+        for (size_t i = 0; i < 9600; ++i) ok &= y[2 * i] == x[2 * i] && y[2 * i + 1] == 0.0f;
+        CHECK(ok);
+        // Twice as loud: the peaks held, in stereo and 5.1, the quiet channel doubled where nothing is held.
+        o = {}, o.boost = 2.0f;
+        for (uint32_t channels : {2u, 6u}) {
+            std::vector<float> loud(size_t(channels) * 9600, 0.0f);
+            for (size_t i = 0; i < 9600; ++i) loud[i * channels + channels - 1] = (i < 4800 ? 0.2f : 0.9f) * float(std::sin(0.03 * double(i)));
+            y = run(o, loud, channels);
+            float most = 0;
+            for (float s : y) most = std::max(most, std::fabs(s));
+            CHECK(most <= 1.0f && most > 0.98f);
+            CHECK(y[3000 * channels + channels - 1] == 2.0f * loud[(3000 - 72) * channels + channels - 1]);
+        }
+        // A new volume is reached by degrees: no step bigger than the wave's own and the ramp's.
+        audio::Finish finish;
+        std::vector<float> flat(2 * 1024, 0.5f);
+        finish.process(flat.data(), 2, 256);
+        audio::FinishOptions off;
+        off.volume = 0;
+        finish.set(off);
+        finish.process(flat.data() + 512, 2, 768);
+        float step = 0;
+        for (size_t i = 1; i < 1024; ++i) step = std::max(step, std::fabs(flat[2 * i] - flat[2 * i - 2]));
+        CHECK(step < 0.002f && flat[2 * 1023] == 0.0f);
+        // Night mode: a quiet tone up by about 12 dB, a full one down by as much, the quiet of the quiet left quiet.
+        o = {}, o.night = true;
+        const auto level = [&](float amplitude) {
+            std::vector<float> tone(2 * 48000);
+            for (size_t i = 0; i < 48000; ++i) tone[2 * i] = tone[2 * i + 1] = amplitude * float(std::sin(0.1 * double(i)));
+            tone = run(o, tone, 2);
+            float most = 0;
+            for (size_t i = 40000; i < 48000; ++i) most = std::max(most, std::fabs(tone[2 * i]));
+            return most / amplitude;
+        };
+        CHECK(near(level(0.01f), 3.98f, 0.1f) && near(level(1.0f), 0.25f, 0.02f));
+        // A bang out of the quiet is met by its own gain, not the quiet's: it went out 12 dB up, cut off at full scale.
+        std::vector<float> bang(2 * 9600);
+        for (size_t i = 0; i < 9600; ++i) bang[2 * i] = bang[2 * i + 1] = (i < 4811 ? 0.01f : 0.9f) * float(std::cos(0.1 * double(i)));
+        bang = run(o, bang, 2);
+        float most = 0;
+        for (float s : bang) most = std::max(most, std::fabs(s));
+        CHECK(most < 0.6f);
+        // Four speakers: balance on both pairs; mono from the front pair, with the back one in it.
+        std::vector<float> four(4 * 512);
+        for (size_t i = 0; i < 512; ++i) four[4 * i] = 0.1f, four[4 * i + 1] = 0.2f, four[4 * i + 2] = 0.3f, four[4 * i + 3] = 0.4f;
+        CHECK(run({}, four, 4) == four);
+        o = {}, o.balance = 1.0f;
+        y = run(o, four, 4);
+        CHECK(y[0] == 0.0f && y[1] == 0.2f && y[2] == 0.0f && y[3] == 0.4f);
+        o = {}, o.mono = true;
+        y = run(o, four, 4);
+        CHECK(near(y[4 * 500], 0.5f, 1e-5f) && y[4 * 500] == y[4 * 500 + 1] && y[4 * 500 + 2] == 0.0f && y[4 * 500 + 3] == 0.0f);
+        // Headphones: a sound on the front left is louder and earlier in the left ear, and there in the right.
+        std::vector<float> click(512, 0.0f), none(512, 0.0f), ears(1024, 0.0f);
+        click[0] = 1.0f;
+        audio::HeadphoneRoom room;
+        const float* const speakers[5] = {click.data(), none.data(), none.data(), none.data(), none.data()};
+        room.process(speakers, ears.data(), 512);
+        size_t right = 0;
+        while (right < 512 && ears[2 * right + 1] == 0.0f) ++right;
+        CHECK(ears[0] == 0.8f && right == 13 && ears[2 * right + 1] < 0.1f);
+    }
+
+    // The player's volume for a kind of sound is on its voices alone, once,
+    // through a submix as straight to the bins.
+    {
+        audio::Voice src, sub;
+        src.set_format(audio::Format{});
+        const int16_t wave[8] = {16384, 16384, 16384, 16384, 16384, 16384, 16384, 16384};
+        std::memcpy(mem.data() + 0x100, wave, sizeof wave);
+        src.set_data(0x100, sizeof wave);
+        src.listener_gain = 0.5f;
+        src.play(true);
+        sub.make_submix(1);
+        sub.mix_bins = {{audio::kFrontLeft, 0}, {audio::kFrontRight, 0}};
+        sub.clear_input(256);
+        src.mix_into(mem.data(), mem.size(), sub, 256);
+        (void)stereo(sub, 256);
+        sub.clear_input(256);
+        src.mix_into(mem.data(), mem.size(), sub, 256);
+        CHECK(near(stereo(sub, 256)[400], 0.25f, 1e-3f));
+        // How loud a voice was, for showing sounds: only while asked, and taken once.
+        CHECK(sub.take_peak() == 0.0f);
+        sub.measured = true;
+        sub.clear_input(256);
+        src.mix_into(mem.data(), mem.size(), sub, 256);
+        (void)stereo(sub, 256);
+        CHECK(near(sub.take_peak(), 0.25f, 1e-3f) && sub.take_peak() == 0.0f);
+    }
+
+    // A submix with a room filter on it falls all the way silent once nothing
+    // feeds it (its one-pole filters held a last step for good), without a
+    // step anyone could hear.
+    {
+        audio::Voice src, sub;
+        src.set_format(audio::Format{});
+        const int16_t wave[8] = {16384, 16384, 16384, 16384, 16384, 16384, 16384, 16384};
+        std::memcpy(mem.data() + 0x100, wave, sizeof wave);
+        src.set_data(0x100, sizeof wave);
+        src.play(true);
+        sub.make_submix(1);
+        sub.mix_bins = {{audio::kFrontLeft, 0}, {audio::kI3dl2, 0}};
+        sub.three_d.active = sub.three_d.hrtf = true;
+        sub.three_d.fcb = 0xF000F000, sub.three_d.fcb_set = true;
+        sub.three_d.taps[0][0] = sub.three_d.taps[1][0] = 0x40;
+        float before = 0, jump = 0;
+        bool silent = false;
+        for (uint32_t b = 0; b < 60; ++b) {
+            sub.clear_input(256);
+            if (b < 4) src.mix_into(mem.data(), mem.size(), sub, 256);
+            audio::Bins bins;
+            bins.clear(256);
+            sub.mix(mem.data(), mem.size(), bins, 256);
+            const float* room = bins.bin(audio::kI3dl2);
+            if (b > 4) jump = std::max(jump, std::fabs(room[0] - before) - std::fabs(room[1] - room[0]));
+            before = room[255];
+            silent = std::all_of(bins.data.begin(), bins.data.end(), [](float x) { return x == 0.0f; });
+            if (b == 3) CHECK(room[255] > 0.1f);
+        }
+        CHECK(silent && jump < 0.004f);
+    }
+
     if (failures) std::fprintf(stderr, "%d check(s) failed\n", failures);
     else std::printf("all audio tests passed\n");
     return failures != 0;

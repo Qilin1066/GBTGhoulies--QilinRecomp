@@ -22,7 +22,7 @@ lifted function in a call tree is compared, whatever its callees are.
 
 Usage:
   difftest.py --qilin build/qilin --xbe default.xbe [--work DIR]
-              [--trials 24] [--only ADDR] [--cxx g++-14] [--sanitize]
+              [--trials 24] [--only ADDR[,ADDR...]] [--cxx g++-14] [--sanitize]
               [--jobs N] [--build-jobs N]
 
 The build's settings (code pages, the C runtime's shared epilogues and x87
@@ -287,7 +287,7 @@ def build(args, work):
     srcs.append(os.path.join(ROOT, "recomp", "runtime", "dispatch.cpp"))
     # Production optimisation level and FP rules; warnings are errors, so a
     # generator regression that produces sloppy C++ fails here too.
-    flags = ["-std=c++23", "-O2", *([] if os.name == "nt" else ["-fPIC"]), "-ffp-contract=off", "-Wall", "-Wextra", "-Werror",
+    flags = ["-std=c++23", "-O2", "-g0", *([] if os.name == "nt" else ["-fPIC"]), "-ffp-contract=off", "-Wall", "-Wextra", "-Werror",
              "-DQILIN_CHECKED_MEMORY", "-DQILIN_TRACE_WRITES", "-DQILIN_TEST_HOOKS",
              "-I", os.path.join(ROOT, "recomp", "runtime")]
     if args.sanitize:
@@ -314,9 +314,19 @@ def build(args, work):
 # from what `qilin lift` writes and the code itself, and prints them.
 
 
-def open_work(work):
-    """A Runner on the library a run left in its --work, with that build's settings (the targeted checks)."""
+# The same folder for the targeted checks, which use what a run left there.
+DEFAULT_WORK = os.path.join(tempfile.gettempdir(), "qilin-difftest")
+
+
+def open_work(work, functions):
+    """A Runner on the library a run left in its --work, with that build's settings (the targeted
+    checks). functions: the lifted ones the check calls, which a run with --only leaves out."""
     insns = os.path.join(work, "insns.txt")
+    if not os.path.exists(os.path.join(work, LIB_NAME)) or not os.path.exists(insns):
+        sys.exit(f"{work} holds no difftest library: run difftest.py --work {work} first")
+    if missing := sorted(set(functions) - set(settings.lifted_functions(os.path.join(work, "gen")))):
+        sys.exit(f"the difftest library in {work} has no lifted function at " + ", ".join(f"{a:08X}" for a in missing) +
+                 " (built with --only, or from another release of the game?)")
     apply_settings(settings.derive(os.path.join(work, "gen"), insns))
     return Runner(os.path.join(work, "image.bin"), os.path.join(work, LIB_NAME))
 
@@ -1178,10 +1188,10 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--qilin", required=True)
     ap.add_argument("--xbe", required=True)
-    ap.add_argument("--work", default=os.path.join(tempfile.gettempdir(), "qilin-difftest"))
+    ap.add_argument("--work", default=DEFAULT_WORK)
     ap.add_argument("--trials", type=int, default=24)
     ap.add_argument("--variants", type=int, default=3, help="distinct scratch-heap images")
-    ap.add_argument("--only", help="lift only this function (its callees then run as original code)")
+    ap.add_argument("--only", help="lift only this function, or these with commas between (other callees then run as original code)")
     ap.add_argument("--test", help="comma-separated function addresses to test, from the full lift")
     ap.add_argument("--reuse", action="store_true", help="reuse the library already built in --work")
     ap.add_argument("--cxx", default=os.environ.get("CXX", "c++"))
@@ -1189,7 +1199,7 @@ def main():
     ap.add_argument("--limit", type=int, default=0, help="test only the first N functions")
     ap.add_argument("--jobs", type=int, default=os.cpu_count() or 1)
     ap.add_argument("--build-jobs", type=int, default=os.cpu_count() or 1,
-                    help="parallel compiles of the lifted code (each can take a gigabyte or more)")
+                    help="parallel compiles of the lifted code (each takes a few hundred megabytes)")
     ap.add_argument("--fn-seconds", type=float, default=3.0, help="time cap per function per variant")
     ap.add_argument("--sanitize", action="store_true", help="build the lifted code with UBSan (use GCC)")
     args = ap.parse_args()

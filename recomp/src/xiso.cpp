@@ -1,12 +1,14 @@
 #include "xiso.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstring>
 #include <fstream>
 #include <memory>
 #include <mutex>
 #include <map>
+#include <optional>
 #include <set>
 #include <system_error>
 #include <thread>
@@ -133,12 +135,25 @@ std::expected<void, std::string> extraction_directory(const fs::path& root, cons
 std::expected<fs::path, std::string> extraction_stage(const fs::path& dest) {
     const fs::path parent = dest.parent_path();
     const std::string filename = utf8_path(dest.filename());
+    // A run that was stopped (the launcher closed, the power lost) leaves its
+    // folder and the part of a file in it, up to gigabytes: one that nothing
+    // has written to for an hour is cleared away.
+    auto abandoned = [](const fs::path& stage) {
+        std::error_code ec;
+        if (!fs::is_directory(fs::symlink_status(stage, ec))) return false;
+        const fs::path payload = stage / "payload";
+        auto written = fs::last_write_time(payload, ec);
+        if (ec) written = fs::last_write_time(stage, ec);
+        if (ec || fs::file_time_type::clock::now() - written < std::chrono::hours(1)) return false;
+        fs::remove(payload, ec);
+        return fs::remove(stage, ec);  // (kept if it holds anything else)
+    };
     for (unsigned n = 0; n < 256; ++n) {
         const std::string name = ".qilin-extract-" + std::to_string(n);
         if (same_name(name, filename)) continue;
         const fs::path stage = parent / name;
         std::error_code ec;
-        if (fs::create_directory(stage, ec)) return stage;
+        if (fs::create_directory(stage, ec) || (abandoned(stage) && fs::create_directory(stage, ec))) return stage;
         if (ec && ec != std::errc::file_exists) return std::unexpected(path_error("cannot create", stage, ec));
     }
     return std::unexpected("cannot make a temporary extraction directory in " + utf8_path(parent));
@@ -169,6 +184,17 @@ bool read_image(std::ifstream& file, uint64_t offset, std::span<uint8_t> out) {
 std::streamoff image_size(std::ifstream& file) {
     file.seekg(0, std::ios::end);
     return file.tellg();
+}
+
+// A split image's part n beside its first: NAME.1.iso -> NAME.n.iso.
+// nullopt: the name isn't a first part's.
+std::optional<fs::path> split_part(const fs::path& first, int n) {
+    const fs::path stem = first.stem();
+    if (stem.extension() != ".1") return std::nullopt;
+    fs::path part = stem.stem();
+    part += "." + std::to_string(n);
+    part += first.extension();
+    return first.parent_path() / part;
 }
 
 std::expected<uint64_t, std::string> find_volume_descriptor(
@@ -207,23 +233,93 @@ bool Xiso::has_volume_descriptor(const fs::path& path) {
     }, uint64_t(size), vd).has_value();
 }
 
+std::string Xiso::other_kind(const fs::path& path) {
+    std::error_code ec;
+    if (!fs::is_regular_file(path, ec)) return {};
+    // A later part of a split image: nothing in it says so but its name.
+    const fs::path stem = path.stem();
+    const std::string number = utf8_path(stem.extension());
+    if (number.size() == 2 && number[1] >= '2' && number[1] <= '9') {
+        fs::path first = stem.stem();
+        first += ".1";
+        first += path.extension();
+        if (has_volume_descriptor(path.parent_path() / first))
+            return "part " + number.substr(1) + " of a disc image split into several files: choose the first one, " + utf8_path(first);
+    }
+    std::ifstream file(path, std::ios::binary);
+    const std::streamoff size = image_size(file);
+    if (size == 0) return "an empty file: the copy or download that made it failed";
+    if (size < 16) return {};
+    std::array<uint8_t, 16> head{};
+    if (!read_image(file, 0, head)) return {};
+    auto starts = [&](std::string_view magic) { return std::memcmp(head.data(), magic.data(), magic.size()) == 0; };
+    const char* archive = starts("PK\x03\x04") ? "a zip archive" : starts("7z\xBC\xAF\x27\x1C") ? "a 7z archive" : starts("Rar!\x1A\x07") ? "a rar archive" : nullptr;
+    if (archive) return std::string(archive) + ", not a disc image: unpack it, and choose what was in it";
+    const char* packed = starts("MComprHD") ? "CHD" : starts("CISO") ? "CSO" : starts("CCIM") ? "CCI" : nullptr;
+    if (packed) return std::string("a compressed disc image (") + packed + "): turn it back into a plain .iso first, with the tool that made it";
+    // The ISO 9660 volume of an ordinary disc, in its sector 16. A whole
+    // copy of an Xbox disc starts with one too (a short DVD video), all
+    // that a PC's own drive sees of the disc.
+    std::array<uint8_t, 6> volume{};
+    if (size >= 17 * std::streamoff(kSector) && read_image(file, 16 * kSector, volume) && std::memcmp(volume.data(), "\x01" "CD001", 6) == 0)
+        return "an ordinary CD or DVD image, without an Xbox game partition. Copied from an Xbox disc, it is only the short video every "
+               "Xbox disc starts with: most PC drives can't read further, so the copy has to be made with an Xbox or a drive that can";
+    return {};
+}
+
 std::expected<Xiso, std::string> Xiso::open(const std::string& path) {
     struct FileReader {
-        explicit FileReader(const fs::path& name) : file(name, std::ios::binary) {}
-        std::ifstream file;
+        struct Part {
+            std::ifstream file;
+            uint64_t start, size;  // in the whole image
+        };
+        std::vector<Part> parts;
+        uint64_t size = 0;
         std::mutex mutex;
+
+        bool add(const fs::path& name) {
+            std::ifstream file(name, std::ios::binary);
+            const std::streamoff bytes = file ? image_size(file) : std::streamoff(-1);
+            if (bytes < 0) return false;
+            parts.push_back({std::move(file), size, uint64_t(bytes)});
+            size += uint64_t(bytes);
+            return true;
+        }
+        bool read(uint64_t offset, std::span<uint8_t> out) {
+            std::lock_guard lock(mutex);
+            for (Part& part : parts) {
+                if (out.empty()) break;
+                if (offset >= part.start + part.size) continue;
+                const uint64_t at = offset - part.start;
+                const size_t n = size_t(std::min<uint64_t>(out.size(), part.size - at));
+                if (!read_image(part.file, at, out.first(n))) return false;
+                offset += n;
+                out = out.subspan(n);
+            }
+            return out.empty();
+        }
     };
     const fs::path name = native_path(path);
     std::error_code ec;
     if (!fs::is_regular_file(name, ec)) return std::unexpected("not a readable regular file: " + path);
-    auto reader = std::make_shared<FileReader>(name);
-    if (!reader->file) return std::unexpected("cannot open " + path);
-    const std::streamoff size = image_size(reader->file);
-    if (size < 0) return std::unexpected("cannot read the size of " + path);
-    return open([reader](uint64_t offset, std::span<uint8_t> out) {
-        std::lock_guard lock(reader->mutex);
-        return read_image(reader->file, offset, out);
-    }, uint64_t(size));
+    auto reader = std::make_shared<FileReader>();
+    if (!reader->add(name)) return std::unexpected("cannot open " + path);
+    std::optional<fs::path> missing;  // the first part that isn't there
+    for (int n = 2; n <= 9 && !missing; ++n) {
+        auto part = split_part(name, n);
+        if (!part) break;
+        if (!fs::is_regular_file(*part, ec)) missing = std::move(part);
+        else if (!reader->add(*part)) return std::unexpected("cannot open " + utf8_path(*part));
+    }
+    const uint64_t size = reader->size;
+    auto disc = open([reader](uint64_t offset, std::span<uint8_t> out) { return reader->read(offset, out); }, size);
+    if (disc) return disc;
+    if (missing && has_volume_descriptor(name))
+        return std::unexpected(disc.error() + " (the disc image is split into several files, and " + utf8_path(missing->filename()) +
+                               " isn't beside this one)");
+    if (const std::string kind = other_kind(name); !kind.empty() && !has_volume_descriptor(name))
+        return std::unexpected("not an Xbox disc image but " + kind);
+    return disc;
 }
 
 std::expected<Xiso, std::string> Xiso::open(ReadFn read, uint64_t size) {

@@ -16,7 +16,9 @@ Changes: CHANGELOG.md on the project's page.
 Playing
 -------
 1. Drag @TITLE@.app onto Applications (in this disk image's window).
-   Building the game needs about 2 GB free.
+   Building the game needs about 2 GB free. (Opened from the disk image, or
+   where it was downloaded to, macOS runs a read-only copy of it that can't be
+   updated; the app says so.)
 2. Open @TITLE@ from Applications. The first time, macOS stops it
    (the app isn't signed by an Apple developer account, see below): open
    System Settings, Privacy & Security, scroll down to "@TITLE@ was
@@ -43,6 +45,8 @@ Finder: Go, Go to Folder). Send them when reporting a problem. If the
 picture is wrong, press F9 while it shows: the next 12 frames and what the
 game drew in them are saved to a file in the data folder's captures folder
 (the game says where). Send that file too.
+
+F10 saves a screenshot to the data folder's screenshots folder.
 
 About "Open Anyway": the app is signed only by itself ("ad hoc"), not by an
 Apple developer account, so Gatekeeper can't name who made it. Check that you
@@ -71,16 +75,23 @@ Xbox controller, or the keyboard as controller 1:
   Start, Back          Return, Delete or Tab
   stick clicks         F, H
 
+A MacBook has no numeric keypad: in the settings menu, Controls, "Keys
+without a number pad" puts the right stick on the arrow keys. Command+Q ends
+the game; Command+W doesn't, as W walks and Command is beside Space.
+
 F1 or Esc, or Back and Start together on a controller: the settings menu
-(the game pauses): the display, the controls and the game's sound and
-language. On a Mac keyboard F1 may need the fn key. Option+Return, F11, or
-the window's green button: full screen. F3: the frame times.
-A controller's shoulder buttons turn the menu's pages. Back and Start are
-View and Menu on newer Xbox controllers, Create (or Share) and Options on
-PlayStation's, - and + on Nintendo's.
-A controller the menu lists as not known: put a gamecontrollerdb.txt with
-its mapping (SDL's community list on GitHub has thousands) in the folder of
-the settings, below, and start the game again.
+(the game pauses), in English, German, French, Spanish or Italian: the
+display, the controls, the game's sound, language and copies of the saves,
+comfort (a slower game, softer hits, more time for the scary scenes'
+buttons, steadier lights) and Find, which looks for a setting by a word. On
+a Mac keyboard F1 may need the fn key. Option+Return, F11, or the window's
+green button: full screen. F3: the frame times. A controller's shoulder
+buttons turn the menu's pages. Back and Start are View and Menu on newer
+Xbox controllers, Create (or Share) and Options on PlayStation's, - and + on
+Nintendo's. A controller the menu lists as not known: put a
+gamecontrollerdb.txt with its mapping (SDL's community list on GitHub has
+thousands) in the folder of the settings, below, and press "Read
+gamecontrollerdb.txt again" there.
 
 Saves and settings are kept in ~/Library/Application
 Support/qilin/@GAME@ (the settings in ghoulies.ini), with the disc folder
@@ -113,6 +124,31 @@ not in the app: the app is never changed by building.
 Source, changes and issues: https://github.com/@REPO@
 
 
+Moving, going back and removing
+-------------------------------
+The app can be moved: the disc, the saves and the compiled files are found
+again.
+
+"More" in the launcher has, among others:
+- Text size and high contrast (Ctrl and + or - change the text anywhere).
+- "Read this window aloud" (F2 anywhere in the launcher): the system's voice
+  reads what is new and the button you are on. The keyboard's arrows, Enter
+  and Esc, or a controller's D-pad, A and B, reach everything the mouse does.
+- How the game starts: full screen or in a window, without sound, with the
+  default settings, or any option of its own.
+- The saves folder, a copy of the saves in your Documents (a .zip), taking
+  saves in from such a copy, and going back to older ones.
+- Looking for a newer version each time this opens (off unless you tick it).
+- The room taken on the disk, and buttons to free it.
+- "Repair this download", when files are missing or damaged (an antivirus
+  may take some), and "Go back to the version before".
+- "Remove the game": the built game and its unpacked disc go; saves and
+  settings stay.
+
+To remove everything: "Remove the game", then delete this app and
+~/Library/Application Support/qilin/@GAME@ (your saves).
+
+
 Updates and recovery
 --------------------
 "Check for updates" in the app asks GitHub for a newer release (it sends
@@ -138,3 +174,11 @@ through 5.bin (1 is the newest). If a copy can't be made, the write is
 refused. To restore one: quit the game, keep a separate copy of the current
 partition1, and copy the chosen snapshot back to partition1/<relative
 file>.
+
+The game also copies all your saves into one .zip file as it starts, if they
+changed since the last: save-backups in the data folder, 30 of them (the
+newest 20, then the last of each day before those). In the
+game's settings menu, Game page, Saves: "At the next start" goes back to one of
+them, and "Folder for the copies" can be a folder your cloud service syncs. To
+take your saves to another computer, press "Back up the saves" in the launcher
+(More) here and "Take in saves..." there.

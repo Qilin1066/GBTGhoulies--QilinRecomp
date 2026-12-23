@@ -11,13 +11,17 @@
 #include <unistd.h>
 #if defined(__linux__)
 #include <sys/syscall.h>
+#include <sys/vfs.h>
 #endif
 #if defined(__APPLE__)
 #include <mach-o/dyld.h>
+#include <sys/mount.h>
+#include <sys/param.h>
 #include <sys/sysctl.h>
 #endif
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -29,6 +33,8 @@
 #include <span>
 #include <thread>
 
+#include "bring_forward.hpp"
+#include "desktop_text.hpp"
 #include "kit.hpp"
 #include "kit_text.hpp"
 #include "process.hpp"
@@ -80,6 +86,11 @@ fs::path user_data_base() {
     return home.empty() ? fs::path() : fs::path(home) / ".local" / "share";
 #endif
 }
+
+int system_text_percent() { return 100; }
+#if defined(__APPLE__)
+bool system_high_contrast() { return false; }
+#endif  // (Linux's is below: a program has to be asked)
 
 fs::path system_fonts_folder() { return {}; }
 
@@ -191,6 +202,55 @@ bool claim_folder(const Kit& kit) {
     return false;
 }
 
+bool on_network(const fs::path& path) {
+#if defined(__APPLE__)
+    struct statfs s{};
+    return ::statfs(path.c_str(), &s) == 0 && !(s.f_flags & MNT_LOCAL);
+#else
+    struct statfs s{};
+    if (::statfs(path.c_str(), &s) != 0) return false;
+    // NFS, SMB, CIFS, SMB2, Ceph, AFS and 9P. (Not FUSE: a USB stick's NTFS is one too.)
+    switch (static_cast<unsigned long>(s.f_type) & 0xFFFFFFFFul) {
+        case 0x6969ul: case 0x517Bul: case 0xFF534D42ul: case 0xFE534D42ul: case 0x00C36400ul: case 0x5346414Ful: case 0x01021997ul: return true;
+        default: return false;
+    }
+#endif
+}
+
+bool same_drive(const fs::path& a, const fs::path& b) {
+    struct stat first{}, second{};
+    return ::stat(a.c_str(), &first) == 0 && ::stat(b.c_str(), &second) == 0 && first.st_dev == second.st_dev;
+}
+
+std::int64_t awake_ms() {
+    // (Linux's steady clock stands still while the computer sleeps.)
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+#if defined(__APPLE__)
+// caffeinate, macOS's own: it ends with this process (-w) if nothing ends it before.
+StayAwake::StayAwake() {
+    Command c;
+    c.exe = "/usr/bin/caffeinate";
+    c.args = {"-i", "-w", std::to_string(getpid())};
+    c.build_tool = false;
+    static_assert(sizeof(Process*) <= sizeof before_);
+    if (auto started = Process::start(c)) before_ = reinterpret_cast<std::uintptr_t>(new Process(std::move(*started)));
+}
+StayAwake::~StayAwake() {
+    if (!before_) return;
+    Process* const process = reinterpret_cast<Process*>(static_cast<std::uintptr_t>(before_));
+    process->terminate();
+    process->wait();
+    delete process;
+}
+#else
+StayAwake::StayAwake() = default;
+StayAwake::~StayAwake() = default;
+#endif
+
+bool bring_window_forward(const fs::path& exe) { return bring_forward(exe); }
+
 std::string cpu_identity() {
     // The model and the instruction set extensions: -march=native follows them.
     struct utsname u{};
@@ -211,6 +271,8 @@ std::string cpu_identity() {
         if (line.starts_with("model name") || line.starts_with("CPU part") || line.starts_with("CPU implementer")) id += " " + value();
         if (line.starts_with("flags") || line.starts_with("Features")) features = value();
     }
+    // (Only what a compiler writes instructions for: compiled_features says why.)
+    features = compiled_features(features);
     if (!features.empty())
         id += " " + sha256_hex(std::span(reinterpret_cast<const uint8_t*>(features.data()), features.size())).substr(0, 16);
 #endif
@@ -228,10 +290,24 @@ fs::path find_program(std::string_view name) {
         const std::string_view dir = rest.substr(0, end);
         rest.remove_prefix(std::min(end + 1, rest.size()));
         if (dir.empty()) continue;
+        // A snap's curl can't write into the shared temporary folder or a hidden one: it ends well, and the
+        // download isn't there. Its wget and tar are shut in the same way.
+        if (dir.starts_with("/snap/") || dir.starts_with("/var/lib/snapd/")) continue;
         const fs::path p = fs::path(std::string(dir)) / std::string(name);
         if (access(p.c_str(), X_OK) == 0) return p;
     }
     return {};
+}
+
+// For a program of the system's own (curl, tar, xdg-open), started from Steam: Steam's older libraries,
+// which its games get first, make some of them fail ("version `OPENSSL_3' not found"), and its overlay
+// adds lines about itself to what they print. The libraries as they were before Steam, then.
+Command for_system(Command c) {
+#if defined(__linux__)
+    if (steam_libraries(environment("LD_LIBRARY_PATH"))) c.environment.emplace_back("LD_LIBRARY_PATH", environment("SYSTEM_LD_LIBRARY_PATH"));
+    if (environment("LD_PRELOAD").find("gameoverlayrenderer") != std::string::npos) c.environment.emplace_back("LD_PRELOAD", "");
+#endif
+    return c;
 }
 
 // A folder of this process's own (mkdtemp: a new name, mode 0700), removed
@@ -261,8 +337,9 @@ fs::path scratch_file(std::string_view what) {
 }
 
 // curl (or wget) fetching `url` to `to`; `received` follows the file's size.
+// `resume`: go on from what `to` already holds.
 std::expected<void, std::string> transfer(const std::string& url, const std::vector<std::string>& headers, const fs::path& to,
-                                          std::atomic<std::uint64_t>* received, const std::atomic<bool>* cancel) {
+                                          std::atomic<std::uint64_t>* received, const std::atomic<bool>* cancel, bool resume = false) {
     if (cancel && cancel->load()) return std::unexpected("stopped");
     if (!url.starts_with("https://")) return std::unexpected("not an https address: " + url);
     const fs::path errors = scratch_file("errors.txt");
@@ -279,6 +356,7 @@ std::expected<void, std::string> transfer(const std::string& url, const std::vec
                   // data, as wget's --timeout and WinHTTP's receive timeout do: curl itself waits forever.
                   "--speed-limit", "1", "--speed-time", "60", "--user-agent", "QilinRecomp-launcher", "--output", to.string()};
         for (const std::string& h : headers) c.args.insert(c.args.end(), {"--header", h});
+        if (resume) c.args.insert(c.args.end(), {"--continue-at", "-"});
     } else if (const fs::path wget = find_program("wget"); !wget.empty()) {
         // wget's --https-only holds only for recursive downloads: it follows a redirect to
         // http. With --server-response it writes each answer's headers (two spaces in), and
@@ -288,11 +366,12 @@ std::expected<void, std::string> transfer(const std::string& url, const std::vec
         c.args = {"--no-verbose", "--server-response", "--timeout=30", "--tries=3", "--user-agent=QilinRecomp-launcher",
                   "--output-document=" + to.string()};
         for (const std::string& h : headers) c.args.push_back("--header=" + h);
+        if (resume) c.args.emplace_back("--continue");
     } else {
         return std::unexpected(std::string("this system has neither curl nor wget to download with (install curl)"));
     }
     c.args.push_back(url);
-    auto p = Process::start(c);
+    auto p = Process::start(for_system(c));
     if (!p) return std::unexpected(p.error());
     while (p->running()) {
         if (cancel && *cancel) {
@@ -373,11 +452,20 @@ std::expected<void, std::string> transfer(const std::string& url, const std::vec
     return std::unexpected(said.empty() ? describe_exit(code) : said);
 }
 
+// Starts a program that hands something over and ends: waited for on a thread
+// of its own, so it doesn't stay behind as a zombie until the launcher ends.
+std::expected<void, std::string> start_and_leave(const Command& c) {
+    auto started = Process::start(for_system(c));
+    if (!started) return std::unexpected(started.error());
+    std::thread([process = std::move(*started)]() mutable { (void)process.wait(); }).detach();
+    return {};
+}
+
 }  // namespace
 
-std::expected<std::string, std::string> fetch_text(const std::string& url, const std::vector<std::string>& headers) {
+std::expected<std::string, std::string> fetch_text(const std::string& url, const std::vector<std::string>& headers, const std::atomic<bool>* cancel) {
     const fs::path file = scratch_file("answer.txt");
-    auto got = transfer(url, headers, file, nullptr, nullptr);
+    auto got = transfer(url, headers, file, nullptr, cancel);
     auto text = got ? read_file(file, kMaxFetchedTextBytes) : std::expected<std::string, std::string>(std::unexpected(got.error()));
     std::error_code ec;
     fs::remove(file, ec);
@@ -386,7 +474,20 @@ std::expected<std::string, std::string> fetch_text(const std::string& url, const
 
 std::expected<void, std::string> download(const std::string& url, const fs::path& to, std::atomic<std::uint64_t>& received,
                                           const std::atomic<bool>& cancel) {
-    return transfer(url, {}, to, &received, &cancel);
+    const auto size = [&]() -> std::uint64_t {
+        std::error_code ec;
+        const auto bytes = fs::file_size(to, ec);
+        return ec ? 0 : bytes;
+    };
+    auto got = transfer(url, {}, to, &received, &cancel);
+    // A connection broken on the way: the rest is asked for, as long as each try brought something.
+    for (std::uint64_t before = 0; !got && !cancel && size() > before;) {
+        before = size();
+        for (int i = 0; i < 20 && !cancel; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        if (cancel) break;
+        got = transfer(url, {}, to, &received, &cancel, true);
+    }
+    return got;
 }
 
 std::expected<void, std::string> unpack(const fs::path& archive, const fs::path& into, const fs::path& log,
@@ -444,7 +545,7 @@ std::expected<void, std::string> unpack(const fs::path& archive, const fs::path&
     }
     const fs::path tar = find_program("tar");
     if (tar.empty()) return std::unexpected(std::string("this system has no tar to unpack it"));
-    const auto code = run(tool(tar, {name.ends_with(".tar") ? "-xf" : "-xzf", archive.string(), "-C", into.string()}, into, log), cancel);
+    const auto code = run(for_system(tool(tar, {name.ends_with(".tar") ? "-xf" : "-xzf", archive.string(), "-C", into.string()}, into, log)), cancel);
     if (!code) return std::unexpected(code.error());
     if (*code != 0) return std::unexpected(describe_exit(*code));
     return {};
@@ -453,8 +554,8 @@ std::expected<void, std::string> unpack(const fs::path& archive, const fs::path&
 std::expected<void, std::string> pack_staged(const fs::path& archive, const fs::path& from) {
     const fs::path tar = find_program("tar");
     if (tar.empty()) return std::unexpected(std::string("This system has no tar."));
-    const auto code = run(tool(tar, {archive.extension() == ".tar" ? "-cf" : "-czf",
-                                     show(archive.lexically_relative(from)), "."}, from, {}));
+    const auto code = run(for_system(tool(tar, {archive.extension() == ".tar" ? "-cf" : "-czf",
+                                                show(archive.lexically_relative(from)), "."}, from, {})));
     if (!code) return std::unexpected(code.error());
     if (*code != 0) return std::unexpected(describe_exit(*code));
     return {};
@@ -487,12 +588,50 @@ std::expected<void, std::string> open_with_system(const fs::path& path) {
     if (c.exe.empty()) return std::unexpected("this desktop has no xdg-open to open " + show(path) + " with (it is in " + show(path.parent_path()) + ")");
 #endif
     c.args = {path.string()};
-    auto started = Process::start(c);
-    if (!started) return std::unexpected(started.error());
-    // It hands the file over and ends: waited for on a thread of its own, so it
-    // doesn't stay behind as a zombie until the launcher ends.
-    std::thread([process = std::move(*started)]() mutable { (void)process.wait(); }).detach();
-    return {};
+    return start_and_leave(c);
 }
+
+#if defined(__linux__)
+bool system_high_contrast() {
+    // GNOME's setting and that of the desktops made from it. Asked once: it is a program to run.
+    static const bool on = [] {
+        const std::string desktop = environment("XDG_CURRENT_DESKTOP");
+        if (std::ranges::none_of(std::array<std::string_view, 4>{"GNOME", "Unity", "Cinnamon", "Budgie"},
+                                 [&](std::string_view name) { return desktop.find(name) != std::string::npos; }))
+            return false;
+        const fs::path gsettings = find_program("gsettings"), said = scratch_file("contrast.txt");
+        if (gsettings.empty() || said.empty()) return false;
+        Command c = tool(gsettings, {"get", "org.gnome.desktop.a11y.interface", "high-contrast"}, {}, said);
+        c.build_tool = false;
+        const auto code = run(for_system(c));
+        return code && *code == 0 && trim(read_file(said).value_or("")) == "true";
+    }();
+    return on;
+}
+
+fs::path system_interface_font() {
+    const fs::path match = find_program("fc-match"), said = scratch_file("font.txt");
+    if (match.empty() || said.empty()) return {};
+    Command c = tool(match, {"--format=%{file}", "sans-serif:lang=en"}, {}, said);
+    c.build_tool = false;
+    if (const auto code = run(for_system(c)); !code || *code != 0) return {};
+    const fs::path font{std::string(trim(read_file(said).value_or("")))};
+    std::error_code ec;
+    // (What Dear ImGui's reader takes; a Type 1 or bitmap font isn't.)
+    const std::string kind = font.extension().string();
+    return (kind == ".ttf" || kind == ".ttc") && fs::is_regular_file(font, ec) ? font : fs::path();
+}
+
+bool steam_adds_games() { return !find_program("steamos-add-to-steam").empty(); }
+
+std::expected<void, std::string> add_to_steam(const fs::path& entry) {
+    Command c;
+    c.build_tool = false;
+    c.exe = find_program("steamos-add-to-steam");
+    if (c.exe.empty()) return std::unexpected(std::string("this system has no steamos-add-to-steam"));
+    c.args = {entry.string()};
+    return start_and_leave(c);
+}
+#endif
 
 }  // namespace qilin::launcher

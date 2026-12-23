@@ -30,13 +30,14 @@ endif()
 # Minimum compilers for the C++23 language and library features we use:
 # GCC 14, Clang 19, Xcode 16 (AppleClang 16), Visual Studio 2022 17.10
 # (std::expected, std::print, std::ranges::to, std::string::contains).
+set(qilin_other_compiler "Install one (Debian 13, Ubuntu 24.04, Raspberry Pi OS Trixie: sudo apt install g++-14) and name it in a new build folder: cmake -S . -B build-gcc14 -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14")
 if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 14)
-    message(FATAL_ERROR "GCC ${CMAKE_CXX_COMPILER_VERSION} is too old: C++23 <print> needs GCC 14 or newer")
+    message(FATAL_ERROR "GCC ${CMAKE_CXX_COMPILER_VERSION} is too old: C++23 <print> needs GCC 14 or newer. ${qilin_other_compiler}")
 elseif(CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 19)
     # Clang 18 lacks the C++20 concepts level libstdc++ requires for std::expected.
-    message(FATAL_ERROR "Clang ${CMAKE_CXX_COMPILER_VERSION} is too old: needs Clang 19 or newer")
+    message(FATAL_ERROR "Clang ${CMAKE_CXX_COMPILER_VERSION} is too old: needs Clang 19 or newer. ${qilin_other_compiler}")
 elseif(CMAKE_CXX_COMPILER_ID STREQUAL "AppleClang" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 16)
-    message(FATAL_ERROR "AppleClang ${CMAKE_CXX_COMPILER_VERSION} is too old: needs Xcode 16 or newer")
+    message(FATAL_ERROR "AppleClang ${CMAKE_CXX_COMPILER_VERSION} is too old: needs Xcode 16 or newer (xcode-select -p shows which one is used)")
 elseif(MSVC AND MSVC_VERSION LESS 1940)
     message(FATAL_ERROR "MSVC ${MSVC_VERSION} is too old: needs Visual Studio 2022 17.10 or newer")
 endif()
@@ -195,7 +196,8 @@ target_link_libraries(qilin_core PUBLIC qilin_xbe Zydis qilin_runtime PRIVATE qi
 qilin_tool(qilin_core)
 
 add_executable(qilin recomp/src/main.cpp)
-target_link_libraries(qilin PRIVATE qilin_core qilin_warnings)
+find_package(Threads REQUIRED)  # (the lift's; in the C library itself only from glibc 2.34)
+target_link_libraries(qilin PRIVATE qilin_core qilin_warnings Threads::Threads)
 qilin_tool(qilin)
 target_compile_definitions(qilin PRIVATE QILIN_VERSION="${PROJECT_VERSION}")
 
@@ -268,14 +270,50 @@ foreach(name disc extract info_disc)
     set_property(TEST qilin_tool_${name} APPEND PROPERTY FIXTURES_REQUIRED qilin_disc_file)
 endforeach()
 
+# Lifted code compiled and run by every compiler CI has, without a disc:
+# the synthetic XBE lifted during the build, linked with the differential
+# test's harness (recomp/tests/lifted_tests.cpp), and compiled once more as
+# the game is, without the harness's checks. (Not when cross-compiling: the
+# tools have to run here.)
+if(NOT CMAKE_CROSSCOMPILING)
+    set(QILIN_LIFTED_DIR ${CMAKE_BINARY_DIR}/lifted-check)
+    set(QILIN_LIFTED_SOURCES ${QILIN_LIFTED_DIR}/gen/lifted_000.cpp ${QILIN_LIFTED_DIR}/gen/table.cpp
+                             ${QILIN_LIFTED_DIR}/gen/stubs.cpp ${QILIN_LIFTED_DIR}/gen/build.cpp)
+    add_custom_command(OUTPUT ${QILIN_LIFTED_SOURCES} ${QILIN_LIFTED_DIR}/gen/functions.hpp ${QILIN_LIFTED_DIR}/synthetic.xbe
+        COMMAND ${CMAKE_COMMAND} -E rm -rf ${QILIN_LIFTED_DIR}
+        COMMAND ${CMAKE_COMMAND} -E make_directory ${QILIN_LIFTED_DIR}
+        COMMAND qilin_tests --write-xbe ${QILIN_LIFTED_DIR}/synthetic.xbe
+        COMMAND qilin lift ${QILIN_LIFTED_DIR}/synthetic.xbe --out ${QILIN_LIFTED_DIR}/gen --any-build
+        DEPENDS qilin qilin_tests
+        COMMENT "Lifting the tests' synthetic XBE" VERBATIM)
+    add_custom_target(qilin_lifted_sources DEPENDS ${QILIN_LIFTED_SOURCES})
+    add_executable(qilin_lifted_tests recomp/tests/lifted_tests.cpp tools/difftest/harness.cpp recomp/runtime/dispatch.cpp ${QILIN_LIFTED_SOURCES})
+    target_compile_definitions(qilin_lifted_tests PRIVATE QILIN_CHECKED_MEMORY QILIN_TRACE_WRITES QILIN_TEST_HOOKS)
+    target_link_libraries(qilin_lifted_tests PRIVATE qilin_xbe)
+    add_library(qilin_lifted_release OBJECT recomp/runtime/dispatch.cpp ${QILIN_LIFTED_SOURCES})
+    foreach(target qilin_lifted_tests qilin_lifted_release)
+        add_dependencies(${target} qilin_lifted_sources)  # (one rule for both, where the generator is make)
+        target_link_libraries(${target} PRIVATE qilin_runtime)
+        if(MSVC)
+            target_compile_options(${target} PRIVATE /bigobj /permissive- /utf-8 /Zc:__cplusplus /Zc:preprocessor)
+        endif()
+        qilin_tool(${target})
+    endforeach()
+    if(NOT MSVC)  # (as difftest.py compiles it; the game itself, as here the second, without warnings)
+        target_compile_options(qilin_lifted_tests PRIVATE -Wall -Wextra $<$<BOOL:${QILIN_WERROR}>:-Werror>)
+        target_compile_options(qilin_lifted_release PRIVATE -w)
+    endif()
+    add_test(NAME qilin_lifted_tests COMMAND qilin_lifted_tests ${QILIN_LIFTED_DIR}/synthetic.xbe)
+    set_tests_properties(qilin_lifted_tests PROPERTIES TIMEOUT 30)
+endif()
 
 # x87 transcendentals: fast paths against slow paths on each CI platform's compiler and CPU.
 add_executable(qilin_x87_consistency tools/check/x87/consistency.cpp)
 target_link_libraries(qilin_x87_consistency PRIVATE qilin_runtime qilin_warnings)
 add_test(NAME qilin_x87_consistency COMMAND qilin_x87_consistency 200000)
 
-add_library(qilin_file_store STATIC recomp/runtime/platform/file_store.cpp)
-target_include_directories(qilin_file_store PUBLIC recomp/runtime/platform)
+add_library(qilin_file_store STATIC recomp/runtime/platform/file_store.cpp recomp/runtime/platform/saves.cpp)
+target_include_directories(qilin_file_store PUBLIC recomp/runtime/platform PRIVATE recomp/runtime)  # recomp/runtime: path.hpp
 target_link_libraries(qilin_file_store PRIVATE qilin_warnings)
 
 # ---- Renderer: Vulkan 1.3, loaded at run time through volk (no SDK or link-time Vulkan needed) ----
@@ -313,13 +351,17 @@ target_include_directories(qilin_gfx PUBLIC recomp/runtime/gfx PRIVATE recomp/ru
 target_link_libraries(qilin_gfx PUBLIC qilin_volk qilin_file_store PRIVATE qilin_warnings)
 add_executable(qilin_gfx_tests recomp/runtime/gfx/gfx_tests.cpp)
 target_link_libraries(qilin_gfx_tests PRIVATE qilin_gfx qilin_warnings)
-add_test(NAME qilin_gfx_tests COMMAND qilin_gfx_tests)
+# (What needs no GPU is a test of its own: it runs where there is no Vulkan
+# device too, as on CI's Windows and macOS, where the others are skipped.)
+add_test(NAME qilin_gfx_format_tests COMMAND qilin_gfx_tests --no-gpu)
+add_test(NAME qilin_gfx_tests COMMAND qilin_gfx_tests --gpu)
 set_tests_properties(qilin_gfx_tests PROPERTIES SKIP_RETURN_CODE 77)
-add_test(NAME qilin_gfx_tests_threaded COMMAND qilin_gfx_tests)
+add_test(NAME qilin_gfx_tests_threaded COMMAND qilin_gfx_tests --gpu)
 set_tests_properties(qilin_gfx_tests_threaded PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT QILIN_TEST_THREADED=1)
 
 # ---- Audio engine: voices and the software mixer ----
-add_library(qilin_audio STATIC recomp/runtime/audio/voice.cpp recomp/runtime/audio/reverb.cpp recomp/runtime/audio/audio_math.cpp)
+add_library(qilin_audio STATIC recomp/runtime/audio/voice.cpp recomp/runtime/audio/reverb.cpp recomp/runtime/audio/output.cpp
+                               recomp/runtime/audio/audio_math.cpp)
 target_include_directories(qilin_audio PUBLIC recomp/runtime/audio PRIVATE recomp/runtime)
 target_link_libraries(qilin_audio PRIVATE qilin_warnings)
 # The mix is exact on every processor only without fused multiply-adds (GCC
@@ -387,9 +429,12 @@ if(NOT TARGET SDL3::SDL3)
 endif()
 find_package(Threads REQUIRED)
 add_library(qilin_platform STATIC recomp/runtime/platform/window.cpp recomp/runtime/platform/input.cpp recomp/runtime/platform/settings.cpp
-    recomp/runtime/platform/audio_out.cpp)
+    recomp/runtime/platform/audio_out.cpp recomp/runtime/platform/phone.cpp recomp/runtime/platform/speech.cpp)
 target_include_directories(qilin_platform PUBLIC recomp/runtime/platform)
 target_link_libraries(qilin_platform PUBLIC SDL3::SDL3 qilin_file_store PRIVATE qilin_warnings)
+if(WIN32)
+    target_link_libraries(qilin_platform PRIVATE ole32)  # speech.cpp
+endif()
 if(QILIN_IOS)
     # iPadOS and iOS (ios.hpp): start-up, messages, the big stack, the Metal
     # window's Vulkan surface, and MoltenVK's loader (moltenvk.cpp, which
@@ -413,7 +458,7 @@ if(MSVC)
 else()
     target_compile_options(qilin_imgui PRIVATE -w)
 endif()
-add_library(qilin_ui STATIC recomp/runtime/ui/menu.cpp)
+add_library(qilin_ui STATIC recomp/runtime/ui/menu.cpp recomp/runtime/ui/saves_section.cpp recomp/runtime/ui/touch_controls.cpp)
 target_include_directories(qilin_ui PUBLIC recomp/runtime/ui PRIVATE recomp/runtime)  # recomp/runtime: path.hpp
 target_link_libraries(qilin_ui PUBLIC qilin_gfx qilin_platform qilin_imgui PRIVATE qilin_warnings)
 target_compile_definitions(qilin_ui PRIVATE QILIN_VERSION="${PROJECT_VERSION}")
@@ -425,14 +470,15 @@ if(NOT QILIN_IOS)
     # Run for a few frames with the menu open, where there is a display and Vulkan (else skipped):
     # in a hidden window, drawn and presented as a shown one, so a test run never
     # puts a window on the desktop or takes the focus.
-    add_test(NAME qilin_menu_preview COMMAND qilin_menu_preview --data-dir ${CMAKE_BINARY_DIR}/preview-data --frames 30 --open-menu --hidden)
+    add_test(NAME qilin_menu_preview COMMAND qilin_menu_preview --data-dir ${CMAKE_BINARY_DIR}/preview-data --frames 40 --open-menu --hidden)
     set_tests_properties(qilin_menu_preview PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
 endif()
 
 # The downloads' launcher, `Play Ghoulies` (Windows: .exe; macOS: the app's
 # program): Dear ImGui over SDL_Renderer, with the vendored Dear ImGui's
 # SDL_Renderer backend (tools/player-kit/launcher/launcher.cmake).
-qilin_launcher_program(IMGUI_DIR ${CMAKE_CURRENT_SOURCE_DIR}/third_party/imgui LIBRARIES qilin_imgui qilin_volk SDL3::SDL3 Threads::Threads)
+qilin_launcher_program(IMGUI_DIR ${CMAKE_CURRENT_SOURCE_DIR}/third_party/imgui LIBRARIES qilin_imgui qilin_volk SDL3::SDL3 Threads::Threads
+                       SPEECH ${CMAKE_CURRENT_SOURCE_DIR}/recomp/runtime/platform/speech.cpp)
 if(WIN32)
     # The launcher's icon for the game too, which the player's PC links
     # (the player kit's icon.o; QILIN_WINDOWS_RESOURCES is launcher.cmake's).
@@ -444,21 +490,34 @@ if(WIN32)
 endif()
 
 # ---- Runtime host side: native replacements (HLE) for code that isn't lifted ----
-add_library(qilin_host STATIC recomp/runtime/host/host.cpp recomp/runtime/host/xapi.cpp recomp/runtime/host/game_fixes.cpp recomp/runtime/host/time_world.cpp recomp/runtime/host/time_actors.cpp recomp/runtime/host/time_ui.cpp recomp/runtime/host/time_more.cpp recomp/runtime/host/story_skip.cpp recomp/runtime/host/kernel.cpp recomp/runtime/host/kernel_crypto.cpp recomp/runtime/host/sched.cpp
+add_library(qilin_host STATIC recomp/runtime/host/host.cpp recomp/runtime/host/disc_image.cpp recomp/runtime/host/xapi.cpp recomp/runtime/host/game_fixes.cpp recomp/runtime/host/time_world.cpp recomp/runtime/host/time_actors.cpp recomp/runtime/host/time_ui.cpp recomp/runtime/host/time_more.cpp recomp/runtime/host/comfort.cpp recomp/runtime/host/story_skip.cpp recomp/runtime/host/loading.cpp recomp/runtime/host/kernel.cpp recomp/runtime/host/kernel_crypto.cpp recomp/runtime/host/sched.cpp
                               recomp/runtime/host/clock.cpp recomp/runtime/host/tsc.cpp
                               recomp/runtime/host/kernel_io.cpp recomp/runtime/host/xinput.cpp recomp/runtime/host/input_script.cpp
                               recomp/runtime/host/call_guest.cpp recomp/runtime/host/d3d.cpp
                               recomp/runtime/host/dsound.cpp recomp/runtime/host/guest_ram.cpp recomp/runtime/host/crash.cpp recomp/runtime/host/aspect.cpp recomp/runtime/host/texture_packs.cpp
-                              recomp/runtime/host/profiler.cpp recomp/runtime/host/precise_wait.cpp)
+                              recomp/runtime/host/profiler.cpp recomp/runtime/host/precise_wait.cpp
+                              recomp/runtime/host/start_up.cpp recomp/runtime/host/threads.cpp recomp/runtime/host/trouble.cpp)
 target_compile_definitions(qilin_host PRIVATE QILIN_VERSION="${PROJECT_VERSION}")
 target_include_directories(qilin_host PUBLIC recomp/runtime/host)
-target_link_libraries(qilin_host PUBLIC qilin_runtime qilin_gfx qilin_audio qilin_platform qilin_ui PRIVATE qilin_warnings)
+target_link_libraries(qilin_host PUBLIC qilin_runtime qilin_gfx qilin_audio qilin_platform qilin_ui qilin_xbe PRIVATE qilin_warnings)
 if(WIN32)
     target_link_libraries(qilin_host PRIVATE dbghelp)  # QILIN_PROFILE's names (host/profiler.cpp)
 endif()
 add_executable(qilin_file_io_tests recomp/runtime/host/file_io_tests.cpp)
 target_link_libraries(qilin_file_io_tests PRIVATE qilin_warnings)
 add_test(NAME qilin_file_io_tests COMMAND qilin_file_io_tests)
+add_executable(qilin_trouble_tests recomp/runtime/host/trouble_tests.cpp recomp/runtime/host/trouble.cpp)
+target_include_directories(qilin_trouble_tests PRIVATE recomp/runtime)
+target_link_libraries(qilin_trouble_tests PRIVATE qilin_warnings)
+add_test(NAME qilin_trouble_tests COMMAND qilin_trouble_tests)
+# Passes by crashing: a fall as the game closes ends with the run's exit code.
+add_executable(qilin_leaving_test recomp/runtime/host/leaving_test.cpp recomp/runtime/host/crash.cpp)
+target_include_directories(qilin_leaving_test PRIVATE recomp/runtime recomp/runtime/platform)
+target_compile_definitions(qilin_leaving_test PRIVATE QILIN_VERSION="${PROJECT_VERSION}")
+target_link_libraries(qilin_leaving_test PRIVATE qilin_warnings Threads::Threads)
+add_test(NAME qilin_leaving_test COMMAND qilin_leaving_test)
+add_test(NAME qilin_leaving_exception_test COMMAND qilin_leaving_test exception)
+set_tests_properties(qilin_leaving_test qilin_leaving_exception_test PROPERTIES TIMEOUT 10)
 add_executable(qilin_precise_wait_test recomp/runtime/host/precise_wait_test.cpp
                recomp/runtime/host/precise_wait.cpp recomp/runtime/host/clock.cpp)
 target_include_directories(qilin_precise_wait_test PRIVATE recomp/runtime)
@@ -501,6 +560,17 @@ add_executable(qilin_time_more_tests recomp/runtime/host/time_more_tests.cpp
 target_link_libraries(qilin_time_more_tests PRIVATE qilin_host qilin_warnings)
 add_test(NAME qilin_time_more_tests COMMAND qilin_time_more_tests)
 set_tests_properties(qilin_time_more_tests PROPERTIES TIMEOUT 10)
+add_executable(qilin_loading_tests recomp/runtime/host/loading_tests.cpp
+    recomp/runtime/dispatch.cpp
+    tools/player-kit/link_check.cpp)
+target_link_libraries(qilin_loading_tests PRIVATE qilin_host qilin_warnings)
+add_test(NAME qilin_loading_tests COMMAND qilin_loading_tests)
+set_tests_properties(qilin_loading_tests PROPERTIES TIMEOUT 10)
+add_executable(qilin_comfort_tests recomp/runtime/host/comfort_tests.cpp
+    recomp/runtime/dispatch.cpp tools/player-kit/link_check.cpp)
+target_link_libraries(qilin_comfort_tests PRIVATE qilin_host qilin_warnings)
+add_test(NAME qilin_comfort_tests COMMAND qilin_comfort_tests)
+set_tests_properties(qilin_comfort_tests PROPERTIES TIMEOUT 10)
 
 add_executable(qilin_d3d_lifetime_tests recomp/runtime/host/d3d_lifetime_tests.cpp
     recomp/runtime/dispatch.cpp tools/player-kit/link_check.cpp)
@@ -536,10 +606,21 @@ target_link_libraries(qilin_player_link_check PRIVATE qilin_host qilin_xbe qilin
 add_executable(qilin_platform_tests recomp/runtime/platform/platform_tests.cpp)
 target_link_libraries(qilin_platform_tests PRIVATE qilin_platform qilin_warnings)
 add_test(NAME qilin_platform_tests COMMAND qilin_platform_tests)
+add_executable(qilin_saves_tests recomp/runtime/platform/saves_tests.cpp)
+target_include_directories(qilin_saves_tests PRIVATE recomp/runtime)
+target_link_libraries(qilin_saves_tests PRIVATE qilin_file_store qilin_warnings)
+add_test(NAME qilin_saves_tests COMMAND qilin_saves_tests)
+set_tests_properties(qilin_saves_tests PROPERTIES TIMEOUT 10)
 add_executable(qilin_settings_tests recomp/runtime/platform/settings_tests.cpp)
 target_include_directories(qilin_settings_tests PRIVATE recomp/runtime)
+target_compile_definitions(qilin_settings_tests PRIVATE QILIN_RUNTIME_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/recomp/runtime")  # the menu's source, for its translations
 target_link_libraries(qilin_settings_tests PRIVATE qilin_platform qilin_warnings)
 add_test(NAME qilin_settings_tests COMMAND qilin_settings_tests)
+# The menu's words measured in its font, without a window (the narrowest window, the largest text).
+add_executable(qilin_menu_words_test recomp/runtime/ui/menu_words_test.cpp)
+target_include_directories(qilin_menu_words_test PRIVATE recomp/runtime recomp/runtime/ui)
+target_link_libraries(qilin_menu_words_test PRIVATE qilin_platform qilin_imgui qilin_warnings)
+add_test(NAME qilin_menu_words_test COMMAND qilin_menu_words_test)
 # The script a player double-clicks through the .bat files, parsed on every
 # machine with PowerShell: a syntax error there is found here, not by a player.
 find_program(QILIN_POWERSHELL NAMES pwsh powershell)
@@ -551,8 +632,14 @@ find_package(Python3 COMPONENTS Interpreter QUIET)
 # The shell scripts (the build script, the packaging and checks) parsed by sh and bash: bash once
 # failed to parse a quote inside ${...} that sh took (Simpsons Road Rage's build script).
 if(Python3_Interpreter_FOUND)
+    # The hooks on the game's functions: each address in the list, in the lift and in the runtime.
+    add_test(NAME qilin_hooks_check COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/hooks_check.py)
     add_test(NAME qilin_shell_syntax_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/shell_syntax_test.py)
     set_tests_properties(qilin_shell_syntax_test PROPERTIES SKIP_RETURN_CODE 77)
+    # The Android app without Gradle: its texts, resources, manifest and Java, where there is an Android SDK and a JDK.
+    add_test(NAME qilin_android_check COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/android_check.py
+             --sdl "${sdl3_SOURCE_DIR}")
+    set_tests_properties(qilin_android_check PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 endif()
 
 # qilin_run: the game, from `qilin lift` output (needs your own default.xbe):
@@ -573,10 +660,20 @@ if(QILIN_GEN_DIR)
         # generator, the files compiled in parallel (/MP), not one by one.
         target_compile_options(qilin_run PRIVATE /bigobj /permissive- /utf-8 /Zc:__cplusplus /Zc:preprocessor)
         target_compile_definitions(qilin_run PRIVATE _CRT_SECURE_NO_WARNINGS)
-        # Each lifted file takes up to about a gigabyte to compile, so the
-        # number compiled at once is bounded: bare /MP is one per processor,
-        # which ran a 16-thread, 32 GB machine out of memory in Simpsons'.
-        set(QILIN_MSVC_MP 6 CACHE STRING "Lifted files MSVC compiles at once (/MP<n>)")
+        # As many at once as the processor has threads, and as the memory
+        # holds at 500 MB each beside about 3 GB for Windows and Visual
+        # Studio: the largest files took 180 to 260 MB with MSVC 14.44.
+        # (Simpsons Road Rage's need far more, which is why this is bounded.)
+        cmake_host_system_information(RESULT qilin_memory_mb QUERY TOTAL_PHYSICAL_MEMORY)
+        cmake_host_system_information(RESULT qilin_threads QUERY NUMBER_OF_LOGICAL_CORES)
+        math(EXPR qilin_mp "(${qilin_memory_mb} - 3000) / 500")
+        if(qilin_mp GREATER qilin_threads)
+            set(qilin_mp ${qilin_threads})
+        endif()
+        if(qilin_mp LESS 1)
+            set(qilin_mp 1)
+        endif()
+        set(QILIN_MSVC_MP ${qilin_mp} CACHE STRING "Lifted files MSVC compiles at once (/MP<n>)")
         if(CMAKE_GENERATOR MATCHES "Visual Studio")
             target_compile_options(qilin_run PRIVATE /MP${QILIN_MSVC_MP})
         endif()
@@ -599,8 +696,11 @@ endif()
 option(QILIN_PLAYER_KIT "Build the player kit (tools/player-kit)" OFF)
 # What the lifted code is compiled with, here and on the player's computer:
 # the same floating-point rules as qilin_runtime (bit-exact SSE), and guest
-# memory accessed as qilin_run accesses it (QILIN_CHECKED_MEMORY).
-set(QILIN_KIT_CXXFLAGS "-O2 -DNDEBUG -std=c++23 -ffp-contract=off -fno-fast-math -w")
+# memory accessed as qilin_run accesses it (QILIN_CHECKED_MEMORY). -g0:
+# `zig c++`, the Linux download's compiler, writes debug information unless
+# told not to, which was a quarter to a third of the compile time and nine
+# tenths of each object; the code is the same without.
+set(QILIN_KIT_CXXFLAGS "-O2 -g0 -DNDEBUG -std=c++23 -ffp-contract=off -fno-fast-math -w")
 if(QILIN_CHECKED_MEMORY)
     string(APPEND QILIN_KIT_CXXFLAGS " -DQILIN_CHECKED_MEMORY")
 endif()

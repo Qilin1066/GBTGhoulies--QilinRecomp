@@ -11,7 +11,7 @@ both of the game's x87 precisions, through the difftest's harness, which
 compares registers, the x87 state and every byte written.
 
 Usage (after a difftest run has built its library in --work):
-  crt_printf.py --work /tmp/qilin-difftest [--count 3000] [--seed 1]
+  crt_printf.py [--work DIR] [--count 3000] [--seed 1]
 """
 import argparse
 import os
@@ -82,11 +82,11 @@ def spec(rng):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--work", default="/tmp/qilin-difftest")
+    ap.add_argument("--work", default=D.DEFAULT_WORK)
     ap.add_argument("--count", type=int, default=3000)
     ap.add_argument("--seed", type=int, default=1)
     args = ap.parse_args()
-    R = D.open_work(args.work)
+    R = D.open_work(args.work, [SPRINTF])
     rng = random.Random(args.seed)
     text = bytes(rng.choice(b"abcdefghijklmnopqrstuvwxyz ABC0123456789") for _ in range(80)) + b"\0"
     stats, fails = {}, 0

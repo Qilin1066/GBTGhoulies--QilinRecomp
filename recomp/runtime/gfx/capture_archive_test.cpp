@@ -15,7 +15,8 @@ int main() {
     std::ofstream(trace) << "original";
     const auto reserved = archive_for(first);
     std::ofstream(reserved) << "old archive";
-    if (pack_flat_capture(first) || !fs::is_regular_file(trace) || fs::file_size(reserved) != 11) return 3;
+    std::string why;
+    if (pack_flat_capture(first, &why) || why.empty() || !fs::is_regular_file(trace) || fs::file_size(reserved) != 11) return 3;
     fs::remove(reserved);
     const auto invalid = first / std::string(100, 'x');
     std::ofstream(invalid) << "unrepresentable name";

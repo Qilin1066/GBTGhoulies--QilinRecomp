@@ -97,6 +97,8 @@ std::optional<std::string> identify_fingerprint(const std::vector<std::string>& 
     std::error_code ec;
     if (!fs::is_directory(long_path(input), ec)) {
         if (!add(input, ".")) return std::nullopt;
+        for (const fs::path& part : image_parts(input))  // (a split image's others)
+            if (part != input && !add(part, show(part.filename()))) return std::nullopt;
         // A .cue or .gdi is only the sheet: identify reads the tracks it names, so a track
         // replaced beside an unchanged sheet (a bad dump made again) must be asked again.
         std::string extension = show(input.extension());
@@ -177,7 +179,9 @@ InputCheck check_input(const Kit& kit, const fs::path& input) {
     } else if (kit.disc_images.empty() || !is_disc_image(kit, input)) {  // (a Dolphin image goes to identify: refused_image)
         if (kit.input == InputKind::Folder) return fail("That's a file, not a folder. " + kit.input_hint);
         if (!fs::is_regular_file(status)) return fail("That's not your " + kit.input_noun + ". " + kit.input_hint);
-        if (!input_name_ok(kit, input)) {
+        // (identify_images: any file goes to identify, which knows it by what is in it and says
+        // what a compressed image or an ordinary DVD's needs. "That's a .cso file" said neither.)
+        if (!input_name_ok(kit, input) && !kit.identify_images) {
             // Named: "That's a .rvz file", so a player with another kind of image knows what to change.
             std::string ext = show(input.extension());
             for (char& c : ext)
@@ -318,7 +322,18 @@ Routed identify_input(const std::vector<Kit>& kits, const fs::path& input, int p
 }
 
 std::optional<InputCheck> refused_image(const std::vector<Kit>& kits, const fs::path& image, int preferred) {
-    if (kits.empty() || kits.front().disc_images.empty() || !is_disc_image(kits.front(), image)) return std::nullopt;
+    if (kits.empty()) return std::nullopt;
+    if (kits.front().identify_images) {
+        // Read by the kit's own recompiler: what it refuses, as another game's or as no image at
+        // all, isn't hashed and unpacked first. (Not an identify that gave no answer: the
+        // unpacking says what is wrong. Nor something of an extracted disc's folder.)
+        std::error_code ec;
+        if (!fs::is_regular_file(long_path(image), ec) || input_folder_for(kits.front(), image)) return std::nullopt;
+        const Routed routed = identify_input(kits, first_part(image), preferred);
+        if (routed.game >= 0 || routed.check.code < 2) return std::nullopt;
+        return routed.check;
+    }
+    if (kits.front().disc_images.empty() || !is_disc_image(kits.front(), image)) return std::nullopt;
     std::vector<int> order;
     const int count = static_cast<int>(kits.size());
     if (preferred >= 0 && preferred < count) order.push_back(preferred);

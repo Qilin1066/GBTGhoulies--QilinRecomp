@@ -66,7 +66,7 @@ fi
 cmake -S "$root" -B "$build" -DCMAKE_BUILD_TYPE=Release -DCMAKE_SYSTEM_NAME=iOS "-DCMAKE_OSX_SYSROOT=$sysroot" \
       -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=16.0 "-DQILIN_MOLTENVK_STATIC=$moltenvk" \
       -DQILIN_PLAYER_KIT=ON -DQILIN_SYSTEM_SDL=OFF -DQILIN_WERROR=ON ${CMAKE_EXTRA:-}
-cmake --build "$build" --target ghoulies_ios_kit --parallel
+cmake --build "$build" --target ghoulies_ios_kit --parallel "$(sysctl -n hw.ncpu)"  # (make takes no number for no limit)
 
 # Put the kit together beside its destination before touching the previous copy.
 stage=$(mktemp -d "$(dirname "$destination")/.qilin-ios-kit.XXXXXXXX")
@@ -89,7 +89,17 @@ cp "$root/recomp/runtime/guest.hpp" "$root/recomp/runtime/x87_math.hpp" "$out/in
 cp -R "$here/ios/QilinGame.xcodeproj" "$here/ios/Assets.xcassets" "$here/ios/Info.plist" "$here/ios/QilinGame.xcconfig" \
       "$here/ios/app.c" "$out/xcode/"
 python3 "$here/ios/make_ios_icon.py" "$out/xcode/Assets.xcassets/AppIcon.appiconset/AppIcon.png"
-plutil -lint "$out/xcode/Info.plist"
+# This game's own (Info.plist is Toy Commander's too, unchanged): a window of any
+# size under Stage Manager, as its picture and menu follow it (the shared one asks
+# for the whole screen); iOS's Game Mode, which gives a game the processor first and
+# its controller and headphones less delay; and the languages it has, which iOS then
+# offers for this app alone.
+plist="$out/xcode/Info.plist"
+plutil -replace UIRequiresFullScreen -bool NO "$plist"
+plutil -replace LSSupportsGameMode -bool YES "$plist"
+plutil -replace GCSupportsGameMode -bool YES "$plist"
+plutil -replace CFBundleLocalizations -json '["en","de","fr","es","it","ja","ko","zh-Hant"]' "$plist"
+plutil -lint "$plist"
 
 # The bundle's version: the release's X.Y.Z (an untagged build's describe
 # text starts with the last tag's).

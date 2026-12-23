@@ -63,7 +63,8 @@ Routed identify_input(const std::vector<Kit>& kits, const std::filesystem::path&
 // readable but not its own (exit 3) is refused at once with what it is.
 // Nothing when any game takes it, or when its header can't be read (a
 // compressed image, or a recompiler that reads only folders): then it is
-// unpacked and the folder identified as before.
+// unpacked and the folder identified as before. With identify_images, any file:
+// what identify can't read as a disc image (exit 2) is refused with its words too.
 std::optional<InputCheck> refused_image(const std::vector<Kit>& kits, const std::filesystem::path& image, int preferred = -1);
 
 // The message for a dropped disc that none of `kits` builds from, given

@@ -157,7 +157,7 @@ Inside a lifted function:
   - rcl/rcr by 1 (v0.11.0; other counts aren't used);
   - jecxz (v0.11.0);
   - bsf/bsr (v0.12.0; a zero source sets ZF and leaves the destination unchanged, as the Pentium III does);
-  - imul/mul/div/idiv (traps on #DE);
+  - imul/mul/div/idiv (traps on #DE; `rt::div32` and `rt::idiv32` divide in 32 bits where `edx` is only `eax`'s extension);
   - cdq/cwde, setcc/cmovcc, lahf/sahf;
   - push/pop/leave/ret.
 - **String ops:** `rep stos`/`rep movs` (8, 16 and 32-bit, with an F2 or F3 prefix) run as whole runs. They use `memset`/`memmove` where that's equivalent, and an element-wise copy only when the destination overlaps the source run in the direction of copying, which is exactly the CPU's pattern-replicating behaviour. Backward copies (DF = 1) have their own helper. `cmps` and `scas` (v0.11.0) with `repe`/`repne` update the flags only if at least one element was compared, as the CPU does when ecx is 0. Forward `repne scasb` and `repe cmpsb` (`rt::rep_scan8`, `rt::rep_compare8`) check their first byte as the loop would, then scan with `memchr`/`memcmp` a page at a time below the end of RAM and the title's virtual memory, so a count far past the string's end never reaches a page the byte loop wouldn't have read; they stop with the cursor, count and last operands the loop would have left. Other widths, backward scans and addresses in the kernel's RAM windows go element by element.
@@ -237,16 +237,18 @@ The generated code compiles with no warnings at `-Wall -Wextra -Werror` under GC
 ### The lifted code's shape (from SimpsonsRoadRage--QilinRecomp)
 The lifter's rounds 3 to 10 in SimpsonsRoadRage--QilinRecomp (its `docs/recompiler-core.md` has the design and its measurements), as BarbieWildHorseRescue--QilinRecomp took them commit by commit:
 - **Registers in locals across calls.** The x87 stack is a set of locals wherever its depth is known at lift time (`plan_x87`); every register (general, xmm, x87 control and status, the stack's) is stored at a call or exit only if written since the last one and loaded after it only if read next (`sync`); and a direct callee that provably can't touch a register leaves it in the caller's locals (`Lifter::Refs`, `Lifter::close`: `qilin lift` lifts twice, the first pass recording what each function's code reaches). The MMX registers are locals as before (v0.43.0): all of those a function names are stored at every call and exit and loaded after a call; a function that names one counts as touching every register (`Refs::opaque`), so it is never inlined and its callers sync everything around it.
-- **Fused conditions**: `jbe`, `jl`, `jg` and the like whose flags come from `cmp`, `sub`, `test` or a logic operation on every path read a bool computed from the operands (`plan_fusion`).
+- **Fused conditions**: `jbe`, `jl`, `jg` and the like whose flags come from `cmp`, `sub`, `test` or a logic operation on every path read a bool computed from the operands (`plan_fusion`). `jbe` and `ja` after a floating-point compare (`comiss`, `ucomiss`, `fcomi` and the rest) read `!(a > b)` and `a > b`, where a NaN counts as below as it does in the flags. MSVC's test of float equality, `ucomiss; lahf; test ah, 0x44; jp` (888 places), reads `a == b` in place of the parity of two flags.
 - **Small leaves inline** (`Lifter::inlinable`, `lift_inline`, `--inline n`): `il_XXXXXXXX` copies in each file that calls them.
 - **x87 tags relative to TOP**, TOP and the tags stored only when changed; **esp computed after a call** whose stack effect is proven (`stack_pops`, `stack_effects`).
 - **x87 constants** at fixed addresses in read-only sections read at lift time (`read_only`; `qilin_run` maps those sections read-only, `runtime.md`); **x87 fast paths** that skip tests on operands proven narrow (`fnar_`, `rt::x87_binop`); **a register plus a displacement** (1 to 0x7FFF) added in 64 bits, guest RAM's first 64 KB mapped again at 4 GB so that a sum the x86 wraps lands on the same bytes.
 - `Conventions` carries the sister projects' `returns_past_caller`, `after_return` and `before_entry`, empty here: the summaries, the inlining and the stack walk treat them as exceptions.
 
+`qilin lift` lifts on up to eight threads, each with its own decoder and lifter; the results are put together in address order, so the files are the same whatever the number of threads.
+
 Measured on this game (MSVC x64): the lifted code 12.6 MB to 8.8 MB, `qilin_run.exe` 15.5 MB to 13.5 MB; 285 leaves inline at 1,141 call sites; 3,001 functions with a proven stack effect; 948 x87 constants folded. The scripted self test (front end, story, mansion, about 22,000 frames, without a window): the game thread 215 G to 180 G cycles and 161 G to 144 G in two rounds side by side, the run going through the same. The differential test (`--trials 8`, zig's Clang 22 on Windows): 46,278 trials, no mismatch.
 
 ### Differential test (`tools/difftest/`)
-`difftest.py` lifts everything and builds a shared library from it. The build uses production settings (`-O2`, `-ffp-contract=off`, warnings as errors) plus bounds-checked, write-traced memory. It then runs each function in many trials.
+`difftest.py` lifts everything and builds a shared library from it. The build uses production settings (`-O2`, `-ffp-contract=off`, warnings as errors) plus bounds-checked, write-traced memory. It then runs each function in many trials. `--only` lifts just the functions named (addresses with commas between them), for a quick check of a change to the lifter: whatever they call runs from its original bytes.
 
 **Each trial:**
 1. Build one random guest state: registers, xmm registers, stack arguments, and a 4 MB scratch heap full of pointers, small ints and floats.

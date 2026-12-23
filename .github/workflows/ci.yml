@@ -48,7 +48,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq g++-14 ${{ startsWith(matrix.cc, 'clang') && matrix.cc || '' }}
+          sudo apt-get install -y -qq ccache g++-14 ${{ startsWith(matrix.cc, 'clang') && matrix.cc || '' }}
           # Mesa's software Vulkan driver (llvmpipe) and the validation layer, so the renderer tests run;
           # a virtual display, so the menu's preview does.
           sudo apt-get install -y -qq mesa-vulkan-drivers vulkan-validationlayers xvfb
@@ -56,6 +56,19 @@ jobs:
           sudo apt-get install -y -qq libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev \
             libxtst-dev libwayland-dev libxkbcommon-dev wayland-protocols libdecor-0-dev libegl-dev libasound2-dev \
             libpulse-dev libpipewire-0.3-dev libudev-dev libdbus-1-dev
+      # Compiled files kept between runs: a push compiles only what it changed.
+      - name: Cache compiled files
+        if: runner.os == 'Linux'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-${{ matrix.name }}-${{ github.sha }}
+          restore-keys: ccache-${{ matrix.name }}-
+      - name: Use the cache
+        if: runner.os == 'Linux'
+        run: |
+          { echo "CMAKE_C_COMPILER_LAUNCHER=ccache"; echo "CMAKE_CXX_COMPILER_LAUNCHER=ccache"
+            echo "CCACHE_DIR=$HOME/.cache/ccache"; echo "CCACHE_MAXSIZE=600M"; } >> "$GITHUB_ENV"
       - name: Configure
         shell: bash
         run: |
@@ -68,7 +81,9 @@ jobs:
           fi
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DQILIN_WERROR=ON "${args[@]}"
       - name: Build
-        run: cmake --build build --config Release --parallel
+        shell: bash
+        # (With a number: without one, make starts every file at once, on 2 processors' memory.)
+        run: cmake --build build --config Release --parallel "$(nproc 2> /dev/null || sysctl -n hw.ncpu)"
       - name: Test
         shell: bash
         run: |
@@ -77,3 +92,74 @@ jobs:
           else
             ctest --test-dir build -C Release --output-on-failure
           fi
+      # Which tests, and the checks that failed in them, on the run's own page.
+      - name: What failed
+        if: failure()
+        shell: bash
+        run: |
+          failed=build/Testing/Temporary/LastTestsFailed.log
+          if [ -s "$failed" ]; then
+            { echo "### Tests that failed: ${{ matrix.name }}"; echo '```'
+              cut -d: -f2- "$failed"
+              grep -hE 'CHECK failed|^hooks: |^Error|Exception' build/Testing/Temporary/LastTest.log | head -n 40 || true
+              echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  # The Android app's C++ (the runtime's archive and qilin, with the NDK), as
+  # tools/player-kit/build-android-apk.sh builds them, on every push: what is
+  # inside `#ifdef __ANDROID__` is compiled nowhere else before a release.
+  android-runtime:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      NDK_VERSION: 29.0.14206865   # android-apk.yml's
+    steps:
+      - uses: actions/checkout@v5
+      - name: Annotate compiler messages
+        run: echo "::add-matcher::.github/matchers/compilers.json"
+      - name: The NDK, ninja and ccache
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ninja-build ccache
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" > /dev/null
+      - name: Cache compiled files
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-android-arm64-${{ github.sha }}
+          restore-keys: ccache-android-arm64-
+      - name: Configure
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_HOME/ndk/$NDK_VERSION/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-33 -DANDROID_STL=c++_static \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DQILIN_PLAYER_KIT=ON -DQILIN_WERROR=ON
+      - name: Build
+        env:
+          CCACHE_DIR: /home/runner/.cache/ccache
+          CCACHE_MAXSIZE: 300M
+        run: cmake --build build --target ghoulies_kit qilin --parallel "$(nproc)"
+
+  # The Android app's Java, resources and texts, on every push: the APK itself
+  # is built on a release tag only (android-apk.yml), too late to learn that
+  # it doesn't compile.
+  android-app:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Android's platform and SDL's Java
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-35' 'build-tools;35.0.0' > /dev/null
+          # The release and checksum CMakeLists.txt pins.
+          url="$(grep -oE 'https://github.com/libsdl-org/SDL/releases/download/[^ ]+\.tar\.gz' CMakeLists.txt | head -1)"
+          sum="$(grep -F -A1 "$url" CMakeLists.txt | grep -oE '[0-9a-f]{64}')"
+          curl -sSfL --retry 3 --retry-all-errors -o "$RUNNER_TEMP/sdl.tar.gz" "$url"
+          echo "$sum  $RUNNER_TEMP/sdl.tar.gz" | sha256sum -c
+          mkdir "$RUNNER_TEMP/sdl" && tar xzf "$RUNNER_TEMP/sdl.tar.gz" -C "$RUNNER_TEMP/sdl" --strip-components=1
+      - name: Check the app
+        run: python3 tools/tests/android_check.py --require --sdl "$RUNNER_TEMP/sdl"

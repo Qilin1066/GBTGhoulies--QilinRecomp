@@ -203,6 +203,8 @@ std::expected<Kit, std::string> make_kit(const fs::path& launcher, const Layout&
                                               {"prepare_shaders", false, &k.prepare_shaders},
                                               {"library_scan", false, &k.library_scan},
                                               {"crash_report", false, &k.crash_report},
+                                              {"identify_images", false, &k.identify_images},
+                                              {"saves_commands", false, &k.saves_commands},
                                               {"ios", true, &k.ios}})
         if (!flag(key, fallback, *into)) return bad("says " + std::string(key) + " = " + get(key) + " (0 or 1)");
     k.crash_captures = portable_relative_path(get("crash_captures"));
@@ -220,6 +222,7 @@ std::expected<Kit, std::string> make_kit(const fs::path& launcher, const Layout&
     else return bad("says input = " + input + " (file, folder or either)");
     if (k.extract_disc_images && k.input != InputKind::Either) return bad("has extract_disc_images = 1, which needs input = either");
     if (k.input != InputKind::Folder) k.input_extensions = split_extensions(get("input_extensions", kDefaultExtensions));
+    if (k.identify_images && !k.extract_disc_images) return bad("has identify_images = 1, which needs extract_disc_images = 1");
     k.input_noun = get("input_noun", k.input == InputKind::Folder ? "game folder" : "disc");
     k.build_time = get("build_time", "a few minutes, up to 15 on a slower computer");
     if (k.input_noun.empty()) return bad("has an empty input_noun");
@@ -258,6 +261,10 @@ std::expected<Kit, std::string> make_kit(const fs::path& launcher, const Layout&
         }
     if (k.steps.empty()) k.steps.push_back(std::string(kDefaultStep));
     k.run_args = get("run_args", "{input}");
+    k.run_options = get("run_options");
+    k.run_once = get("run_once");
+    for (const auto& [key, text] : {std::pair<std::string_view, const std::string*>{"run_options", &k.run_options}, {"run_once", &k.run_once}})
+        if (const auto options = parse_run_options(*text); !options) return bad("has a " + std::string(key) + " that " + options.error());
     // `old_files = Play Ghoulies.bat; work/kit.ninja` and `old_input_file =
     // work/disc-folder.txt`: ';'-separated, relative to the download folder.
     // Toy Commander's own (the .bat, play.ps1's work/disc.txt) are tidy.cpp's
@@ -504,7 +511,7 @@ std::expected<void, std::string> write_file(const fs::path& path, std::string_vi
     return {};
 }
 
-std::expected<std::string, std::string> sha256_file(const fs::path& path, const std::atomic<bool>* cancel) {
+std::expected<std::string, std::string> sha256_file(const fs::path& path, const std::atomic<bool>* cancel, std::atomic<std::uint64_t>* read) {
     // In pieces: the compiler and the kit's library are hundreds of MB.
     const auto native = long_path(path);
     std::error_code ec;
@@ -518,6 +525,7 @@ std::expected<std::string, std::string> sha256_file(const fs::path& path, const 
         f.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
         const auto got = f.gcount();
         if (got > 0) h.add(std::span(reinterpret_cast<const std::uint8_t*>(buffer.data()), static_cast<std::size_t>(got)));
+        if (read && got > 0) *read += static_cast<std::uint64_t>(got);
     }
     if (f.bad() || !f.eof()) return std::unexpected("can't read " + show(path));
     return h.hex();

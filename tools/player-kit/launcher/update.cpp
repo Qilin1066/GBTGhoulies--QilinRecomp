@@ -2,6 +2,7 @@
 #include "update.hpp"
 
 #include <chrono>
+#include <functional>
 #include <mutex>
 #include <cmath>
 #include <set>
@@ -11,6 +12,9 @@
 #include <vector>
 
 #include "build.hpp"
+#if defined(__APPLE__)
+#include "extras.hpp"
+#endif
 #include "kit_text.hpp"
 #include "platform.hpp"
 #include "process.hpp"
@@ -143,9 +147,9 @@ std::string full_note(const fs::path& staging) {
     return " The disk is full: free some space on it, then try again.";
 }
 
-}  // namespace
-
-std::expected<UpdateCheck, std::string> check_for_update(const Kit& kit) {
+// The newest release for this system, of those `accept` takes (empty: all).
+std::expected<std::optional<Release>, std::string> newest_on_github(const Kit& kit, const std::atomic<bool>* cancel,
+                                                                   const std::function<bool(const Version&)>& accept = {}) {
     if (kit.repo.empty()) return std::unexpected(std::string("This download doesn't say where its updates are published (game.txt has no repo)."));
     if (!github_repo(kit.repo))
         return std::unexpected("This download's game.txt says repo = " + kit.repo + ", which isn't a GitHub repository (owner/name).");
@@ -161,14 +165,23 @@ std::expected<UpdateCheck, std::string> check_for_update(const Kit& kit) {
             return std::unexpected("GitHub's list of releases didn't end after " + std::to_string(max_pages * page_size) +
                                    " releases. Try again later.");
         const auto body = fetch_text(url + "&page=" + std::to_string(page),
-                                     {"Accept: application/vnd.github+json", "X-GitHub-Api-Version: 2022-11-28"});
+                                     {"Accept: application/vnd.github+json", "X-GitHub-Api-Version: 2022-11-28"}, cancel);
         if (!body) return std::unexpected("Couldn't ask GitHub for updates: " + body.error() + ".");
         size_t release_count = 0;
-        auto candidate = newest_release(*body, kit.release_tag_prefix, kit.release_asset_prefix, release_asset_suffix(), &release_count);
+        auto candidate = newest_release(*body, kit.release_tag_prefix, kit.release_asset_prefix, release_asset_suffix(), &release_count, accept);
         if (!candidate) return std::unexpected("GitHub's list of releases can't be read (" + candidate.error() + ").");
         if (*candidate && (!newest || (*candidate)->version > newest->version)) newest = std::move(**candidate);
         if (release_count < page_size) break;
     }
+    return newest;
+}
+
+}  // namespace
+
+std::expected<UpdateCheck, std::string> check_for_update(const Kit& kit, const std::atomic<bool>* cancel) {
+    const auto found = newest_on_github(kit, cancel);
+    if (!found) return std::unexpected(found.error());
+    const std::optional<Release>& newest = *found;
     UpdateCheck out;
     if (!newest) {
         out.message = "There's no " + kit.download_title + " release for this system on GitHub yet.";
@@ -184,12 +197,25 @@ std::expected<UpdateCheck, std::string> check_for_update(const Kit& kit) {
     return out;
 }
 
+std::expected<Release, std::string> find_release(const Kit& kit, OtherRelease which, const std::atomic<bool>* cancel) {
+    const auto here = parse_version(kit.version);
+    // (An untagged build: which release came before it, nobody can say.)
+    if (!here) return std::unexpected("This download's version (" + kit.version + ") isn't a release's.");
+    const auto found = newest_on_github(kit, cancel, [&](const Version& v) { return which == OtherRelease::Same ? v == *here : v < *here; });
+    if (!found) return std::unexpected(found.error());
+    if (!*found)
+        return std::unexpected(which == OtherRelease::Same ? "Version " + to_string(*here) + " isn't on GitHub for this system any more."
+                                                           : "There is no version before " + to_string(*here) + " for this system on GitHub.");
+    return **found;
+}
+
 std::expected<fs::path, std::string> install_update(const Kit& kit, const Release& release, UpdateProgress& progress,
                                                     const std::atomic<bool>& cancel) {
     progress.received = 0;
     progress.total = 0;
     progress.verifying = false;
     progress.unpacking = false;
+    const StayAwake awake;
     if (cancel) return std::unexpected("The update was stopped.");
     if (!portable_plain_name(release.asset_name)) return std::unexpected("The release has an invalid download name.");
     if (!(release.asset_size >= 0 && release.asset_size <= 9007199254740991.0) || std::floor(release.asset_size) != release.asset_size)
@@ -200,6 +226,10 @@ std::expected<fs::path, std::string> install_update(const Kit& kit, const Releas
     std::error_code ec;
     if (kit.top.empty() || kit.top.parent_path() == kit.top)
         return std::unexpected(std::string("This download needs its own folder in order to update."));
+#if defined(__APPLE__)
+    // (Beside the read-only copy macOS runs, or in the disk image, nothing can be made.)
+    if (std::string place = app_place_note(kit); !place.empty()) return std::unexpected(std::move(place));
+#endif
     const auto reserved = staging_folder(kit);
     if (!reserved) return std::unexpected("Can't make a folder beside this one for the download (" + reserved.error() + ").");
     const auto& staging = *reserved;
@@ -222,8 +252,10 @@ std::expected<fs::path, std::string> install_update(const Kit& kit, const Releas
     // Download.
     progress.total = release.asset_size > 0 ? static_cast<std::uint64_t>(release.asset_size) : 0;
     // The download and at least as much again unpacked: less than that can't work.
-    if (const auto space = fs::space(long_path(staging), ec); !ec && space.available / 2 < progress.total)
-        return give_up("The update needs over " + show_bytes(progress.total * 2) + " free beside this folder, and there are " +
+    // (Unpacked it is about what this version's files are, more than twice the download.)
+    const std::uint64_t need = progress.total + std::max<std::uint64_t>(progress.total, progress.total ? folder_size(kit.kit) : 0);
+    if (const auto space = fs::space(long_path(staging), ec); !ec && space.available < need)
+        return give_up("The update needs over " + show_bytes(need) + " free beside this folder, and there are " +
                        show_bytes(space.available) + ". Free some space, then try again.");
     const fs::path archive = staging / from_utf8(release.asset_name);
     if (const auto got = download(release.asset_url, archive, progress.received, cancel); !got) {
@@ -422,6 +454,30 @@ std::expected<fs::path, std::string> install_update(const Kit& kit, const Releas
     std::error_code ignore;
     fs::remove_all(long_path(staging), ignore);
     return target;
+#endif
+}
+
+bool restore_cut_off_update(const fs::path& launcher) {
+#if defined(__APPLE__)
+    (void)launcher;  // (the whole app is moved there: without it nothing runs that could put it back)
+    return false;
+#else
+    const fs::path top = launcher.parent_path(), kit = top / "kit";
+    std::error_code ec;
+    const auto gone = [&] { return fs::symlink_status(long_path(kit), ec).type() == fs::file_type::not_found; };
+    if (top.empty() || top.parent_path() == top || !gone()) return false;
+    const std::string prefix = show(top.filename()) + std::string(kStagingInfix);
+    std::vector<fs::path> kept;
+    ec.clear();
+    for (fs::directory_iterator it(long_path(top.parent_path()), ec), end; !ec && it != end; it.increment(ec)) {
+        const fs::path previous = top.parent_path() / it->path().filename() / "previous-kit";
+        if (show(it->path().filename()).starts_with(prefix) && plain_directory(previous) && plain_file(previous / "game.txt")) kept.push_back(previous);
+    }
+    // (Two: which is this folder's, nobody can say.)
+    if (kept.size() != 1) return false;
+    // (Another launcher may be in the middle of its update just now: that takes a moment.)
+    std::this_thread::sleep_for(std::chrono::seconds(3));
+    return gone() && move(kept.front(), kit).has_value();
 #endif
 }
 

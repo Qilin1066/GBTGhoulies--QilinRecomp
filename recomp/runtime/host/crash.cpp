@@ -16,14 +16,22 @@
 // Runtime code: no std::format.
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
 #include <initializer_list>
+#include <string>
+#include <string_view>
+#include <thread>
 
 #include "build_line.hpp"
+#include "fatal.hpp"
 #include "host.hpp"
+#include "start_up.hpp"
+#include "trouble.hpp"
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -48,6 +56,17 @@
 namespace qilin::host {
 namespace {
 
+constexpr const char* kClosing = "qilin: the game was closing, with the saves and settings written: nothing is lost, and it isn't reported as a crash\n";
+
+// The process gone at once, no exit handler or library's end run (they
+// could wait for the very thread that is stuck).
+[[noreturn]] void end_process(int code) {
+#if defined(_WIN32)
+    TerminateProcess(GetCurrentProcess(), UINT(code));
+#endif
+    std::_Exit(code);
+}
+
 #if defined(_WIN32)
 // The filter this one replaced: the C runtime's own. A C++ exception nobody
 // caught reaches the filter first, as a Windows exception (Microsoft's code,
@@ -59,9 +78,54 @@ namespace {
 LPTOP_LEVEL_EXCEPTION_FILTER g_runtime_filter = nullptr;
 std::atomic<bool> g_crashed{false};
 
+// The calls that led to a crash, innermost first: each as the module and the
+// offset in it, and the game's function where it is one (the lifted code
+// has unwind data like any other). Last in the report: a damaged stack can
+// end the program here, with the rest said.
+void say_calls([[maybe_unused]] const CONTEXT& from) {
+#if defined(_M_X64) || defined(__x86_64__)
+    CONTEXT c = from;
+    std::fprintf(stderr, "  called from:\n");
+    for (int k = 0; k < 24 && c.Rip; ++k) {
+        DWORD64 image = 0;
+        if (PRUNTIME_FUNCTION f = RtlLookupFunctionEntry(c.Rip, &image, nullptr)) {
+            void* handler = nullptr;
+            DWORD64 frame = 0;
+            RtlVirtualUnwind(UNW_FLAG_NHANDLER, image, c.Rip, f, &c, &handler, &frame, nullptr);
+        } else if (k == 0) {  // a function without a frame, or a call to a bad address: its caller is on the stack
+            DWORD64 back = 0;
+            SIZE_T read = 0;
+            if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(c.Rsp), &back, sizeof back, &read) || read != sizeof back) break;
+            c.Rip = back;
+            c.Rsp += 8;
+        } else {
+            break;
+        }
+        if (!c.Rip) break;
+        HMODULE module = nullptr;
+        char path[MAX_PATH] = "?";
+        const char* base = path;
+        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCSTR>(c.Rip),
+                               &module) && module && GetModuleFileNameA(module, path, MAX_PATH) < MAX_PATH)
+            for (const char* p = path; *p; ++p)
+                if (*p == '\\' || *p == '/') base = p + 1;
+        uintptr_t past = 0;
+        const uint32_t fn = g_lifted_function_at ? g_lifted_function_at(uintptr_t(c.Rip), &past) : 0;
+        std::fprintf(stderr, "    %s+0x%llX", base, static_cast<unsigned long long>(c.Rip - uintptr_t(module)));
+        if (fn) std::fprintf(stderr, " (the game's %08X +0x%llX)", fn, static_cast<unsigned long long>(past));
+        std::fprintf(stderr, "\n");
+        std::fflush(stderr);
+    }
+#endif
+}
+
 LONG WINAPI crashed(EXCEPTION_POINTERS* e) {
     const DWORD code = e->ExceptionRecord->ExceptionCode;
     const bool cpp_exception = code == 0xE06D7363 || (code & 0x20FFFFFF) == 0x20474343;
+    // Read first: what the calls below find may take a while.
+    const int leaving = g_leaving.load();
+    // A second thread falling as the game closes leaves the first its report.
+    if (!cpp_exception && leaving >= 0 && g_crashed.load()) Sleep(2000);
     if (!cpp_exception && !g_crashed.exchange(true)) {
         // Where, as the module and the offset in it (what a debugger or the
         // build's PDB turns into a function), and for an access violation the
@@ -101,10 +165,15 @@ LONG WINAPI crashed(EXCEPTION_POINTERS* e) {
                      static_cast<unsigned long>(GetCurrentThreadId()));
         char where[512];
         std::fwrite(where, 1, describe_fault(where, sizeof where, uintptr_t(at)), stderr);
+        const std::string_view report = trouble_report();
+        std::fwrite(report.data(), 1, report.size(), stderr);
         std::fflush(stderr);
         settle_file_work();   // a save the game was writing keeps its history's copy
         std::fflush(stdout);  // the log's last lines: the system ends the process without the C runtime's exit
+        if (leaving >= 0) std::fputs(kClosing, stderr);
+        if (code != EXCEPTION_STACK_OVERFLOW) say_calls(*e->ContextRecord);  // (no room for it then)
     }
+    if (!cpp_exception && leaving >= 0) end_process(leaving);
     return g_runtime_filter ? g_runtime_filter(e) : EXCEPTION_CONTINUE_SEARCH;
 }
 #else
@@ -139,7 +208,13 @@ void crashed(int sig, siginfo_t* info, void* context) {
     // and SIGFPE); the code's, and the game's function, are what find it.
     char where[512];
     [[maybe_unused]] const ssize_t place = write(2, where, describe_fault(where, sizeof where, fault_pc(context)));
+    const std::string_view report = trouble_report();
+    [[maybe_unused]] const ssize_t rest = write(2, report.data(), report.size());
     settle_file_work();  // a save the game was writing keeps its history's copy
+    if (const int leaving = g_leaving.load(); leaving >= 0) {
+        [[maybe_unused]] const ssize_t closing = write(2, kClosing, std::char_traits<char>::length(kClosing));
+        end_process(leaving);
+    }
     // guest_ram.cpp's handler calls this one for a fault outside guest
     // memory and returns: the default taken back here, so the fault, coming
     // again, ends the process instead of coming back here.
@@ -155,21 +230,73 @@ void crashed(int sig, siginfo_t* info, void* context) {
         try {
             std::rethrow_exception(e);
         } catch (const std::exception& x) {
-            std::fprintf(stderr, "qilin: stopped by an exception nobody caught: %s\n", x.what());
+            // (A file error names the file by its whole path.)
+            std::fprintf(stderr, "qilin: stopped by an exception nobody caught: %s\n", log_text(x.what()).c_str());
         } catch (...) {
             std::fprintf(stderr, "qilin: stopped by an exception nobody caught\n");
         }
     } else {
         std::fprintf(stderr, "qilin: std::terminate was called\n");
     }
+    const std::string_view report = trouble_report();
+    std::fwrite(report.data(), 1, report.size(), stderr);
     std::fflush(nullptr);
     settle_file_work();  // a save the game was writing keeps its history's copy
+    if (const int leaving = g_leaving.load(); leaving >= 0) {
+        std::fputs(kClosing, stderr);
+        std::fflush(stderr);
+        end_process(leaving);
+    }
+#if defined(_MSC_VER)
+    std::signal(SIGABRT, SIG_DFL);  // (said already: not again by aborted())
+#endif
     std::abort();
+}
+
+#if defined(_MSC_VER)
+// Microsoft's runtime keeps std::set_terminate's handler for each thread by
+// itself, so an exception nobody caught on any thread but the first ended the
+// program without a word. Its std::terminate aborts, and that signal is the
+// whole program's. An abort without an exception has had its line said.
+void aborted(int) {
+    if (std::current_exception()) terminated();
+}
+#endif
+
+// The renderer's stops (fatal.hpp).
+void before_stop() {
+    const std::string_view report = trouble_report();
+    std::fwrite(report.data(), 1, report.size(), stderr);
+    settle_file_work();
 }
 
 }  // namespace
 
+void begin_leaving(int exit_code, bool watch) {
+    int not_yet = -1;
+    if (!g_leaving.compare_exchange_strong(not_yet, exit_code)) return;  // begun already: the first one's code holds
+#if defined(_WIN32)
+    // SDL_Quit frees Vulkan's loader, and with it a driver whose device the
+    // renderer left (gfx/renderer.cpp's destroy), under that driver's
+    // threads: kept for as long as the process lasts.
+    HMODULE loader = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN, L"vulkan-1.dll", &loader);
+#endif
+    if (!watch) return;
+    // The GPU's last work, the pipelines still compiling and the driver's
+    // tear-down take a second or so; a driver stuck in them left the game's
+    // window on the screen, not responding, until the task manager.
+    std::thread([exit_code] {
+        std::this_thread::sleep_for(std::chrono::seconds(30));
+        std::fprintf(stderr, "qilin: the graphics driver hadn't let the game go after 30 s\n%s", kClosing);
+        std::fflush(stderr);
+        std::fflush(stdout);
+        end_process(exit_code);
+    }).detach();
+}
+
 void announce_build(const char* title) {
+    g_before_stop = before_stop;
     if (g_build_line_size) return;
     const int n = std::snprintf(g_build_line, sizeof g_build_line, "%s QilinRecomp %s (%s %s)", title, QILIN_VERSION, kBuildSystem,
                                 kBuildProcessor);
@@ -178,6 +305,14 @@ void announce_build(const char* title) {
     // Said once, by platform::ios::start, after it has put stdout where it
     // stays (log.txt, or the console with QILIN_LOG=console).
 #else
+    // Each line to the log as it's said: into a file stdout is written 4 KB
+    // at a time, and a game ended in the task manager (or by a driver that
+    // took the process with it) lost the lines a report needs, the last.
+#if defined(_WIN32)
+    std::setvbuf(stdout, nullptr, _IONBF, 0);  // (line buffering is full buffering there)
+#else
+    std::setvbuf(stdout, nullptr, _IOLBF, BUFSIZ);
+#endif
     std::printf("%s\n", g_build_line);
     std::fflush(stdout);
     say_build_line(stderr);
@@ -186,6 +321,9 @@ void announce_build(const char* title) {
 
 void report_crashes() {
     std::set_terminate(terminated);
+#if defined(_MSC_VER)
+    std::signal(SIGABRT, aborted);
+#endif
 #if defined(_WIN32)
     const LPTOP_LEVEL_EXCEPTION_FILTER before = SetUnhandledExceptionFilter(crashed);
     if (before != crashed) g_runtime_filter = before;

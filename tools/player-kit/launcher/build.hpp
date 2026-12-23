@@ -36,6 +36,16 @@ struct BuildProgress {
     std::atomic<int> done{0};   // files compiled (or taken from the cache); while Recompiling, steps done
     std::atomic<int> total{0};  // files to compile; while Recompiling, steps
     std::atomic<int> cached{0};
+    // The files that have to be compiled (none from the cache), by their
+    // size, for a bar and a time left that mean something: the largest go
+    // first, and one can take as long as fifty small ones.
+    std::atomic<std::uint64_t> compile_bytes{0}, compiled_bytes{0};
+    std::atomic<std::uint64_t> compiler_ms{0};      // the compilers' own time so far, for compiled_bytes
+    std::atomic<unsigned> compilers{0};             // how many run at once
+    std::atomic<std::int64_t> compile_started{0};   // awake_ms (platform.hpp)
+    std::atomic<std::int64_t> seconds{0};           // Done: how long it all took
+    // Seconds until everything is compiled, once that can be told.
+    std::optional<double> time_left() const;
     std::atomic<ShaderPreparation> shaders{ShaderPreparation::NotRequested};
 };
 
@@ -80,9 +90,11 @@ private:
 
 // The selected input and its contents, including tracks named by a disc
 // descriptor. `digests`: remembered digests used where they still hold.
+// `read` (without `digests`): counts the bytes read.
 std::expected<std::string, std::string> build_input_identity(const std::filesystem::path& input,
                                                              const std::atomic<bool>* cancel = nullptr,
-                                                             FileDigests* digests = nullptr);
+                                                             FileDigests* digests = nullptr,
+                                                             std::atomic<std::uint64_t>* read = nullptr);
 // What the last build recorded (work\built-with.txt), if any.
 std::optional<std::string> built_with(const Kit& kit);
 // Whether the recorded executable still matches the kit and, when supplied, the input.
@@ -97,11 +109,14 @@ std::expected<void, std::string> build_game(const Kit& kit, const std::filesyste
 // from the download's folder, its output to work/run.log and run-errors.log.
 std::expected<Command, std::string> game_command(const Kit& kit, const std::filesystem::path& input);
 
-// "1.4 GB"
+// "1.4 GB", "35 MB", "12 KB"
 std::string show_bytes(std::uintmax_t bytes);
+// The size of a folder's files (0 if there is none).
+std::uintmax_t folder_size(const std::filesystem::path& root);
 
 // A build's log (work\build.log; the iPad's work/ios/build.log): what every
-// tool printed, one tool after another. Safe from several threads.
+// tool printed, one tool after another, without the home folder's path (it is
+// sent with reports). Safe from several threads.
 class BuildLog {
 public:
     explicit BuildLog(const std::filesystem::path& path) : file_(path, std::ios::binary | std::ios::trunc) {}
@@ -142,7 +157,7 @@ struct CompileJob {
     std::filesystem::path toolchain;
     bool use_cache = true;
     unsigned jobs = 0;                       // 0: one per core (no more than memory allows)
-    std::uint64_t memory_mb = 1200;          // one compiler's peak (game.txt's compile_memory_mb)
+    std::uint64_t memory_mb = 1200;          // one compiler's peak (game.txt's compile_memory_mb), until the first ones have shown theirs
     std::string see_log;                    // added to a failure's message
 };
 

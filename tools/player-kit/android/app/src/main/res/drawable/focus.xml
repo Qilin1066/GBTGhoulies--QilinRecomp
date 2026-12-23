@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The outline of the button a controller or a remote is on. -->
+<selector xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:state_focused="true">
+        <shape android:shape="rectangle">
+            <stroke android:width="3dp" android:color="?android:attr/colorAccent" />
+            <corners android:radius="6dp" />
+        </shape>
+    </item>
+</selector>

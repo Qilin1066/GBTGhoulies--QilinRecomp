@@ -47,7 +47,12 @@ public:
 
     // Recognizes an Xbox volume without reading its directory tree.
     static bool has_volume_descriptor(const std::filesystem::path& path);
+    // What a file that isn't such an image is, where its first bytes or its
+    // name say, with what to do about it ("a zip archive, not ..."); else empty.
+    static std::string other_kind(const std::filesystem::path& path);
     // File-backed reads can run concurrently, including through copies of the Xiso.
+    // An image split to fit a disk with a file size limit (NAME.1.iso,
+    // NAME.2.iso ...) is opened by its first part, the others beside it.
     static std::expected<Xiso, std::string> open(const std::string& path);
     // A supplied reader is responsible for its own synchronization.
     static std::expected<Xiso, std::string> open(ReadFn read, uint64_t size);
@@ -59,6 +64,8 @@ public:
     // By path, ignoring ASCII case as the Xbox does. nullptr if absent.
     const XisoFile* find(std::string_view path) const;
     std::expected<std::vector<uint8_t>, std::string> read(const XisoFile& f) const;
+    // Bytes of the image itself, for a reader of parts of files.
+    bool read_at(uint64_t offset, std::span<uint8_t> out) const { return read_ && read_(offset, out); }
     // Copies a file in chunks, using the caller's reusable buffer.
     std::expected<void, std::string> copy(const XisoFile& f, std::ostream& out, std::span<uint8_t> buffer) const;
 

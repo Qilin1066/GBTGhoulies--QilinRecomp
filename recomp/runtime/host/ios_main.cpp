@@ -4,8 +4,9 @@
 // the main thread, which then owns the loop as on a desktop: SDL's events
 // pump UIKit's run loop. There's no command line: the game's data is the
 // extracted disc folder in the app's Documents (where the Mac app's "Play on
-// iPad" copies it, as Documents/<the folder's name>), and run.cpp's main
-// (qilin_game_main) is called with --game-dir, the folder's default.xbe and
+// iPad" copies it, as Documents/<the folder's name>) or the disc's image there,
+// played as it is, and run.cpp's main (qilin_game_main) is called with
+// --game-dir and the folder's default.xbe, or the image, and
 // --data-dir Documents/qilin/ghoulies, on a 16 MB stack.
 //
 // QILIN_IOS_SELFTEST=1 (CI, the Simulator, no game data): the start-up as far
@@ -23,8 +24,10 @@
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <system_error>
 #include <vector>
 
+#include "game_file.hpp"
 #include "gfx.hpp"
 #include "guest.hpp"
 #include "host.hpp"
@@ -55,12 +58,19 @@ std::filesystem::path boot_file(const std::filesystem::path& folder) {
     return {};
 }
 
-// The game's folder: the one folder in Documents holding default.xbe (or
-// Documents itself, if the folder's contents were copied there). Names
-// starting with a dot (the Mac's "._" files) are skipped, and the data
-// folder. None, or more than one: a message saying what to do, and "Check
-// again". Empty in the self test.
-std::filesystem::path game_folder() {
+// The later part of an image split into several files (NAME.2.iso): its first
+// one stands for them all.
+bool later_part(const std::filesystem::path& file) {
+    const std::string number = qilin::utf8_path(file.stem().extension());
+    return number.size() == 2 && number[1] >= '2' && number[1] <= '9';
+}
+
+// The game's disc: the one folder in Documents holding default.xbe (or
+// Documents itself, if the folder's contents were copied there), or the one
+// disc image. Names starting with a dot (the Mac's "._" files) are skipped, and
+// the data folder. None, or more than one: a message saying what to do, and
+// "Check again". Empty in the self test.
+std::filesystem::path game_disc() {
     const std::filesystem::path docs = ios::documents();
     for (;;) {
         std::vector<std::filesystem::path> found;
@@ -68,28 +78,26 @@ std::filesystem::path game_folder() {
         std::error_code ec;
         for (std::filesystem::directory_iterator it(docs, ec), end; !ec && it != end; it.increment(ec)) {
             const std::string name = qilin::utf8_path(it->path().filename());
-            if (name.empty() || name[0] == '.' || name == "qilin" || name == "Inbox" || !it->is_directory(ec)) continue;
-            if (!boot_file(it->path()).empty()) found.push_back(it->path());
+            if (name.empty() || name[0] == '.' || name == "qilin" || name == "Inbox") continue;
+            if (it->is_regular_file(ec)) {  // (a large file only: the look into it is quick, but not free)
+                if (it->file_size(ec) > (uint64_t(100) << 20) && !later_part(it->path()) && qilin::is_disc_image(qilin::utf8_path(it->path())))
+                    found.push_back(it->path());
+                continue;
+            }
+            if (it->is_directory(ec) && !boot_file(it->path()).empty()) found.push_back(it->path());
         }
         std::sort(found.begin(), found.end());
         if (found.size() == 1) return found[0];
-        std::string text;
-        if (found.empty()) {
-            text = std::string("No game data here yet. ") + kTitle +
-                   " is built from your own disc: put the folder you extracted it into (with default.xbe and the bundles, "
-                   "demand and xwavebank folders) in this app's folder. The Mac app's \"Play on iPad\" copies it there; or use "
-                   "the Files app (On My iPad, " + kTitle + "). Then press Check again.";
-        } else {
-            text = "There's more than one game folder in this app's folder:";
-            for (const auto& f : found) text += " " + (f == docs ? std::string("(the app's folder itself)") : qilin::utf8_path(f.filename())) + ",";
-            text.back() = '.';
-            text += std::string(" Leave only one there (the Files app: On My iPad, ") + kTitle + "), then press Check again.";
-        }
+        using Text = qilin::platform::IosText;
+        std::string names;
+        for (const auto& f : found) names += (names.empty() ? "" : ", ") + (f == docs ? ios::text(Text::AppFolder) : qilin::utf8_path(f.filename()));
+        const std::string text = found.empty() ? ios::text(Text::NoDiscMore, ios::files_place()) : ios::text(Text::SeveralDiscsMore, names);
         if (ios::self_test()) {
             std::fprintf(stderr, "QILIN_IOS_SELFTEST: no game data: %s\n", text.c_str());
             return {};
         }
-        if (!ios::ask(found.empty() ? "No game data" : "More than one game folder", text.c_str(), "Check again", "Quit")) {
+        if (!ios::ask(ios::text(found.empty() ? Text::NoDisc : Text::SeveralDiscs).c_str(), text.c_str(), ios::text(Text::CheckAgain).c_str(),
+                      ios::text(Text::Quit).c_str())) {
             std::fflush(nullptr);
             std::_Exit(0);
         }
@@ -154,7 +162,7 @@ int play(void*) {
     try {
         const int code = qilin_game_main(int(g_args.size()) - 1, g_args.data());
         if (code != 0) {
-            const std::string text = "The game couldn't start (" + std::to_string(code) + ").";
+            const std::string text = ios::text(qilin::platform::IosText::NoStart, std::to_string(code));
             ios::show_fatal(text.c_str());
         }
         return code;
@@ -176,16 +184,23 @@ int main(int argc, char** argv) {
     ios::start(kGame, kTitle);
     std::printf("qilin_run: %s on iPadOS: Documents %s\n", kTitle, qilin::utf8_path(ios::documents()).c_str());
     if (ios::self_test()) ios::log_endings();
-    const std::filesystem::path folder = game_folder();
+    const std::filesystem::path disc = game_disc();
     // On a stack as large as Windows gives the desktop game (iOS gives the
     // main thread 1 MB).
     constexpr size_t kStack = size_t(16) << 20;
     if (ios::self_test()) return ios::run_on_big_stack(self_test, nullptr, kStack);
+    // (Not Documents itself, if the disc's files were copied straight into it: the saves are there.)
+    if (disc != ios::documents()) ios::leave_out_of_backups(disc);
     g_program = argc > 0 && argv[0] ? argv[0] : "Ghoulies";
-    g_folder = qilin::utf8_path(folder);
-    g_xbe = qilin::utf8_path(boot_file(folder));
+    g_folder = qilin::utf8_path(disc);
     g_data = qilin::utf8_path(ios::data_folder());
-    g_args = {g_program.data(), const_cast<char*>("--game-dir"), g_folder.data(), const_cast<char*>("--data-dir"), g_data.data(),
-              g_xbe.data(), nullptr};
+    g_args = {g_program.data(), const_cast<char*>("--data-dir"), g_data.data()};
+    if (std::error_code ec; std::filesystem::is_directory(disc, ec)) {
+        g_xbe = qilin::utf8_path(boot_file(disc));
+        g_args.insert(g_args.end(), {const_cast<char*>("--game-dir"), g_folder.data(), g_xbe.data()});
+    } else {
+        g_args.push_back(g_folder.data());  // the image
+    }
+    g_args.push_back(nullptr);
     return ios::run_on_big_stack(play, nullptr, kStack);
 }

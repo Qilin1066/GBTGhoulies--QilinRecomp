@@ -7,9 +7,10 @@
 // as the overlay counts them (ui/frame_times.hpp), the slowest frames, and
 // where the slowest 1% of frames spent their time compared with the rest,
 // by function, leaf and inclusive. Lifted guest functions are ordinary C++
-// calls, so the host stack is the guest call stack as well. Windows only
-// (it needs the build's PDB for names: see docs/frame-timing.md); a no-op
-// elsewhere.
+// calls, so the host stack is the guest call stack as well. The stacks are
+// Windows only (they need the build's PDB for names: see docs/frame-timing.md);
+// elsewhere the report has the frames' times. <file>.frames.csv has every
+// frame's.
 #pragma once
 
 #include <cstdint>

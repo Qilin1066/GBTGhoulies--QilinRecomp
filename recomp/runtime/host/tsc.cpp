@@ -87,6 +87,8 @@ void game_clock_pause(bool on) {
     g_paused.store(on, std::memory_order_release);
 }
 
+bool game_clock_paused() { return g_paused.load(std::memory_order_relaxed); }
+
 void game_clock_look(clock::Clock::time_point now) {
     if (clock::is_virtual()) return;
     close_gap(now);

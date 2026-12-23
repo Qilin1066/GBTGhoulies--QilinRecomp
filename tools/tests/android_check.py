@@ -1,0 +1,256 @@
+#!/usr/bin/env python3
+"""The Android app checked without Gradle: every text in every language, the resources and
+manifest (aapt2), the Java (javac), and the disc image reader and
+the on-screen controls' places run on made-up images and screens.
+
+Needs an Android SDK with a platform and build tools (ANDROID_HOME), a JDK (JAVA_HOME or
+javac on the PATH) and SDL's sources (--sdl): what of these is missing is said, and with
+nothing left to compile the result is 77, a skipped test."""
+import argparse, os, re, shutil, struct, subprocess, sys, tempfile
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+APP = ROOT / "tools/player-kit/android/app"
+MAIN = APP / "src/main"
+PACKAGE = "io.github.qilin1066.ghoulies"
+FORMAT = re.compile(r"%(?:\d+\$)?[-+ 0,#]*\d*(?:\.\d+)?[a-zA-Z%]")
+
+DISC_TEST = """package io.github.qilin1066.ghoulies;
+import java.io.*; import java.nio.channels.FileChannel; import java.nio.file.*; import java.util.*;
+public final class XboxDiscCheck {
+    public static void main(String[] args) throws Exception {
+        for (String image : args) {
+            StringBuilder said = new StringBuilder(new File(image).getName()).append(':');
+            try (FileChannel file = FileChannel.open(Paths.get(image))) {
+                XboxDisc disc = new XboxDisc(file);
+                List<String> lines = new ArrayList<>();
+                for (DiscSource.Entry entry : disc.entries()) {
+                    long sum = 0;
+                    if (!entry.folder) try (InputStream input = disc.open(entry)) {
+                        byte[] some = new byte[1000];
+                        for (int n; (n = input.read(some)) != -1;) for (int i = 0; i < n; ++i) sum += some[i] & 0xFF;
+                    }
+                    lines.add(entry.path + (entry.folder ? "/" : "=" + entry.size + "," + sum));
+                }
+                Collections.sort(lines);
+                said.append(String.join(" ", lines));
+            } catch (XboxDisc.BadImage e) {
+                said.append(e.notADisc ? "NOT A DISC" : "DAMAGED");
+            }
+            System.out.println(said);
+        }
+    }
+}
+"""
+
+LAYOUT_TEST = """package io.github.qilin1066.ghoulies;
+public final class TouchLayoutCheck {
+    static void check(boolean good, String what) { if (!good) { System.out.println("WRONG: " + what); System.exit(1); } }
+    public static void main(String[] args) {
+        // Width, height, density: phones, a 4:3 tablet, an unfolded phone, halves of split screens, a tiny window.
+        float[][] screens = { { 2400, 1080, 2.75f }, { 1280, 720, 2 }, { 2048, 1536, 2 }, { 2176, 1812, 2.6f },
+            { 1080, 1100, 2.75f }, { 1180, 1080, 2.75f }, { 600, 300, 2 } };
+        for (int size : new int[] { 50, 100 }) for (float[] screen : screens) {
+            TouchLayout layout = new TouchLayout();
+            layout.size = size;
+            String at = (int) screen[0] + "x" + (int) screen[1] + " at " + size;
+            float[][] places = layout.place(screen[0], screen[1], 80, 0, 0, 20, screen[2]);
+            for (int i = 0; i < places.length; ++i) {
+                float[] a = places[i];
+                check(a[2] > 0 && a[0] - a[2] >= 79.9f && a[0] + a[2] <= screen[0] + 0.1f && a[1] - a[2] >= -0.1f &&
+                    a[1] + a[2] <= screen[1] - 19.9f, at + ": " + i + " is outside");
+                for (int j = 0; j < i; ++j)
+                    check(Math.hypot(a[0] - places[j][0], a[1] - places[j][1]) >= a[2] + places[j][2] - 0.1f, at + ": " + i + " is over " + j);
+            }
+        }
+        TouchLayout layout = new TouchLayout();
+        layout.size = 130;
+        layout.opacity = 20;
+        layout.buzz = false;
+        layout.floating = true;
+        layout.spots[TouchLayout.A].x = 0.25f;
+        layout.spots[TouchLayout.A].y = 1;
+        layout.spots[TouchLayout.A].size = 150;
+        layout.spots[TouchLayout.WHITE].off = true;
+        TouchLayout again = TouchLayout.parse(layout.format());
+        check(again.format().equals(layout.format()) && again.spots[TouchLayout.WHITE].off && again.floating && !again.buzz, "kept and read");
+        float[] a = again.place(1000, 500, 0, 0, 0, 0, 1)[TouchLayout.A];
+        check(Math.abs(a[0] - 250) < 0.1f && Math.abs(a[1] + a[2] - 500) < 0.1f, "a moved one's place");
+        TouchLayout bad = TouchLayout.parse("all 9999 x 1 1\\na 7 NaN 5 0\\nnonsense\\nb 0.5 0.5 9999 0");
+        check(bad.size == 200 && bad.spots[TouchLayout.A].x == -1 && bad.spots[TouchLayout.A].size == 50 &&
+            bad.spots[TouchLayout.B].size == 200, "a damaged file");
+        System.out.println("On-screen controls: inside the screen and clear of each other on " + screens.length + " screens");
+    }
+}
+"""
+
+
+def texts(folder: Path) -> dict:
+    found = {}
+    for file in sorted(folder.glob("*.xml")):
+        for item in ET.parse(file).getroot():
+            if item.tag in ("string", "string-array", "plurals"):
+                values = [item.text or ""] if item.tag == "string" else [part.text or "" for part in item]
+                found[item.tag + " " + item.get("name")] = values
+    return found
+
+
+def check_texts() -> list:
+    """A text missing from a language is shown in English, and one whose %1$d differs crashes the app."""
+    errors = []
+    english = texts(MAIN / "res/values")
+    for folder in sorted((MAIN / "res").glob("values-*")):
+        if folder.name == "values-night":
+            continue
+        other = texts(folder)
+        errors += [f"{folder.name}: no {name}" for name in english if name not in other]
+        errors += [f"{folder.name}: {name} isn't in values" for name in other if name not in english]
+        for name, values in english.items():
+            want = sorted(FORMAT.findall(values[-1]))
+            for value in other.get(name, []):
+                if sorted(FORMAT.findall(value)) != want:
+                    errors.append(f"{folder.name}: {name} has other values in it than the English: {value}")
+            if name.startswith("string-array") and len(other.get(name, values)) != len(values):
+                errors.append(f"{folder.name}: {name} has {len(other[name])} entries, not {len(values)}")
+    return errors
+
+
+def entry(name: bytes, sector: int, size: int, folder: bool, left: int = 0, right: int = 0) -> bytes:
+    data = struct.pack("<HHIIBB", left, right, sector, size, 0x10 if folder else 0x80, len(name)) + name
+    return data + b"\xff" * (-len(data) % 4)
+
+
+def disc_images(folder: Path) -> dict:
+    """An image as the game's partition alone, one with the whole disc's layout, and bad ones."""
+    sub = entry(b"inner.bin", 36, 3000, False)
+    first = entry(b"default.xbe", 34, 5, False)
+    first = entry(b"default.xbe", 34, 5, False, right=len(first) // 4)
+    root = first + entry(b"Bundles", 35, 2048, True)
+    image = bytearray(40 * 2048)
+    magic = b"MICROSOFT*XBOX*MEDIA"
+    image[32 * 2048:32 * 2048 + 28] = magic + struct.pack("<II", 33, 2048)
+    image[33 * 2048 - 20:33 * 2048] = magic
+    image[33 * 2048:34 * 2048] = root.ljust(2048, b"\xff")
+    image[34 * 2048:34 * 2048 + 5] = bytes([1, 2, 3, 4, 5])
+    image[35 * 2048:36 * 2048] = sub.ljust(2048, b"\xff")
+    image[36 * 2048:36 * 2048 + 3000] = b"\x02" * 3000
+    looping = bytearray(image)
+    struct.pack_into("<I", looping, 35 * 2048 + 4, 33)      # the inner file is a folder: the root again
+    looping[35 * 2048 + 12] = 0x10
+    good = "Bundles/ Bundles/inner.bin=3000,6000 default.xbe=5,15"
+    wanted = {}
+    for name, data, said in (("game", image, good), ("short", image[:37 * 2048], "DAMAGED"), ("loop", looping, "DAMAGED"),
+                             ("other", bytes(40 * 2048), "NOT A DISC"), ("empty", b"", "NOT A DISC")):
+        (folder / name).write_bytes(data)
+        wanted[name] = said
+    with open(folder / "whole", "wb") as whole:             # a sparse file: 34 MB to its partition
+        whole.seek(0x02080000)
+        whole.write(image)
+    wanted["whole"] = good
+    return wanted
+
+
+def newest(folder: Path, tool: str):
+    found = [p for p in folder.glob("*/" + tool) if p.is_file()]
+    return max(found, key=lambda p: [int(n) for n in re.findall(r"\d+", p.parent.name)], default=None)
+
+
+def program(name: str):
+    home = os.environ.get("JAVA_HOME")
+    return (shutil.which(name, path=str(Path(home) / "bin")) if home else None) or shutil.which(name)
+
+
+def run(*command) -> subprocess.CompletedProcess:
+    return subprocess.run([str(part) for part in command], capture_output=True, text=True, encoding="utf-8", errors="replace")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--sdl", type=Path, help="SDL's source folder (its android-project holds SDLActivity)")
+    parser.add_argument("--require", action="store_true", help="fail where something is missing (CI)")
+    options = parser.parse_args()
+    errors = check_texts()
+    print("\n".join(errors) or "Texts: every language has them all")
+    skipped = []
+    sdk = Path(os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT") or "no-sdk")
+    platform = re.search(r"compileSdk (\d+)", (APP / "build.gradle").read_text(encoding="utf-8")).group(1)
+    android = sdk / f"platforms/android-{platform}/android.jar"
+    aapt2 = newest(sdk / "build-tools", "aapt2.exe" if os.name == "nt" else "aapt2")
+    javac, java = program("javac"), program("java")
+    with tempfile.TemporaryDirectory(prefix="qilin-android-") as temporary:
+        work = Path(temporary)
+        generated = work / "generated"
+        generated.mkdir()
+        java_files = MAIN / "java"
+        if not javac or not java:
+            skipped.append("no JDK: the Java isn't compiled")
+        else:
+            package = java_files / PACKAGE.replace(".", "/")
+            (generated / "XboxDiscCheck.java").write_text(DISC_TEST, encoding="utf-8")
+            built = run(javac, "-encoding", "UTF-8", "-d", work / "disc", package / "DiscSource.java",
+                        package / "XboxDisc.java", generated / "XboxDiscCheck.java")
+            images = work / "images"
+            images.mkdir()
+            wanted = disc_images(images)
+            said = run(java, "-cp", work / "disc", PACKAGE + ".XboxDiscCheck", *(images / name for name in wanted)) \
+                if built.returncode == 0 else built
+            got = dict(line.split(":", 1) for line in said.stdout.splitlines() if ":" in line)
+            if said.returncode != 0:
+                errors.append("XboxDisc: " + said.stdout + said.stderr)
+                print(errors[-1])
+            for name, want in wanted.items():
+                if said.returncode == 0 and got.get(name) != want:
+                    errors.append(f"XboxDisc: the image '{name}' gave {got.get(name)}, not {want}")
+                    print(errors[-1])
+            if said.returncode == 0 and all(got.get(name) == want for name, want in wanted.items()):
+                print(f"Disc images: {len(wanted)} read as they should be")
+            (generated / "TouchLayoutCheck.java").write_text(LAYOUT_TEST, encoding="utf-8")
+            built = run(javac, "-encoding", "UTF-8", "-d", work / "layout", package / "TouchLayout.java", generated / "TouchLayoutCheck.java")
+            said = run(java, "-cp", work / "layout", PACKAGE + ".TouchLayoutCheck") if built.returncode == 0 else built
+            print((said.stdout + said.stderr).strip())
+            if said.returncode != 0:
+                errors.append("TouchLayout: " + said.stdout + said.stderr)
+        if not android.is_file() or not aapt2:
+            skipped.append(f"no Android SDK with platform {platform} (ANDROID_HOME): resources and app not compiled")
+        else:
+            values = generated / "res/values"
+            values.mkdir(parents=True)
+            gradle = (APP / "build.gradle").read_text(encoding="utf-8")
+            named = re.findall(r"resValue 'string', '(\w+)', '([^']*)'", gradle)
+            (values / "gradle.xml").write_text("<resources>" + "".join(
+                f'<string name="{name}">{value}</string>' for name, value in named) + "</resources>", encoding="utf-8")
+            manifest = (MAIN / "AndroidManifest.xml").read_text(encoding="utf-8").replace("${applicationId}", PACKAGE)
+            (work / "AndroidManifest.xml").write_text(
+                manifest.replace("<manifest ", f'<manifest package="{PACKAGE}" ', 1), encoding="utf-8")
+            steps = [run(aapt2, "compile", "--dir", folder, "-o", work / name)
+                     for folder, name in ((MAIN / "res", "app.zip"), (generated / "res", "gradle.zip"))]
+            steps.append(run(aapt2, "link", "-I", android, "--manifest", work / "AndroidManifest.xml", "--java", generated,
+                             "--min-sdk-version", "33", "--target-sdk-version", platform, "-o", work / "app.apk",
+                             work / "app.zip", work / "gradle.zip"))
+            failed = [step.stdout + step.stderr for step in steps if step.returncode]
+            errors += failed
+            print("\n".join(failed) or "Resources and manifest: compiled")
+            sdl = options.sdl / "android-project/app/src/main/java" if options.sdl else None
+            if not sdl or not sdl.is_dir():
+                skipped.append("no SDL sources (--sdl): the app's Java isn't compiled")
+            elif not failed and javac:
+                (generated / "BuildConfig.java").write_text(
+                    f'package {PACKAGE}; final class BuildConfig {{ static final boolean DEBUG = Boolean.parseBoolean("true"); '
+                    'static final String VERSION_NAME = "check"; }', encoding="utf-8")
+                sources = [*java_files.rglob("*.java"), *sdl.rglob("*.java"), generated / "BuildConfig.java",
+                           generated / (PACKAGE.replace(".", "/") + "/R.java")]
+                listing = work / "sources"
+                listing.write_text("\n".join('"' + path.as_posix() + '"' for path in sources), encoding="utf-8")
+                built = run(javac, "-encoding", "UTF-8", "-source", "8", "-target", "8", "-Xlint:-options", "-nowarn",
+                            "-bootclasspath", os.pathsep.join([str(android), str(aapt2.with_name("core-lambda-stubs.jar"))]), "-d", work / "classes", f"@{listing}")
+                if built.returncode:
+                    errors.append(built.stdout + built.stderr)
+                print(errors[-1] if built.returncode else f"Java: {len(sources)} files compiled")
+    for reason in skipped:
+        print("Skipped: " + reason)
+    return 1 if errors or (options.require and skipped) else 77 if len(skipped) > 1 else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

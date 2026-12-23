@@ -2,19 +2,27 @@
 // releases list, the kit's text files and what "Play on iPad" reads from
 // Apple's tools (ios_text.hpp). No network, no game data.
 //
-//   qilin_launcher_test json | version | kit | ios
+//   qilin_launcher_test json | version | kit | ios | words
 #include <cmath>
 #include <clocale>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <optional>
+#include <regex>
+#include <set>
 #include <string>
 #include <string_view>
 
+#include "desktop_text.hpp"
 #include "hash.hpp"
 #include "ios_text.hpp"
 #include "json.hpp"
 #include "kit_text.hpp"
+#include "launcher_text.hpp"
+#include "read_aloud.hpp"
 #include "version.hpp"
 
 using namespace qilin::launcher;
@@ -25,7 +33,7 @@ int failures = 0;
 
 void check(bool ok, const char* what, int line) {
     if (ok) return;
-    std::printf("FAILED (line %d): %s\n", line, what);
+    std::printf("%s:%d: CHECK failed: %s\n", __FILE__, line, what);
     ++failures;
 }
 #define CHECK(x) check((x), #x, __LINE__)
@@ -88,6 +96,8 @@ void test_json() {
     const auto err = json::parse("[1, x]");
     CHECK(!err && err.error().find("byte 4") != std::string::npos);
 }
+
+constexpr const char* release_asset_test_suffix = "windows-x64.zip";
 
 void test_version() {
     for (const char* text : {"01.2.3", "1.02.3", "1.2.03", "1.2.3-2-gnothex", "1.2.3-2-gabc!", "1.2.3-2-gabc-tail"})
@@ -188,9 +198,56 @@ void test_version() {
     CHECK(none && !*none);
     CHECK(!newest_release("{\"message\": \"Not Found\"}", "toycommander-v", "x-"));  // an error object, not a list
     CHECK(!newest_release("not json", "toycommander-v", "x-"));
+    // The version before this one, and this one again (going back, repairing).
+    const auto numbered = [](std::string_view number, std::string_view body) {
+        return R"({"tag_name":"v)" + std::string(number) + R"(","draft":false,"prerelease":false,"body":")" + std::string(body) + R"(","assets":[{"name":"Kit-)" +
+               std::string(number) + "-" + release_asset_test_suffix + R"(","browser_download_url":"https://example.invalid/x","size":1}]})";
+    };
+    const std::string three = "[" + numbered("1.0.0", "") + "," + numbered("1.2.0", "## New\\r\\n* **One** thing\\r\\n") + "," + numbered("1.1.0", "") + "]";
+    const Version here = *parse_version("1.2.0");
+    const auto before = newest_release(three, "v", "Kit-", release_asset_test_suffix, nullptr, [&](const Version& a) { return a < here; });
+    CHECK(before && *before && (*before)->tag == "v1.1.0");
+    const auto same = newest_release(three, "v", "Kit-", release_asset_test_suffix, nullptr, [&](const Version& a) { return a == here; });
+    CHECK(same && *same && (*same)->tag == "v1.2.0" && (*same)->notes == "New\n- One thing");
+    CHECK(plain_notes("# A\n\n\n\nb\x1b[31m\n") == "A\n\nb[31m");
+    CHECK(plain_notes("first line\nsecond line\n", 14) == "first line\n...\n");
 }
 
 void test_kit() {
+    // A path pasted, typed or dropped.
+    CHECK(path_from_text("  \"C:\\Games\\a b.iso\"\r\n") == "C:\\Games\\a b.iso");
+    CHECK(path_from_text("file:///home/x/My%20Disc.iso\nfile:///home/x/other") == "/home/x/My Disc.iso");
+    CHECK(path_from_text("file:///C:/Games/50%25.iso") == "C:/Games/50%.iso" && path_from_text("file://localhost/a") == "/a");
+    CHECK(path_from_text("~/disc", "/home/x") == "/home/x/disc" && path_from_text("~/disc") == "~/disc" && path_from_text("a%20b") == "a%20b");
+    CHECK(path_from_text("file:///a%00b").empty() && path_from_text("\"").size() == 1 && path_from_text(" ").empty());
+    CHECK(time_left_text(20) == "less than a minute left" && time_left_text(61) == "about 1 minute left" && time_left_text(3600) == "about 1 hour left");
+    CHECK(time_left_text(5400) == "about 1 hour 30 minutes left" && time_left_text(-1).empty());
+    // Half of the source in 100 compiler seconds on 4 cores after 30 s: 50 s in all.
+    CHECK(compile_time_left(50, 100, 100, 4, 30) == 20.0 && compile_time_left(50, 100, 100, 4, 80) == 0.0 && !compile_time_left(0, 100, 0, 4, 9));
+    CHECK(duration_text(0) == "1 second" && duration_text(89) == "89 seconds" && duration_text(372) == "6 minutes" && duration_text(3900) == "1 hour 5 minutes");
+    // The game's options as switches, and the line they make.
+    {
+        const auto options = parse_run_options("In full screen:--fullscreen / In a window:--windowed; Without sound:--mute;");
+        CHECK(options && options->size() == 2 && (*options)[0].size() == 2 && (*options)[0][1].label == "In a window" && (*options)[1][0].option == "--mute");
+        CHECK(parse_run_options("") && parse_run_options("")->empty() && !parse_run_options("Mute") && !parse_run_options("Mute:mute") &&
+              !parse_run_options("Size:--size 2"));
+        const std::string line = "--gpu 1 --name=\"a --mute b\"";
+        CHECK(!has_option(line, "--mute") && with_option(line, "--mute", true) == line + " --mute");
+        CHECK(with_option(line + " --mute", "--mute", false) == line && with_option("--mute", "--mute", false).empty() && with_option("", "--mute", true) == "--mute");
+        CHECK(written_words("a \"b c").size() == 2 && written_words("  ").empty());
+    }
+    // A split image's parts.
+    CHECK(split_number("Disc.1.iso") == 1 && split_number("a.9.xiso") == 9 && split_name("Disc.1.iso", 2) == "Disc.2.iso");
+    CHECK(!split_number("Disc.iso") && !split_number("Disc.10.iso") && !split_number("Disc.0.iso") && !split_number(".1.iso") && !split_number("1.iso") &&
+          !split_number("Disc.1."));
+    // --list-saves: only the backups that can be used, by their number.
+    {
+        const auto backups = parse_saves_backups("qilin_run 1.2\nSaves in X:\n  0000006D0065  2026-12-20 10:00  1: 2026\nBackups in Y (--restore-saves N puts one back):\r\n"
+                                                 "  1: 2026-12-22 14:25\r\n       0000006D0065  2026-12-22 14:20  Cooper\n  2: 2026-12-21 09:00  - can't be used: damaged\n"
+                                                 "  3: 2026-12-20 08:00\n");
+        CHECK(backups.size() == 2 && backups[0].number == 1 && backups[0].when == "2026-12-22 14:25" && backups[1].number == 3);
+    }
+    CHECK(exit_advice(1).empty() && exit_advice(0xC000001Dul).find("from scratch") != std::string::npos && exit_advice(128 + 4) == exit_advice(0xC000001Dul));
     CHECK(!split_command(std::string("tool\0argument", 13)));
     CHECK(split_command("tool\r\nargument\nnext").value_or(std::vector<std::string>{}) == std::vector<std::string>({"tool", "argument", "next"}));
     CHECK(!expand_placeholders("{value}", [](std::string_view) { return std::optional<std::string>(std::string("x\0y", 3)); }));
@@ -287,6 +344,38 @@ void test_kit() {
     CHECK(shortcut_file_name("CON", "game") == "game");
     CHECK(shortcut_file_name("...", "game") == "game");
     CHECK(shortcut_file_name("Caf\xC3\xA9") == "Caf\xC3\xA9");
+    // The processor as the cache knows it: the kernel's own words, their order and a second copy don't make another one of it.
+    CHECK(compiled_features("fpu sse sse2 avx2 retbleed_x ibrs cpuid bmi1") == compiled_features("bmi1 avx2 sse sse2 sse2 user_shstk"));
+    CHECK(compiled_features("fpu sse avx2") != compiled_features("fpu sse avx512f") && compiled_features("fp asimd evtstrm crc32 bti") == "asimd crc32 fp");
+    CHECK(compiled_features("").empty() && compiled_features("cpuid ibrs").empty());
+    // The advice for a computer without a working Vulkan driver, by its system and its card.
+    {
+        const std::string mint = system_family("NAME=\"Linux Mint\"\nID=linuxmint\nID_LIKE=\"ubuntu debian\"\n");
+        CHECK(mint == "linuxmint ubuntu debian" && system_family("NAME=x\n").empty());
+        GraphicsFacts facts{mint, false, true, false, false};
+        CHECK(driver_advice(facts, DriverFault::NoDriver).find("apt install mesa-vulkan-drivers") != std::string::npos);
+        CHECK(driver_advice(facts, DriverFault::NoLoader).find("libvulkan1 mesa-vulkan-drivers") != std::string::npos);
+        CHECK(driver_advice(facts, DriverFault::TooOld).starts_with("Update"));
+        facts.system = "arch";
+        CHECK(driver_advice(facts, DriverFault::NoDriver).find("-S vulkan-radeon -") != std::string::npos);
+        facts.system = "opensuse-tumbleweed opensuse suse";
+        CHECK(driver_advice(facts, DriverFault::NoDriver).find("libvulkan_radeon -") != std::string::npos);
+        facts.system = "gentoo";
+        CHECK(driver_advice(facts, DriverFault::NoDriver).starts_with("Install your"));
+        facts.refused = true;
+        CHECK(driver_advice(facts, DriverFault::NoDriver).find("\"render\"") != std::string::npos);
+        CHECK(driver_advice({"fedora", true, false, false, false}, DriverFault::NoDriver).find("NVIDIA") != std::string::npos);
+        CHECK(driver_advice({"fedora", true, false, true, false}, DriverFault::NoDriver).find("dnf") != std::string::npos);  // (a laptop's two)
+    }
+    // The launcher's own file chooser: the drives plugged in, and the files it shows.
+    CHECK(mounted_drives("/dev/sda2 / ext4 rw 0 0\n/dev/mmcblk0p1 /run/media/deck/My\\040Card ext4 rw 0 0\ntmpfs /run/user/1000 tmpfs rw 0 0\n"
+                         "/dev/sdb1 /mnt/games ntfs3 rw 0 0\n/dev/sdb1 /mnt/games ntfs3 rw 0 0") ==
+          std::vector<std::string>({"/run/media/deck/My Card", "/mnt/games"}));
+    CHECK(has_extension("Game.ISO", {"xiso", "iso"}) && !has_extension(".iso", {"iso"}) && !has_extension("iso", {"iso"}) && !has_extension("a.xiso", {"iso"}));
+    CHECK(game_mode("gamescope", "") && game_mode("", "gamescope-0") && !game_mode("KDE", ""));
+    CHECK(translocated_app("/private/var/folders/x/T/AppTranslocation/1-2/d/Toy.app") && !translocated_app("/Applications/Toy.app"));
+    CHECK(app_on_disk_image("/Volumes/Toy/Toy.app") && !app_on_disk_image("/Applications/Toy.app"));
+    CHECK(steam_libraries("/home/p/.local/share/Steam/ubuntu12_32/steam-runtime/lib:/usr/lib") && !steam_libraries("/nix/store/x/lib") && !steam_libraries(""));
     // game.txt's repo (update.cpp): owner/name only, nothing that changes the address.
     CHECK(github_repo("Qilin1066/ToyCommander--QilinRecomp"));
     CHECK(github_repo("a/b.c_d-e"));
@@ -298,6 +387,17 @@ void test_kit() {
     CHECK(sha256_hex(std::string_view("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")) ==
           "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
     {
+        // The processor's own instructions and the portable code agree, however the text is cut.
+        std::string text(700, 'x');
+        for (std::size_t i = 0; i < text.size(); ++i) text[i] = static_cast<char>(i * 31 + i / 7);
+        for (std::size_t n = 0; n <= text.size(); n += 13) {
+            Sha256 fast, portable(false);
+            const std::string_view part = std::string_view(text).substr(0, n);
+            fast.add(part.substr(0, n / 3));
+            fast.add(part.substr(n / 3));
+            portable.add(part);
+            CHECK(fast.hex() == portable.hex());
+        }
         Sha256 h;
         const std::string a(1000, 'a');
         for (int i = 0; i < 1000; ++i) h.add(std::string_view(a).substr(0, 1 + i % 7)), h.add(std::string_view(a).substr(0, 999 - i % 7));
@@ -734,6 +834,154 @@ void test_ios() {
     }
 }
 
+// The window's words in other languages: every phrase whole and still in the
+// code, no text of the window without one, and what messages come out as.
+void test_words() {
+    std::string code, window;
+    const auto source = [](const std::filesystem::path& path) {
+        std::ifstream in(path, std::ios::binary);
+        std::string text((std::istreambuf_iterator<char>(in)), {});
+        std::erase(text, '\r');
+        for (std::size_t at = 0; (at = text.find('"', at)) != std::string::npos;) {  // literals in pieces put together
+            const std::size_t next = text.find_first_not_of(" \n", at + 1);
+            const bool pieces = next != std::string::npos && next > at + 1 && text[next] == '"' && text.find('\n', at) < next;
+            if (pieces) text.erase(at, next - at + 1);
+            else ++at;
+        }
+        return text;
+    };
+    for (const auto& entry : std::filesystem::directory_iterator(QILIN_LAUNCHER_SOURCE)) {
+        const std::string name = entry.path().filename().string();
+        if ((!name.ends_with(".cpp") && !name.ends_with(".hpp")) || name.find("test") != std::string::npos) continue;
+        const std::string text = source(entry.path());
+        if (name == "main.cpp") window = text;
+        code += text;
+    }
+    CHECK(window.size() > 10000);
+    // An Xbox game's recompiler, whose words about a disc are in the table too (another project's has its own: not looked for there).
+    const auto recompiler = std::filesystem::path(QILIN_LAUNCHER_SOURCE) / "../../../recomp/src";
+    const std::string identify = source(recompiler / "identify.cpp") + source(recompiler / "xiso.cpp");
+    const bool xbox = identify.find("There's no default.xbe in this folder") != std::string::npos;
+    code += identify;
+
+    std::set<std::string> seen;
+    bool from_recompiler = false;
+    // From the recompiler (identify) and game.txt, or with a number inside.
+    const std::set<std::string_view> elsewhere = {"This is a file, not a folder. Choose the folder that holds default.xbe", "built", "This isn't the", "Can't read the", "is out (this is",
+                                                  "minutes", "hours", "1 minute", "1 hour", "Found discs for 1 game", "0 or",
+                                                  "In full screen", "In a window", "Without sound", "In stereo", "The last time it took",
+                                                  "This Xbox disc image is", "This extracted disc is", "the", "release", "releases", "and", "This disc image's default.xbe is the right one",
+                                                  "Europe", "Japan", "Start with the default settings",
+                                                  "This is a zip archive, not a disc image: unpack it, and choose what was in it",
+                                                  "This is a 7z archive, not a disc image: unpack it, and choose what was in it",
+                                                  "This is a rar archive, not a disc image: unpack it, and choose what was in it", "This is a compressed disc image",
+                                                  "This is an empty file: the copy or download that made it failed",
+                                                  "This is an ordinary CD or DVD image, without an Xbox game partition", "Recompiling the"};
+    for (const LauncherPhrase& phrase : kLauncherPhrases) {
+        const std::string english = with_nouns(phrase.english);
+        if (!seen.insert(english).second) std::printf("twice: %s\n", english.c_str()), ++failures;
+        const auto places = [](std::string_view text) {
+            std::multiset<char> out;
+            for (std::size_t at = next_place(text, 0); at != std::string_view::npos; at = next_place(text, at + 3)) out.insert(text[at + 1]);
+            return out;
+        };
+        for (const char* other : phrase.other) {
+            const std::string_view words = other ? other : "";
+            if (words.empty() || places(words) != places(english) || words.find("{N}") != std::string_view::npos || words.find("{T}") != std::string_view::npos)
+                std::printf("its places differ: %s -> %s\n", english.c_str(), other ? other : "(none)"), ++failures;
+            // Letters the interface's fonts all have: Latin-1 (no curly quotes or dashes).
+            for (const char c : words)
+                if (const auto byte = static_cast<unsigned char>(c); byte > 0xC3) std::printf("a letter beyond Latin-1: %s\n", other), ++failures;
+        }
+        if (english.starts_with("Choose your Xbox disc image")) continue;  // games.sh's hint
+        if (english.starts_with("This Xbox disc image is {0} (")) from_recompiler = true;
+        if (english == "Extracting {0}") from_recompiler = false;
+        if (from_recompiler && !xbox) continue;
+        static const std::regex place("\\{[0-9NT]\\}");
+        const std::string whole = phrase.english;
+        for (std::sregex_token_iterator it(whole.begin(), whole.end(), place, -1), end; it != end; ++it) {
+            std::string piece = it->str();
+            while (!piece.empty() && std::string_view(" .,:()%-").find(piece.back()) != std::string_view::npos) piece.pop_back();
+            while (!piece.empty() && std::string_view(" .,:()%-").find(piece.front()) != std::string_view::npos) piece.erase(0, 1);
+            std::string literal;  // as the source has it
+            for (const char c : piece) literal += c == '\\' ? "\\\\" : c == '"' ? "\\\"" : std::string(1, c);
+            if (code.find(literal) == std::string::npos && !elsewhere.contains(piece))
+                std::printf("not in the launcher any more: %s (%s)\n", piece.c_str(), english.c_str()), ++failures;
+        }
+    }
+
+    // A whole text the window shows, with no phrase for it. (The pattern takes
+    // a text's letters in runs: one by one, MSVC's regex ran out of stack.)
+    static const std::regex shown("(?:\\b(?:Button|SmallButton|big_button|same_line_if_fits|Checkbox|SeparatorText|SetTooltip|wrapped|quiet)\\(|"
+                                  "\\bcoloured\\(k[A-Za-z]+, |\\bTextColored\\(g_quiet, |\\b(?:state|notice|failure|crash_message|more_notice_|update_message_|scan_notice_) = |[?:] )"
+                                  "\"([^\"\\\\]*(?:\\\\.[^\"\\\\]*)*)\"[),; ]");
+    std::size_t texts = 0;
+    for (std::sregex_iterator it(window.begin(), window.end(), shown), end; it != end; ++it) {
+        const std::string text = (*it)[1].str();
+        if (text.find('%') != std::string::npos || !std::regex_search(text, std::regex("^ *[A-Z][a-z]+"))) continue;
+        if ((text.ends_with(' ') && !text.starts_with(' ')) || text.ends_with('(')) continue;  // (put together with what follows)
+        if ((*it)[0].str().front() == '?' || (*it)[0].str().front() == ':') {
+            if (text.find(' ') == std::string::npos && text != "Stop") continue;
+            if (text.ends_with(' ') || text.starts_with(' ') || text.starts_with("Checking ") || text.starts_with("Reading ")) continue;  // a piece
+        }
+        ++texts;
+        if (translate(Language::German, text) == text) std::printf("no translation in launcher_phrases.inc: %s\n", text.c_str()), ++failures;
+    }
+    CHECK(texts > 60);
+
+    CHECK(language_of("de") == Language::German && language_of("fr_CA") == Language::French && language_of("es-419") == Language::Spanish);
+    CHECK(!language_of("") && !language_of("den") && !language_of("ja") && language_of("en") == Language::English);
+    const auto german = [](std::string_view text) { return translate(Language::German, text); };
+    CHECK(translate(Language::English, "Stop") == "Stop");
+    CHECK(german("Stop") == "Anhalten");
+    CHECK(german("Compiling 3 of 120, about 1 hour 5 minutes left") == "Kompilieren: 3 von 120, noch etwa 1 Stunde 5 Minuten");
+    CHECK(german("Recompiling default.xbe into C++: step 1 of 2") == "default.xbe wird in C++ \xC3\xBC" "bersetzt: Schritt 1 von 2");
+    // Sentences by themselves, a value in the middle translated too, and what isn't known left as it is.
+    CHECK(german("The game stopped with exit code 3. Windows couldn't start it: restart the computer and play again.") ==
+          "Das Spiel endete mit Code 3. Windows konnte es nicht starten: den Computer neu starten und noch einmal spielen.");
+    CHECK(german("Something nobody has translated. The update was stopped.") == "Something nobody has translated. Das Update wurde angehalten.");
+    CHECK(german("A {0} in a name") == "A {0} in a name");
+    CHECK(german("Choose your ROM set") == "Choose your ROM set");  // (another project's word: English, not half of each)
+    CHECK(translate(Language::French, "Building the game from your disc. This happens once (and after an update): a few minutes, up to 15 on a slower computer.")
+              .find("quelques minutes") != std::string::npos);
+    // What the recompiler answers to a wrong disc, in one piece: no sentence of it left in English.
+    CHECK(german("This Xbox disc image is Halo (USA, MS-004, version 1), not Grabbed by the Ghoulies. This download supports the USA and Europe releases of "
+                 "Grabbed by the Ghoulies (MS-083).") ==
+          "Dieses Xbox-Disc-Image ist Halo (USA, MS-004, Version 1), nicht Grabbed by the Ghoulies. Dieser Download ist f\xC3\xBCr die Ausgaben USA und "
+          "Europa von Grabbed by the Ghoulies (MS-083).");
+    CHECK(german("Can't open this Xbox disc image: bundles/a.bdl (sector 5, 9 bytes) is outside the image. The image is damaged or cut short: make a new "
+                 "copy of your disc.").find("The ") == std::string::npos);
+    CHECK(german("Extracting my.iso and building the game needs about 5.0 GB free on C:. Make room and choose it again.").find("Extracting") == std::string::npos);
+}
+
+// The window read aloud: what is new, the focused control, a bar's tenths.
+void test_read_aloud() {
+    ReadAloud r;
+    const auto frame = [&r](std::vector<std::string> lines, std::string item, float bar, std::uint64_t now) {
+        r.begin();
+        for (const std::string& line : lines) r.line(line);
+        if (!item.empty()) r.item(item);
+        if (bar >= 0) r.progress(bar, "Compiling");
+        return r.end(now);
+    };
+    CHECK(frame({"Ready"}, "Play", -1, 0).empty());  // (off)
+    r.set(true);
+    auto said = frame({"Ghoulies", "Ready"}, "", -1, 1000);
+    CHECK(said.size() == 1 && said[0].now && said[0].text == "Ghoulies\nReady");
+    said = frame({"Ghoulies", "Ready"}, "  Play  ", -1, 1016);
+    CHECK(said.size() == 1 && !said[0].now && said[0].text == "Play");  // (after the page's own text)
+    CHECK(frame({"Ghoulies", "Ready"}, "Play", -1, 1032).empty());
+    said = frame({"Ghoulies", "Ready"}, "More", -1, 3000);
+    CHECK(said.size() == 1 && said[0].now && said[0].text == "More");
+    // A line that only counts is the same one; a bar is said at each tenth.
+    said = frame({"Building for 1 minute so far."}, "Stop", 0.11f, 4000);
+    CHECK(said.size() == 3 && said[1].text == "11%. Compiling" && said[2].text == "Stop");
+    CHECK(frame({"Building for 2 minutes so far."}, "Stop", 0.19f, 9000).size() == 1);  // (one minute, two minutes)
+    CHECK(frame({"Building for 3 minutes so far."}, "Stop", 0.19f, 9500).empty());
+    said = frame({"Building for 3 minutes so far."}, "Stop", 0.2f, 9600);
+    CHECK(said.size() == 1 && !said[0].now && said[0].text.starts_with("20%"));
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -742,6 +990,7 @@ int main(int argc, char** argv) {
     if (which.empty() || which == "version") test_version();
     if (which.empty() || which == "kit") test_kit();
     if (which.empty() || which == "ios") test_ios();
+    if (which.empty() || which == "words") test_words(), test_read_aloud();
     if (failures) {
         std::printf("%d failed\n", failures);
         return 1;

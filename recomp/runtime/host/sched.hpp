@@ -51,6 +51,15 @@ void pace_until(Clock::time_point t);
 // precise_wait_until returns at once (the clock moves only as the guest
 // does, so a run stays the same frame for frame).
 void precise_wait_until(Clock::time_point t);
+// How long before a wait's end to stop sleeping and look at the clock, from
+// how long it was and how late the last sleep ended: twice that lateness,
+// `least` to 2 ms, taken at once when longer and over some 16 waits when shorter.
+std::chrono::microseconds next_spin(std::chrono::microseconds was, std::chrono::microseconds late, std::chrono::microseconds least);
+// Windows: that spin follows the timer's lateness, as it does elsewhere,
+// rather than being 2 ms whatever happens. For a computer on its battery or
+// a window in the background, with a limit set for it (frame_pacing). A
+// timer suddenly later than it has been ends that one frame late.
+void spare_processor(bool spare);
 // Windows: the process at above-normal priority (QILIN_PRIORITY=normal
 // leaves it), so a busy machine's other programs (a build, say) don't take
 // the processor from the game's threads for seconds: a ready thread at the
@@ -63,6 +72,13 @@ void run_above_background();
 // waking what waits on it, as KeSetEvent with that priority increment.
 void set_event(uint32_t event, int increment);
 bool signal_event_handle(uint32_t handle);
+
+// `work` run on a guest thread at its next preemption point, as an interrupt
+// comes in on the console: how a host thread's result gets into guest memory
+// in order with what the game reads there (on ARM too). Under the scheduler's
+// lock: it may not call the scheduler. One at a time: a second call before it
+// has run stands for both. Not under virtual time, which has no host threads.
+void run_soon(void (*work)());
 
 // A user-mode APC for the calling guest thread (an I/O completion routine),
 // run the next time it waits alertably: as NtQueueApcThread on itself.

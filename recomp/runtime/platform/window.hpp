@@ -44,12 +44,25 @@ public:
     // The drawable area in pixels. Either output may be null.
     void pixel_size(uint32_t* width, uint32_t* height) const;
     bool minimized() const;
+    // Whether the screen may go dark or the computer to sleep by itself:
+    // `on` while the game stands still under its menu, and always while the
+    // window is minimised; else the game keeps the screen on, as a game
+    // played with a controller must.
+    void let_sleep(bool on) { sleep_allowed_ = on; }
+    // Waits until something happens in the window (the next pump has it) or `ms` have gone by.
+    void wait_events(uint32_t ms) const;
+    // Goes up by one as screens come, go or change, or the window moves to another.
+    uint32_t screens_changed() const { return screens_changed_; }
     // The shape (width / height) of the desktop on the display the window is
     // on, or of the main display before there's a window; 0 if unknown.
     float screen_aspect() const;
     // The refresh rate of the screen the window is on, in Hz (0: not known).
     float refresh_rate() const;
     static float main_screen_aspect();
+
+    // The computer runs on its battery (asked of the system at most every ten
+    // seconds: it can take a while; on the events' thread only).
+    static bool on_battery();
 
     // Dispatches this window's events and process-wide events to input
     // and then the hook. The hook can consume keys and buttons. Closing
@@ -60,6 +73,18 @@ public:
     // a few seconds (it lay over the picture for the whole game, in full
     // screen too), and is back as it moves. `on`: kept, for the settings menu.
     void keep_pointer(bool on) { keep_pointer_ = on; }
+    // The mouse held in the window and unseen, its movement alone reported
+    // (the settings' mouse_stick, while the game plays and has the focus).
+    void hold_mouse(bool on);
+    // The screens by name, the one the window is on in *current (-1: not
+    // known), for the settings menu; none where there's no choice (phones).
+    std::vector<std::string> screens(int* current) const;
+    bool move_to_screen(int index);  // by screens' order; full screen stays full screen there
+    // The window made to hold a picture `aspect` wide in whole multiples of
+    // the game's 480 lines, without bars round it. most_multiples: how many
+    // fit on its screen beside the taskbar (0: not one).
+    uint32_t most_multiples(float aspect) const;
+    bool size_to_picture(uint32_t multiples, float aspect);
     bool fullscreen() const;
     bool set_fullscreen(bool on);  // false if the system refused (logged)
     // F11 or Alt+Enter switched full screen since the last call: true once,
@@ -95,6 +120,8 @@ private:
     ::SDL_Window* window_ = nullptr;
     bool quit_ = false;
     bool keep_pointer_ = false;
+    bool sleep_allowed_ = false;
+    uint32_t screens_changed_ = 0;
     uint64_t pointer_until_ = 0;  // SDL's milliseconds: the pointer shows until then
     bool fullscreen_switched_ = false, fullscreen_asked_ = false;  // (take_fullscreen_switch)
     std::function<void(bool)> on_held_;

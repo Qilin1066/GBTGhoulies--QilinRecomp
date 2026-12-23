@@ -5,6 +5,8 @@
 #include <cctype>
 #include <array>
 #include <chrono>
+#include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <fstream>
 #include <functional>
@@ -28,6 +30,7 @@
 #include "kit_text.hpp"
 #include "platform.hpp"
 #include "process.hpp"
+#include "profile_redaction.hpp"
 
 #ifndef QILIN_LAUNCHER_VERSION
 #define QILIN_LAUNCHER_VERSION "unknown"
@@ -43,6 +46,7 @@ namespace {
 std::string definition_name(const Kit& kit) { return kit.one_of_several() ? "kit/games/" + show(kit.definition.filename()) : "kit/game.txt"; }
 
 constexpr const char* kSeeLog = " The details are in build.log (Show build.log opens it).";
+constexpr const char* kTaken = " An antivirus has probably taken it: in its settings, leave this folder alone, then try again.";
 
 // A game.txt command as a Command: the program first (a relative one is in
 // the kit), run in work/.
@@ -142,7 +146,8 @@ void FileDigests::save() const {
     (void)write_file(file_, text);
 }
 
-std::expected<std::string, std::string> build_input_identity(const fs::path& input, const std::atomic<bool>* cancel, FileDigests* digests) {
+std::expected<std::string, std::string> build_input_identity(const fs::path& input, const std::atomic<bool>* cancel, FileDigests* digests,
+                                                             std::atomic<std::uint64_t>* read) {
     if (input.empty()) return std::unexpected("No build input was specified.");
     std::error_code ec;
     const auto root = fs::weakly_canonical(long_path(input), ec);
@@ -156,7 +161,7 @@ std::expected<std::string, std::string> build_input_identity(const fs::path& inp
         fingerprint.add(digest);
     };
     const auto add_file = [&](std::string_view name, const fs::path& path) -> std::expected<void, std::string> {
-        const auto digest = digests ? digests->digest(path, cancel) : sha256_file(path, cancel);
+        const auto digest = digests ? digests->digest(path, cancel) : sha256_file(path, cancel, read);
         if (!digest) return std::unexpected(digest.error());
         add_digest(name, *digest);
         return {};
@@ -302,16 +307,21 @@ unsigned memory_job_limit(unsigned jobs, std::uint64_t available, std::uint64_t 
     return static_cast<unsigned>(std::clamp<std::uint64_t>(available / each, 1, jobs));
 }
 
-std::uintmax_t size_under(const fs::path& root) {
-    std::uintmax_t total = 0;
-    std::error_code ec;
-    for (fs::recursive_directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
-        std::error_code file_error;
-        if (!it->is_regular_file(file_error)) continue;
-        const auto size = it->file_size(file_error);
-        if (!file_error) total += size;
-    }
-    return total;
+// How many compilers may run at once, now that `finished` of them (the
+// largest files' first) have shown what they need: game.txt's figure is a
+// guess for the worst, and on a computer with little memory it left most of
+// the cores idle. Never fewer than that guess gave (`fit`); a quarter more
+// than the most seen is kept for each, and the first full set must be done.
+unsigned measured_job_limit(unsigned jobs, unsigned fit, std::size_t finished, std::uint64_t available, std::uint64_t peak) {
+    if (finished < fit || !peak || !available) return fit;
+    const std::uint64_t each = std::max<std::uint64_t>(peak + peak / 4, std::uint64_t{64} << 20);
+    return static_cast<unsigned>(std::clamp<std::uint64_t>(available / each, fit, jobs));
+}
+
+// "1 min 20 s" since `start` (awake_ms), for the log.
+std::string took(std::int64_t start) {
+    const std::int64_t seconds = (awake_ms() - start + 500) / 1000;
+    return (seconds >= 60 ? std::to_string(seconds / 60) + " min " : std::string()) + std::to_string(seconds % 60) + " s";
 }
 
 // This process and thread: two launchers may share one object cache (two
@@ -328,14 +338,43 @@ std::string unique_suffix() {
 
 }  // namespace
 
+std::optional<double> BuildProgress::time_left() const {
+    if (stage != Stage::Compiling || !compile_started) return std::nullopt;
+    return compile_time_left(compiled_bytes, compile_bytes, static_cast<double>(compiler_ms) / 1000.0, compilers,
+                             static_cast<double>(awake_ms() - compile_started) / 1000.0);
+}
+
+std::uintmax_t folder_size(const fs::path& root) {
+    std::uintmax_t total = 0;
+    std::error_code ec;
+    for (fs::recursive_directory_iterator it(long_path(root), ec), end; !ec && it != end; it.increment(ec)) {
+        std::error_code file_error;
+        if (!it->is_regular_file(file_error)) continue;
+        const auto size = it->file_size(file_error);
+        if (!file_error) total += size;
+    }
+    return total;
+}
+
+namespace {
+// The home folder's path left out, the account's name with it: "Show
+// build.log" opens the file itself, and players attach it as it is.
+std::string for_the_log(std::string text) {
+    static const ProfileRedaction privacy;
+    privacy.redact(text);
+    return text;
+}
+}  // namespace
+
 void BuildLog::line(std::string_view text) {
+    const std::string shown = for_the_log(std::string(text));
     const std::lock_guard lock(mutex_);
-    file_ << text << "\r\n";
+    file_ << shown << "\r\n";
     file_.flush();
 }
 
 void BuildLog::tool(const Command& command, const fs::path& output, std::string_view result) {
-    const std::string text = "> " + describe_command(command);
+    const std::string text = for_the_log("> " + describe_command(command));
     // At most its first 4 MiB (a compiler's first errors are what matter): a
     // tool that prints gigabytes would otherwise be read into memory whole.
     constexpr std::size_t kMost = std::size_t{4} << 20;
@@ -354,6 +393,8 @@ void BuildLog::tool(const Command& command, const fs::path& output, std::string_
     }
     std::error_code ec;
     fs::remove(output, ec);
+    printed = for_the_log(std::move(printed));
+    const std::string ended = for_the_log(std::string(result));
     const std::lock_guard lock(mutex_);
     file_ << text << "\r\n";
     if (!printed.empty()) {
@@ -361,7 +402,7 @@ void BuildLog::tool(const Command& command, const fs::path& output, std::string_
         if (printed.back() != '\n') file_ << "\r\n";
     }
     if (more) file_ << "(" << more << " more bytes of its output left out)\r\n";
-    if (!result.empty()) file_ << "(" << result << ")\r\n";
+    if (!ended.empty()) file_ << "(" << ended << ")\r\n";
     file_.flush();
 }
 
@@ -406,7 +447,8 @@ void trim_cache(const fs::path& cache_folder, std::uintmax_t keep) {
 std::string show_bytes(std::uintmax_t bytes) {
     char text[32];
     if (bytes >= (1ull << 30)) std::snprintf(text, sizeof text, "%.1f GB", static_cast<double>(bytes) / (1ull << 30));
-    else std::snprintf(text, sizeof text, "%.0f MB", static_cast<double>(bytes) / (1ull << 20));
+    else if (bytes >= (1ull << 20)) std::snprintf(text, sizeof text, "%.0f MB", static_cast<double>(bytes) / (1ull << 20));
+    else std::snprintf(text, sizeof text, "%.0f KB", std::ceil(static_cast<double>(bytes) / 1024));  // (a little isn't "0 MB")
     return text;
 }
 
@@ -445,6 +487,7 @@ std::string disk_full_note(const fs::path& work, const fs::path& tool_log) {
 // Whether a compiler that failed ran out of memory: its log says so (Clang's
 // and GCC's words, or their report of the system killing a part of them), or
 // how it ended does (SIGKILL; Windows: no quota or commit left).
+constexpr const char* kNoMemory = " This computer ran out of memory: close other programs, then try again.";
 bool out_of_memory(const fs::path& tool_log, unsigned long code) {
 #if defined(_WIN32)
     if (code == 0xC0000017ul || code == 0xC000012Dul) return true;
@@ -456,6 +499,15 @@ bool out_of_memory(const fs::path& tool_log, unsigned long code) {
     return std::ranges::any_of(std::array{"out of memory", "outofmemory", "bad_alloc", "cannot allocate memory", "not enough memory",
                                           "paging file is too small", "execute command: killed", "killed signal terminated"},
                                [&](const char* words) { return said.contains(words); });
+}
+
+// Whether a program ended by a crash, not by its own word.
+bool crashed(unsigned long code) {
+#if defined(_WIN32)
+    return code >= 0xC0000000ul;
+#else
+    return code > 128 && code != 128 + 9 && code != 128 + 15;
+#endif
 }
 
 std::expected<std::string, std::string> build_identity(const Kit& kit) {
@@ -611,14 +663,18 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
     // The cache key: each source's text and everything else that decides its
     // object: the target (this computer's CPU, or another system's), the
     // flags, the compiler, the lifted headers and the kit's headers.
-    std::string common = "object-cache-v4";
+    std::string common = "object-cache-v5";
     const auto key_part = [&](std::string_view value) {
         common += std::to_string(value.size());
         common += ':';
         common += value;
     };
     key_part(job.target);
-    key_part(show(job.compiler));
+    // (A compiler in the toolchain by its place there: its contents are hashed
+    // below, and the whole path made every object miss once the download's
+    // folder was moved or renamed, or a new download unpacked beside it.)
+    const fs::path in_toolchain = job.toolchain.empty() ? fs::path() : job.compiler.lexically_relative(job.toolchain);
+    key_part(in_toolchain.empty() || *in_toolchain.begin() == ".." ? show(job.compiler) : "toolchain/" + show(in_toolchain));
     const auto compiler_content = sha256_file(job.compiler, &cancel);
     if (cancel) return stopped();
     if (!compiler_content) return std::unexpected("Can't fingerprint the compiler: " + compiler_content.error() + "." + job.see_log);
@@ -736,7 +792,26 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
                 }
             }
         }
+        const unsigned cores = static_cast<unsigned>(
+            std::min<std::size_t>(job.jobs ? jobs : std::max(1u, std::thread::hardware_concurrency()), misses.size()));
         jobs = static_cast<unsigned>(std::min<std::size_t>(jobs, misses.size()));
+        // `jobs` run at first; when the first of them have shown that they need
+        // less memory than game.txt allows for, up to `cores` (measured_job_limit).
+        const unsigned fit = jobs;
+        const std::uint64_t room = job.jobs ? 0 : available_memory();
+        std::mutex turn_mutex;
+        std::condition_variable turn;
+        unsigned limit = fit, running = 0;    // (with turn_mutex)
+        std::size_t finished = 0;             // (with turn_mutex)
+        std::uint64_t most_memory = 0;        // (with turn_mutex)
+        const std::int64_t started = awake_ms();
+        std::uint64_t bytes = 0;
+        for (const Source* s : misses) bytes += s->size;
+        progress.compile_bytes = bytes;
+        progress.compiled_bytes = 0;
+        progress.compiler_ms = 0;
+        progress.compilers = jobs;
+        progress.compile_started = started;
         std::atomic<std::size_t> next{0};
         std::atomic<bool> broken{false};
         std::mutex error_mutex;
@@ -744,14 +819,35 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
         // Files whose compiler ran out of memory beside the others: compiled
         // again after them, one at a time, with the memory to itself.
         std::vector<const Source*> starved;
-        std::atomic<bool> alone{jobs == 1};
+        std::atomic<bool> alone{cores == 1};
         const auto worker = [&] {
             for (;;) {
                 if (broken || cancel) return;
+                {
+                    std::unique_lock lock(turn_mutex);
+                    turn.wait(lock, [&] { return running < limit || broken || cancel || next >= misses.size(); });
+                    if (broken || cancel) return;
+                    ++running;
+                }
+                // Its turn passes on however this file ends.
+                struct Turn {
+                    std::mutex& mutex;
+                    std::condition_variable& changed;
+                    unsigned& running;
+                    ~Turn() {
+                        {
+                            const std::lock_guard lock(mutex);
+                            --running;
+                        }
+                        changed.notify_all();
+                    }
+                } const my_turn{turn_mutex, turn, running};
                 const std::size_t i = next++;
                 if (i >= misses.size()) return;
                 const Source& s = *misses[i];
-                bool no_memory = false;
+                bool no_memory = false, odd_end = false;
+                std::uint64_t peak = 0;
+                const std::int64_t compile_start = awake_ms();
                 const fs::path object = obj / from_utf8(s.stem + ".o");
                 std::error_code rm;
                 std::string disk_full;  // read from the compiler's output before the log takes it
@@ -765,27 +861,51 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
                     Command cc = compiler_tool(job.cxxflags, job.logs / ("compile-" + std::to_string(s.index) + ".log"));
                     cc.low_priority = true;
                     cc.args.insert(cc.args.end(), {"-c", job.gen + "/" + s.name, "-o", job.obj + "/" + s.stem + ".o"});
-                    const auto result = run(cc);
+                    const auto result = run(cc, &peak);
                     if (!result || *result != 0) disk_full = disk_full_note(work, cc.out);
                     no_memory = result && *result != 0 && disk_full.empty() && out_of_memory(cc.out, *result);
+                    odd_end = disk_full.empty() && !no_memory && (!result || crashed(*result));
                     log.tool(cc, cc.out, result ? describe_exit(*result) : result.error());
                     return result;
                 }();
                 if (!code || *code != 0 || !nonempty_file(object)) {
                     if (cancel) return;
                     const std::lock_guard lock(error_mutex);
-                    if (no_memory && !alone) {
-                        log.line("Out of memory: " + s.name + " is compiled again on its own after the others.");
+                    // (A compiler that crashed or couldn't start, once, too: an antivirus looking at it, a computer short of something.)
+                    if ((no_memory || odd_end) && !alone && starved.size() < 8) {
+                        // (And no more at once than the first guess allowed.)
+                        if (no_memory) {
+                            const std::lock_guard turns(turn_mutex);
+                            limit = std::min(limit, fit);
+                            progress.compilers = limit;
+                            most_memory = UINT64_MAX / 2;
+                        }
+                        log.line((no_memory ? "Out of memory: " : "The compiler didn't run to its end: ") + s.name + " is compiled again on its own after the others.");
                         starved.push_back(&s);
                         continue;
                     }
                     if (!broken.exchange(true)) {
                         const std::string reason = !code ? code.error() : *code != 0 ? describe_exit(*code) : "the compiler produced no object";
                         error = "Compiling " + s.name + " failed (" + reason + ")." + disk_full +
-                                (no_memory ? " This computer ran out of memory: close other programs, then try again." : "") + job.see_log;
+                                (no_memory ? kNoMemory : "") + job.see_log;
                     }
                     return;
                 }
+                {
+                    const std::lock_guard turns(turn_mutex);
+                    ++finished;
+                    most_memory = std::max(most_memory, peak);
+                    if (!job.jobs && !alone) {
+                        const unsigned now = measured_job_limit(cores, limit, finished, room, most_memory);
+                        if (now > limit) {
+                            log.line("Compiling " + std::to_string(now) + " at a time: the largest compiler needed " + show_bytes(most_memory) + ".");
+                            limit = now;
+                            progress.compilers = now;
+                        }
+                    }
+                }
+                progress.compiler_ms += static_cast<std::uint64_t>(std::max<std::int64_t>(0, awake_ms() - compile_start));
+                progress.compiled_bytes += s.size;
                 // Into the cache: written beside, then renamed, so a half-written object is never taken.
                 // A failure costs only a recompile next time, but is logged: a cache that never fills
                 // otherwise just looks like slow builds.
@@ -810,9 +930,10 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
         };
         // std::thread, joined here: the Intel Macs' Apple Clang has no std::jthread.
         std::vector<std::thread> pool;
-        pool.reserve(jobs);
+        const unsigned threads = alone ? 1 : cores;
+        pool.reserve(threads);
         std::error_code worker_error;
-        for (unsigned j = 0; j < jobs; ++j) {
+        for (unsigned j = 0; j < threads; ++j) {
             try {
                 pool.emplace_back(worker);
             } catch (const std::system_error& e) {
@@ -829,8 +950,13 @@ std::expected<std::vector<std::string>, std::string> compile_lifted(const Compil
             misses = std::exchange(starved, {});
             next = 0;
             alone = true;
+            limit = 1;
+            progress.compilers = 1;
             worker();
         }
+        if (!cancel && !broken)
+            log.line("Compiled " + std::to_string(finished) + (finished == 1 ? " file in " : " files in ") + took(started) + ", up to " + std::to_string(limit) + " at a time" +
+                     (most_memory && most_memory < UINT64_MAX / 2 ? "; the largest compiler used " + show_bytes(most_memory) : std::string()) + ".");
         if (cancel) return std::unexpected(std::string("The build was stopped."));
         if (broken) return std::unexpected(error);
     }
@@ -941,7 +1067,13 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
     progress.done = 0;
     progress.total = 0;
     progress.cached = 0;
+    progress.compile_bytes = 0;
+    progress.compiled_bytes = 0;
+    progress.compiler_ms = 0;
+    progress.compile_started = 0;
+    progress.seconds = 0;
     progress.shaders = ShaderPreparation::NotRequested;
+    const StayAwake awake;
     if (cancel) return std::unexpected(std::string("The build was stopped."));
     std::error_code ec;
     const fs::path& work = kit.work;
@@ -952,6 +1084,13 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
     if (!log.ok()) return std::unexpected("Can't write " + show(kit.build_log()) + ". Is the drive full or read-only?");
     log.line(kit.title + " QilinRecomp " + kit.version + " (launcher " QILIN_LAUNCHER_VERSION ")");
     log.line(capitalised(kit.input_noun) + ": " + show(input));
+    {
+        // What a report of a slow or failed build needs to know about the computer.
+        const fs::space_info disk = fs::space(work, ec);
+        log.line("This computer: " + std::to_string(std::max(1u, std::thread::hardware_concurrency())) + " cores (" + host_architecture() + "), " +
+                 show_bytes(available_memory()) + " of memory free, " + (ec ? std::string("?") : show_bytes(disk.available)) + " free on the disk.");
+    }
+    const std::int64_t build_start = awake_ms();
     const auto failed = [&](std::string message) -> std::unexpected<std::string> {
         log.line("Stopped: " + message);
         return std::unexpected(std::move(message));
@@ -981,7 +1120,7 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
     // Room for gen/, obj/ and the game (less what an earlier build left there).
     const fs::space_info space = fs::space(work, ec);
     if (!ec) {
-        const std::uintmax_t have = size_under(work / "gen") + size_under(work / "obj");
+        const std::uintmax_t have = folder_size(work / "gen") + folder_size(work / "obj");
         const std::uintmax_t want = options.need_bytes.value_or(kit.build_space_mb << 20);
         const std::uintmax_t need = want > have ? want - have : 0;
         if (space.available < need)
@@ -995,6 +1134,8 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
     // objects come from the cache.)
     progress.stage = Stage::Recompiling;
     progress.total = static_cast<int>(kit.steps.size());
+    log.line("Checked in " + took(build_start) + ".");
+    const std::int64_t lift_start = awake_ms();
     for (std::size_t i = 0; i < kit.steps.size(); ++i) {
         const auto command = kit_command(kit, kit.steps[i], input, work / "logs" / ("step-" + std::to_string(i + 1) + ".log"));
         if (!command)
@@ -1019,6 +1160,7 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
         const auto marker = read_file(work / "gen" / "lift-game.txt", 4096);
         if (!marker || trim(*marker) != kit.game) return failed("The recompiler didn't complete a lift for " + kit.title + "." + kSeeLog);
     }
+    log.line("Recompiled in " + took(lift_start) + ".");
     progress.done = 0;
     progress.total = 0;
 
@@ -1082,6 +1224,7 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
 
     // Link.
     progress.stage = Stage::Linking;
+    const std::int64_t link_start = awake_ms();
     const fs::path linked = work / "obj" / from_utf8(kit.exe);  // moved to work/<exe> below
     settled([&] {
         ec.clear();
@@ -1101,9 +1244,12 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
         log.tool(link, link.out, code ? describe_exit(*code) : code.error());
         if (cancel) return stopped();
         if (!code || *code != 0 || !nonempty_file(linked)) {
+            if (code && *code == 0 && disk_full.empty()) return failed("The game was put together, but its program is gone again." + std::string(kTaken) + kSeeLog);
             const std::string reason = !code ? code.error() : *code != 0 ? describe_exit(*code) : "the linker produced no executable";
-            return failed("Linking the game failed (" + reason + ")." + disk_full + kSeeLog);
+            return failed("Linking the game failed (" + reason + ")." + disk_full +
+                          (code && disk_full.empty() && out_of_memory(link.out, *code) ? kNoMemory : "") + kSeeLog);
         }
+        log.line("Linked in " + took(link_start) + ".");
     }
 
     // (what hasn't changed since it was read above, by its stamp, isn't read again)
@@ -1164,8 +1310,14 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
     }
     digests.save();  // the next start needn't read the disc again
     trim_cache(kit.cache(), options.cache_bytes.value_or(kit.cache_mb << 20));
-    log.line("Built " + kit.exe + ": " + std::to_string(progress.cached.load()) + " of " + std::to_string(progress.total.load()) +
-             " files from the cache.");
+    // The objects are in the cache, which the next build takes them from: a second copy of them all only takes room.
+    fs::remove_all(long_path(work / "obj"), ec);
+    log.line("Built " + kit.exe + " in " + took(build_start) + ": " + std::to_string(progress.cached.load()) + " of " +
+             std::to_string(progress.total.load()) + " files from the cache.");
+    progress.seconds = std::max<std::int64_t>((awake_ms() - build_start + 500) / 1000, 1);
+    // What a whole build takes here, for the next one (not one the cache did most of).
+    if (progress.cached * 10 <= progress.total)
+        (void)write_file(kit.user / "launcher-build-time.txt", std::to_string(progress.seconds.load()) + "\n");
     if (kit.prepare_shaders && options.prepare_shaders) {
         progress.stage = Stage::PreparingShaders;
         progress.shaders = prepare_shaders(kit, input, options, cancel, log);

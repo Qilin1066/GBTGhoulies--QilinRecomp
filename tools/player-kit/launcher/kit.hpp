@@ -104,6 +104,12 @@ struct Kit {
     bool library_scan = false;     // library_scan = 1: "Scan a folder for discs" (qilin library) in a list
     bool crash_report = false;     // crash_report = 1: "Save crash report" when the game stops with an error
     std::string crash_captures;    // where the game keeps its captures (F9), relative to its data folder
+    // identify_images = 1 (with extract_disc_images): identify reads a disc image too, so a wrong
+    // one, or a file that is none, is said before it is hashed and unpacked (refused_image).
+    bool identify_images = false;
+    bool saves_commands = false;   // saves_commands = 1: the game has --list-saves, --export-saves, --import-saves and --restore-saves
+    std::string run_options;       // run_options: the More page's switches for the game's options (parse_run_options)
+    std::string run_once;          // run_once: the same, each a button that starts the game with it once
     bool ios = true;               // ios = 0: no "Play on iPad" for this game
     bool data_beside = false;      // data_folder = beside: Windows keeps data/<game> beside the launcher
     // Commands, as game.txt has them (placeholders and all; build.hpp runs them).
@@ -183,7 +189,9 @@ std::expected<std::string, std::string> read_file(const std::filesystem::path& p
 std::optional<std::filesystem::path> read_remembered_disc(const Kit& kit);
 // Written to a temporary file beside it, then renamed over it.
 std::expected<void, std::string> write_file(const std::filesystem::path& path, std::string_view text);
-std::expected<std::string, std::string> sha256_file(const std::filesystem::path& path, const std::atomic<bool>* cancel = nullptr);
+// `read`: counts the bytes as they are read, for a bar.
+std::expected<std::string, std::string> sha256_file(const std::filesystem::path& path, const std::atomic<bool>* cancel = nullptr,
+                                                    std::atomic<std::uint64_t>* read = nullptr);
 // The last `lines` lines of a text file ("" if it's missing).
 std::string tail(const std::filesystem::path& path, int lines);
 

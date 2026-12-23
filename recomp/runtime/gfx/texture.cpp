@@ -4,6 +4,7 @@
 #include <bit>
 #include <cstring>
 
+#include "bc7.hpp"
 #include "strf.hpp"
 
 namespace qilin::gfx {
@@ -69,9 +70,8 @@ FormatInfo format_info(uint32_t code) {
     }
 }
 
-uint8_t expand(uint32_t v, uint32_t bits) { return uint8_t(bits == 1 ? (v ? 255 : 0) : (v * 255 + ((1u << bits) - 1) / 2) / ((1u << bits) - 1)); }
-
-// expand's values for 4, 5 and 6 bits, looked up rather than divided for each texel.
+// A channel of 4, 5 or 6 bits as 8, rounded to the nearest: looked up rather
+// than divided for each texel (or each colour of a DXT block).
 template <uint32_t Bits>
 struct Expanded {
     uint8_t v[1u << Bits];
@@ -203,7 +203,7 @@ DecodeTexels decoder(Kind k) {
 void dxt_colors(const uint8_t* b, uint8_t out[16][4], bool dxt1) {
     const uint32_t c0 = uint32_t(b[0]) | uint32_t(b[1]) << 8, c1 = uint32_t(b[2]) | uint32_t(b[3]) << 8;
     uint8_t pal[4][4];
-    auto rgb = [](uint32_t c, uint8_t* o) { o[0] = expand(c >> 11, 5), o[1] = expand(c >> 5 & 63, 6), o[2] = expand(c & 31, 5), o[3] = 255; };
+    auto rgb = [](uint32_t c, uint8_t* o) { o[0] = k5.v[c >> 11], o[1] = k6.v[c >> 5 & 63], o[2] = k5.v[c & 31], o[3] = 255; };
     rgb(c0, pal[0]);
     rgb(c1, pal[1]);
     if (c0 > c1 || !dxt1) {
@@ -225,7 +225,7 @@ void dxt_block(Kind k, const uint8_t* b, uint8_t out[16][4]) {
     if (k == Kind::Dxt1) return dxt_colors(b, out, true);
     dxt_colors(b + 8, out, false);
     if (k == Kind::Dxt3) {
-        for (int i = 0; i < 16; ++i) out[i][3] = expand(b[i / 2] >> (4 * (i & 1)) & 15, 4);
+        for (int i = 0; i < 16; ++i) out[i][3] = k4.v[b[i / 2] >> (4 * (i & 1)) & 15];
     } else {
         const uint32_t a0 = b[0], a1 = b[1];
         uint8_t a[8] = {uint8_t(a0), uint8_t(a1)};
@@ -263,10 +263,10 @@ size_t TextureData::level_bytes(uint32_t l) const {
 bool TextureData::has_complete_data() const {
     if (!width || !height || !depth || !levels || levels > uint32_t(std::bit_width(std::max({width, height, depth}))) ||
         (faces != 1 && faces != 6) || (faces == 6 && (depth != 1 || width != height)) ||
-        blocks > Blocks::Bc3 || rgba.size() % faces != 0)
+        blocks > Blocks::Bc7 || texels().size() % faces != 0)
         return false;
 
-    size_t remaining = rgba.size() / faces;
+    size_t remaining = texels().size() / faces;
     const size_t bytes_per_unit = blocks == Blocks::None ? 4 : blocks == Blocks::Bc1 ? 8 : 16;
     for (uint32_t l = 0; l < levels; ++l) {
         const size_t w = level_width(l), h = level_height(l), d = level_depth(l);
@@ -291,6 +291,7 @@ bool shrink_to_fit(TextureData& t, uint32_t max_size) {
     if (!max_size || (t.width <= max_size && t.height <= max_size) || t.faces != 1 || t.depth != 1 || t.blocks != Blocks::None ||
         !t.has_complete_data())
         return false;
+    if (t.owner) t.rgba.assign(t.borrowed.begin(), t.borrowed.end()), t.borrowed = {}, t.owner.reset();
     while (t.levels > 1 && (t.width > max_size || t.height > max_size)) {
         t.rgba.erase(t.rgba.begin(), t.rgba.begin() + std::ptrdiff_t(t.level_bytes(0)));
         t.width = t.level_width(1), t.height = t.level_height(1);
@@ -379,6 +380,16 @@ TextureData texture_blocks(const TextureShape& s, const uint8_t* data) {
     const size_t guest_face = s.cube ? (face_bytes + 127) & ~size_t(127) : face_bytes;
     for (uint32_t f = 0; f < t.faces; ++f) std::memcpy(t.rgba.data() + face_bytes * f, data + guest_face * f, face_bytes);
     return t;
+}
+
+void decode_bc7(const uint8_t* blocks, uint32_t w, uint32_t h, uint8_t* rgba) {
+    for (uint32_t y = 0; y < h; y += 4)
+        for (uint32_t x = 0; x < w; x += 4, blocks += 16) {
+            uint8_t px[16][4];
+            bc7::decode(blocks, px);
+            for (uint32_t r = 0; r < 4 && y + r < h; ++r)
+                std::memcpy(rgba + (size_t(y + r) * w + x) * 4, px[r * 4], size_t(std::min(4u, w - x)) * 4);
+        }
 }
 
 TextureData decode_texture(const TextureShape& s, const uint8_t* data, const uint8_t* palette) {

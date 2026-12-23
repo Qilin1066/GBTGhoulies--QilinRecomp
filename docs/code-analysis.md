@@ -1,6 +1,6 @@
 # default.xbe — code analysis
 
-Tools: `tools/disasm.py` (section dump + GNU objdump), `tools/analyze.py` (function discovery, call graph, kernel call sites), `tools/profile.py` (instruction-set profile). Raw outputs in `analysis/`.
+Tools: `tools/analysis/disasm.py` (section dump + GNU objdump), `tools/analysis/analyze.py` (function discovery, call graph, kernel call sites), `tools/analysis/profile.py` (instruction-set profile). Raw outputs in `analysis/`.
 
 Method: linear-sweep disassembly; function starts = entry point + direct call targets + code after `ret`/`jmp` + int3/nop padding + pointers from `.rdata`/`.data` into code. Counts are a first pass; a recursive-descent pass (needed for the lifter anyway) will tighten them.
 
@@ -50,7 +50,7 @@ Elsewhere: **BINK has 1,743 MMX instructions** (YUV→RGB blitters). The Rare li
 - `demand/*`: small per-asset records including XACT sound bank names.
 - `bundles/*.bnl`: header + **zlib-compressed** payload (matches the zlib in the Rare libs).
 
-## Pass 2: recursive-descent control flow (`tools/cfg.py`, LLVM 18 disassembler via `tools/x86dec.py`)
+## Pass 2: recursive-descent control flow (`tools/analysis/cfg.py`, LLVM 18 disassembler via `tools/analysis/x86dec.py`)
 - **9,402 functions, 530,764 instructions** across all code sections.
 - **`.text` coverage: 97.7% of non-padding bytes decoded as reachable code.** Of the game region's remaining gaps, most are switch-table data and MSVC multi-byte NOP padding; about 24 KB is unexplained (code reached only through pointers we don't yet resolve, plus inline data).
 - **556 switch jump tables resolved** (317 bounded by `cmp`, 193 via `cmp` + byte index table, 46 heuristic), 3,364 case targets.

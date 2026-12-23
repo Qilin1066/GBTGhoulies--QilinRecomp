@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write   # the release's download
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -63,7 +63,11 @@ jobs:
           echo "QILIN_ANDROID_BUILD=/mnt/build-android" >> "$GITHUB_ENV"
       - name: Version
         run: |
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then version="${GITHUB_REF_NAME#v}"
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            version="${GITHUB_REF_NAME#v}"
+            # A release's tag is the version CMake builds in (qilin --version), as the other downloads' workflows check.
+            cmake_version="$(sed -nE 's/^project\([^ ]+ VERSION ([0-9]+\.[0-9]+\.[0-9]+) .*/\1/p' CMakeLists.txt)"
+            [[ "$version" == "$cmake_version" ]] || { echo "::error::Tag $GITHUB_REF_NAME and CMakeLists.txt's version ($cmake_version) disagree"; exit 1; }
           else version="$(git describe --tags --always --match 'v*')"; version="${version#v}"; fi
           echo "VERSION=$version" >> "$GITHUB_ENV"
       - name: Release key
@@ -121,6 +125,8 @@ jobs:
 
   release:
     needs: [apk, emulator]
+    permissions:
+      contents: write   # the release's download
     if: startsWith(github.ref, 'refs/tags/v')
     timeout-minutes: 60
     runs-on: ubuntu-24.04
@@ -134,5 +140,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           # The Windows download's workflow makes the release: wait for it.
-          for i in $(seq 1 60); do gh release view "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1 && break; sleep 30; done
+          found=
+          for i in $(seq 1 60); do gh release view "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1 && { found=1; break; }; sleep 30; done
+          [ -n "$found" ] || { echo "::error::No release $GITHUB_REF_NAME after half an hour: see the Windows, Linux and macOS downloads' runs, then run this job again"; exit 1; }
           gh release upload "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --clobber apk/*-android.apk

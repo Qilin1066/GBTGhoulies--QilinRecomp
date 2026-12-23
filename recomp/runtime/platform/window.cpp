@@ -4,6 +4,7 @@
 #include "input.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <limits>
 #include <utility>
@@ -113,8 +114,20 @@ bool start_video(std::string* error) {
     if (g_sdl_video) return true;
     SDL_SetMainReady();
     SDL_SetHint(SDL_HINT_APP_NAME, "Grabbed by the Ghoulies");
+#if defined(__linux__) && !defined(__ANDROID__)
+    // The launcher's menu entry (shortcut_posix.cpp), by its file's name: the
+    // desktop finds the window's icon by it, and groups the two in its dock.
+    SDL_SetAppMetadataProperty(SDL_PROP_APP_METADATA_IDENTIFIER_STRING, "qilinrecomp-ghoulies");
+#endif
+#if defined(__APPLE__) && !defined(QILIN_IOS)
+    SDL_SetHint(SDL_HINT_QUIT_ON_LAST_WINDOW_CLOSE, "0");  // the close alone ends the game: pump() minds which it was
+#endif
 #if defined(__ANDROID__)
     SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");  // Back opens the settings menu (menu.cpp), never leaves the game
+    // A television's remote control as a keyboard: its arrows and its middle
+    // button (Enter) work the settings menu. As a controller, SDL's default,
+    // it took port 1, and the player's own controller played as the second.
+    SDL_SetHint(SDL_HINT_TV_REMOTE_AS_JOYSTICK, "0");
 #endif
     if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) {
         if (error) *error = std::string("can't start SDL's video: ") + SDL_GetError();
@@ -206,7 +219,10 @@ std::unique_ptr<Window> Window::create(const std::string& title, uint32_t width,
     // there are now allow; full screen on the screen it was on.
     int x0 = int(SDL_WINDOWPOS_UNDEFINED), y0 = x0;
 #if defined(__ANDROID__)
-    (void)place_file;  // (the whole screen, always)
+    // The whole screen, always: without SDL's full screen Android's status and
+    // navigation bars lay over the game.
+    (void)place_file;
+    if (!hidden) flags |= SDL_WINDOW_FULLSCREEN;
 #else
     if (!hidden && !place_file.empty()) {
         w->place_file_ = place_file;
@@ -238,6 +254,19 @@ std::unique_ptr<Window> Window::create(const std::string& title, uint32_t width,
         return nullptr;
     }
     SDL_SetWindowMinimumSize(w->window_, 160, 120);
+#if !defined(_WIN32) && !defined(__ANDROID__) && SDL_VERSION_ATLEAST(3, 4, 0)
+    // The kit's icon (Windows: in the program): the launcher names it, else
+    // it is beside the work folder the game was built in.
+    if (!hidden) {
+        const char* const named = SDL_getenv("QILIN_ICON");
+        const char* const base = SDL_GetBasePath();
+        const std::string file = named && *named ? std::string(named) : std::string(base ? base : "") + "../kit/icon.png";
+        if (SDL_Surface* icon = SDL_LoadPNG(file.c_str())) {
+            SDL_SetWindowIcon(w->window_, icon);
+            SDL_DestroySurface(icon);
+        }
+    }
+#endif
     w->pointer_until_ = SDL_GetTicks() + kPointerRestMs;
 #if defined(_WIN32)
     SDL_SetWindowsMessageHook(on_windows_message, w.get());
@@ -338,6 +367,93 @@ bool Window::set_fullscreen(bool on) {
     return false;
 }
 #endif
+
+void Window::wait_events(uint32_t ms) const {
+#if defined(QILIN_IOS)
+    SDL_Delay(std::min(ms, 1000u));  // (the app's callbacks belong inside pump: d3d.cpp's park_from_pump)
+#else
+    SDL_WaitEventTimeout(nullptr, int(std::min(ms, 1000u)));
+#endif
+}
+
+void Window::hold_mouse(bool on) {
+    if (SDL_GetWindowRelativeMouseMode(window_) != on) SDL_SetWindowRelativeMouseMode(window_, on);
+}
+
+#if defined(QILIN_IOS) || defined(__ANDROID__)
+std::vector<std::string> Window::screens(int* current) const { return *current = -1, std::vector<std::string>{}; }
+bool Window::move_to_screen(int) { return false; }
+uint32_t Window::most_multiples(float) const { return 0; }
+bool Window::size_to_picture(uint32_t, float) { return false; }
+#else
+std::vector<std::string> Window::screens(int* current) const {
+    std::vector<std::string> names;
+    std::vector<SDL_DisplayID> ids;
+    (void)usable_areas(&ids);
+    *current = -1;
+    const SDL_DisplayID on = SDL_GetDisplayForWindow(window_);
+    for (size_t i = 0; i < ids.size(); ++i) {
+        if (ids[i] == on) *current = int(i);
+        const char* name = SDL_GetDisplayName(ids[i]);
+        // (Numbered: two of the same model have the same name.)
+        names.push_back(std::to_string(i + 1) + ": " + (name && *name ? name : "?"));
+    }
+    return names;
+}
+
+bool Window::move_to_screen(int index) {
+    std::vector<SDL_DisplayID> ids;
+    const auto areas = usable_areas(&ids);
+    if (index < 0 || size_t(index) >= areas.size()) return false;
+    if (ids[size_t(index)] == SDL_GetDisplayForWindow(window_)) return true;
+    // Out of full screen (or maximised), over to the other screen, and back
+    // into it there: each step is asked of the system, so waited for.
+    const SDL_WindowFlags was = SDL_GetWindowFlags(window_);
+    if (was & SDL_WINDOW_FULLSCREEN) {
+        if (!set_fullscreen(false)) return false;
+        SDL_SyncWindow(window_);
+    }
+    if (was & SDL_WINDOW_MAXIMIZED) SDL_RestoreWindow(window_), SDL_SyncWindow(window_);
+    PlaceRect r;
+    SDL_GetWindowSize(window_, &r.w, &r.h);
+    r = centred({0, 0, std::max(r.w, 1), std::max(r.h, 1)}, areas[size_t(index)]);
+    bool ok = SDL_SetWindowSize(window_, r.w, r.h);
+    ok = SDL_SetWindowPosition(window_, r.x, r.y) && ok;
+    SDL_SyncWindow(window_);
+    if (was & SDL_WINDOW_MAXIMIZED) SDL_MaximizeWindow(window_);
+    if (was & SDL_WINDOW_FULLSCREEN) ok = set_fullscreen(true) && ok;
+    return ok;  // (Wayland places windows itself: refused there)
+}
+
+uint32_t Window::most_multiples(float aspect) const {
+    SDL_Rect usable{};
+    const float density = SDL_GetWindowPixelDensity(window_);
+    if (aspect <= 0 || density <= 0 || !SDL_GetDisplayUsableBounds(SDL_GetDisplayForWindow(window_), &usable)) return 0;
+    int top = 0, left = 0, bottom = 0, right = 0;  // the frame round it, where the system says
+    if (!fullscreen()) SDL_GetWindowBordersSize(window_, &top, &left, &bottom, &right);
+    const float lines = std::min(float(usable.h - top - bottom), float(usable.w - left - right) / aspect) * density;
+    return lines >= 480 ? uint32_t(lines / 480) : 0;
+}
+
+bool Window::size_to_picture(uint32_t multiples, float aspect) {
+    const float density = SDL_GetWindowPixelDensity(window_);
+    if (!multiples || aspect <= 0 || density <= 0 || !set_fullscreen(false)) return false;
+    if (SDL_GetWindowFlags(window_) & SDL_WINDOW_MAXIMIZED) SDL_RestoreWindow(window_);
+    SDL_SyncWindow(window_);
+    PlaceRect r;
+    const float lines = 480.0f * float(multiples);
+    // (Rounded up: a pixel short, the whole multiple no longer fits.)
+    r.w = int(std::ceil(lines * aspect / density)), r.h = int(std::ceil(lines / density));
+    if (!SDL_SetWindowSize(window_, r.w, r.h)) return false;
+    SDL_Rect usable{};
+    if (SDL_GetDisplayUsableBounds(SDL_GetDisplayForWindow(window_), &usable)) {
+        r = centred(r, {usable.x, usable.y, usable.w, usable.h});
+        SDL_SetWindowPosition(window_, r.x, r.y);
+    }
+    return true;
+}
+#endif
+
 bool Window::take_fullscreen_switch(bool* on) {
     if (!fullscreen_switched_) return false;
     fullscreen_switched_ = false;
@@ -392,6 +508,16 @@ void Window::note_place() {
 }
 #endif
 
+bool Window::on_battery() {
+    static bool battery = false;
+    static uint64_t next = 0;
+    if (const uint64_t now = SDL_GetTicks(); now >= next) {
+        next = now + 10000;
+        battery = SDL_GetPowerInfo(nullptr, nullptr) == SDL_POWERSTATE_ON_BATTERY;
+    }
+    return battery;
+}
+
 void Window::pump(Input* input, const std::function<bool(const SDL_Event&)>& hook) {
     const SDL_WindowID window_id = SDL_GetWindowID(window_);
     SDL_Event e;
@@ -402,7 +528,13 @@ void Window::pump(Input* input, const std::function<bool(const SDL_Event&)>& hoo
         if ((e.type == SDL_EVENT_MOUSE_MOTION && (e.motion.xrel != 0 || e.motion.yrel != 0)) || e.type == SDL_EVENT_MOUSE_BUTTON_DOWN ||
             e.type == SDL_EVENT_MOUSE_WHEEL)
             pointer_until_ = SDL_GetTicks() + kPointerRestMs;
+        if ((e.type >= SDL_EVENT_DISPLAY_FIRST && e.type <= SDL_EVENT_DISPLAY_LAST) || e.type == SDL_EVENT_WINDOW_DISPLAY_CHANGED) ++screens_changed_;
         const bool handled = hook && hook(e);
+#if defined(__APPLE__) && !defined(QILIN_IOS)
+        // Command+W closes the window, on a Mac: W is a walk key, and Command
+        // is beside Space. The window's button and Command+Q still end the game.
+        if (e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && (SDL_GetModState() & SDL_KMOD_GUI)) continue;
+#endif
         if (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) {
             quit_ = true;
             continue;
@@ -424,7 +556,7 @@ void Window::pump(Input* input, const std::function<bool(const SDL_Event&)>& hoo
                 std::fflush(stdout);
             }
             break;
-#if !defined(QILIN_IOS)  // (iPadOS: always the whole screen; the background is on_app_event's)
+#if !defined(QILIN_IOS) && !defined(__ANDROID__)  // (there: always the whole screen; iPadOS's background is on_app_event's)
         case SDL_EVENT_KEY_DOWN:
             if (!e.key.repeat && (e.key.key == SDLK_F11 || (e.key.key == SDLK_RETURN && (e.key.mod & SDL_KMOD_ALT)))) {
                 const bool requested = !fullscreen();
@@ -438,10 +570,16 @@ void Window::pump(Input* input, const std::function<bool(const SDL_Event&)>& hoo
         default: break;
         }
     }
-#if !defined(QILIN_IOS)
+    // (Minimised, the game went on keeping the screen lit and the computer
+    // awake, for a picture nobody saw.)
+    if (const bool sleep = sleep_allowed_ || minimized(); sleep != SDL_ScreenSaverEnabled()) sleep ? SDL_EnableScreenSaver() : SDL_DisableScreenSaver();
     const bool pointer = keep_pointer_ || SDL_GetTicks() < pointer_until_ || !(SDL_GetWindowFlags(window_) & SDL_WINDOW_INPUT_FOCUS);
-    if (pointer != SDL_CursorVisible()) pointer ? SDL_ShowCursor() : SDL_HideCursor();
+    if (pointer != SDL_CursorVisible()) {
+        pointer ? SDL_ShowCursor() : SDL_HideCursor();
+#if defined(QILIN_IOS)
+        ios::pointer_changed(window_);  // (a trackpad's lay over the game for good)
 #endif
+    }
 #if defined(_WIN32)
     held(false);  // (a drag is over once the pump returns)
 #endif

@@ -1,6 +1,6 @@
 # GBTGhoulies--QilinRecomp
 
-**Plays on Windows, macOS, Linux and iPad / iPhone (iOS).** The Mac download installs it on your iPad or iPhone.
+**Plays on Windows, macOS, Linux, Android and iPad / iPhone (iOS).** The Mac download installs it on your iPad or iPhone.
 
 A static recompilation of **Grabbed by the Ghoulies** (Rare / Microsoft Game Studios, original Xbox, 2003) into portable C++23 with a Vulkan 1.3 renderer, for 64-bit Windows, Linux and macOS on x86-64 or ARM64. Any GPU with a Vulkan 1.3 driver is in scope, down to the Raspberry Pi 4 (Mesa 24.3+). Macs run it through MoltenVK: the download needs macOS 14.5 or later (the game is compiled on your Mac with Apple's Command Line Tools, which need it); built from source, the game itself runs from macOS 10.15.
 
@@ -24,11 +24,13 @@ An unchecked release is recognised by its certificate (title ID and game regions
 
 **Saves:** the game's saves are kept by the certificate's title ID (`partition1/UDATA/4d530053/` in the data folder), so a release with the same title ID uses the same save folder as the USA one. Whether it accepts the USA release's saves depends on its certificate's signature key, which the game signs its saves with: save transfer between releases is untested. A release with another key would take the USA saves for damaged ones, so back the folder up before trying one.
 
-**What to choose:** on Windows, Linux and macOS, select your Xbox disc image (`.iso` or `.xiso`), its extracted folder, or the `default.xbe` in that folder. The folder contains `default.xbe` and the `bundles`, `demand` and `xwavebank` folders. The launcher extracts images once on your computer.
+**What to choose:** select your Xbox disc image (`.iso` or `.xiso`), its extracted folder, or the `default.xbe` in that folder. The folder contains `default.xbe` and the `bundles`, `demand` and `xwavebank` folders. Images are extracted once on your computer or device.
 
 **Make one from your own console:** dump your own disc (this repository has no dumping guide); [`docs/platforms.md`](docs/platforms.md#what-the-player-gives-it) says what the downloads take.
 
 **Languages.** The Japan/Asia disc offers English, Japanese, Korean and Chinese. The USA and PAL discs offer English, French, German, Italian and Spanish. The settings menu shows the languages on the release you built.
+
+**Comfort.** The settings menu's Comfort page can slow the game down, soften hits and the camera's shakes, steady flickering lights, give more time for the scary scenes' buttons (or press them), hold instead of shake, skip any cutscene and more. It can also read the menu and the game's messages aloud (F2; Windows, macOS, and Linux with speech-dispatcher), and show or rumble what would only be heard. The menu's How to play page explains the controls and the signs of a room's challenge. Until you change something there, the game plays as on the console. When something goes wrong: [troubleshooting](docs/troubleshooting.md).
 
 **Check your dump.** Run `qilin identify <folder> --json` to see its region, version and support status. The launcher runs the same check when you choose the disc. For an unrecognized revision, the output includes the executable's SHA-256 and certificate details.
 
@@ -47,7 +49,7 @@ In F1, tick **Original** to compare the original picture with your current displ
 - **Anisotropic filtering** — up to whatever the graphics card offers, for sharper textures at an angle.
 - **Shadows** — the characters' shadows on the floor finer, softer, lighter, drawn farther away, faded out with distance or for more characters at once, and still beside candles if you like; one press in the menu sets them as the console drew them.
 - **CRT look** — optional scanlines and phosphor stripes, besides sharp whole-multiple scaling, fit or fill.
-- **Texture packs** — replacement textures loaded from the data folder, and the game's own textures saved out to make them.
+- **Texture packs** — replacement textures (PNG or DDS) loaded from the data folder, and the game's own textures saved out to make them: [the guide](docs/texture-packs.md).
 
 ### Performance
 
@@ -56,10 +58,12 @@ In F1, tick **Original** to compare the original picture with your current displ
 
 ### Play
 
-- **Controllers** — any controller SDL3 knows (Xbox, PlayStation, Switch and others), up to four, with rumble (its strength set in the menu) and a stick dead zone of your choice, each control's button, trigger or stick direction chosen in the menu's Controls page; Windows' XInput is read directly when SDL sees none.
-- **Keyboard** — plays controller 1, with keys rebound in the menu.
+- **Controllers** — any controller SDL3 knows (Xbox, PlayStation, Switch and others), up to four, with rumble (its strength set in the menu) and a stick dead zone of your choice, each control's button, trigger or stick direction chosen in the menu's Controls page (paddles and touchpads too), the sticks' and triggers' response shown live, buttons that stay on or repeat for hands that can't hold or hammer them, a layout of its own for a kind of controller, several controllers playing as one, one-handed play, and the gyroscope as a stick if you like; Windows' XInput is read directly when SDL sees none.
+- **Keyboard and mouse** — play controller 1, with keys and mouse buttons rebound in the menu, ready-made layouts (one without a number pad), and the mouse as the right stick if you like.
+- **The settings menu** — in English, German, French, Spanish or Italian, with a search, an explanation of each setting and what it costs, text in the size you need, a high contrast look, profiles, and an undo.
+- **On-screen controls** — on Android, the sticks and buttons drawn over the game when no controller is connected: put each where your thumbs want it, as large and as clear as you like.
 - **Sound** — 5.1 surround or stereo, on the sound device you choose; muted while another window is in front, if you like.
-- **Windows, Linux, Raspberry Pi, macOS and iPad** — downloads with a launcher that builds the game from your copy; the Mac app also builds and installs it on an iPad.
+- **Windows, Linux, Raspberry Pi, macOS, Android and iPad** — downloads that build the game from your copy; the Mac app also builds and installs it on an iPad.
 
 ## Status
 
@@ -74,9 +78,9 @@ Plays from the attract sequence and save-slot menu through Chapter 1's story and
 | Kernel and runtime | 🔨 native kernel, file system over the extracted disc and a data folder, guest threads; see `docs/runtime.md` |
 | Graphics | 🔨 Direct3D 8 on Vulkan 1.3, shaders as generated SPIR-V, SMAA, FSR 1, FSR 3, texture packs and dumps (`textures/` in the data folder); see `docs/graphics.md` |
 | Audio | 🔨 DirectSound over a software mixer, XACT lifted on top, out through SDL3; see `docs/audio.md` |
-| Input | 🔨 controllers and keyboard through SDL3, settings menu (F1); see `docs/input.md` |
+| Input | 🔨 controllers and keyboard through SDL3, settings menu (F1); see `docs/input.md` and `docs/settings-menu.md` |
 
-The latest checks are in [the 0.48.2 validation record](docs/validation-0.48.2.md).
+CI builds and tests every push. The last release checked in full against the game has its record in [docs/validation-0.48.2.md](docs/validation-0.48.2.md).
 
 ## Playing
 
@@ -90,33 +94,58 @@ Each release on the [Releases page](https://github.com/Qilin1066/GBTGhoulies--Qi
 | Linux x86-64 (glibc 2.35 or later) | `GBTGhoulies--QilinRecomp-<version>-linux-x86_64.tar.gz` | unpack it, double-click **Play Grabbed by the Ghoulies** |
 | Linux ARM64: Raspberry Pi 4 or 5 (64-bit Raspberry Pi OS) | `GBTGhoulies--QilinRecomp-<version>-linux-arm64.tar.gz` | the same |
 | macOS 14.5 or later, Apple silicon or Intel | `GBTGhoulies--QilinRecomp-<version>-macos.dmg` | drag the app onto Applications and open it; the first time, Privacy & Security's **Open Anyway** |
-| Android 13 or newer, ARM64, Vulkan 1.3 | `GBTGhoulies--QilinRecomp-<version>-android.apk` | install it, choose your disc folder, tap **Build game** (**On Android**, below) |
+| Android 13 or newer, ARM64, Vulkan 1.3 | `GBTGhoulies--QilinRecomp-<version>-android.apk` | install it, choose your disc image or folder, tap **Build game** (**On Android**, below) |
 
-Choose an Xbox disc image or its extracted folder, or drag either onto the window. The first start builds the game from it on your computer, in a few minutes (longer on a Raspberry Pi); after that, **Play** starts it. Each download's `README.txt` has the details, the controls and where saves go. Windows and Linux bring their own compiler (LLVM-MinGW, zig); a Mac uses Apple's command line tools, which the app offers to install. A graphics driver with Vulkan 1.3 is needed everywhere (on a Pi, Raspberry Pi OS Trixie or later). The game's code is built from your copy and never distributed. The launcher is the one all the QilinRecomp projects share (`tools/player-kit/launcher`, from ToyCommander--QilinRecomp); `docs/platforms.md` describes the downloads.
+Choose an Xbox disc image or its extracted folder, or drag either onto the window. The first start builds the game from it on your computer, in a few minutes (longer on a Raspberry Pi); after that, **Play** starts it. The launcher speaks the same five languages as the settings menu: your system's, or the one chosen under **More**. Each download's `README.txt` has the details, the controls and where saves go. Windows and Linux bring their own compiler (LLVM-MinGW, zig); a Mac uses Apple's command line tools, which the app offers to install. A graphics driver with Vulkan 1.3 is needed everywhere (on a Pi, Raspberry Pi OS Trixie or later). The game's code is built from your copy and never distributed. The launcher is the one all the QilinRecomp projects share (`tools/player-kit/launcher`, from ToyCommander--QilinRecomp); `docs/platforms.md` describes the downloads.
 
-On a Mac with Xcode, the app can also build the game for an iPad and install it there (**Play on iPad**, with your Apple ID; it copies your disc folder across), as Toy Commander--QilinRecomp's does: [docs/platforms.md](docs/platforms.md). The game needs a controller there.
+On a Mac with Xcode, the app can also build the game for an iPad and install it there (**Play on iPad**, with your Apple ID; it copies your disc folder across), as Toy Commander--QilinRecomp's does: [docs/platforms.md](docs/platforms.md). Without a controller or a keyboard, the sticks and buttons are drawn on the screen.
 
 ### On Android
 
-Each release has an Android app, `GBTGhoulies--QilinRecomp-<version>-android.apk`, that builds the game on the phone or tablet itself from your own disc: no PC is needed. It needs Android 13 or newer on ARM64 with a Vulkan 1.3 driver, and a game controller to play. Copy the APK to the device and open it to install it (Android asks you to allow installs from the app you opened it with). In the app (Grabbed by the Ghoulies), choose the folder you extracted your disc into (the one holding `default.xbe`); it is copied into the app and checked. Then **Build game** recompiles and compiles it there, which takes a while on a phone, and **Play** starts it. The app is signed with the project's own key, the same for every release, so each new version installs over the last and keeps your build's files. The earlier preview APK (`android-on-device-preview`) was signed differently: uninstall it before installing this one. CI builds the APK and runs its on-device toolchain in an Android emulator before each release (`.github/workflows/android-apk.yml`); like the other downloads it holds none of the game's code.
+Each release has an Android app, `GBTGhoulies--QilinRecomp-<version>-android.apk`, that builds the game on the phone, tablet or handheld itself from your own disc: no PC is needed. It needs Android 13 or newer on ARM64 with a Vulkan 1.3 driver, and about 5 GB free while it sets up.
+
+1. **Install it.** Copy the APK to the device and open it; Android asks you to allow installs from the app you opened it with. (The earlier preview APK, `android-on-device-preview`, was signed differently: uninstall it first.)
+2. **Choose your disc:** its image (`.iso` or `.xiso`), or the folder you extracted it into (the one holding `default.xbe`, or the folder above it), on the device or a USB drive. A disc image can also be opened with the app, or shared to it, from a file manager. The app checks that it is the right disc, then copies it (**Disc kept on**, where the device has a memory card or another drive, says where to, and moves the copy there is); you can delete your own copy from the device afterwards. An image on the device itself can also be played where it is, which saves the second copy: keep the file then.
+3. **Wait while it is built.** That begins by itself once the disc is copied (with a low battery, tap **Build game** when you are ready) and takes a while the first time. Plug the device in; you can turn the screen off or use other apps, and a notification shows how far it is. A build that is stopped, or that Android ends, goes on later from the files it had compiled, and after an update of the app only what changed is compiled.
+4. **Tap Play.** Controllers and keyboards work as soon as they are connected. Without one, the sticks and buttons are drawn on the screen: the eye hides them, and **Menu** (or Android's Back) opens the settings. **On-screen controls** in the app says when they are shown, and **Arrange the on-screen controls** (in the settings' Controls page too) moves each of them, sizes it, hides it, and sets how clear they are. On Android TV a controller or a keyboard is needed; the app's own screens work with the remote. The game pauses for a call and when the headphones are unplugged.
+
+**Saves** are in the app, and uninstalling it deletes them unless you tick Android's offer to keep its data: **Back up saves and settings** writes them to a file you keep, and **Restore a backup** brings them back, on another device too. The game's folder (saves, `ghoulies.ini`, `textures/`, the log) is also in Android's Files app under the game's name. **Free up storage** deletes the build's files, or the copy of the disc.
+
+**If something goes wrong,** the app says what it can about it; **Save troubleshooting log** writes one file with the build's and the game's logs and the device's details, for a report. An update installs over the last version and keeps your build's files and saves.
+
+CI builds the APK and runs its on-device toolchain in an Android emulator before each release (`.github/workflows/android-apk.yml`); like the other downloads it holds none of the game's code.
 
 ### From the source on Windows
 
 With Visual Studio 2022 (17.10 or newer) or Visual Studio 2026, with "Desktop development with C++", and Git installed, in the project's folder:
 
-- **`Play Ghoulies.bat`** starts the game. The first time it builds it (10 to 40 minutes), asking for your extracted disc folder, which `qilin identify` checks before anything is built from it (another game, another release or a changed `default.xbe` is named, and the folder asked for again). If that folder has moved, it asks for it again.
-- **`Update Ghoulies.bat`** pulls the latest code, rebuilds what changed and starts the game.
+- **`Play Ghoulies.bat`** starts the game. The first time it builds it (10 to 40 minutes), asking for your disc image (`.iso` or `.xiso`), which it extracts once to `build-game\disc`, or the `default.xbe` in your extracted disc. You can also drop the image or the folder on `Play Ghoulies.bat`. `qilin identify` checks it before anything is built from it (another game, another release or a changed `default.xbe` is named, and the disc asked for again). If the folder has moved, it asks for it again.
+- **`Update Ghoulies.bat`** pulls the latest code, says what is new, rebuilds what changed and starts the game.
 
-Both run `tools/build-ghoulies.ps1`. Messages go to `build-game\run.log` and `build-game\run-errors.log`. Close the game before updating: a running game can't be rebuilt.
+Both run `tools/build-ghoulies.ps1`. The build's messages are kept in `build-game\build.log`, the game's in `build-game\run.log` and `build-game\run-errors.log` (the time before's beside them, as `.previous`). Close the game before updating: a running game can't be rebuilt. The computer stays awake while it builds, and other programs come first.
 
-### Linux and macOS
+If a build stops:
 
-After [building](#building), lift the game and build `qilin_run` from it:
+- **The first errors and, where it's known, what to do** are at the end of the window. Starting it again goes on from the files already compiled.
+- **Out of memory:** the build picks how many files to compile at once by the processor and the computer's memory (500 MB each). `cmake -S . -B build-game -DQILIN_MSVC_MP=2` sets fewer.
+- **Visual Studio missing:** `winget install Microsoft.VisualStudio.2022.Community --override "--wait --passive --add Microsoft.VisualStudio.Workload.NativeDesktop --includeRecommended"` installs what is needed.
+- **Nothing helps:** `powershell -ExecutionPolicy Bypass -File tools\build-ghoulies.ps1 -Clean` throws away what was built and builds it anew; the disc and your saves stay.
+
+### From the source on Linux and macOS
+
+With the compiler and packages of [Building](#building):
+
+```sh
+sh tools/build-ghoulies.sh path/to/disc.iso --play   # or the extracted folder; the first time only
+sh tools/build-ghoulies.sh --pull --play             # later: the latest code, rebuilt and started
+```
+
+It compiles as many files at once as the processor and the free memory allow (`--jobs N` says otherwise), and goes on where it was after a stop. By hand, after building, lift the game and build `qilin_run` from it:
 
 ```sh
 build/qilin lift path/to/default.xbe --out gen
 cmake -S . -B build -DQILIN_GEN_DIR=$PWD/gen
-cmake --build build --parallel --target qilin_run
+cmake --build build --config Release --parallel 4 --target qilin_run
 build/qilin_run path/to/default.xbe
 ```
 
@@ -131,25 +160,28 @@ The whole project (recompiler, runtime and generated code) is C++23. You need CM
 | Apple Clang | Xcode 16 | |
 | MSVC | Visual Studio 2022 17.10 | |
 
-The one other dependency is **SDL3**: an installed SDL3 3.2 or later, or else CMake downloads SDL 3.4.20 (SHA-256 checked) once and builds it static. On Linux, SDL needs these development headers for a window and sound (Debian, Ubuntu, Raspberry Pi OS):
+The one library to have is **SDL3**: an installed SDL3 3.2 or later, or else CMake downloads SDL 3.4.20 once and builds it static. On Windows it also downloads 7-Zip's source, for the launcher (both SHA-256 checked). On Linux, the tools and the development headers SDL needs for a window and sound (Debian 13, Ubuntu 24.04, Raspberry Pi OS Trixie):
 
 ```sh
-sudo apt install libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev libxtst-dev \
+sudo apt install git cmake g++-14 python3 \
+    libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev libxtst-dev \
     libwayland-dev libxkbcommon-dev wayland-protocols libdecor-0-dev libegl-dev \
     libasound2-dev libpulse-dev libpipewire-0.3-dev libudev-dev libdbus-1-dev
 ```
 
-Windows and macOS need nothing more.
+Windows needs nothing more; macOS CMake (`brew install cmake`) and Apple's command line tools (`xcode-select --install`). Where `c++` is an older GCC (Ubuntu 24.04's is 13), add `-DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14` to the first command below.
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build --parallel
-ctest --test-dir build --output-on-failure
+cmake --build build --config Release --parallel 4    # how many files at once: up to the processor's threads, about 1 GB of memory each
+ctest --test-dir build -C Release --output-on-failure
 ```
+
+Changing something? [docs/contributing.md](docs/contributing.md) says which check answers which change, and how to run only that.
 
 Options: `-DQILIN_GEN_DIR=<dir>` builds `qilin_run` from lifted code; `-DQILIN_SANITIZE=address,undefined` (or `thread`) instruments the runtime's own code, not the generated code (`LSAN_OPTIONS=suppressions=tools/lsan.supp` hides graphics-driver leaks); `-DQILIN_CHECKED_MEMORY=ON` bounds-checks every guest memory access.
 
-CI builds and tests with warnings as errors on Linux x64 (GCC 14 and Clang 19), Linux ARM64 (GCC 14), macOS ARM64 and x64 (the runtime built for macOS 10.15) and Windows x64 (MSVC).
+CI also compiles lifted code, from a small made-up XBE (`qilin_lifted_tests`), and the Android and iPad runtimes. It builds and tests with warnings as errors on Linux x64 (GCC 14 and Clang 19), Linux ARM64 (GCC 14), macOS ARM64 and x64 (the runtime built for macOS 10.15) and Windows x64 (MSVC).
 
 ## Using it
 
@@ -159,7 +191,7 @@ build/qilin cfg      path/to/default.xbe [--json cfg.json]  # function discovery
 build/qilin insns    path/to/default.xbe [--linear] [-o listing.txt]
 build/qilin suspects path/to/default.xbe                    # kept functions with problems, for review
 build/qilin coverage path/to/default.xbe [--list]           # every byte: code, table, padding or unknown (exit 3 if lifted code has unknown bytes)
-build/qilin lift     path/to/default.xbe --out gen/ [--range lo-hi] [--only addr]  # lift to C++ (gen/ is gitignored: never commit it)
+build/qilin lift     path/to/default.xbe --out gen/ [--range lo-hi] [--only addr[,addr...]]  # lift to C++ (gen/ is gitignored: never commit it)
 build/qilin image    path/to/default.xbe out.bin            # the flat memory image
 build/qilin --version
 build/qilin_run      path/to/default.xbe [--game-dir DIR] [--data-dir DIR] [--ram-mb N] [--dump-frames DIR [--dump-every N]]
@@ -223,6 +255,7 @@ Each difftest worker takes a few hundred MB, so keep `--jobs` low.
 | `tools/gen/` | Generators for committed sources: SPIR-V for FSR, FSR 3's motion vectors, SMAA and depth packing, the kernel export list, the XDK symbol names |
 | `tools/player-kit/` | The downloads (Windows, Linux, macOS): packaging, their checks and READMEs, and the launcher (`launcher/`, shared with the other QilinRecomp projects) |
 | `tools/build-ghoulies.ps1` | The source build and launcher behind `Play Ghoulies.bat` and `Update Ghoulies.bat` |
+| `tools/build-ghoulies.sh` | The same build for Linux and macOS |
 | `third_party/` | Vendored dependencies; see `third_party/README.md` |
 | `docs/` | Design notes, analysis and validation records |
 

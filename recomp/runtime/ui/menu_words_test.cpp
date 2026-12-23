@@ -1,0 +1,223 @@
+// The settings menu's words in the menu's own font, measured without a
+// window: in every language, at the sizes with the least room (640x480, and
+// 200% text), no label, button or table cell runs past the window's side,
+// and the font has every letter.
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <iterator>
+#include <string>
+#include <string_view>
+
+#include "imgui.h"
+#include "menu_scale.hpp"
+#include "menu_widgets.hpp"
+#include "platform/settings.hpp"
+
+using namespace qilin::ui;
+
+namespace {
+
+int failures = 0;
+void too_wide(const char* what, const char* words, float by) {
+    std::fprintf(stderr, "past the side by %.0f: %s \"%s\" (language %d)\n", double(by), what, words, int(menu_imgui::g_state.lang));
+    ++failures;
+}
+
+void frame(float width, float height, uint32_t percent, bool list) {
+    ImGuiIO& io = ImGui::GetIO();
+    io.DisplaySize = ImVec2(width, height);
+    io.DeltaTime = 1.0f / 60.0f;
+    const float scale = menu_scale(width, height, 1.0f, percent);
+    ImGuiStyle style;
+    style.ScaleAllSizes(scale);
+    style.FontScaleMain = scale;
+    ImGui::GetStyle() = style;
+    ImGui::NewFrame();
+    ImGui::SetNextWindowPos(ImVec2(0, 0));
+    ImGui::SetNextWindowSize(io.DisplaySize);
+    ImGui::Begin("Settings", nullptr, ImGuiWindowFlags_NoDecoration);
+    if (ImGui::BeginChild("page")) {
+        ImGui::Indent(ImGui::GetFontSize() * 0.75f);  // (menu.cpp's margin for the dots)
+        const float side = ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x + 1.0f;
+        const auto check = [&](const char* what, const char* words) {
+            if (const float over = ImGui::GetItemRectMax().x - side; over > 0) too_wide(what, words, over);
+        };
+        ImGui::PushItemWidth(ImGui::GetContentRegionAvail().x * 0.45f);
+        int n = 0;
+        for (const Phrase& p : kPhrases) {
+            // (Which of them are labels isn't known here: every short one is tried as each kind.)
+            if (std::strlen(p.english) > 90 || std::strchr(p.english, '{') || std::strchr(p.english, '%')) continue;
+            bool box = false;
+            int value = 0;
+            ImGui::PushID(n++);
+            menu_imgui::Checkbox(p.english, &box);
+            check("box", menu_imgui::T(p.english));
+            menu_imgui::SliderInt(p.english, &value, 0, 100);
+            check("slider", menu_imgui::T(p.english));
+            menu_imgui::Button(p.english);
+            check("button", menu_imgui::T(p.english));
+            const char* const choices[] = {p.english};
+            menu_imgui::Combo("Shadow resolution", &value, choices, 1);
+            check("list", menu_imgui::T(p.english));
+            ImGui::PopID();
+        }
+        ImGui::PopItemWidth();
+        // The table of keys (menu.cpp's columns): each control's name and the controller's button for it.
+        const float room = ImGui::GetContentRegionAvail().x;
+        const auto cell = [&](float share, const std::string& words, bool button) {
+            const float inside = room * share - ImGui::GetStyle().CellPadding.x * 2 - (button ? menu_imgui::beside_words() : 0.0f);
+            const std::string lines = menu_imgui::fitted(words, inside);
+            if (const float wide = ImGui::CalcTextSize(lines.c_str()).x; wide > inside + 1.0f) too_wide("cell", words.c_str(), wide - inside);
+        };
+        using namespace qilin::platform;
+        for (uint32_t c = 0; c < kPadInputCount; ++c) {
+            if (c < kControlCount) cell(0.22f, menu_imgui::T(control_label(Control(c))), false);
+            cell(0.26f, menu_imgui::T(pad_input_label(Control(c))), true);
+        }
+        for (const char* hold : {"Pressed", "Stays on", "Repeats", "While held"}) cell(0.2f, menu_imgui::T(hold), false);
+        float tabs = 0;
+        for (const char* tab : {"Controls", "Display", "Game", "Comfort", "How to play", "Find"})
+            tabs += ImGui::CalcTextSize(menu_imgui::T(tab)).x + 2 * ImGui::GetStyle().FramePadding.x + ImGui::GetStyle().ItemInnerSpacing.x;
+        if (tabs > room) too_wide("tabs", menu_imgui::T("Controls"), tabs - room);
+        if (list) {  // --list: what a list's box shows only the beginning of, for whoever words them
+            const float shown = room * 0.45f - ImGui::GetFrameHeight() - ImGui::GetStyle().FramePadding.x * 2;
+            for (const Phrase& p : kPhrases)
+                if (const char* words = menu_imgui::T(p.english); std::strlen(p.english) < 60 && ImGui::CalcTextSize(words).x > shown)
+                    std::printf("%4.0fx%-4.0f %3u%%  %4.0f of %4.0f  %s\n", double(width), double(height), percent, double(ImGui::CalcTextSize(words).x), double(shown), words);
+        }
+    }
+    ImGui::EndChild();
+    ImGui::End();
+    ImGui::Render();
+    for (ImTextureData* t : ImGui::GetPlatformIO().Textures) {  // (nothing is drawn: as if uploaded)
+        if (t->Status == ImTextureStatus_WantDestroy) t->SetTexID(ImTextureID_Invalid), t->SetStatus(ImTextureStatus_Destroyed);
+        else t->SetTexID(ImTextureID(1)), t->SetStatus(ImTextureStatus_OK);
+    }
+}
+
+// A page of three settings, worked with keys: what each press does to them.
+struct Page {
+    int size = 47, shape = 1;
+    bool shadows = true;
+    bool folded = true;
+    std::string put_back;
+
+    void draw(ImGuiKey key = ImGuiKey_None) {
+        namespace W = menu_imgui;
+        ImGuiIO& io = ImGui::GetIO();
+        for (const bool down : {true, false}) {
+            if (key != ImGuiKey_None) io.AddKeyEvent(key, down);
+            W::g_state.help.clear(), W::g_state.words.clear();
+            W::g_state.pointed = W::g_state.is_changed = false;
+            W::g_state.reset = nullptr;
+            ImGui::NewFrame();
+            ImGui::SetNextWindowSize(ImVec2(600, 400));
+            ImGui::Begin("one page", nullptr, ImGuiWindowFlags_NoDecoration);
+            W::SeparatorText("Picture");
+            W::SliderInt("HUD size", &size, 0, 200, "%d%%");
+            const char* const shapes[] = {"Off", "Red", "Blue"};
+            W::Combo("Colour blindness aid", &shape, shapes, 3);
+            folded = !W::Fold("Shadows", "display.shadow_*");
+            if (!folded) W::Checkbox("Waver by candles and fires (as the original)", &shadows);
+            ImGui::End();
+            ImGui::Render();
+            if (W::g_state.reset) put_back = W::g_state.reset;
+        }
+    }
+};
+
+#define CHECK(cond) \
+    do { \
+        if (!(cond)) std::fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #cond), ++failures; \
+    } while (0)
+
+void worked_with_keys() {
+    auto& g = menu_imgui::g_state;
+    g.lang = Lang::English;
+    ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
+    ImGui::GetIO().BackendFlags |= ImGuiBackendFlags_HasGamepad;
+    const auto& defaults = qilin::platform::default_lines();
+    g.defaults = &defaults;
+    Page page;
+    // As Find's "Go there": the section unfolded and its setting chosen.
+    g.go_section = "Shadows", g.go_item = "Waver by candles and fires (as the original)";
+    page.draw(), page.draw();
+    CHECK(!page.folded && !g.focus_next && g.help == "Waver by candles and fires (as the original)" && g.value == "On");
+    g.go_section = "Picture", g.go_item = "HUD size";
+    page.draw(), page.draw();
+    CHECK(g.help == "HUD size" && g.value == "47%");
+    // Right goes to the next round number, left back past it; the choice stays where it is.
+    page.draw(ImGuiKey_RightArrow);
+    CHECK(page.size == 50 && g.help == "HUD size");
+    page.draw(ImGuiKey_GamepadDpadLeft);
+    CHECK(page.size == 45 && g.help == "HUD size");
+    // Delete, or a controller's Y, for one that is changed; nothing for one that isn't.
+    page.draw(ImGuiKey_Delete);
+    CHECK(page.put_back.empty() && !g.is_changed);
+    g.changed = {"display.hud_size", "display.shadow_waver", "display.shadow_limit"};
+    page.draw(ImGuiKey_GamepadFaceUp);
+    CHECK(page.put_back == "HUD size" && g.is_changed && g.default_value == "100%");
+    CHECK(menu_imgui::changed_among("display.shadow_*") == 2 && menu_imgui::changed_among("display.hud_size,display.gamma") == 1 && !menu_imgui::changed_among("display.shadow"));
+    page.draw(ImGuiKey_DownArrow);
+    CHECK(g.help == "Colour blindness aid" && g.value == "Red");
+    page.draw(ImGuiKey_RightArrow), page.draw(ImGuiKey_RightArrow);
+    CHECK(page.shape == 2 && g.value == "Blue" && g.help == "Colour blindness aid");
+    // Opened, a list begins at what is chosen, and its entries are said.
+    page.draw(ImGuiKey_Enter), page.draw();
+    CHECK(g.words == "Blue" && g.value == "Chosen");
+    page.draw(ImGuiKey_UpArrow);
+    CHECK(g.words == "Red" && page.shape == 2);
+    page.draw(ImGuiKey_Escape), page.draw();
+    // Find, on the same page: by a word, by another word for one, and by what is changed.
+    const auto found = [&](const char* words, bool changed_only) {
+        g.words_wanted = search_words(words), g.changed_only = changed_only, g.matches = 0;
+        g.page = "Display";
+        page.folded = true;
+        page.draw();
+        g.words_wanted.clear(), g.changed_only = false, g.section = nullptr;
+        return g.matches / 2;  // (two frames)
+    };
+    CHECK(g.finding() == false && found("hud", false) == 1 && found("overscan", false) == 0 && found("daltonism", false) == 1);
+    CHECK(found("shadows", false) == 1 && found("no such words", false) == 0 && found("", true) == 2 && found("hud", true) == 1);
+    g.changed.clear();
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    const bool list = argc > 1 && std::string_view(argv[1]) == "--list";
+    IMGUI_CHECKVERSION();
+    ImGui::CreateContext();
+    ImGuiIO& io = ImGui::GetIO();
+    io.IniFilename = io.LogFilename = nullptr;
+    io.BackendFlags |= ImGuiBackendFlags_RendererHasTextures;
+    for (const Lang lang : {Lang::English, Lang::German, Lang::French, Lang::Spanish, Lang::Italian}) {
+        menu_imgui::g_state.lang = lang;
+        frame(640, 480, 100, false);  // (each size's first frame: ImGui's window takes its size)
+        frame(640, 480, 100, false);
+        frame(640, 480, 200, false);
+        frame(640, 480, 200, list);
+        frame(1280, 720, 200, false);
+        frame(1280, 720, 200, false);
+    }
+    worked_with_keys();
+    ImFont* font = io.Fonts->Fonts[0];
+    const auto drawable = [&](const Phrase& p) {
+        for (const char* text : p.other)
+            for (const char* c = text; *c; ++c) {
+                const uint8_t byte = uint8_t(*c);
+                const ImWchar letter = byte < 0x80 ? ImWchar(byte) : ImWchar((byte & 0x1F) << 6 | (uint8_t(*++c) & 0x3F));
+                if (letter != '\n' && !font->IsGlyphInFont(letter)) {
+                    std::fprintf(stderr, "the menu's font has no letter %04X: %s\n", unsigned(letter), text);
+                    ++failures;
+                }
+            }
+    };
+    for (const Phrase& p : kPhrases) drawable(p);
+    for (const Phrase& p : kKeyWords) drawable(p);
+    for (ImTextureData* t : ImGui::GetPlatformIO().Textures) t->SetTexID(ImTextureID_Invalid), t->SetStatus(ImTextureStatus_Destroyed);
+    ImGui::DestroyContext();
+    if (failures) std::fprintf(stderr, "%d failed\n", failures);
+    return failures ? 1 : 0;
+}

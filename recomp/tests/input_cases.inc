@@ -66,7 +66,7 @@ void test_input_hardening() {
     }
 
     namespace fs = std::filesystem;
-    const auto top = fs::temp_directory_path() / "qilin_input_cases";
+    const auto top = qilin::test::temp_place("qilin_input_cases");
     fs::create_directories(top);
     struct Cleanup {
         fs::path path;

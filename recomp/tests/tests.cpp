@@ -1,3 +1,4 @@
+#include "temp_folder.hpp"
 #include "path.hpp"
 #include <format>
 #include <fstream>
@@ -6,6 +7,7 @@
 // No game files required (runs in CI).
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -567,7 +569,7 @@ void test_xiso() {
 // messages for the ways a path can be wrong.
 void test_game_file() {
     namespace fs = std::filesystem;
-    const fs::path dir = fs::temp_directory_path() / fs::path(u8"ghoulies-game-file-保存");
+    const fs::path dir = qilin::test::temp_place(fs::path(u8"ghoulies-game-file-保存"));
     std::error_code ec;
     fs::remove_all(dir, ec);
     fs::create_directories(dir / "disc", ec);
@@ -603,7 +605,189 @@ void test_game_file() {
     CHECK(!bytes && bytes.error().contains("holds no default.xbe, but the disc image game.iso: extract it"));
     bytes = load(dir / "zero.xbe");
     CHECK(!bytes && bytes.error().contains("empty executable"));
+
+    // An image split into files: whole by its first part, wherever it was cut
+    // (in the middle of a file on the disc here); a part missing, and a later
+    // part chosen, are said.
+    const std::vector<uint8_t> image = make_disc();
+    const size_t cut = 36 * 2048 + 2, second = 37 * 2048 + 1;
+    fs::create_directories(dir / "split", ec);
+    put(dir / "split" / "game.1.iso", std::span(image).first(cut));
+    auto split = Xiso::open(utf8_path(dir / "split" / "game.1.iso"));
+    CHECK(!split && split.error().contains("game.2.iso isn't beside this one"));
+    put(dir / "split" / "game.2.iso", std::span(image).subspan(cut, second - cut));
+    put(dir / "split" / "game.3.iso", std::span(image).subspan(second));
+    bytes = load(dir / "split" / "game.1.iso");
+    CHECK(bytes && bytes->size() == 5 && std::memcmp(bytes->data(), "XBEH!", 5) == 0);
+    split = Xiso::open(utf8_path(dir / "split" / "game.1.iso"));
+    const XisoFile* across = split ? split->find("audio/track01.wma") : nullptr;
+    CHECK(across && split->read(*across) == std::vector<uint8_t>({'w', 'm', 'a'}));
+    split = Xiso::open(utf8_path(dir / "split" / "game.3.iso"));
+    CHECK(!split && split.error().contains("part 3 of a disc image") && split.error().ends_with("game.1.iso"));
+
+    // What else gets taken for a disc image, by its first bytes.
+    const auto kind = [&](std::string_view head, size_t size) {
+        std::vector<uint8_t> file(size, 0);
+        std::copy(head.begin(), head.end(), file.begin());
+        put(dir / "other.iso", file);
+        return Xiso::other_kind(dir / "other.iso");
+    };
+    CHECK(kind("PK\x03\x04", 64).starts_with("a zip archive") && kind("CISO", 64).contains("(CSO)") && kind("", 0).starts_with("an empty file"));
+    CHECK(kind("anything", 64).empty() && kind("PK", 2).empty() && kind("", 20 * 2048).empty() && Xiso::other_kind(dir / "game.iso").empty());
+    std::vector<uint8_t> video(20 * 2048, 0);
+    std::memcpy(&video[16 * 2048], "\x01" "CD001", 6);
+    put(dir / "other.iso", video);
+    split = Xiso::open(utf8_path(dir / "other.iso"));
+    CHECK(!split && split.error().starts_with("not an Xbox disc image but an ordinary CD or DVD image"));
+
+    // An extraction clears away what one that was stopped long ago left
+    // beside the files, and leaves alone what may still be running.
+    split = Xiso::open(utf8_path(dir / "game.iso"));
+    const fs::path out = dir / "out", old_stage = out / ".qilin-extract-0", new_stage = out / ".qilin-extract-1";
+    fs::create_directories(old_stage, ec);
+    fs::create_directories(new_stage, ec);
+    put(old_stage / "payload", xbe);
+    put(new_stage / "payload", xbe);
+    fs::last_write_time(old_stage / "payload", fs::file_time_type::clock::now() - std::chrono::hours(2), ec);
+    CHECK(!ec && split && extract_xiso(*split, dir / "game.iso", out, "").has_value());
+    CHECK(!fs::exists(old_stage) && fs::exists(new_stage / "payload") && fs::file_size(out / "default.xbe", ec) == 5);
     fs::remove_all(dir, ec);
+}
+
+// The helpers that take the host's own instruction where it has the x86's
+// rule (guest.hpp: cvt*, fist*, sqrt, the 32-bit divide, overlapping movs)
+// against that rule written out, over the values where they could part.
+void test_host_instructions() {
+    const double inf = std::numeric_limits<double>::infinity();
+    std::vector<double> values = {0.0, 0.5, 1.0, 1.5, 2.5, 3.5, 0.49999999999999994, 1e-310, 32766.5, 32767.0, 32767.5, 32768.0, 32768.5, 32769.0,
+                                  2147483646.5, 2147483647.0, 2147483647.5, 2147483648.0, 2147483648.5, 2147483649.0, 4294967296.0,
+                                  4503599627370497.5, 9223372036854774784.0, 9223372036854775808.0, 9223372036854777856.0, 1e300,
+                                  0x1.fffffep127, 0x1.ffffffp127, 0x1p-149, 0x1p-150, 0x1.8p-149, 0x1.000001p0, 0x1.000003p0, inf,
+                                  std::bit_cast<double>(0x7FF8000000000000ull), std::bit_cast<double>(0x7FF0000000000001ull)};
+    for (size_t k = values.size(); k-- > 0;) values.push_back(rt::dfrom(rt::dbits(values[k]) ^ 0x8000000000000000ull));
+    bool ints = true, singles = true, floats = true, roots = true;
+    for (const double v : values) {
+        for (const uint32_t mode : {0u, 1u, 2u, 3u}) {
+            const uint32_t cw = 0x007Fu | (mode << 10);
+            const double r = mode == 0 ? std::nearbyint(v) : mode == 1 ? std::floor(v) : mode == 2 ? std::ceil(v) : std::trunc(v);
+            const uint16_t w16 = r >= -32768.0 && r <= 32767.0 ? uint16_t(int16_t(r)) : uint16_t(0x8000u);
+            const uint32_t w32 = r >= -2147483648.0 && r <= 2147483647.0 ? uint32_t(int32_t(r)) : 0x80000000u;
+            const uint64_t w64 = r >= -0x1p63 && r < 0x1p63 ? uint64_t(int64_t(r)) : 0x8000000000000000ull;
+            ints = ints && rt::fist16(cw, v) == w16 && rt::fist32(cw, v) == w32 && rt::fist64(cw, v) == w64;
+            if (v != v || std::isinf(v)) continue;
+            // A directed store is the nearest one, a step back if that went past v.
+            const float near = float(v);
+            const bool up = mode == 2 || (mode == 3 && v < 0), down = mode == 1 || (mode == 3 && v > 0);
+            float want = near;
+            if (down && double(near) > v) want = std::nextafter(near, -std::numeric_limits<float>::infinity());
+            if (up && double(near) < v) want = std::nextafter(near, std::numeric_limits<float>::infinity());
+            singles = singles && rt::fst32(cw, v) == rt::u32(want);
+        }
+        const float s = rt::f32(rt::fst32(v));
+        const float t = std::trunc(s), n = std::nearbyint(s);
+        floats = floats && rt::cvtt_f32_i32(s) == (t >= -0x1p31f && t < 0x1p31f ? uint32_t(int32_t(t)) : 0x80000000u) &&
+                 rt::cvt_f32_i32(s) == (n >= -0x1p31f && n < 0x1p31f ? uint32_t(int32_t(n)) : 0x80000000u);
+        if (s >= 0.0f) roots = roots && rt::sqrtss(rt::u32(s)) == rt::u32(std::sqrt(s));
+    }
+    CHECK(ints);
+    CHECK(singles);
+    CHECK(floats);
+    CHECK(roots && rt::sqrtss(0x80000000u) == 0x80000000u && rt::sqrtss(0xBF800000u) == 0xFFC00000u &&
+          rt::sqrtss(0xFFA00005u) == 0xFFE00005u);  // -0; an invalid operation; a NaN made quiet
+
+    // div and idiv r/m32: quotient, remainder or trap as the 64-bit sum gives them.
+    const uint32_t parts[] = {0, 1, 2, 3, 7, 10, 0x7FFFFFFEu, 0x7FFFFFFFu, 0x80000000u, 0x80000001u, 0xFFFFFFF9u, 0xFFFFFFFEu, 0xFFFFFFFFu};
+    bool same = true;
+    for (const uint32_t hi : parts)
+        for (const uint32_t lo : parts)
+            for (const uint32_t dv : parts)
+                for (const bool is_signed : {false, true}) {
+                    const uint64_t n = (uint64_t(hi) << 32) | lo;
+                    std::string want;
+                    uint32_t q = lo, r = hi;  // a trap leaves both
+                    if (dv == 0) want = "divide by zero (#DE)";
+                    else if (!is_signed) {
+                        if (n / dv > UINT32_MAX) want = "divide overflow (#DE)";
+                        else q = uint32_t(n / dv), r = uint32_t(n % dv);
+                    } else if (n == 0x8000000000000000ull && dv == 0xFFFFFFFFu) want = "divide overflow (#DE)";
+                    else {
+                        const int64_t sn = int64_t(n), sd = int32_t(dv), sq = sn / sd;
+                        if (sq != int32_t(sq)) want = "divide overflow (#DE)";
+                        else q = uint32_t(sq), r = uint32_t(sn % sd);
+                    }
+                    uint32_t eax = lo, edx = hi;
+                    std::string got;
+                    try {
+                        if (is_signed) rt::idiv32(eax, edx, dv, 0);
+                        else rt::div32(eax, edx, dv, 0);
+                    } catch (const std::runtime_error& e) {
+                        got = e.what();
+                    }
+                    same = same && got == want && eax == q && edx == r;
+                }
+    CHECK(same);
+
+    // rep movs over itself, each distance and size, both directions: as one
+    // element read whole and then written, over and over.
+    bool copies = true;
+    for (const uint32_t size : {1u, 2u, 4u})
+        for (uint32_t from = 20; from <= 40; ++from)
+            for (const bool back : {false, true}) {
+                std::vector<uint8_t> got(96), want(96);
+                for (size_t k = 0; k < got.size(); ++k) got[k] = want[k] = uint8_t(k * 7 + 1);
+                uint32_t esi = from, edi = 30, ecx = 5;
+                for (uint32_t k = 0; k < ecx; ++k) {
+                    uint8_t element[4];
+                    const uint32_t at = back ? 0u - k * size : k * size;
+                    std::memcpy(element, &want[esi + at], size);
+                    std::memcpy(&want[edi + at], element, size);
+                }
+                const rt::Mem m{got.data(), got.size()};
+                if (back) rt::rep_movs_back(m, esi, edi, ecx, size, 0);
+                else rt::rep_movs(m, esi, edi, ecx, size, 0);
+                const uint32_t moved = back ? 0u - 5 * size : 5 * size;
+                copies = copies && got == want && esi == from + moved && edi == 30 + moved && ecx == 0;
+            }
+    CHECK(copies);
+}
+
+// The conditions the lifter reads straight from a floating-point compare
+// (plan_fusion), and the cases it must leave to the flags.
+void test_float_conditions() {
+    auto lift = [](std::initializer_list<uint8_t> code, std::initializer_list<uint32_t> insns) {
+        auto bytes = make_xbe();
+        std::copy(code.begin(), code.end(), bytes.begin() + 0x1000);
+        auto image = Xbe::parse(bytes);
+        if (!image) return std::string();
+        Decoder decoder(*image);
+        Function fn;
+        fn.start = 0x11000;
+        fn.insns.assign(insns.begin(), insns.end());
+        return Lifter(decoder).lift(fn).value_or(std::string());
+    };
+    // ucomiss xmm0, xmm1; lahf; test ah, 0x44; jp: float equality.
+    std::string r = lift({0x0F, 0x2E, 0xC1, 0x9F, 0xF6, 0xC4, 0x44, 0x7A, 0x01, 0xC3, 0xC3},
+                         {0x11000, 0x11003, 0x11004, 0x11007, 0x11009, 0x1100A});
+    CHECK(r.contains("k_feq = a == b;") && r.contains("pf = !k_feq;") && !r.contains("parity8"));
+    // The same with a second way to the test (a jz over the lahf): ah may be anything, so the parity is taken.
+    r = lift({0x85, 0xC9, 0x74, 0x04, 0x0F, 0x2E, 0xC1, 0x9F, 0xF6, 0xC4, 0x44, 0x7A, 0x01, 0xC3, 0xC3},
+             {0x11000, 0x11002, 0x11004, 0x11007, 0x11008, 0x1100B, 0x1100D, 0x1100E});
+    CHECK(!r.empty() && !r.contains("k_feq") && r.contains("parity8"));
+    // Another mask (CF and ZF: 0x41) isn't the equality test.
+    r = lift({0x0F, 0x2E, 0xC1, 0x9F, 0xF6, 0xC4, 0x41, 0x7A, 0x01, 0xC3, 0xC3},
+             {0x11000, 0x11003, 0x11004, 0x11007, 0x11009, 0x1100A});
+    CHECK(!r.empty() && !r.contains("k_feq") && r.contains("parity8"));
+    // comiss xmm0, xmm1; jbe and ja: a NaN counts as below.
+    r = lift({0x0F, 0x2F, 0xC1, 0x76, 0x01, 0xC3, 0xC3}, {0x11000, 0x11003, 0x11005, 0x11006});
+    CHECK(r.contains("k_be = !(a > b);") && r.contains("if (k_be)"));
+    r = lift({0x0F, 0x2F, 0xC1, 0x77, 0x01, 0xC3, 0xC3}, {0x11000, 0x11003, 0x11005, 0x11006});
+    CHECK(r.contains("k_nbe = a > b;") && r.contains("if (k_nbe)"));
+    // jb reads the carry alone: set by a NaN too.
+    r = lift({0x0F, 0x2F, 0xC1, 0x72, 0x01, 0xC3, 0xC3}, {0x11000, 0x11003, 0x11005, 0x11006});
+    CHECK(r.contains("cf = !(a >= b);"));
+    // cdq; idiv ecx, and div.
+    r = lift({0x99, 0xF7, 0xF9, 0x33, 0xD2, 0xF7, 0xF1, 0xC3}, {0x11000, 0x11001, 0x11003, 0x11005, 0x11007});
+    CHECK(r.contains("rt::idiv32(eax, edx, ecx, 0x11001u);") && r.contains("rt::div32(eax, edx, ecx, 0x11005u);"));
 }
 
 }  // namespace
@@ -628,7 +812,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     {
-        const auto path = std::filesystem::temp_directory_path() / std::filesystem::path(u8"ghoulies-é-保存.xbe");
+        const auto path = qilin::test::temp_place(std::filesystem::path(u8"ghoulies-é-保存.xbe"));
         const auto bytes = make_xbe();
         { std::ofstream output(path, std::ios::binary); output.write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size())); }
         CHECK(Xbe::load(utf8_path(path)).has_value());
@@ -1223,7 +1407,7 @@ int main(int argc, char** argv) {
             CHECK(r->contains("{ const double v_ = fr7; fr6 = v_; rtag |= 0x40u; }"));  // fld st0
             CHECK(r->contains("fr7 = rt::fadd<3u>(fpcw, fr7, fr6);") && r->contains("rtag &= 0xBFu;"));  // both narrow (fld st0 copies)
             CHECK(r->contains("const double a_ = fr6, b_ = fr7;"));
-            CHECK(r->contains("zf = un_ || a_ == b_;") && r->contains("cf = un_ || a_ < b_;"));
+            CHECK(r->contains("k_be = !(a_ > b_);"));  // fcomip; jbe: one test, a NaN below
             CHECK(r->contains("fr7 = rt::dfrom(rt::dbits(fr7) ^ 0x8000000000000000ull);"));
             // The return value stays on the x87 stack: TOP one below the base, the tags shifted by one.
             CHECK(r->contains("esp += 4u; c.esp = esp; c.st[(fb + 6u) & 7u] = fr6; c.st[(fb + 7u) & 7u] = fr7; "
@@ -1963,7 +2147,7 @@ int main(int argc, char** argv) {
         CHECK(xbe_date(0) == "1 January 1970" && xbe_date(951782400) == "29 February 2000" && xbe_date(kGhoulies.timestamp) == "24 September 2003");
 
         // On a folder, as the launcher runs it (a Unicode name, any case).
-        const fs::path dir = fs::temp_directory_path() / fs::path(u8"ghoulies-identify-\u4fdd\u5b58");
+        const fs::path dir = qilin::test::temp_place(fs::path(u8"ghoulies-identify-\u4fdd\u5b58"));
         std::error_code ec;
         fs::remove_all(dir, ec);
         fs::create_directories(dir / "Bundles");
@@ -2090,7 +2274,7 @@ int main(int argc, char** argv) {
         // through its command line, which Windows gives a narrow main() in
         // the ANSI code page (command_line.hpp reads the UTF-16 one).
         {
-            const fs::path unicode = fs::temp_directory_path() / fs::path(u8"ghoulies-identify-保存 été");
+            const fs::path unicode = qilin::test::temp_place(fs::path(u8"ghoulies-identify-保存 été"));
             fs::remove_all(unicode, ec);
             for (const char* sub : {"bundles", "demand", "xwavebank"}) fs::create_directories(unicode / sub);
             put(unicode / "default.xbe", right);
@@ -2221,6 +2405,8 @@ int main(int argc, char** argv) {
     test_game_file();
     test_input_hardening();
     test_mmx();
+    test_host_instructions();
+    test_float_conditions();
 
     if (failures) {
         std::println(stderr, "{} check(s) failed", failures);

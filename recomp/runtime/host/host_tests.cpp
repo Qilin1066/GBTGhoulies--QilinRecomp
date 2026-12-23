@@ -1,5 +1,7 @@
 #include "sched.hpp"
+#include "start_up.hpp"
 #include "clock.hpp"
+#include "disc_image.hpp"
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -585,6 +587,68 @@ int main() {
         host::virtual_memory().init(nullptr, 0, 0);
     }
 
+    // The I/O manager over a disc's image: names in any case, reads across the
+    // stream's buffer and to a file's end, a folder's listing, what isn't there.
+    {
+        namespace fs = std::filesystem;
+        const fs::path root = scratch() / "qilin_host_tests_image";
+        std::error_code ec;
+        fs::remove_all(root, ec);
+        fs::create_directories(root);
+        constexpr uint32_t kSector = 2048, kLong = 20000;
+        std::vector<uint8_t> image(60 * kSector, 0);
+        const auto put32 = [&](size_t at, uint32_t value) { std::memcpy(&image[at], &value, 4); };
+        const auto entry = [&](uint32_t table, uint32_t at, uint16_t right, const char* name, uint32_t sector, uint32_t size, uint8_t attributes) {
+            const size_t p = size_t(table) * kSector + at;
+            image[p + 2] = uint8_t(right / 4);
+            put32(p + 4, sector), put32(p + 8, size);
+            image[p + 12] = attributes, image[p + 13] = uint8_t(std::strlen(name));
+            std::memcpy(&image[p + 14], name, std::strlen(name));
+        };
+        std::memcpy(&image[32 * kSector], "MICROSOFT*XBOX*MEDIA", 20);
+        std::memcpy(&image[33 * kSector - 20], "MICROSOFT*XBOX*MEDIA", 20);
+        put32(32 * kSector + 20, 33), put32(32 * kSector + 24, kSector);
+        entry(33, 0, 32, "Bundles", 34, kSector, 0x10);
+        entry(33, 32, 0, "default.xbe", 36, 5, 0x20);
+        entry(34, 0, 32, "Common.dat", 40, kLong, 0x20);
+        entry(34, 32, 0, "notes.txt", 37, 3, 0x20);
+        for (uint32_t k = 0; k < kLong; ++k) image[40 * kSector + k] = uint8_t(k * 7 + k / 256);
+        std::ofstream(root / "game.iso", std::ios::binary).write(reinterpret_cast<const char*>(image.data()), std::streamsize(image.size()));
+
+        std::string why;
+        CHECK(!host::disc_image::mount(root / "none.iso", root / "none.iso", &why) && !why.empty());
+        CHECK(host::disc_image::mount(root / "game.iso", root / "game.iso", &why));
+        host::register_kernel_io({root / "game.iso", root / "hdd"});
+        Guest g;
+        const uint32_t handle = g.alloc(4), iosb = g.alloc(8), buf = g.alloc(0x5000), off = g.alloc(8);
+        CHECK(g.call("NtOpenFile", {handle, 0x80100000, g.attributes("\\Device\\CdRom0\\BUNDLES\\common.DAT"), iosb, 1, 0x60}) == 0);
+        const uint32_t h = g.u32(handle);
+        const auto read = [&](uint32_t at, uint32_t bytes) {
+            g.put32(off, at), g.put32(off + 4, 0);
+            const uint32_t status = g.call("NtReadFile", {h, 0, 0, 0, iosb, buf, bytes, off});
+            const uint32_t expected = std::min(bytes, kLong - std::min(at, kLong));
+            return status == 0 && g.u32(iosb + 4) == expected && std::memcmp(g.ram.get() + buf, &image[40 * kSector + at], expected) == 0;
+        };
+        CHECK(read(0, 4) && read(4, 100) && read(8190, 4) && read(100, 9000) && read(3, kLong - 3) && read(kLong - 10, 100));
+        g.put32(off, kLong);
+        CHECK(g.call("NtReadFile", {h, 0, 0, 0, iosb, buf, 1, off}) == 0xC0000011);
+        CHECK(g.call("NtQueryInformationFile", {h, iosb, buf, 24, 5}) == 0 && g.u32(buf + 8) == kLong);
+        CHECK(g.call("NtClose", {h}) == 0);
+        CHECK(g.call("NtOpenFile", {handle, 0x80100000, g.attributes("\\Device\\CdRom0\\Bundles\\gone.dat"), iosb, 1, 0x60}) == 0xC0000034);
+        CHECK(g.call("NtOpenFile", {handle, 0x80100000, g.attributes("\\Device\\CdRom0\\gone\\a.dat"), iosb, 1, 0x60}) == 0xC000003A);
+        CHECK(g.call("NtOpenFile", {handle, 0x40100000, g.attributes("\\Device\\CdRom0\\default.xbe"), iosb, 1, 0x60}) == 0xC00000A2);
+        CHECK(g.call("NtOpenFile", {handle, 0x80100001, g.attributes("\\Device\\CdRom0\\bundles"), iosb, 3, 0x21}) == 0);
+        const uint32_t folder = g.u32(handle), mask = g.object_string("*");
+        for (const char* name : {"Common.dat", "notes.txt"}) {
+            CHECK(g.call("NtQueryDirectoryFile", {folder, 0, 0, 0, iosb, buf, 128, 1, mask, 0}) == 0);
+            CHECK(g.u32(buf + 60) == std::strlen(name) && std::memcmp(g.ram.get() + buf + 64, name, std::strlen(name)) == 0);
+        }
+        CHECK(g.call("NtQueryDirectoryFile", {folder, 0, 0, 0, iosb, buf, 128, 1, mask, 0}) == 0x80000006);
+        CHECK(g.call("NtClose", {folder}) == 0);
+        host::disc_image::unmount();
+        fs::remove_all(root, ec);
+    }
+
     // The I/O manager, over a disc and a hard disk in a scratch directory.
     {
         namespace fs = std::filesystem;
@@ -632,6 +696,15 @@ int main() {
         CHECK(g.call("NtOpenFile", {handle, 0x80100000, g.attributes("D:\\BUNDLES\\common.DAT", kDos), iosb, 1, 0x60}) == 0);
         const uint32_t h = g.u32(handle);
         CHECK(h != 0 && g.u32(iosb) == 0 && g.u32(iosb + 4) == 1);  // FILE_OPENED
+        CHECK(std::string_view(host::last_disc_file()).starts_with("bundles/"));  // for a crash's report: under the disc, no more
+        {   // The same name again, found from the first time (disc_names); gone since, it's missing, not opened.
+            const fs::path extra = root / "disc" / "bundles" / "extra.bin";
+            std::ofstream(extra) << "x";
+            CHECK(g.call("NtOpenFile", {handle, 0x80100000, g.attributes("D:\\Bundles\\EXTRA.bin", kDos), iosb, 1, 0x60}) == 0);
+            CHECK(g.call("NtClose", {g.u32(handle)}) == 0);
+            fs::remove(extra);
+            CHECK(g.call("NtOpenFile", {handle, 0x80100000, g.attributes("D:\\Bundles\\EXTRA.bin", kDos), iosb, 1, 0x60}) == 0xC0000034);
+        }
         CHECK(g.call("NtQueryInformationFile", {h, iosb, buf, 4, 7}) == 0 && g.u32(buf) == 0);
         CHECK(g.call("NtQueryInformationFile", {h, iosb, buf, 4, 8}) == 0 && g.u32(buf) == 0x120089);
         CHECK(g.call("NtQueryInformationFile", {h, iosb, buf, 4, 16}) == 0 && g.u32(buf) == 0x20);
@@ -675,6 +748,25 @@ int main() {
         CHECK(g.call("NtReadFile", {voice, 0, 0, 0, iosb, buf, 100, 0}) == 0 && g.u32(iosb + 4) == 25);
         CHECK(std::memcmp(g.ram.get() + buf, archive.data() + 0x8030, 25) == 0);
         CHECK(g.call("NtClose", {voice}) == 0);
+
+        // A file cut short under the game (its drive gone, a sector that can't be read) isn't taken as
+        // its end: the read waits for the rest to be back, and gives all of it.
+        {
+            const fs::path whole = root / "disc" / "Bundles" / "archive.big";
+            CHECK(g.call("NtOpenFile", {handle, 0x80100000, g.attributes("D:\\bundles\\archive.big", kDos), iosb, 1, 0x60}) == 0);
+            const uint32_t cut = g.u32(handle);
+            CHECK(g.call("NtQueryInformationFile", {cut, iosb, buf, 24, 5}) == 0 && g.u32(buf + 8) == archive.size());
+            fs::resize_file(whole, 100);
+            std::thread back([&] {
+                std::this_thread::sleep_for(std::chrono::milliseconds(250));
+                std::ofstream(whole, std::ios::binary | std::ios::trunc).write(archive.data(), std::streamsize(archive.size()));
+            });
+            g.put32(off, 0x4000);
+            CHECK(g.call("NtReadFile", {cut, 0, 0, 0, iosb, buf, 200, off}) == 0 && g.u32(iosb + 4) == 200);
+            back.join();
+            CHECK(std::memcmp(g.ram.get() + buf, archive.data() + 0x4000, 200) == 0);
+            CHECK(g.call("NtClose", {cut}) == 0);
+        }
 
         // The disc is read-only; names can't climb out of a device.
         CHECK(g.call("NtOpenFile", {handle, 0x40100000, g.attributes("D:\\bundles\\common.dat", kDos), iosb, 0, 0x60}) == 0xC00000A2);
@@ -783,9 +875,11 @@ int main() {
             const uint32_t out = g.u32(handle);
             g.ram[text] = uint8_t('0' + version);
             CHECK(g.call("NtWriteFile", {out, 0, 0, 0, iosb, text, 1, 0}) == 0);
+            CHECK(host::save_being_written());  // (a quit waits for the close)
             CHECK(g.call("NtWriteFile", {out, 0, 0, 0, iosb, text, 1, 0}) == 0);
             CHECK(g.call("NtFlushBuffersFile", {out, iosb}) == 0);
             CHECK(g.call("NtClose", {out}) == 0);
+            CHECK(!host::save_being_written());
         }
         host::finish_file_work();  // the history's copies (and the closes) on a thread of their own
         std::string kept;
@@ -995,6 +1089,13 @@ int main() {
         CHECK(g.call("NtClose", {cfg}) == 0);
         host::finish_file_work();  // nothing still open on the closer's thread
         fs::remove_all(root, ec);
+
+        // A slip in an option's name finds the option; another word doesn't.
+        {
+            constexpr const char* known[] = {"--fullscreen", "--frames", "--mute", "--gpu"};
+            CHECK(host::nearest_option("--fulscreen", known) == "--fullscreen" && host::nearest_option("--frame", known) == "--frames");
+            CHECK(host::nearest_option("--something", known).empty());
+        }
 
         // The disc warm-up reads the game's folders, not the bonus launcher's
         // or what the player keeps beside them.
@@ -1272,6 +1373,9 @@ int main() {
         CHECK(host::pack_hash("64x32_0123456789ABCDEF.PNG", w, h, hash) && w == 64 && h == 32 && hash == 0x0123456789abcdefull);
         CHECK(!host::pack_hash("64x32_0123456789abcde.png", w, h, hash) && !host::pack_hash("64x32_0123456789abcdef.bmp", w, h, hash) &&
               !host::pack_hash("frame_00001.png", w, h, hash));
+        // A label after the hash, and DDS files.
+        CHECK(host::pack_hash("8x4_0123456789abcdef_front door.png", w, h, hash) && w == 8 && h == 4 && hash == 0x0123456789abcdefull);
+        CHECK(host::pack_hash("8x4_0123456789abcdef.old.DDS", w, h, hash) && !host::pack_hash("8x4_0123456789abcdef0.dds", w, h, hash));
         uint8_t bytes[40];
         for (uint8_t i = 0; i < 40; ++i) bytes[i] = uint8_t(i + 1);
         // Names already in packs depend on these values: they must never change.
@@ -1309,7 +1413,7 @@ int main() {
             CHECK(packs.replacement(name, true) == nullptr);  // asked for
             packs.wait_idle();
             CHECK(!packs.update() && packs.ready(name));
-            const host::PackImage* p = packs.replacement(name, true);
+            const auto p = packs.replacement(name, true);
             CHECK(p && p->width == 4 && p->height == 2 && p->levels == 3 && p->pixels == px);
             CHECK(packs.replaced() == 1);
             // Reload: what was read is dropped, the folder read again.
@@ -1363,6 +1467,14 @@ int main() {
         CHECK(sm::carry(cam.reproject, x1, y1, z1, &rx, &ry));
         CHECK(std::abs(rx - x0) < 0.01 && std::abs(ry - y0) < 0.01 && std::abs(x1 - x0) > 5);
         CHECK(sm::find_camera(screen(before), screen(camera(0, 0.8)), before, 640, 480).cut);
+        // Straight ahead: a step is none, a cut in or out is one, and so are another lens and a camera on its side.
+        const auto ahead = [&](double z) { return sm::mul(before, sm::Mat{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, -z, 0, 0, 0, 1}); };
+        const auto cut_to = [&](const sm::Mat& to) { return sm::find_camera(screen(before), screen(to), to, 640, 480).cut; };
+        CHECK(!cut_to(ahead(0.4)) && !cut_to(ahead(-0.4)));
+        CHECK(cut_to(ahead(8)) && cut_to(ahead(-8)));
+        CHECK(!cut_to(sm::mul(sm::Mat{1.1, 0, 0, 0, 0, 1.1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}, before)));
+        CHECK(cut_to(sm::mul(sm::Mat{2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}, before)));
+        CHECK(cut_to(sm::mul(before, sm::Mat{0, 1, 0, 0, -1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1})));
     }
 
     // What a program's position depends on (scene_motion.hpp): the world's
@@ -1382,6 +1494,40 @@ int main() {
         CHECK(used[0] == (uint64_t(1) << 2) && used[1] == (uint64_t(1) << 6) && used[2] == 0 && used[3] == 0);
         p.code[0].relative = true;
         CHECK(host::scene_motion::position_constants(p)[3] == ~0ull);
+    }
+
+    // A picture's part of the window: whole, bars at the sides, above and
+    // below, and at whole multiples of the console's lines.
+    {
+        const auto is = [](host::hud::Share s, float x, float y) { return std::fabs(s.x - x) < 1e-5f && std::fabs(s.y - y) < 1e-5f; };
+        CHECK(is(host::hud::picture_share(1920, 1080, 16.0f / 9), 1, 1) && is(host::hud::picture_share(1920, 1080, 4.0f / 3), 0.75f, 1));
+        CHECK(is(host::hud::picture_share(1000, 1000, 2), 1, 0.5f) && is(host::hud::picture_share(1920, 1080, 4.0f / 3, 480), 1280.0f / 1920, 960.0f / 1080));
+        CHECK(is(host::hud::picture_share(0, 1080, 2), 1, 1));
+    }
+    // A flat picture over the whole viewport reaches its edges (hud::cover_edges):
+    // a fade half a pixel in, a screen transition half a pixel short, a page
+    // in a viewport of its own; a picture past the edges and a small one stay.
+    {
+        const auto at = [](const host::hud::Cover& k, float x) { return x * k.scale + k.offset; };
+        const host::hud::Cover fade = host::hud::cover_edges(0.5f, 640.5f, 0, 640), turn = host::hud::cover_edges(-0.5f, 639.5f, 0, 640),
+                               page = host::hud::cover_edges(80.5f, 559.5f, 80, 560);
+        CHECK(std::fabs(at(fade, 0.5f)) < 1e-3f && std::fabs(at(fade, 640.5f) - 640.5f) < 1e-3f);
+        CHECK(std::fabs(at(turn, -0.5f) + 0.5f) < 1e-3f && std::fabs(at(turn, 639.5f) - 640) < 1e-3f);
+        CHECK(std::fabs(at(page, 80.5f) - 80) < 1e-3f && std::fabs(at(page, 559.5f) - 560) < 1e-3f);
+        const host::hud::Cover past = host::hud::cover_edges(-100, 740, 0, 640), small = host::hud::cover_edges(0.5f, 8, 0, 640),
+                               inside = host::hud::cover_edges(20, 600, 0, 640);
+        for (const host::hud::Cover& k : {past, small, inside}) CHECK(k.scale == 1 && k.offset == 0);
+        CHECK(host::hud::spans(0.5f, 640.5f, 0, 640) && host::hud::spans(-0.5f, 639.5f, 0, 640) && !host::hud::spans(0.5f, 620, 0, 640));
+    }
+    // A screen a little wider than the cut scenes takes them whole; the
+    // others keep the game's 2.35. The comic pages' widening is the image's
+    // own at 16:9, and the picture's shape over 4:3 at any other.
+    {
+        for (const float a : {4.0f / 3, 16.0f / 9, 2.35f, 32.0f / 9}) CHECK(host::cinema_aspect(a, 2.35f) == 2.35f);
+        for (const float a : {2560.0f / 1080, 3440.0f / 1440, 3840.0f / 1600}) CHECK(host::cinema_aspect(a, 2.35f) == a);
+        CHECK(host::page_widening(1.7778f, 1.7778f, 1.3333f) == 1.3333f);
+        CHECK(std::fabs(host::page_widening(1.6f, 1.7778f, 1.3333f) - 1.2f) < 1e-5f);
+        CHECK(std::fabs(host::page_widening(32.0f / 9, 1.7778f, 1.3333f) - 8.0f / 3) < 1e-5f);
     }
 
     // The HUD's custom placement (hud_placement.hpp): a corner group squeezed
@@ -1415,6 +1561,11 @@ int main() {
         CHECK(placed.about == 640 && 625 + placed.offset.x == 576 && 72 + placed.offset.y == 48);
         CHECK(twin.offset.x == placed.offset.x && twin.offset.y == placed.offset.y);
         CHECK(!host::hud::corner_placement(prompts[2], prompts, 640, 480, 1, 10, 10, &placed));
+        // Twice the game's size: its corner still sits at the insets.
+        CHECK(host::hud::corner_placement(timer[0], timer, 640, 480, 0.75f * 2, 5, 10, &placed, 2));
+        CHECK(std::fabs(40 * 1.5f + placed.offset.x - 32) < 1e-4f && std::fabs(30 * 2 + placed.offset.y - 48) < 1e-4f);
+        CHECK(host::hud::corner_placement({560, 620, 420, 450}, {}, 640, 480, 0.5f, 0, 0, &placed, 0.5f));
+        CHECK(std::fabs(640 + (620 - 640) * 0.5f + placed.offset.x - 638) < 1e-4f && std::fabs(450 * 0.5f + placed.offset.y - 478) < 1e-4f);
         const auto edge = host::hud::corner_inset({486, 586, 320, 440}, {}, 720, 480, 1, 0, 0);
         CHECK(586 + edge.x == 718 && 440 + edge.y == 478);
     }

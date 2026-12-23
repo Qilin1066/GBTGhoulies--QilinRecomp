@@ -23,10 +23,13 @@
 #include <atomic>
 #include <cstdint>
 #include <filesystem>
+#include <map>
+#include <mutex>
 #include <string>
 #include <vector>
 
 #include "settings.hpp"
+#include "steady_hands.hpp"
 
 union SDL_Event;
 struct SDL_Gamepad;
@@ -56,7 +59,7 @@ enum PadAnalog : uint8_t { kPadA, kPadB, kPadX, kPadY, kPadBlack, kPadWhite, kPa
 // button from halfway, and is let go below three eighths, so one resting
 // near halfway doesn't chatter: `held` is the buttons pressed before);
 // `connected` is left false.
-using PadInputs = std::array<int32_t, kControlCount>;
+using PadInputs = std::array<int32_t, kPadInputCount>;  // (kControlCount's, "none", stays 0)
 PadState map_pad(const PadInputs& in, const PadMap& pad, uint16_t held = 0);
 
 class Input {
@@ -86,6 +89,9 @@ public:
     // the settings menu) and taken up again after.
     void rumble(uint32_t port, uint16_t left, uint16_t right);
     void set_rumble(bool on);
+    // The on-screen controls this program draws itself (ui/touch_controls.hpp,
+    // iPhone and iPad): what they press now, beside controller 1's own.
+    void touch(const PadInputs& pressed);
     // The settings' rumble strength (0-100 percent of what the game asks
     // for) and stick dead zone (stick_dead_zone, 0-50 percent).
     void set_rumble_strength(uint32_t percent);
@@ -115,20 +121,52 @@ public:
     // What's in the port, by the controller's own name ("" with none, or
     // only the keyboard; one read through Windows' XInput has no name).
     std::string pad_name(uint32_t port) const;
+    // The kind of controller in the port, by its maker's and its own number
+    // ("054c:0ce6"), as Settings::own_pads names it; "" where not known.
+    std::string pad_kind(uint32_t port) const;
+    // The port whose controller the settings menu speaks of: controller 1's,
+    // or the first with one. SDL's gamepad there, null with none.
+    uint32_t first_port() const;
+    ::SDL_Gamepad* first_pad() const { return ports_[first_port()].pad; }
     bool uses(uint32_t id) const;  // the SDL gamepad `id` has a port (a fifth has none)
     // The controllers' motors for a moment at the strength set, whatever
     // the game asks and even while they rest (the settings menu's Try it);
     // keep_rumbling ends it where the motors don't stop by themselves.
     void test_rumble();
+    // A pulse of `ms` over what the game asks of controller 1's motors (each
+    // the stronger of the two), at the strength set; keep_rumbling ends it.
+    void pulse(uint16_t left, uint16_t right, uint32_t ms);
     // Mappings for controllers SDL doesn't know as gamepads, from a file in
     // the community's gamecontrollerdb.txt format; one already connected is
     // taken up at the next events. Returns how many are for this system, or
     // -1 with none read (a missing file is no error).
     int add_mappings(const std::filesystem::path& file);
+#if defined(__linux__) && !defined(__ANDROID__)
+    // Controllers the kernel has that this account may not open (no udev
+    // rule gives it them): SDL passes them over without a word. Their names,
+    // looked for again every few seconds.
+    const std::vector<std::string>& refused_pads();
+#endif
     // The keyboard's keys for each control (SDL's key names).
     void set_keys(const std::vector<std::string> (&names)[kControlCount]);
-    // The controller's input each control reads (the settings' [controller]).
+    // The controller's input each control reads (the settings' [controller]); configure gives the kinds' own.
     void set_pad(const PadMap& pad) { pad_ = pad; }
+    // The rest of the settings' [controls]: the sticks' and triggers'
+    // response, the mouse, the controls that stay on or repeat, and the walk
+    // keys. The settings menu gives them, at its start and as they change.
+    void configure(const Settings& s);
+    // For the settings menu's picture of the controller: port's own inputs,
+    // and the state the game would read from them now (nothing held back or
+    // kept on, and nothing changed by looking). False without a controller.
+    bool look(uint32_t port, PadInputs* own, PadState* read) const;
+    // How charged the controller in the port is, in percent, or -1: not
+    // known, on a cable, or no controller.
+    int battery(uint32_t port) const;
+    // The controller in `port` plays as controller 1, and that one as `port`.
+    void make_first(uint32_t port);
+    // The largest distance from the centre at which any controller's sticks
+    // rest now, in percent of their travel (0 with no controller).
+    uint32_t sticks_rest_at() const;
 
 private:
     struct Port {
@@ -137,8 +175,22 @@ private:
         uint16_t left = 0, right = 0;  // rumble asked for
         uint16_t sent_left = 0, sent_right = 0;  // the motors as last set (SDL)
         uint64_t sent_at = 0;                    // when, in SDL's milliseconds (0: resting)
+        std::string kind;                        // pad_kind
+        // Its gyroscope: how fast it turns right and up now (radians a
+        // second, smoothed), and what it reads lying still.
+        float turn[2] = {}, still[2] = {};
+        uint64_t turned_at = 0;  // the last reading's time, in nanoseconds (0: none yet)
     };
     std::array<Port, kPorts> ports_{};
+    // Android's on-screen controls (TouchPad.java), a gamepad of SDL's too:
+    // they join port 1 beside the player's own controller, as the keyboard
+    // does, and never take a port of their own.
+    uint32_t touch_id_ = 0;
+    ::SDL_Gamepad* touch_ = nullptr;
+    ::SDL_Gamepad* motors(uint32_t port) const;  // the gamepad that rumbles for the port, or null
+    mutable std::mutex touched_mutex_;
+    PadInputs touched_{};      // touch()'s, while touching_
+    bool touching_ = false;
     bool started_ = false;
     bool rumble_on_ = true;
     uint32_t rumble_paused_ = 0;  // pause_rumble(true)s not yet undone (the menu, and on iPadOS the app away, can overlap)
@@ -156,8 +208,49 @@ private:
     std::vector<uint32_t> unused_;  // controllers past the fourth, already said so in the log
     std::vector<uint32_t> unknown_;  // joysticks SDL has no gamepad mapping for, already said so
     void say_unknown(uint32_t id);
+#if defined(__linux__) && !defined(__ANDROID__)
+    std::vector<std::string> refused_;
+    uint64_t refused_at_ = 0;  // when they were looked for (0: not yet)
+#endif
     void attach(uint32_t id);
     void detach(uint32_t id);
+    // The controller's inputs as the devices have them (without the triggers' settings), or false.
+    bool own_inputs(uint32_t port, PadInputs& in) const;
+    PadState respond(PadInputs in, uint16_t held, const PadMap& pad) const;  // those as the settings make them
+    const PadMap& layout(uint32_t port) const;             // its kind's own, or everyone's
+    PadState pad_state(uint32_t port) const;               // the port's controller alone (not connected: none)
+    void add_turning(uint32_t port, bool wanted, PadState& s) const;
+    void listen_to_gyro(::SDL_Gamepad* pad) const;         // its readings on or off, as the setting is
+    void forget_buttons(uint32_t port);                    // what was held or kept on there, as another controller takes it
+    PadState mouse_and_keys() const;
+    void keep_and_repeat(uint32_t port, PadState& s) const;
+    struct Response {
+        uint32_t right_zone = 0, outer = 0, curve = 100, trigger_zone = 0, trigger_full = 100;
+        bool own_right_zone = false, direct = false;
+    } response_;
+    bool shared_ = false;
+    Control stick_shift_ = kControlCount, gyro_button_ = kControlCount, stick_keep_ = kControlCount;
+    bool shift_stays_ = false;
+    uint32_t shortest_press_ = 0, ignore_repeats_ = 0, steady_sticks_ = 0;
+    mutable std::mutex hands_mutex_;
+    mutable std::array<SteadyHands, kPorts> hands_{};
+    uint16_t pulse_left_ = 0, pulse_right_ = 0;
+    uint64_t pulse_until_ = 0;  // SDL's milliseconds (0: none)
+    Settings::Gyro gyro_ = Settings::Gyro::Off;
+    uint32_t gyro_speed_ = 100;
+    std::map<std::string, PadMap> own_pads_;
+    std::vector<int> walk_keys_;
+    uint32_t toggled_ = 0, repeated_ = 0;  // controls set so, by held_bits' bits
+    mutable std::array<std::atomic<uint32_t>, kPorts> kept_on_{}, toggle_down_{};  // toggled: on now; their buttons held at the last look
+    // The mouse: its buttons down (bit n: SDL's button n), and the push its
+    // movement gives the right stick, which falls back by itself.
+    std::atomic<uint32_t> mouse_buttons_{0};
+    bool mouse_stick_ = false;
+    uint32_t mouse_speed_ = 100;
+    mutable std::mutex mouse_mutex_;  // (the gyroscopes' readings are under it too)
+    mutable float mouse_x_ = 0, mouse_y_ = 0;  // -1 to 1, y up
+    mutable uint64_t mouse_at_ = 0;            // SDL's milliseconds
+    void settle_mouse(uint64_t now) const;     // (with the mutex held)
     bool any_sdl_pad() const;  // a gamepad is open through SDL (Windows' XInput is read directly only when none is)
 };
 
@@ -170,5 +263,16 @@ bool hold_key(const std::string& name, bool down);
 // the centre it reads as the centre; beyond, the rest of its travel is
 // stretched over the whole range, so a stick pushed fully still reads fully.
 void stick_dead_zone(int16_t* x, int16_t* y, uint32_t percent);
+// The same with the far end's own dead zone (`outer`, 0-30 percent: what is
+// left of the travel beyond it reads as fully pushed) and the response's
+// curve (50-200: the push to that power, in hundredths). 0 and 100 are
+// stick_dead_zone's.
+void stick_response(int16_t* x, int16_t* y, uint32_t percent, uint32_t outer, uint32_t curve);
+// A push of one stick axis as it must be sent for the game to read it whole:
+// the game takes each axis from 9800 to 32700 for 0 to 1 (0xFA4F0), so less
+// than 30% did nothing, and a slanting push bent towards the nearer axis.
+int16_t past_game_zone(int16_t v);
+// A trigger's 0-32767 with nothing up to `zone` percent and all from `full` percent of it.
+int32_t trigger_response(int32_t value, uint32_t zone, uint32_t full);
 
 }  // namespace qilin::platform

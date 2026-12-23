@@ -9,6 +9,7 @@
 // stops the game with a report naming it and its caller.
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <initializer_list>
@@ -163,6 +164,16 @@ bool time_ui_end(rt::Context& c, uint32_t fn);
 // time, beside the lifted functions (time_more.cpp): whether fn is one of them.
 bool time_more_begin(rt::Context& c, uint32_t fn);
 bool time_more_end(rt::Context& c, uint32_t fn);
+// The [comfort] settings, beside the lifted functions they act at
+// (comfort.cpp): whether fn is one of them. The frame's start isn't, though
+// the game's speed is set there: time_actors.cpp has it too.
+bool comfort_begin(rt::Context& c, uint32_t fn);
+bool comfort_end(rt::Context& c, uint32_t fn);
+// A scene's file read without waiting for frames, a movie that can't be opened
+// left out, and the opening skipped, beside the lifted functions
+// (loading.cpp): whether fn is one of them.
+bool loading_begin(rt::Context& c, uint32_t fn);
+bool loading_end(rt::Context& c, uint32_t fn);
 // A constant 0x64820 chooses the floor's cells by (`edge`, the game's at `address`).
 float shadow_cell_edge(uint32_t address, float edge);
 // The casters whose shadows the last scene drew, a line each, for a capture.
@@ -173,6 +184,9 @@ uint64_t take_file_read_ns();
 // wait seconds on an antivirus); this waits for every close and save-history
 // copy under way, before the process ends (shutdown_player).
 void finish_file_work();
+// The disc's file the game opened last ("" before the first), for a crash's
+// report: a plain buffer, so nothing locks.
+const char* last_disc_file();
 // The same from a fault handler or a crash, where nothing may lock: waits up
 // to two seconds for that work, which another thread is doing, to be done.
 void settle_file_work();
@@ -208,12 +222,20 @@ void register_d3d(const D3dConfig& config);
 void shutdown_d3d();
 // The player's orderly end, on every way a run stops (the window or the
 // menu's Quit, --frames, the game leaving through HalReturnToFirmware, main
-// returning) before the process ends: the controllers' motors stopped, the
-// mixer joined and a --dump-audio file finished (shutdown_dsound), then
-// shutdown_d3d, then the files the game wrote closed
-// (finish_file_work); the window, controllers and sound device go after it.
-// Safe to call again.
-void shutdown_player();
+// returning) before the process ends with `exit_code`: the controllers'
+// motors stopped, the mixer joined and a --dump-audio file finished
+// (shutdown_dsound), the files the game wrote closed (finish_file_work),
+// then begin_leaving and shutdown_d3d; the window, controllers and sound
+// device go after it. Safe to call again.
+void shutdown_player(int exit_code = 0);
+// Everything the player keeps is written: from here a crash, or a graphics
+// driver that doesn't come back within half a minute (`watch`), is put in
+// the log and ends the process with `exit_code` (crash.cpp, fatal.hpp's
+// g_leaving).
+void begin_leaving(int exit_code, bool watch);
+// A file on the hard disk's save partition the game has changed and not
+// closed yet: a save half made.
+bool save_being_written();
 const D3dConfig& d3d_config();
 
 // The console's audio setting the game reads (ExQueryNonVolatileSetting):
@@ -236,7 +258,9 @@ void camera_distance_begin(rt::Context& c, unsigned multiplier);
 void camera_distance_end(rt::Context& c);
 float game_aspect_ratio(float requested);  // what set_game_aspect makes of it: 0 → 16:9, clamped to 4:3–4
 void set_game_aspect(const rt::Mem& m, float aspect, bool running);
-// The volume of what's played (0 to 1), and pausing the sound with the game
+float cinema_aspect(float aspect, float cinema);  // the cut scenes' shape on a screen of `aspect`, theirs being `cinema`
+float page_widening(float aspect, float wide_aspect, float widening);  // a grabbed comic page's stretch to the frame's width (aspect.cpp)
+// The volume of what's played (0 to 2: over 1 through a limiter), and pausing the sound with the game
 // (the settings menu): nothing is mixed and the audio clock stands still.
 void set_output_volume(float volume);
 void pause_audio(bool paused);
@@ -245,6 +269,42 @@ void pause_audio(bool paused);
 // (0: the device's own). Nothing without sound output (--mute).
 void set_audio_device(const std::string& device);
 void set_audio_channels(uint32_t channels);
+// The player's options (docs/audio.md, "The player's options"); as they start
+// the sound is the console's.
+struct SoundOptions {
+    // 0-1, on top of the game's own volumes (movies: the cutscenes' sound too).
+    float music = 1, effects = 1, movies = 1, speech = 1;
+    float balance = 0;                         // -1 left ... 1 right
+    bool mono = false, night = false, headphones = false;
+    uint32_t cushion_ms = 60;                  // sound kept ahead of the device
+    bool show = false;                         // sound_marks: where the sounds in the world are
+};
+void set_sound_options(const SoundOptions& options);
+// A short tone from each speaker in turn, while the sound is paused (the menu).
+void test_speakers();
+// How the sound is going, for the menu: the device playing (empty: none), its
+// rate and channels (0: not known), the sound kept ready, and how many times it ran out.
+struct SoundStatus {
+    std::string device;
+    uint32_t rate = 0, channels = 0, kept_ms = 0;
+    uint64_t ran_dry = 0;
+};
+SoundStatus sound_status();
+// The sounds in the world to be heard now, with SoundOptions::show: degrees
+// from straight ahead (-180 to 180, positive to the right) and how loud, 0-1.
+struct SoundMark {
+    float azimuth, strength;
+    const char* who = "";  // whose it is (spoken_text.hpp's sound_of), "" where not known
+    bool foe = false;      // ... one to look out for
+};
+std::vector<SoundMark> sound_marks();
+// Where the ghouls' heads were in the game's picture as it drew its last
+// frame, with mark_ghouls (comfort.cpp): given once.
+struct GhoulMark {
+    float x, y;    // 0-1 across and down the picture
+    bool reaper;   // the Grim Reaper
+};
+std::vector<GhoulMark> take_ghoul_marks();
 
 // DirectSound (dsound.cpp), over the software mixer; dump_wav non-empty
 // writes everything mixed there (--dump-audio).
@@ -268,6 +328,7 @@ uint64_t tsc_now(std::chrono::nanoseconds work = {});
 // up to `now` (tsc.cpp).
 void game_clock_pause(bool on);
 std::chrono::nanoseconds game_clock_stopped(std::chrono::steady_clock::time_point now);
+bool game_clock_paused();
 // The time the computer slept is left out too. game_clock_look: the
 // scheduler's clock thread, each millisecond (a gap of seconds between two
 // looks is a sleep). game_clock_slept: the sleep left out up to `now`, for the
@@ -298,6 +359,7 @@ uint64_t scripted_connection_id(uint32_t port);
 // with frame_shown().
 uint64_t frames_shown();
 void frame_shown();
+inline std::atomic<void (*)()> g_first_frame{nullptr};  // called with the first (start_up.cpp)
 // A held on any controller (the keyboard's too, and --press's), as the
 // game would read it now.
 bool a_held_anywhere();
@@ -328,6 +390,7 @@ void register_kernel_crypto();  // XcSHA*, XcHMAC (kernel_crypto.cpp); register_
 struct IoConfig {
     std::filesystem::path disc, data;
     bool warm_disc = false;  // read the disc's files through once in the background, so the system has them in memory
+    uint64_t warm_limit = UINT64_MAX;  // at most this many bytes of them
 };
 void register_kernel_io(const IoConfig& cfg);
 // Fills in the object behind a kernel data export (XeImageFileName,
@@ -399,8 +462,14 @@ struct BuildAddress {
     uint32_t address;
 };
 void set_build_tables(std::vector<XdkSymbol> symbols, std::vector<BuildAddress> addresses, bool japan_layout = false);
-uint32_t layout_address(uint32_t reference);
-uint32_t device_offset(uint32_t reference);
+bool japan_layout();  // Japan's and Asia's build: layout_address stops at a reference its table lacks
+// (Read at every use of D3D's variables, many times a draw: the other
+// builds' answer, the reference itself, without a call.)
+extern bool g_japan_layout;  // set_build_tables'
+uint32_t japan_layout_address(uint32_t reference);
+uint32_t japan_device_offset(uint32_t reference);
+inline uint32_t layout_address(uint32_t reference) { return !g_japan_layout ? reference : japan_layout_address(reference); }
+inline uint32_t device_offset(uint32_t reference) { return !g_japan_layout ? reference : japan_device_offset(reference); }
 // That address in this build; a name the lift didn't find stops the runtime, named.
 uint32_t build_address(std::string_view name);
 // The tests' tables, without a lifted build: every XDK name the replacements

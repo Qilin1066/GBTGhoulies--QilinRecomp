@@ -10,7 +10,7 @@
 // something the renderer has to look at (reading pixels back, the counts)
 // wait until the queue is empty and the render thread idle, then call the
 // renderer on this thread, so the renderer never runs on two threads at once
-// (the vertex arena excepted: prepare_threads). Ids for textures and targets
+// (the vertex arena excepted: Renderer::arena_alloc). Ids for textures and targets
 // are this side's own, given at once, and the render thread keeps what each
 // became.
 //
@@ -52,6 +52,10 @@ constexpr size_t kNone = SIZE_MAX;
 // A batch goes to the render thread after this many draws (and at every
 // present), so it starts on a frame before the game has finished it.
 constexpr uint32_t kBatchDraws = 32;
+// After this many where the render thread waits for one: waking it is a
+// system call, a fiftieth of the game's thread at 30 to 40 a frame, and it
+// waits because it is the faster of the two.
+constexpr uint32_t kWakingDraws = 96;
 // The most batches waiting: past it the game's thread waits (a loading screen
 // drawing without presenting).
 constexpr size_t kMostQueued = 64;
@@ -125,25 +129,27 @@ struct Batch {
     std::vector<TextureData> textures;
     std::vector<Image> images;
     std::vector<std::vector<Renderer::CopyRegion>> regions;
-    std::vector<std::function<void(void*)>> overlays;
+    std::vector<std::function<void(const OverlayPass&)>> overlays;
     uint32_t presents = 0, draw_count = 0;
     size_t texels = 0;       // bytes in textures and images
     size_t last_fs = kNone;  // the last draw's pixel uniforms in bytes (a draw with the same takes them)
+    size_t last_vs = kNone;  // the last vertex uniforms copied, likewise
+    uint64_t last_vs_key = 0;  // the program they were copied for: what of them is there
+    bool last_vs_whole = false;  // all of them are
     void clear() {
         cmds.clear(), bytes.clear(), draws.clear(), textures.clear(), images.clear(), regions.clear(), overlays.clear();
         presents = draw_count = 0;
         texels = 0;
-        last_fs = kNone;
+        last_fs = last_vs = kNone;
     }
 };
 
 class ThreadedRenderer final : public Renderer {
 public:
     explicit ThreadedRenderer(std::unique_ptr<Renderer> inner) : r_(std::move(inner)) {
-        r_->prepare_threads();
         buffers_ = r_->config().back_buffers + 1;
         device_name_ = r_->device_name();
-        takes_blocks_ = r_->takes_blocks(), wide_lines_ = r_->wide_lines(), packs_depth_ = r_->packs_depth();
+        takes_blocks_ = r_->takes_blocks(), takes_bc7_ = r_->takes_bc7(), wide_lines_ = r_->wide_lines(), packs_depth_ = r_->packs_depth();
         max_anisotropy_ = r_->max_anisotropy();
         resync();
         stats_ = std::getenv("QILIN_DRAW_STATS") != nullptr;
@@ -209,7 +215,7 @@ public:
         const_cast<ThreadedRenderer*>(this)->wait_idle("overlay");
         return r_->overlay(out);
     }
-    void set_overlay(std::function<void(void* command_buffer)> draw) override {
+    void set_overlay(std::function<void(const OverlayPass& pass)> draw) override {
         cur_->cmds.push_back({Op::SetOverlay, 0, 0, 0, 0, cur_->overlays.size()});
         cur_->overlays.push_back(std::move(draw));
     }
@@ -232,8 +238,8 @@ public:
     Image read_shown(uint32_t width, uint32_t height) override {
         return answer("read_shown", [&] { return r_->read_shown(width, height); });
     }
-    Image read_presented(uint32_t width, uint32_t height) override {
-        return answer("read_presented", [&] { return r_->read_presented(width, height); });
+    Image read_presented(uint32_t width, uint32_t height, uint32_t turn) override {
+        return answer("read_presented", [&] { return r_->read_presented(width, height, turn); });
     }
     Image read_frame_buffer(uint32_t index) override { return answer("read_frame_buffer", [&] { return r_->read_frame_buffer(index); }); }
     void write_frame_buffer(uint32_t index, const Image& image) override {
@@ -257,41 +263,43 @@ public:
     }
 
     uint32_t create_texture(const TextureData& data) override {
-        if (!data.has_complete_data() || (data.blocks != Blocks::None && (!takes_blocks_ || data.depth > 1))) return 0;
+        if (!data.has_complete_data() || !takes(data)) return 0;
         const uint32_t id = next_id_++;
         made_[id] = {Kind::Texture, data.width, data.height};
         cur_->cmds.push_back({Op::CreateTexture, id, 0, 0, 0, cur_->textures.size()});
         cur_->textures.push_back(data);
-        texels_queued(data.rgba.size());
+        texels_queued(data.texels().size());
         return id;
     }
     uint32_t give_texture(uint32_t id, TextureData&& data) override {
         const auto found = made_.find(id);
         const bool known = found != made_.end() && found->second.kind == Kind::Texture;
-        if (!data.has_complete_data() || (data.blocks != Blocks::None && (!takes_blocks_ || data.depth > 1))) {
+        if (!data.has_complete_data() || !takes(data)) {
             if (known) destroy_texture(id);
             return 0;
         }
         if (!known) id = next_id_++;
         made_[id] = {Kind::Texture, data.width, data.height};
         cur_->cmds.push_back({known ? Op::UpdateTexture : Op::CreateTexture, id, 0, 0, 0, cur_->textures.size()});
-        const size_t bytes = data.rgba.size();
+        const size_t bytes = data.texels().size();
         cur_->textures.push_back(std::move(data));
         texels_queued(bytes);
         return id;
     }
     bool takes_blocks() const override { return takes_blocks_; }
+    bool takes_bc7() const override { return takes_bc7_; }
+    bool gpu_memory(uint32_t* used, uint32_t* allowed) const override { return r_->gpu_memory(used, allowed); }
     bool wide_lines() const override { return wide_lines_; }
     // Another valid shape is made again under the same id on the render
     // thread, as the caller would have done with a new one.
     bool update_texture(uint32_t id, const TextureData& data) override {
         const auto found = made_.find(id);
         if (found == made_.end() || found->second.kind != Kind::Texture || !data.has_complete_data() ||
-            (data.blocks != Blocks::None && (!takes_blocks_ || data.depth > 1)))
+            !takes(data))
             return false;
         cur_->cmds.push_back({Op::UpdateTexture, id, 0, 0, 0, cur_->textures.size()});
         cur_->textures.push_back(data);
-        texels_queued(data.rgba.size());
+        texels_queued(data.texels().size());
         return true;
     }
     void destroy_texture(uint32_t id) override {
@@ -299,7 +307,7 @@ public:
     }
 
     // The arena's allocations are the renderer's own, under its lock
-    // (prepare_threads); a free goes in order with the draws, as the
+    // (Renderer::arena_alloc); a free goes in order with the draws, as the
     // renderer frees after what was recorded before it.
     bool arena_alloc(uint32_t vertices, uint32_t* first) override { return r_->arena_alloc(vertices, first); }
     float* arena_attribute(uint32_t attribute, uint32_t first) override { return r_->arena_attribute(attribute, first); }
@@ -325,20 +333,39 @@ public:
         if (c.vs_uniforms) {
             // Only the vec4s the program reads (a few dozen of the 194): the
             // renderer looks at no others (put_vertex_uniforms).
-            Read& read = read_[size_t(c.vs_key ^ c.vs_key >> 32) % read_.size()];
-            if (!read.valid || read.key != c.vs_key) read = {true, c.vs_key, vs_uniforms_read(rec.cmd.vs_program)};
+            Read& read = read_[(c.vs_key ^ c.vs_key >> 29 ^ c.vs_key >> 47) & 63];
+            if (!read.valid || read.key != c.vs_key) read.set(c.vs_key, vs_uniforms_read(rec.cmd.vs_program));
             auto keep = [&](const float* uniforms, size_t* at_bytes) {
                 std::byte* to = b.bytes.take(size_t(nv2a::kVsUniformVec4s) * 16, at_bytes);
                 const auto* from = reinterpret_cast<const std::byte*>(uniforms);
-                for (uint32_t w = 0; w < 4; ++w)
-                    for (uint64_t bits = read.bits[w]; bits;) {
-                        const uint32_t lo = uint32_t(std::countr_zero(bits)), n = uint32_t(std::countr_one(bits >> lo));
-                        const size_t at = size_t(w) * 64 + lo, count = std::min<size_t>(n, nv2a::kVsUniformVec4s > at ? nv2a::kVsUniformVec4s - at : 0);
-                        if (count) std::memcpy(to + at * 16, from + at * 16, count * 16);
-                        bits = lo + n >= 64 ? 0 : bits & ~((uint64_t(1) << (lo + n)) - 1);
+                for (uint32_t k = 0; k < read.runs; ++k) {
+                    const size_t at = size_t(read.run[k].first) * 16, end = at + size_t(read.run[k].count) * 16;
+                    // (Most are a matrix or less: without a call for each.)
+                    if (end - at > 8 * 16) {
+                        std::memcpy(to + at, from + at, end - at);
+                        continue;
                     }
+                    for (size_t vec = at; vec < end; vec += 16) std::memcpy(to + vec, from + vec, 16);
+                }
             };
-            keep(c.vs_uniforms, &rec.vs_uniforms);
+            // The copy before's when the vec4s it reads are the same there
+            // (three draws in four of the Grand Hallway's, with a character's
+            // 2 KB of matrices).
+            const auto same_as_last = [&] {
+                if (b.last_vs == kNone || (b.last_vs_key != c.vs_key && !b.last_vs_whole)) return false;
+                const std::byte* last = b.bytes.at(b.last_vs);
+                const auto* now = reinterpret_cast<const std::byte*>(c.vs_uniforms);
+                for (uint32_t k = 0; k < read.runs; ++k)
+                    if (std::memcmp(last + size_t(read.run[k].first) * 16, now + size_t(read.run[k].first) * 16, size_t(read.run[k].count) * 16) != 0) return false;
+                return true;
+            };
+            if (same_as_last()) {
+                rec.vs_uniforms = b.last_vs;
+            } else {
+                keep(c.vs_uniforms, &rec.vs_uniforms);
+                b.last_vs = rec.vs_uniforms, b.last_vs_key = c.vs_key;
+                b.last_vs_whole = read.runs == 1 && read.run[0].count == nv2a::kVsUniformVec4s;
+            }
             if (c.vs_uniforms_before) keep(c.vs_uniforms_before, &rec.vs_uniforms_before);
         }
         if (c.fs_uniforms) {
@@ -350,7 +377,7 @@ public:
             else rec.fs_uniforms = b.last_fs = b.bytes.put(c.fs_uniforms, kFsBytes);
         }
         b.cmds.push_back({Op::Draw, 0, 0, 0, 0, b.draws.size() - 1});
-        if (++b.draw_count >= kBatchDraws) submit();
+        if (++b.draw_count >= (waiting_.load(std::memory_order_relaxed) ? kWakingDraws : kBatchDraws)) submit();
     }
 
     void prepare(const DrawCmd& c) override {
@@ -438,26 +465,43 @@ private:
     template <class T>
     struct Kept {
         std::unordered_map<uint64_t, T> by_key;
-        uint64_t last_key = 0;
-        const T* last = nullptr;  // the last key's, most draws asking for the same again
+        struct Entry {
+            uint64_t key = 0;
+            const T* kept = nullptr;
+        };
+        std::array<Entry, 64> recent;  // the keys asked for last: a draw's is nearly always one
         const T* keep(uint64_t key, const T* from) {
             if (!from) return nullptr;
-            if (last && last_key == key) return last;
+            Entry& e = recent[(key ^ key >> 29 ^ key >> 47) & 63];
+            if (e.kept && e.key == key) return e.kept;
             auto [it, fresh] = by_key.try_emplace(key);
             if (fresh) it->second = *from;
-            last_key = key, last = &it->second;
-            return last;  // (a node: it stays where it is as the map grows, read by the render thread)
+            e = {key, &it->second};
+            return e.kept;  // (a node: it stays where it is as the map grows, read by the render thread)
         }
     };
     // The vertex uniforms programs read (vs_uniforms_read), by their keys:
     // the last few (the game switches between a handful of programs from
     // draw to draw).
+    // As the runs of vec4s next to one another.
     struct Read {
+        struct Run {
+            uint8_t first, count;
+        };
         bool valid = false;
         uint64_t key = 0;
-        std::array<uint64_t, 4> bits{};
+        uint32_t runs = 0;
+        std::array<Run, (nv2a::kVsUniformVec4s + 1) / 2> run;
+        void set(uint64_t k, const std::array<uint64_t, 4>& bits) {
+            valid = true, key = k, runs = 0;
+            for (uint32_t n = 0; n < nv2a::kVsUniformVec4s; ++n) {
+                if (!(bits[n / 64] >> (n % 64) & 1)) continue;
+                if (runs && uint32_t(run[runs - 1].first) + run[runs - 1].count == n) ++run[runs - 1].count;
+                else run[runs++] = {uint8_t(n), 1};
+            }
+        }
     };
-    std::array<Read, 32> read_{};
+    std::array<Read, 64> read_{};
     void texels_queued(size_t bytes) {
         if ((cur_->texels += bytes) >= kBatchTexels) submit();
     }
@@ -531,7 +575,9 @@ private:
             std::unique_ptr<Batch> b;
             {
                 std::unique_lock<std::mutex> hold(m_);
+                if (queue_.empty()) waiting_.store(true, std::memory_order_relaxed);
                 to_worker_.wait(hold, [&] { return !queue_.empty() || stop_; });
+                waiting_.store(false, std::memory_order_relaxed);
                 if (queue_.empty()) return;  // stopping, and nothing left
                 b = std::move(queue_.front());
                 queue_.pop_front();
@@ -548,6 +594,7 @@ private:
                 std::lock_guard<std::mutex> hold(m_);
                 costs_.pipelines += k.pipelines, costs_.textures += k.textures;
                 costs_.pipeline_ms += k.pipeline_ms, costs_.texture_ms += k.texture_ms;
+                costs_.gpu_wait_ms += k.gpu_wait_ms, costs_.display_wait_ms += k.display_wait_ms;
                 presents_done_ += presents;
                 texels_waiting_ -= texels;
                 busy_ = false;
@@ -639,6 +686,10 @@ private:
     std::unique_ptr<Renderer> r_;
     // The game's thread's: what it mirrors, and its batch.
     std::string device_name_;
+    bool takes(const TextureData& t) const {
+        return t.blocks == Blocks::None || ((t.blocks == Blocks::Bc7 ? takes_bc7_ : takes_blocks_) && t.depth == 1);
+    }
+    bool takes_bc7_ = false;
     bool takes_blocks_ = false, wide_lines_ = false, packs_depth_ = false, stats_ = false;
     uint32_t max_anisotropy_ = 1, buffers_ = 2, back_ = 0, front_ = 0, scale_x_ = 1, scale_y_ = 1;
     uint64_t frames_ = 0, presents_queued_ = 0;
@@ -657,6 +708,7 @@ private:
     std::condition_variable to_worker_, to_producer_;
     std::deque<std::unique_ptr<Batch>> queue_;
     std::vector<std::unique_ptr<Batch>> spare_;
+    std::atomic<bool> waiting_{false};  // the render thread, for a batch (read without m_: a hint)
     uint64_t presents_done_ = 0;
     size_t texels_waiting_ = 0;  // bytes of texels in the batches queued and the one being done
     bool busy_ = false, stop_ = false;

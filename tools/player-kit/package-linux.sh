@@ -49,8 +49,10 @@ wrap() {
     printf '#!/bin/sh\nexec %s %s "$@"\n' "'$zig_program'" "$2" > "$tools/$1"
     chmod 755 "$tools/$1"
 }
-wrap zig-cc "cc -mcpu=baseline"
-wrap zig-c++ "c++ -mcpu=baseline"
+# -g0: zig writes debug information unless told not to, which the download
+# and every player's link would carry. (Function names stay.)
+wrap zig-cc "cc -mcpu=baseline -g0"
+wrap zig-c++ "c++ -mcpu=baseline -g0"
 wrap zig-ar ar
 wrap zig-ranlib ranlib
 
@@ -69,7 +71,9 @@ chmod 755 "$pkg/Play $TITLE" "$pkg/kit/qilin"
 # zig, without the C libraries and headers of systems it won't compile for
 # here (Windows, macOS, the BSDs, WebAssembly): about 130 MB of 300.
 mkdir -p "$pkg/kit/toolchain"
-cp -R "$zig_dir" "$pkg/kit/toolchain/zig"
+# (Its files keep their dates: the launcher's object cache knows an unchanged
+# toolchain by them, so an update needn't compile the whole game again.)
+cp -Rp "$zig_dir" "$pkg/kit/toolchain/zig"
 z="$pkg/kit/toolchain/zig"
 rm -rf "$z/doc" "$z/lib/libc/mingw" "$z/lib/libc/darwin" "$z/lib/libc/wasi" \
        "$z/lib/libc/freebsd" "$z/lib/libc/netbsd" "$z/lib/libc/openbsd"

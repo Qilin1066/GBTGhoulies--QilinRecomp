@@ -44,7 +44,9 @@
 #include "clock.hpp"
 #include "host.hpp"
 #include "strf.hpp"
+#include "threads.hpp"
 #include "time.hpp"
+#include "trouble.hpp"
 
 namespace qilin::rt {
 void preempt();
@@ -97,6 +99,7 @@ void start_host_thread(F body) {
     const int r = pthread_create(&id, &attr, [](void* p) -> void* {
         std::unique_ptr<std::function<void()>> f(static_cast<std::function<void()>*>(p));
         guard_thread_stack();
+        game_thread();
         (*f)();
         return nullptr;
     }, fn);
@@ -151,6 +154,7 @@ struct Thread {
 struct State {
     std::mutex mu;
     std::condition_variable clock_cv;
+    Clock::time_point clock_until = Clock::time_point::min();  // what the clock thread waits for (min while it doesn't)
     std::vector<std::unique_ptr<Thread>> threads;
     Thread* current = nullptr;   // holding the processor
     Thread* prompt = nullptr;    // a frame's wait just over (pace_until): next at its priority
@@ -185,6 +189,7 @@ struct State {
     std::thread::id main_host;
     Clock::time_point start, next_ms;  // the clock's start (init_main); KeTickCount's last update
     bool idling = false;               // idle_advance is moving virtual time on
+    void (*soon)() = nullptr;          // run_soon's
     // Kernel objects by handle: the object's guest address.
     std::map<uint32_t, uint32_t> handles;
     struct NamedObject {
@@ -250,6 +255,14 @@ void run(Thread* t) {
     t->cv.notify_one();
 }
 
+// The clock thread woken before its next tick, if it has something to do by
+// then: an end sooner than what it waits for, or a DPC to run on an idle
+// processor. (Every switch woke it, twice: two system calls and another
+// thread at the scheduler's lock, to find nothing due. The lock is held.)
+void wake_clock(Clock::time_point due = Clock::time_point::max()) {
+    if (due < s().clock_until || (!s().current && !s().dpcs.empty())) s().clock_cv.notify_one();
+}
+
 void make_ready(Thread* t);
 void dispatch() {
     if (s().dpc_running) return;
@@ -281,7 +294,7 @@ void make_ready(Thread* t) {
     t->ready = true;
     if (!s().current) dispatch();
     else if (t->priority > s().current->priority) request_preempt();
-    s().clock_cv.notify_one();
+    wake_clock();
 }
 
 void idle_advance(std::unique_lock<std::mutex>& lk);
@@ -296,7 +309,7 @@ void switch_out(Thread* me, std::unique_lock<std::mutex>& lk) {
         dispatch();
     }
     if (clock::is_virtual() && !s().current) idle_advance(lk);
-    s().clock_cv.notify_one();
+    wake_clock(me->waiting ? me->deadline : Clock::time_point::max());
     me->cv.wait(lk, [&] { return me->running; });
     set_current(&(me == s().threads.front().get() ? mc() : me->ctx));
 }
@@ -595,8 +608,13 @@ Clock::time_point next_wait_or_timer() {
     return next;
 }
 
+// Under the settings menu KeTickCount stands still and the game with it, so
+// the clock has only the waits and timers to keep: a look every 10 ms rather
+// than each millisecond lets a laptop's processor rest (a sleep of the
+// computer's, tsc.cpp's kAsleep, still shows).
 Clock::time_point next_clock_deadline() {
-    return std::min(s().next_ms + std::chrono::milliseconds(1), next_wait_or_timer());
+    const bool resting = !clock::is_virtual() && game_clock_paused();
+    return std::min(s().next_ms + std::chrono::milliseconds(resting ? 10 : 1), next_wait_or_timer());
 }
 
 // Virtual time: when preempt() next has work (see g_due).
@@ -623,11 +641,57 @@ void idle_advance(std::unique_lock<std::mutex>& lk) {
     update_due();
 }
 
+// A game that has stopped drawing (a hang players can only describe as "it
+// froze"): what each guest thread is doing, once for each time, in the log.
+// Looked at each second, from the first frame on; not under the menu.
+void watch_frames(Clock::time_point now) {
+    static uint64_t frames = 0;
+    static Clock::time_point changed = now, looked = now;
+    static bool said = false;
+    if (now - looked < std::chrono::seconds(1)) return;
+    const bool slept = now - looked > std::chrono::seconds(5);  // the computer did, or this thread was held up
+    looked = now;
+    if (const uint64_t shown = frames_shown(); shown != frames || !shown || slept || game_clock_paused()) {
+        if (said && shown != frames) std::fprintf(stderr, "qilin: the game draws again\n");
+        if (shown != frames) said = false;
+        frames = shown;
+        changed = now;
+        return;
+    }
+    if (said || now - changed < std::chrono::seconds(15)) return;  // (sooner than players end it by force)
+    said = true;
+    std::fprintf(stderr, "qilin: no frame for 15 seconds. The game's threads:\n");
+    for (const auto& t : s().threads) {
+        if (t->terminated) continue;
+        std::string doing = t.get() == s().current ? "runs" : t->suspend ? "suspended" : t->ready ? "ready" : t->waiting ? "waits for" : "neither runs nor waits";
+        for (size_t k = 0; t->waiting && k < t->object_count; ++k)
+            doing += strf(" %08X (type %u, state %d)", t->objects[k], unsigned(type_of(t->objects[k])), int(state_of(t->objects[k])));
+        if (t->waiting && !t->object_count) doing += " a time";
+        if (t->waiting && t->deadline != Clock::time_point::max())
+            doing += strf(", %lld ms left", static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(t->deadline - now).count()));
+        std::fprintf(stderr, "  thread %u, priority %d: %s\n", t->id, t->priority, doing.c_str());
+        // Where it is in the game. (One that waits stands still; the running one's stack is read as it goes.)
+        const uint32_t esp = t.get() == s().threads.front().get() ? mc().esp : t->ctx.esp;
+        char calls[1024];
+        std::fwrite(calls, 1, describe_calls(calls, sizeof calls, mc(), esp, ld(mc(), t->kthread + kThreadStackBase)), stderr);
+    }
+    char more[8192];
+    size_t n = describe_run(more, sizeof more);
+    n += describe_events(more + n, sizeof more - n);
+    std::fwrite(more, 1, n, stderr);
+}
+
 void clock_thread() {
+    name_thread("guest clock");
+    game_thread();
     std::unique_lock lk(s().mu);
     for (;;) {
-        s().clock_cv.wait_until(lk, next_clock_deadline());
-        process_time(lk, clock::now());
+        s().clock_until = next_clock_deadline();
+        s().clock_cv.wait_until(lk, s().clock_until);
+        s().clock_until = Clock::time_point::min();
+        const Clock::time_point now = clock::now();
+        process_time(lk, now);
+        watch_frames(now);
     }
 }
 
@@ -999,7 +1063,7 @@ bool arm_timer(rt::Context& c, uint32_t timer, int64_t due, State::Timer state) 
     rt::st64(mem(c), timer + 0x10, state.due, 0);
     st(c, timer + 0x20, state.dpc);
     st(c, timer + 0x24, state.period);
-    s().clock_cv.notify_one();
+    wake_clock(time::deadline(s().start, state.due));
     return already_armed;
 }
 
@@ -1375,7 +1439,7 @@ uint32_t yield(bool any_priority) {
     me->irql = irql();
     if (r->priority < me->priority && !s().dpc_running) run(r);  // (dispatch would pick the caller again)
     else dispatch();
-    s().clock_cv.notify_one();
+    wake_clock();
     me->cv.wait(lk, [&] { return me->running; });
     set_current(&(me == s().threads.front().get() ? mc() : me->ctx));
     return kStatusSuccess;
@@ -1486,7 +1550,7 @@ void ke_insert_queue_dpc(rt::Context& c) {
     st(c, dpc + 0x18, arg(c, 2));
     s().dpcs.push_back(dpc);
     request_preempt();
-    s().clock_cv.notify_one();
+    wake_clock();
     ret(c, 1, 12);
 }
 // BOOLEAN KeRemoveQueueDpc(PRKDPC) (137)
@@ -1673,6 +1737,12 @@ void yield_until(Clock::time_point t) {
     me->yielding = false;  // (its deadline may have ended it first)
 }
 
+void run_soon(void (*work)()) {
+    std::lock_guard lk(s().mu);
+    s().soon = work;
+    request_preempt();
+}
+
 void set_event(uint32_t event, int increment) {
     std::lock_guard lk(s().mu);
     set_event_locked(event, increment);
@@ -1822,6 +1892,7 @@ void preempt() {
     } else {
         g_preempt.store(false, std::memory_order_relaxed);
     }
+    if (S.soon) std::exchange(S.soon, nullptr)();
     if (!S.dpcs.empty() && !S.dpc_running) {
         S.dpc_running = true;
         run_dpcs(lk);

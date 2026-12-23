@@ -1,0 +1,186 @@
+// The saves as a whole (saves.hpp): packed and read back, only the game's
+// own names taken, damage noticed, put in place or not at all, the backups
+// kept and dropped, and a save cut off as it was written mended.
+#include "../../tests/temp_folder.hpp"
+#include "saves.hpp"
+
+#include <algorithm>
+#include <cstdio>
+#include <string>
+#include <system_error>
+
+#include "file_store.hpp"
+#include "path.hpp"
+
+namespace {
+int failures = 0;
+#define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #x); ++failures; } } while (0)
+
+namespace fs = std::filesystem;
+using namespace qilin::platform;
+
+void write(const fs::path& p, const std::string& bytes) {
+    std::error_code ec;
+    fs::create_directories(p.parent_path(), ec);
+    CHECK(atomic_write(p, bytes));
+}
+std::string read(const fs::path& p) {
+    std::string bytes;
+    return read_file(p, bytes) ? bytes : "(none)";
+}
+std::string utf16(std::u16string_view text) {
+    std::string out = "\xFF\xFE";
+    for (const char16_t ch : text) out += char(ch & 0xFF), out += char(ch >> 8);
+    return out;
+}
+}  // namespace
+
+int main() {
+    std::error_code ec;
+    const fs::path root = qilin::test::temp_place("qilin-saves-tests");
+    fs::remove_all(root, ec);
+    const fs::path data = root / "data", disk = data / "partition1", title = disk / "UDATA" / "4d530053", save = title / "0000006D0065";
+    const std::string progress(1024, 'p');
+    write(title / "TitleMeta.xbx", "title");
+    write(save / "SaveMeta.xbx", utf16(u"Name=Zo\u00EB\r\nX=1\r\n"));
+    write(save / "progress.xsv", progress);
+    write(disk / "UDATA" / "4d530001" / "0000" / "other.xsv", "another game's");
+    std::string why;
+    std::vector<saves::File> files;
+    CHECK(saves::collect(disk, files, &why) && files.size() == 3);
+    {
+        const auto listed = saves::list(files);
+        CHECK(listed.size() == 1 && listed[0].folder == "0000006D0065" && listed[0].name == "Zo\xC3\xAB" && listed[0].trouble.empty() && listed[0].time > 0);
+    }
+    // Packed and back: every name and byte; the times to a .zip's two seconds.
+    const std::string archive = saves::pack(files);
+    {
+        const auto back = saves::unpack(archive, &why);
+        CHECK(back && back->size() == files.size());
+        for (size_t k = 0; back && k < files.size(); ++k) {
+            CHECK((*back)[k].name == files[k].name && (*back)[k].bytes == files[k].bytes);
+            CHECK((*back)[k].time <= files[k].time && files[k].time - (*back)[k].time < 2);
+        }
+    }
+    // Damage anywhere is refused, never read as saves or past the end.
+    {
+        std::string bad = archive;
+        bad[archive.find(progress) + 100] ^= 1;
+        CHECK(!saves::unpack(bad, &why) && why.contains("checksum"));
+        for (size_t n = 0; n < archive.size(); n += 7) CHECK(!saves::unpack(std::string_view(archive).substr(0, n), &why));
+        for (size_t k = archive.rfind("PK\1\2"); k < archive.size(); ++k) {  // (any answer, without a fault)
+            bad = archive;
+            bad[k] = '\xFF';
+            (void)saves::unpack(bad, &why);
+        }
+        bad = archive;
+        for (size_t at = 0; (at = bad.find("PK\1\2", at)) != std::string::npos; ++at) bad[at + 10] = 8;
+        CHECK(!saves::unpack(bad, &why) && why.contains("compressed"));
+    }
+    // Only the game's own files, whatever folders are above them, and no name that leads elsewhere.
+    {
+        std::vector<saves::File> odd = files;
+        for (saves::File& f : odd) f.name = "My saves/partition1/" + f.name;
+        for (const char* name : {"UDATA/4d530053/../../../evil", "UDATA/4d530053/a/..\\..\\evil", "UDATA/4d530053/C:evil", "UDATA/4d530001/x/y", "evil",
+                                 "UDATA/4d530053/a/con.txt"})
+            odd.push_back({name, "evil", 0});
+        const auto back = saves::unpack(saves::pack(odd), &why);
+        CHECK(back && back->size() == files.size());
+        CHECK(!saves::unpack(saves::pack({{"readme.txt", "x", 0}}), &why) && why.contains("no saves"));
+    }
+    // Another data folder, its partition1 or one of its folders is read as well as a file.
+    write(root / "copy.zip", archive);
+    for (const fs::path& from : {data, disk, disk / "UDATA", title, root / "copy.zip"}) {
+        const auto read_back = saves::open(from, &why);
+        CHECK(read_back && read_back->size() == 3);
+    }
+    CHECK(!saves::open(root, &why) && !saves::open(root / "missing", &why));
+    // Put in place over a changed save; one made since stays.
+    write(save / "progress.xsv", "changed");
+    write(title / "00000000FFFF" / "progress.xsv", "later");
+    CHECK(saves::restore(disk, files, &why));
+    CHECK(read(save / "progress.xsv") == progress && read(title / "00000000FFFF" / "progress.xsv") == "later");
+    // All or none: a file that can't be written (a folder has its name) leaves the others as they were.
+    write(save / "SaveMeta.xbx", "mine");
+    fs::remove(save / "progress.xsv", ec);
+    fs::create_directories(save / "progress.xsv" / "in the way", ec);
+    CHECK(!saves::restore(disk, files, &why) && read(save / "SaveMeta.xbx") == "mine");
+    fs::remove_all(save / "progress.xsv", ec);
+    CHECK(saves::restore(disk, files, &why));
+
+    // Backups: one for each change, none for the same saves again, the oldest gone past the number kept.
+    const fs::path folder = saves::backup_folder(data, "");
+    CHECK(folder == data / "save-backups" && saves::backup_folder(data, "elsewhere") == data / "elsewhere" &&
+          saves::backup_folder(data, qilin::utf8_path(root / "cloud")) == root / "cloud");
+    fs::path made;
+    CHECK(saves::back_up(folder, {}, 3, &made, &why) && made.empty());  // no saves: no empty backup pushing a real one out
+    for (int k = 0; k < 5; ++k) {
+        files.back().bytes = "state " + std::to_string(k);
+        CHECK(saves::back_up(folder, files, 3, &made, &why) && !made.empty());
+        CHECK(saves::back_up(folder, files, 3, &made, &why) && made.empty());
+    }
+    write(folder / "ghoulies-saves-my own copy of them.zip", "not ours");
+    const auto kept = saves::backups(folder);
+    CHECK(kept.size() == 3);
+    if (!kept.empty()) {
+        const auto newest = saves::open(kept[0].file, &why);
+        CHECK(newest && newest->back().bytes == "state 4" && kept[0].when.size() == 16);
+        // The menu's choice for the next start, and taken back.
+        CHECK(!saves::restore_asked(data) && saves::ask_restore(data, kept[0].file));
+        CHECK(saves::restore_asked(data) == kept[0].file);
+        saves::cancel_restore(data);
+        CHECK(!saves::restore_asked(data));
+    }
+    // A crowded evening goes before the days before it, and the backup being put back never goes.
+    {
+        const fs::path crowd = root / "crowd";
+        const auto name = [](int day, int hour) {
+            char text[48];
+            std::snprintf(text, sizeof text, "ghoulies-saves-202001%02d-%02d0000.zip", day, hour);
+            return std::string(text);
+        };
+        for (int day = 1; day <= 4; ++day) write(crowd / name(day, 20), archive);
+        for (int hour = 10; hour < 19; ++hour) write(crowd / name(5, hour), archive);
+        files.back().bytes = "newest";
+        CHECK(saves::back_up(crowd, files, 13, &made, &why) && !made.empty() && saves::backups(crowd).size() == 13);
+        CHECK(fs::exists(crowd / name(1, 20)) && !fs::exists(crowd / name(5, 10)) && fs::exists(crowd / name(5, 11)));  // the evening's first one went
+        files.back().bytes = "newer still";
+        CHECK(saves::back_up(crowd, files, 3, &made, &why, crowd / name(1, 20)) && fs::exists(crowd / name(1, 20)) && saves::backups(crowd).size() == 3);
+    }
+    // A restore begun and not ended is done again at the next start, and not a third time.
+    CHECK(saves::ask_restore(data, folder / "one.zip"));
+    CHECK(saves::begin_restore(data) == folder / "one.zip" && !saves::restore_asked(data));
+    CHECK(saves::begin_restore(data) == folder / "one.zip" && !saves::begin_restore(data));
+    CHECK(saves::ask_restore(data, folder / "one.zip") && saves::begin_restore(data));
+    saves::end_restore(data);
+    CHECK(!saves::begin_restore(data));
+    // What a stopped write leaves among the saves isn't a save: not backed up, and removed.
+    CHECK(saves::collect(disk, files, &why));
+    {
+        const size_t before = files.size();
+        write(save / ".qilin.tmp.write.123.4", "half a sa");
+        write(folder / ".qilin.tmp.write.123.5", "another computer's, now");
+        CHECK(saves::collect(disk, files, &why) && files.size() == before);
+        CHECK(saves::remove_unfinished(data, folder) == 1 && !fs::exists(save / ".qilin.tmp.write.123.4") && fs::exists(folder / ".qilin.tmp.write.123.5"));
+    }
+    // A save cut off: empty, with its history: the newest state that isn't empty; without one, left alone.
+    write(save / "progress.xsv", "");
+    write(title / "00000000FFFF" / "progress.xsv", "");
+    write(data / "save-history" / "partition1" / "UDATA" / "4d530053" / "0000006D0065" / "progress.xsv" / "1.bin", "");
+    write(data / "save-history" / "partition1" / "UDATA" / "4d530053" / "0000006D0065" / "progress.xsv" / "2.bin", "before");
+    CHECK(saves::mend_cut_off(data).size() == 1 && read(save / "progress.xsv") == "before");
+    CHECK(read(title / "00000000FFFF" / "progress.xsv").empty() && saves::mend_cut_off(data).empty());
+    // After a power cut: the right size, all zeros. A file of the game's own that may be so is left.
+    write(save / "progress.xsv", std::string(1024, '\0'));
+    write(save / "other.bin", std::string(16, '\0'));
+    write(data / "save-history" / "partition1" / "UDATA" / "4d530053" / "0000006D0065" / "other.bin" / "1.bin", "old");
+    CHECK(saves::mend_cut_off(data).size() == 1 && read(save / "progress.xsv") == "before" && read(save / "other.bin") == std::string(16, '\0'));
+    // The newest one still on its way into the history as the run was stopped.
+    write(save / "progress.xsv", "");
+    write(data / "save-history" / "partition1" / "UDATA" / "4d530053" / "0000006D0065" / "progress.xsv" / ".history-5-0" / "incoming.bin", "newest");
+    CHECK(saves::mend_cut_off(data).size() == 1 && read(save / "progress.xsv") == "newest");
+    CHECK(saves::collect(disk, files, &why));
+    CHECK(std::ranges::count_if(saves::list(files), [](const saves::Save& s) { return !s.trouble.empty(); }) == 1);
+    fs::remove_all(root, ec);
+    return failures ? 1 : 0;
+}

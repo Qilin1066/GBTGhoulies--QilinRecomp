@@ -1,6 +1,6 @@
 // The settings file: ghoulies.ini in the data folder, as the sister
 // projects keep theirs (punchout.ini in PunchOutWii--QilinRecomp, apb.ini in
-// ApbArcade--QilinRecomp): [display], [controls], [sound] and [console]
+// ApbArcade--QilinRecomp): [display], [controls], [comfort], [sound] and [console]
 // sections, written with every key and comments the first time the game runs. The settings menu (F1 or Esc in the game)
 // changes them and saves them back; the file can be edited by hand too. A
 // line that can't be read is named in the log and left at its default.
@@ -9,8 +9,11 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <map>
 #include <memory>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -28,6 +31,10 @@ const char* control_name(Control c);   // as the file names it: "left_stick_up"
 const char* control_label(Control c);  // as the menu shows it: "Left stick up"
 // Keys kept for the program: Escape and F1 (the menu), F3 (the frame times), F9 (a capture), F11 (full screen).
 bool key_reserved(const std::string& sdl_key_name);
+// The mouse's buttons among the keys, which SDL's key names don't have:
+// "Mouse Left" for SDL's button 1, and so on to 5; null for any other.
+const char* mouse_button_name(uint32_t button);
+uint32_t mouse_button_from_name(const std::string& name);  // 1-5, in any case; 0: not one of them
 
 // A controller's own buttons, triggers and stick directions, named by the
 // control each is by default (kCtlBlack: the right shoulder button, kCtlWhite
@@ -39,7 +46,19 @@ constexpr PadMap default_pad_map() {
     for (uint32_t c = 0; c < kControlCount; ++c) m[c] = Control(c);
     return m;
 }
+// Buttons an Xbox controller doesn't have (a Steam Deck's or an Elite's
+// paddles, a touchpad's click, the share or microphone button), which a
+// control can be given; after kControlCount, which stays "none".
+enum ExtraInput : uint32_t {
+    kExtraPaddle1 = kControlCount + 1, kExtraPaddle2, kExtraPaddle3, kExtraPaddle4, kExtraTouchpad, kExtraMisc, kPadInputCount
+};
 const char* pad_input_label(Control input);  // as the menu shows it: "Right shoulder", "None"
+const char* pad_input_name(Control input);   // as the file names it: "black", "paddle1", "none"
+
+// How a control acts while its button is held: as it is; pressed once it
+// stays on until pressed again; or pressed over and over.
+enum class Hold : uint8_t { Normal, Toggle, Repeat };
+constexpr bool can_hold(Control c) { return c < kCtlLeftStickUp || c == kCtlLeftThumb || c == kCtlRightThumb; }  // (not a stick's directions)
 
 struct Settings {
     std::shared_ptr<const Settings> enhanced_display;  // set only during Original comparison
@@ -59,11 +78,25 @@ struct Settings {
     enum class Look : uint8_t { Plain, Crt } look = Look::Plain;
     uint32_t scanlines = 60;           // CRT: the gaps between raster lines, 0-100 (percent dark)
     uint32_t mask = 30;                // CRT: the phosphor stripes, 0-100
+    // The picture's colours, in percent of the game's own (100: as it has them).
+    uint32_t brightness = 100, contrast = 100, gamma = 100;  // 50-150, 50-150, 50-200
+    uint32_t saturation = 100;                               // 0 (black and white) to 200
+    // Colours that a kind of colour blindness confuses, moved apart.
+    enum class ColourAid : uint8_t { Off, Protanopia, Deuteranopia, Tritanopia } colour_aid = ColourAid::Off;
     bool vsync = true;                 // at the display's refresh, no tearing; off: the lowest latency
+    bool adaptive_vsync = false;       // with vsync, a late frame shown at once (it may tear), not a refresh later
+    bool own_rotation = false;         // on a phone or tablet, frames drawn the way round its screen is built
     // Frames per second: the console's 30, 60, the display's refresh rate
     // (the game's time step from the clock, not the console's vblanks), or
     // as many as the computer draws (capped at the refresh rate with vsync).
     enum class FrameRate : uint8_t { Original, Sixty, Display, Unlimited } frame_rate = FrameRate::Display;
+    // At most this many frames a second with the last two (30-500; 0: as many
+    // as they give), and with any but the console's 30 while another window
+    // has the focus (15-500; 0: as with it).
+    uint32_t frame_limit = 0, unfocused_limit = 0;
+    // The same (15-500; 0: none) while the computer runs on its battery. With
+    // it on, the wait for a frame's time spins less there too (sched::spare_battery).
+    uint32_t battery_limit = 0;
     // With vsync, one frame at most waiting for the display (fewer swapchain
     // images): the least lag, a little less slack for a GPU near its limit.
     bool low_latency = true;
@@ -81,11 +114,12 @@ struct Settings {
     bool shadow_fade = true;           // faded out toward that distance instead of cut off at it
     uint32_t shadow_limit = 25;        // at most this many characters' at once, 5 (the console's) to 25
     bool shadow_waver = true;          // candles and fires make them waver
-    // Texture packs (host/texture_packs.hpp): PNG files in textures/load in the
-    // data folder drawn in their textures' place; every texture drawn saved to
-    // textures/dump, once.
+    // Texture packs (host/texture_packs.hpp): PNG and DDS files in textures/load
+    // in the data folder drawn in their textures' place; every texture drawn
+    // saved to textures/dump, once.
     bool texture_packs = true;
     bool dump_textures = false;
+    uint32_t texture_pack_size = 0;    // replacements larger than this made smaller: 512 to 8192 texels a side; 0: any size
     // The picture's shape, width:height: 4:3 the original, wider ones show more
     // at the sides (up to 4:1); 0:0 is "auto", the screen's own shape.
     uint32_t aspect_w = 0, aspect_h = 0;
@@ -95,26 +129,117 @@ struct Settings {
     // The HUD where the picture is wider than 4:3 (the game stretches it with
     // its frame): at the screen's edges, in the middle 4:3, or stretched.
     enum class Hud : uint8_t { Edges, Middle, Stretched } hud = Hud::Edges;
-    // The HUD's corners: where the game puts them, or moved (without changing
-    // their size) to the insets below from the screen's edges (0: against them).
+    // The HUD's corners: where the game puts them at its size, or moved to the
+    // insets below from the screen's edges (0: against them), at the size below.
     enum class HudPlacement : uint8_t { Original, Custom } hud_placement = HudPlacement::Original;
     uint32_t hud_inset_x = 0, hud_inset_y = 0;  // percentages of the framebuffer, 0-25
+    uint32_t hud_size = 100;                    // percent of the game's size, 50-200
     // The settings menu's text (and the hint's and the frame times'), in
     // percent of the size the window gives it.
     uint32_t menu_text_size = 100;     // 75-200
-    bool pause_unfocused = false;      // the settings menu opens, pausing the game, when another window takes the focus
+    // The settings menu's language: 0 the game's own (`language` below, where
+    // the menu has it), else an XC_LANGUAGE the menu has (1, 3, 4, 5 or 6).
+    uint32_t menu_language = 0;
+    bool menu_contrast = false;        // the menu white and yellow on solid black
+    // The settings menu opens, pausing the game, when another window takes the
+    // focus: on a phone by default, where that is a call, the notifications
+    // pulled down or the way back from another app.
+#if defined(__ANDROID__) || defined(QILIN_IOS)
+    bool pause_unfocused = true;
+#else
+    bool pause_unfocused = false;
+#endif
+    // A phone or tablet that is too hot (phone.hpp): at most 30 frames a
+    // second until it has cooled down.
+    bool cool_when_hot = false;
     // [controls]
     bool pause_controller_lost = false;  // ... and when a controller is disconnected (its battery flat)
+    // On an iPhone or iPad, the controller drawn on the screen: while no
+    // controller or keyboard is connected, always, or never.
+    enum class TouchShown : uint8_t { Auto, Always, Never } touch_controls = TouchShown::Auto;
+    uint32_t touch_size = 100;           // 50-200 percent
+    uint32_t touch_opacity = 50;         // 10-100 percent
+    uint32_t touch_height = 35;          // 0-100: how far up a large screen's sides they stand
+    bool pause_phone = true;             // ... and, on a phone, for a call and when the headphones are unplugged
     bool rumble = true;
     uint32_t rumble_strength = 100;    // the motors at this percentage of what the game asks for, 0-100
     // How much of each stick's travel from the centre reads as the centre,
     // 0-50 percent, the rest stretched over the whole range; 0: the game's own only.
     uint32_t stick_deadzone = 0;
+    std::optional<uint32_t> right_stick_deadzone;  // the right stick's own (0-50); none: the same as above
+    uint32_t stick_outer = 0;          // how much of the travel's far end reads as fully pushed, 0-30 percent (a worn stick)
+    uint32_t stick_curve = 100;        // the response: 100 straight; more is finer near the centre, less quicker (50-200)
+    uint32_t trigger_deadzone = 0;     // of a trigger's travel, 0-50 percent
+    uint32_t trigger_full = 100;       // where a trigger reads as fully pressed, 10-100 percent of its travel
+    bool mouse_stick = false;          // moving the mouse pushes the right stick
+    uint32_t mouse_speed = 100;        // ... this readily, 10-400 percent
+    // The sticks start where the game's own dead zone ends (30% of each axis),
+    // past at least 8% of their own: a small or slanting push counts as it is.
+    bool stick_direct = false;
+    bool shared_controllers = false;   // every controller plays as controller 1 (two people, or a hand on each)
+    Control stick_shift = kControlCount;  // the controller's input that makes its left stick the right one while held; kControlCount: none
+    bool stick_shift_stays = false;       // ... from one press to the next instead
+    // Help for hands that tremble, tire or can't hold on (steady_hands.hpp).
+    Control stick_keep = kControlCount;   // the controller's input that keeps the left stick's push until it's pressed again; kControlCount: none
+    uint32_t shortest_press = 0;          // ms a button must be held to count, 0-500
+    uint32_t ignore_repeats = 0;          // ms after a button is let go in which it doesn't count again, 0-1000
+    uint32_t steady_sticks = 0;           // 0-100: how much a stick's trembling is evened out
+    bool menu_hold = false;               // holding Back alone for a second opens the settings menu too
+    // Turning a controller that has a gyroscope pushes a stick, while
+    // gyro_button is held (kControlCount: always).
+    enum class Gyro : uint8_t { Off, Right, Left } gyro = Gyro::Off;
+    uint32_t gyro_speed = 100;         // 10-400 percent
+    Control gyro_button = kControlCount;
+    std::array<Hold, kControlCount> hold{};
+    std::vector<std::string> walk_keys;  // held: the keyboard pushes the left stick only half way
     std::vector<std::string> keys[kControlCount];  // SDL's key names ("Space", "W")
     // [controller]: the controller's input each control reads (by default its own).
     PadMap pad = default_pad_map();
+    // [controller 054c:0ce6]: the same for one kind of controller, by its
+    // maker's and its own number (Input::pad_kind), in place of `pad`.
+    std::map<std::string, PadMap> own_pads;
+    // [comfort]: the game made easier to see, to play or to sit through
+    // (host/comfort.cpp); as they are here, it plays as it was made.
+    uint32_t game_speed = 100;         // 50-100 percent, while the player is in control
+    uint32_t damage_taken = 100;       // 25-100 percent of what a hit takes from the player
+    uint32_t damage_dealt = 100;       // 100-300 percent of what a hit takes from a ghoul
+    uint32_t reaper_time = 100;        // 100-400: how long the Grim Reaper's countdown lasts, in percent
+    uint32_t message_time = 100;       // 100-400: the same for messages that close by themselves
+    uint32_t button_time = 100;        // 100-400: the same for the beats of the scary scenes' buttons
+    bool button_penalty = true;        // a wrong button there locks the right one out for a second
+    bool button_auto = false;          // those buttons press themselves
+    bool button_fail = true;           // too few pressed in time there: thrown back and hurt
+    bool hold_to_shake = false;        // the stick held to a side shakes a ghoul off
+    uint32_t camera_shake = 100;       // 0-100 percent of the game's shakes
+    uint32_t camera_turn_speed = 100;  // 25-200 percent, turned with the triggers
+    uint32_t camera_follow = 100;      // 0-100 percent of how far it swings round behind Cooper by itself
+    uint32_t camera_distance = 100;    // 75-150 percent of the scene's own,
+    uint32_t camera_height = 100;      // ... 75-200 percent
+    bool steady_lights = false;        // no flickering lights, and faint lightning
+    bool scare_flash = true;           // the screen flashes red at a scare
+    bool show_health = false;          // the health stays on the screen
+    bool show_hud = true;              // the health, score and countdowns are drawn at all
+    bool mark_ghouls = false;          // an arrow over each ghoul in view
+    bool show_sounds = false;          // sounds out of view marked at the screen's edge
+    bool name_sounds = false;          // ... with the name of who makes them
+    bool rumble_sounds = false;        // a foe heard out of view gives a pulse on its side of the controller
+    bool read_menu = false;            // the settings menu and its notes read aloud (platform/speech.hpp)
+    bool read_messages = false;        // the game's messages read aloud
+    uint32_t reading_speed = 100;      // 50-300 percent of the voice's own
+    bool skip_cutscenes = false;       // Start skips a cutscene the first time too
+    bool quick_transitions = false;    // the screens between scenes come and go three times as fast
+    bool skip_intro = false;           // the game starts at its book, without the opening
     // [sound]
-    uint32_t volume = 100;             // 0-100
+    uint32_t volume = 100;             // 0-200: over 100 louder than the console's, the peaks held by a limiter
+    uint32_t music_volume = 100;       // 0-100 of the game's own: the music,
+    uint32_t effects_volume = 100;     // ... the effects,
+    uint32_t speech_volume = 100;      // ... the characters' voices (a file without it: as the effects, which had them)
+    uint32_t movie_volume = 100;       // ... and the movies' and cutscenes'
+    int32_t balance = 0;               // -100 the left side only ... 100 the right only
+    bool mono = false;                 // the same in both ears
+    bool night_mode = false;           // quiet sounds brought up, loud ones down
+    bool headphones = false;           // the speakers' part of the sound as from speakers in a room
+    uint32_t sound_delay = 60;         // milliseconds of sound kept ahead of the device, 20-200
     bool mute_unfocused = false;       // silent while another window has the focus
     uint32_t channels = 0;             // 0 the device's own (5.1 where it has six speakers), 2 stereo, 6 5.1
     std::string sound_device;          // the playback device by its name; empty: the system's default, followed when it changes
@@ -122,6 +247,10 @@ struct Settings {
     uint32_t language = 1;             // XC_LANGUAGE, persisted in ghoulies.ini
     uint32_t language_mask = (1u << 1) | (1u << 3) | (1u << 4) | (1u << 5) | (1u << 6);
     bool supports_language(uint32_t value) const { return value < 32 && (language_mask & (1u << value)); }
+    // [saves]: a copy of all the saves in one file as the game starts, when
+    // they changed since the last (platform/saves.hpp).
+    bool backup_saves = true;
+    std::string backup_folder;         // where; empty: save-backups in the data folder
     // Lines this version doesn't know (a setting a newer version wrote, or a
     // section of its own), by their section's name: written back as they
     // were, in their section, so saving here doesn't drop them.
@@ -130,6 +259,8 @@ struct Settings {
     // held by another program, no permission): these are the defaults, and
     // save_settings won't write them over the player's own.
     bool unread = false;
+    bool restored = false;  // it was damaged: these are the last good start's, for the menu to say
+    uint32_t lines_refused = 0;  // lines load_settings couldn't read a value from (kept in ghoulies.ini.bak), for the menu to say
 };
 
 // How many times smaller FSR 3 draws the scene in each mode (1 off and native).
@@ -144,7 +275,7 @@ void resolution_scale(const Settings& s, float aspect, uint32_t shown_lines, uin
 
 Settings default_settings();
 void default_keys(Settings& s);  // the keyboard's controls back to the defaults (docs/input.md)
-void default_pad(Settings& s);   // the controller's back to its own layout
+void default_pad(Settings& s);   // the controllers' back to their own layout, and none kept for one kind
 
 // The projected shadows' settings (shadow_*) as the console drew them, or
 // back to the defaults; and whether they are the console's now.
@@ -152,11 +283,77 @@ void console_shadows(Settings& s);
 void default_shadows(Settings& s);
 bool shadows_are_console(const Settings& s);
 
+// A page's settings back to the defaults. The display's leave full screen
+// (the window's own state) and the menu's text size, language and contrast,
+// which reading the menu may depend on; the sound's leave the language.
+void default_display(Settings& s);
+void default_controls(Settings& s);
+void default_sound(Settings& s);
+void default_comfort(Settings& s);
+
+// The file's lines as data: each setting by its section and name
+// ("display.gamma") with its value as the file has it. With default_lines, the
+// menu tells what is changed.
+using SettingLines = std::map<std::string, std::string, std::less<>>;
+SettingLines setting_lines(const Settings& s);
+const SettingLines& default_lines();
+// These settings alone back to their defaults, by the same names.
+void reset_settings(Settings& s, const std::vector<std::string>& names);
+
+// Several settings at once for one need, beside what is set already (a
+// setting already further that way stays): easier to see, to play without
+// hearing, to press, or calmer for the eyes.
+enum class Ease : uint8_t { See, Hear, Press, Calm };
+void apply_ease(Settings& s, Ease e);
+
+// The picture's settings that cost or save speed, all at once: for a slow
+// computer, the defaults, or a finer picture than those. Others (the shape,
+// the frame rate, the HUD) stay as they are. preset_of: which one `s` has.
+enum class Preset : uint8_t { Fast, Default, Fine, None };
+void apply_preset(Settings& s, Preset p);
+Preset preset_of(const Settings& s);
+
+// The picture for one kind of player, kept until it's changed: as the console
+// drew it (what Original shows only to compare), or for a handheld (larger
+// words and HUD, 40 frames a second on its battery, a pause when it is put aside).
+enum class Setup : uint8_t { Console, Handheld };
+void apply_setup(Settings& s, Setup setup);
+
+// The keyboard's ready-made layouts: the defaults; the right stick on the
+// arrow keys, for a keyboard without a number pad; moving with the arrow
+// keys and the rest under the left hand; and the right stick on the mouse
+// (mouse_stick), the attack buttons on its own.
+enum class KeyLayout : uint8_t { Default, NoKeypad, LeftHanded, Mouse };
+void apply_key_layout(Settings& s, KeyLayout layout);
+
+// The controller's layout changed in one step, whatever it is now: the two
+// sticks exchanged; A with B and X with Y (Nintendo's letters are placed so);
+// the right stick's up and down, or left and right, turned round.
+enum class PadChange : uint8_t { SwapSticks, SwapFaces, InvertRightY, InvertRightX };
+void change_pad(PadMap& pad, PadChange change);
+bool is_pad_kind(std::string_view kind);  // "054c:0ce6", as Settings::own_pads has them
+
+// Settings kept aside by the player, ghoulies-1.ini to ghoulies-3.ini beside
+// the settings file: written as that is, so one can be copied to or from
+// another computer. Loaded, they take the place of `now`'s, but for what
+// belongs to this run (full screen, the disc's languages). None: no such
+// file, or it can't be read.
+constexpr uint32_t kProfiles = 3;
+std::filesystem::path profile_file(const std::filesystem::path& folder, uint32_t profile);  // 1 to kProfiles
+bool save_profile(const std::filesystem::path& folder, uint32_t profile, const Settings& s);
+std::optional<Settings> load_profile(const std::filesystem::path& folder, uint32_t profile, const Settings& now);
+
 // ghoulies.ini in `folder`: read it, or write the defaults there if it's missing.
 Settings load_settings(const std::filesystem::path& folder);
 // Write it back (through a temporary file, so a failure leaves the old one);
-// false if it can't be written, or wasn't read (Settings::unread).
+// false if it can't be written, or wasn't read (Settings::unread). Nothing
+// is written when the file already says the same; a file changed by hand
+// since it was last read or written here is kept as ghoulies.ini.edited first.
 bool save_settings(const std::filesystem::path& folder, const Settings& s);
+// The file as someone else has changed it since it was last read or written
+// here (a player with an editor beside the game), to be used in place of
+// `now`; nothing where it is the same, or empty or damaged (half saved).
+std::optional<Settings> take_edited_settings(const std::filesystem::path& folder, const Settings& now);
 std::filesystem::path settings_file(const std::filesystem::path& folder);
 
 // The text, and reading it (problems into `warnings`, one per line).
@@ -167,5 +364,7 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
 // it's given), which presses them all: one line for each, for the log and
 // the menu ("Return presses both A and Start"). Empty when there's none.
 std::vector<std::string> shared_keys(const Settings& s);
+// The same as data, for the menu's own wording: each such key and its controls.
+std::vector<std::pair<std::string, std::vector<Control>>> shared_key_list(const Settings& s);
 
 }  // namespace qilin::platform

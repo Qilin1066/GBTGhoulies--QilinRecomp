@@ -46,8 +46,8 @@ fill() (
 # launcher's defaults too, so the file says the whole story: the game's
 # names, the data it builds from (an extracted disc, a folder; `build` is
 # the game title, which `qilin identify --build` checks), how it is recompiled (one step: qilin lift of the folder's
-# default.xbe), what a compile needs (the biggest lifted file, 2.5 MB, took
-# about 340 MB with zig's Clang at -O2), how the game starts (the disc's
+# default.xbe), what a compile needs (the biggest lifted file, 2.5 MB, takes
+# under 300 MB with zig's Clang at -O2), how the game starts (the disc's
 # folder, as qilin_run takes it), and where releases
 # are published (tags vX.Y.Z); and what the Windows downloads before the
 # launcher (0.33 to 0.48: Play Ghoulies.bat running kit\play.ps1 and Ninja)
@@ -61,9 +61,13 @@ write_game_txt() {
         printf 'input=either\ninput_extensions=iso,xiso\ninput_inside=default.xbe\ninput_noun=disc\nextract_disc_images=1\n'
         printf 'input_hint=Choose your Xbox disc image (.iso or .xiso), the extracted default.xbe, or the folder containing default.xbe and the bundles, demand and xwavebank folders. Disc images are extracted locally on first use.\n'
         printf 'identify={qilin} identify {input} --json --build {game:build} --allow-disc-image\n'
+        printf 'identify_images=1\n'
         printf 'step.1={qilin} lift {input} --out {gen}\n'
-        printf 'compile_memory_mb=800\nbuild_space_mb=2048\ncache_mb=2048\n'
+        printf 'compile_memory_mb=400\nbuild_space_mb=2048\ncache_mb=2048\n'
         printf 'run_args={input}\n'
+        # Launcher 24's More page: the options of host/run.cpp, and its saves' commands.
+        printf 'run_options=In full screen:--fullscreen / In a window:--windowed; Without sound:--mute; In stereo:--audio-channels=2\n'
+        printf 'run_once=Start with the default settings:--reset-settings\nsaves_commands=1\n'
         printf 'old_files=Play Ghoulies.bat; kit/play.ps1; kit/ninja.exe; kit/kit.ninja; work/build.ninja; work/.ninja_log; work/.ninja_deps\n'
         printf 'old_input_file=work/disc-folder.txt\n'
         # Launcher 16's crash report, with the newest F9 capture from the
