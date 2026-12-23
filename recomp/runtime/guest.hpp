@@ -1661,8 +1661,9 @@ inline uint32_t movmskps(Xmm x) {
 
 // minss/maxss: return the second operand if either is NaN or both are zero,
 // its bits as they are. (Chosen as a float, GCC and Apple's Clang quieten a
-// signalling NaN on the way.)
-#if defined(QILIN_MMX_SSE2)
+// signalling NaN on the way; and GCC takes _mm_min_ss's operands for
+// exchangeable, which NaNs and the zeros aren't.)
+#if defined(QILIN_MMX_SSE2) && (defined(__clang__) || !defined(__GNUC__))
 QILIN_HOT uint32_t minss(uint32_t a, uint32_t b) { return u32(_mm_cvtss_f32(_mm_min_ss(_mm_set_ss(f32(a)), _mm_set_ss(f32(b))))); }
 QILIN_HOT uint32_t maxss(uint32_t a, uint32_t b) { return u32(_mm_cvtss_f32(_mm_max_ss(_mm_set_ss(f32(a)), _mm_set_ss(f32(b))))); }
 #else
