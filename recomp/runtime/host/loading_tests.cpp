@@ -293,7 +293,7 @@ void streams(const fs::path& root) {
         return word(kHandle);
     };
     const uint32_t offset = 0x9040;  // a LARGE_INTEGER
-    const auto read = [&](uint32_t h, uint32_t at, uint32_t to, uint32_t iosb, uint32_t n = kPiece) {
+    const auto read = [&](uint32_t h, uint32_t at, uint32_t to, uint32_t iosb, uint32_t n = 0x20000) {  // (kPiece: GCC takes no local name there)
         set(offset, at), set(offset + 4, 0);
         return nt("NtReadFile", {h, 0, 0, 0, iosb, to, n, offset});
     };

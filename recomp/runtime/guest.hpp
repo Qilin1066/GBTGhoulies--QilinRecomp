@@ -1659,9 +1659,16 @@ inline uint32_t movmskps(Xmm x) {
     return (x.u[0] >> 31) | ((x.u[1] >> 31) << 1) | ((x.u[2] >> 31) << 2) | ((x.u[3] >> 31) << 3);
 }
 
-// minss/maxss: return the second operand if either is NaN or both are zero.
-QILIN_HOT uint32_t minss(uint32_t a, uint32_t b) { return u32(f32(a) < f32(b) ? f32(a) : f32(b)); }
-QILIN_HOT uint32_t maxss(uint32_t a, uint32_t b) { return u32(f32(a) > f32(b) ? f32(a) : f32(b)); }
+// minss/maxss: return the second operand if either is NaN or both are zero,
+// its bits as they are. (Chosen as a float, GCC and Apple's Clang quieten a
+// signalling NaN on the way.)
+#if defined(QILIN_MMX_SSE2)
+QILIN_HOT uint32_t minss(uint32_t a, uint32_t b) { return u32(_mm_cvtss_f32(_mm_min_ss(_mm_set_ss(f32(a)), _mm_set_ss(f32(b))))); }
+QILIN_HOT uint32_t maxss(uint32_t a, uint32_t b) { return u32(_mm_cvtss_f32(_mm_max_ss(_mm_set_ss(f32(a)), _mm_set_ss(f32(b))))); }
+#else
+QILIN_HOT uint32_t minss(uint32_t a, uint32_t b) { return f32(a) < f32(b) ? a : b; }
+QILIN_HOT uint32_t maxss(uint32_t a, uint32_t b) { return f32(a) > f32(b) ? a : b; }
+#endif
 
 // ---- packed SSE (addps, subps, mulps, divps, minps, maxps): each lane as
 // the scalar operation above. On x86-64 and ARM64 the host's own instruction

@@ -27,6 +27,7 @@
 #include <system_error>
 #include <vector>
 
+#include "fatal.hpp"
 #include "game_file.hpp"
 #include "gfx.hpp"
 #include "guest.hpp"
