@@ -1,5 +1,6 @@
 #include "sched.hpp"
 #include "clock.hpp"
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <vector>
@@ -1183,6 +1184,7 @@ int main() {
             if (!base) std::_Exit(10);
             base[0x1234] = 1;                                  // RAM: fine
             host::g_lifted_function_at = [](uintptr_t, uintptr_t* offset) { return *offset = 0x1C, 0x00123450u; };
+            std::atomic_signal_fence(std::memory_order_seq_cst);  // set before the fault: GCC on ARM64 had it after
             volatile uint8_t* past = base + 0x7FFE1230u;       // the virtual memory, not committed
             *past = 1;
             std::_Exit(11);                                    // not reached
