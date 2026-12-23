@@ -732,7 +732,7 @@ private:
     std::map<PipelineKey, std::shared_ptr<Build>> building_;  // asked for, not yet in pipelines_
     void start_builder();
     void stop_builder();
-    void ask_builder(const std::shared_ptr<Build>& b);
+    void ask_builder(const std::shared_ptr<Build>& wanted);
     VkPipeline take_build(const std::shared_ptr<Build>& b);
     // A draw's commands, as draw() works them out: recorded at once, or kept
     // while a pipeline is being made.
@@ -4545,11 +4545,11 @@ void VulkanRenderer::start_builder() {
 
 // Queues one, and starts another thread only where those there are have more
 // than they can take at once: a renderer that makes no pipelines has none.
-void VulkanRenderer::ask_builder(const std::shared_ptr<Build>& b) {
+void VulkanRenderer::ask_builder(const std::shared_ptr<Build>& wanted) {
     bool enough;
     {
         std::lock_guard<std::mutex> hold(builder_.lock);
-        builder_.queue.push_back(b);
+        builder_.queue.push_back(wanted);
         enough = builder_.queue.size() <= builder_.idle;
     }
     builder_.wake.notify_one();
