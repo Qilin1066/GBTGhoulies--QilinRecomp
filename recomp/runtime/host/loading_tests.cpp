@@ -555,6 +555,12 @@ void late_save(const fs::path& root, bool held) {
         CHECK(!fs::exists(hdd / "partition1"));  // (not made on whatever disk is there now)
         fs::rename(hdd / "away", hdd / "partition1");
         CHECK(written("newer") && read_back() == "newer");
+        // A crash while it waits: tried again before the process ends.
+        fs::rename(hdd / "partition1", hdd / "away");
+        CHECK(saved(bytes, 3) && host::save_waits_for_disk());
+        fs::rename(hdd / "away", hdd / "partition1");
+        host::settle_file_work();
+        CHECK(!host::save_waits_for_disk() && text_of(save) == "new");
         // One never seen in this run isn't taken for a save.
         CHECK(created("\\Device\\Harddisk0\\Partition1\\nowhere\\progress.xsv") != 0);
         return;

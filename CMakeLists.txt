@@ -458,7 +458,7 @@ if(MSVC)
 else()
     target_compile_options(qilin_imgui PRIVATE -w)
 endif()
-add_library(qilin_ui STATIC recomp/runtime/ui/menu.cpp recomp/runtime/ui/saves_section.cpp recomp/runtime/ui/touch_controls.cpp recomp/runtime/ui/button_pictures.cpp)
+add_library(qilin_ui STATIC recomp/runtime/ui/menu.cpp recomp/runtime/ui/saves_section.cpp recomp/runtime/ui/touch_controls.cpp recomp/runtime/ui/button_pictures.cpp recomp/runtime/ui/system_letters.cpp)
 target_include_directories(qilin_ui PUBLIC recomp/runtime/ui PRIVATE recomp/runtime)  # recomp/runtime: path.hpp
 target_link_libraries(qilin_ui PUBLIC qilin_gfx qilin_platform qilin_imgui PRIVATE qilin_warnings)
 target_compile_definitions(qilin_ui PRIVATE QILIN_VERSION="${PROJECT_VERSION}")
@@ -490,7 +490,7 @@ if(WIN32)
 endif()
 
 # ---- Runtime host side: native replacements (HLE) for code that isn't lifted ----
-add_library(qilin_host STATIC recomp/runtime/host/host.cpp recomp/runtime/host/disc_image.cpp recomp/runtime/host/xapi.cpp recomp/runtime/host/game_fixes.cpp recomp/runtime/host/time_world.cpp recomp/runtime/host/time_actors.cpp recomp/runtime/host/time_ui.cpp recomp/runtime/host/time_more.cpp recomp/runtime/host/comfort.cpp recomp/runtime/host/story_skip.cpp recomp/runtime/host/scene_tour.cpp recomp/runtime/host/self_play.cpp recomp/runtime/host/play_tools.cpp recomp/runtime/host/fight_nearest.cpp recomp/runtime/host/loading.cpp recomp/runtime/host/scene_start.cpp recomp/runtime/host/scene_setup.cpp recomp/runtime/host/cloth.cpp recomp/runtime/host/kept_files.cpp recomp/runtime/host/kernel.cpp recomp/runtime/host/kernel_crypto.cpp recomp/runtime/host/unpack.cpp recomp/runtime/host/game_words.cpp recomp/runtime/host/way.cpp recomp/runtime/host/sched.cpp
+add_library(qilin_host STATIC recomp/runtime/host/host.cpp recomp/runtime/host/ready_bytes.cpp recomp/runtime/host/disc_image.cpp recomp/runtime/host/xapi.cpp recomp/runtime/host/game_fixes.cpp recomp/runtime/host/time_world.cpp recomp/runtime/host/time_actors.cpp recomp/runtime/host/time_ui.cpp recomp/runtime/host/time_more.cpp recomp/runtime/host/comfort.cpp recomp/runtime/host/story_skip.cpp recomp/runtime/host/scene_tour.cpp recomp/runtime/host/self_play.cpp recomp/runtime/host/play_tools.cpp recomp/runtime/host/fight_nearest.cpp recomp/runtime/host/loading.cpp recomp/runtime/host/scene_start.cpp recomp/runtime/host/scene_setup.cpp recomp/runtime/host/cloth.cpp recomp/runtime/host/kept_files.cpp recomp/runtime/host/kernel.cpp recomp/runtime/host/kernel_crypto.cpp recomp/runtime/host/unpack.cpp recomp/runtime/host/game_words.cpp recomp/runtime/host/way.cpp recomp/runtime/host/books.cpp recomp/runtime/host/sched.cpp
                               recomp/runtime/host/clock.cpp recomp/runtime/host/tsc.cpp
                               recomp/runtime/host/kernel_io.cpp recomp/runtime/host/xinput.cpp recomp/runtime/host/input_script.cpp
                               recomp/runtime/host/call_guest.cpp recomp/runtime/host/d3d.cpp
@@ -663,7 +663,7 @@ target_compile_definitions(qilin_settings_tests PRIVATE QILIN_RUNTIME_SOURCE="${
 target_link_libraries(qilin_settings_tests PRIVATE qilin_platform qilin_warnings)
 add_test(NAME qilin_settings_tests COMMAND qilin_settings_tests)
 # The menu's words measured in its font, without a window (the narrowest window, the largest text).
-add_executable(qilin_menu_words_test recomp/runtime/ui/menu_words_test.cpp)
+add_executable(qilin_menu_words_test recomp/runtime/ui/menu_words_test.cpp recomp/runtime/ui/system_letters.cpp)
 target_include_directories(qilin_menu_words_test PRIVATE recomp/runtime recomp/runtime/ui)
 target_link_libraries(qilin_menu_words_test PRIVATE qilin_platform qilin_imgui qilin_warnings)
 add_test(NAME qilin_menu_words_test COMMAND qilin_menu_words_test)

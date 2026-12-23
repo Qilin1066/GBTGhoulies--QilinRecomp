@@ -7,6 +7,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -19,6 +20,12 @@ namespace qilin::ui {
 
 // What the player used last.
 enum class PlayedWith : uint8_t { Keyboard, Controller, Touch };
+// That, or what there is where nothing was used yet or the controller is gone:
+// `pad`, a controller is connected; `screen`, there are controls on the screen.
+constexpr PlayedWith played_with(std::optional<PlayedWith> last, bool pad, bool screen) {
+    if (last && (*last != PlayedWith::Controller || pad)) return *last;
+    return pad ? PlayedWith::Controller : screen ? PlayedWith::Touch : PlayedWith::Keyboard;
+}
 
 // What a controller has written on its buttons: the four faces by place
 // (bottom, right, left, top) and the shoulders.

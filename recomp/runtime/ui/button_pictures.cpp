@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <initializer_list>
 #include <string_view>
 
 #include "imgui.h"
@@ -16,9 +17,13 @@ using namespace platform;
 
 // Arrows, which the font hasn't: letters that no key has.
 constexpr const char* kArrows[] = {"\x01", "\x02", "\x03", "\x04"};  // up, down, left, right
+// ... and the signs that keyboards have on the keys whose names are too long
+// for the scary scenes' row, where the next picture covers a third of each.
+enum KeySign : char { kSpaceSign = 5, kEnterSign, kShiftSign, kBackspaceSign, kTabSign, kCapsSign, kSigns };
+bool is_sign(const std::string& words) { return words.size() == 1 && words[0] >= kSpaceSign && words[0] < kSigns; }
 
-// A key's name short enough for a small picture: "Shift" for "Left Shift",
-// "8" for the number pad's, an arrow for an arrow key.
+// A key's name short enough for a small picture: the sign on it for "Left
+// Shift", "8" for the number pad's, an arrow for an arrow key.
 std::string short_key(const std::string& scancode_name, Lang lang) {
     const SDL_Scancode code = SDL_GetScancodeFromName(scancode_name.c_str());
     switch (code) {
@@ -26,7 +31,12 @@ std::string short_key(const std::string& scancode_name, Lang lang) {
         case SDL_SCANCODE_DOWN: return kArrows[1];
         case SDL_SCANCODE_LEFT: return kArrows[2];
         case SDL_SCANCODE_RIGHT: return kArrows[3];
-        case SDL_SCANCODE_LSHIFT: case SDL_SCANCODE_RSHIFT: return "Shift";
+        case SDL_SCANCODE_SPACE: return {kSpaceSign};
+        case SDL_SCANCODE_RETURN: case SDL_SCANCODE_KP_ENTER: return {kEnterSign};
+        case SDL_SCANCODE_LSHIFT: case SDL_SCANCODE_RSHIFT: return {kShiftSign};
+        case SDL_SCANCODE_BACKSPACE: return {kBackspaceSign};
+        case SDL_SCANCODE_TAB: return {kTabSign};
+        case SDL_SCANCODE_CAPSLOCK: return {kCapsSign};
         case SDL_SCANCODE_LALT: return "Alt";
         case SDL_SCANCODE_RALT: return lang == Lang::English ? "Alt" : "Alt Gr";
         case SDL_SCANCODE_LCTRL: case SDL_SCANCODE_RCTRL: return lang == Lang::German ? "Strg" : "Ctrl";
@@ -49,7 +59,7 @@ ButtonFace key_face(const std::vector<std::string>& keys, Lang lang) {
     ButtonFace f;
     if (keys.empty()) return f;  // (no key: the game's own)
     if (const uint32_t button = mouse_button_from_name(keys.front()); button >= 1 && button <= 3) f.kind = ButtonFace::Mouse, f.words[0] = std::to_string(button);
-    else if (button) f.kind = ButtonFace::Key, f.words[0] = "M" + std::to_string(button);
+    else if (button) f.kind = ButtonFace::Key, f.words[0] = button == kWheelUp ? "M+" : button == kWheelDown ? "M-" : "M" + std::to_string(button);
     else f.kind = ButtonFace::Key, f.words[0] = short_key(keys.front(), lang);
     return f;
 }
@@ -172,6 +182,7 @@ public:
     // Words within a box, as large as they fit up to `most` high, over two
     // lines where they have a space and one line would be smaller.
     void words(const std::string& text, float x0, float y0, float x1, float y1, float most, uint32_t rgb) {
+        if (is_sign(text)) return sign(text[0], (x0 + x1) / 2, (y0 + y1) / 2, std::min(x1 - x0, (y1 - y0) * 1.1f) * 0.5f, rgb);
         if (text.size() == 1 && text[0] >= 1 && text[0] <= 4) return arrow(text[0] - 1, (x0 + x1) / 2, (y0 + y1) / 2, std::min({x1 - x0, y1 - y0, most}) * 0.4f, rgb);
         std::vector<std::string> lines{text};
         float size = fits(lines, x1 - x0, y1 - y0, most);
@@ -208,6 +219,33 @@ private:
         const float dx = way == 2 ? -1.0f : way == 3 ? 1.0f : 0.0f, dy = way == 0 ? -1.0f : way == 1 ? 1.0f : 0.0f;
         const float p[3][2] = {{cx + dx * r, cy + dy * r}, {cx - dx * r * 0.7f - dy * r, cy - dy * r * 0.7f - dx * r}, {cx - dx * r * 0.7f + dy * r, cy - dy * r * 0.7f + dx * r}};
         triangle(p, rgb);
+    }
+    // A key's sign, `r` from its middle to either side.
+    void sign(char which, float cx, float cy, float r, uint32_t rgb) {
+        const float thick = r * 0.12f;
+        const auto path = [&](std::initializer_list<std::array<float, 2>> at) {
+            for (auto to = at.begin() + 1; to != at.end(); ++to)
+                line(cx + r * to[-1][0], cy + r * to[-1][1], cx + r * to[0][0], cy + r * to[0][1], thick, rgb);
+        };
+        const auto head = [&](float from, float to, float y) {  // an arrow's, pointing along the line
+            const float p[3][2] = {{cx + r * to, cy + r * y}, {cx + r * from, cy + r * (y - 0.42f)}, {cx + r * from, cy + r * (y + 0.42f)}};
+            triangle(p, rgb);
+        };
+        switch (which) {
+            case kSpaceSign: path({{-0.88f, -0.1f}, {-0.88f, 0.4f}, {0.88f, 0.4f}, {0.88f, -0.1f}}); break;
+            case kEnterSign: path({{0.8f, -0.65f}, {0.8f, 0.25f}, {-0.4f, 0.25f}}), head(-0.35f, -0.95f, 0.25f); break;
+            case kShiftSign: path({{0, -0.85f}, {0.85f, 0}, {0.4f, 0}, {0.4f, 0.75f}, {-0.4f, 0.75f}, {-0.4f, 0}, {-0.85f, 0}, {0, -0.85f}}); break;
+            case kCapsSign:
+                path({{0, -0.88f}, {0.8f, -0.1f}, {0.38f, -0.1f}, {0.38f, 0.35f}, {-0.38f, 0.35f}, {-0.38f, -0.1f}, {-0.8f, -0.1f}, {0, -0.88f}});
+                path({{-0.38f, 0.75f}, {0.38f, 0.75f}});
+                break;
+            case kBackspaceSign:
+                path({{-0.92f, 0}, {-0.35f, -0.6f}, {0.88f, -0.6f}, {0.88f, 0.6f}, {-0.35f, 0.6f}, {-0.92f, 0}});
+                path({{0, -0.27f}, {0.5f, 0.27f}}), path({{0.5f, -0.27f}, {0, 0.27f}});
+                break;
+            case kTabSign: path({{-0.9f, 0}, {0.2f, 0}}), head(0.1f, 0.7f, 0), path({{0.86f, -0.5f}, {0.86f, 0.5f}}); break;
+            default: break;
+        }
     }
     // (In lines a unit high.)
     static float width(const std::string& s) {
@@ -291,9 +329,12 @@ PadNames pad_names(SDL_Gamepad* pad) {
     return n;
 }
 
-ButtonFaces button_faces(const Settings& s, const PadMap& pad, PlayedWith with, const PadNames& names, Lang lang) {
+ButtonFaces button_faces(const Settings& s, const PadMap& pad, PlayedWith with, const PadNames& pads, Lang lang) {
     ButtonFaces faces;
-    if (with == PlayedWith::Touch) return faces;  // (the controls on the screen have the Xbox's letters)
+    // The controls on the screen have the Xbox's letters and names: only what the layout exchanges is another's.
+    static constexpr PadNames kScreen{.shoulders = {"Black", "White", "L", "R"}};
+    const bool touch = with == PlayedWith::Touch;
+    const PadNames& names = touch ? kScreen : pads;
     for (size_t k = 0; k < faces.size(); ++k) {
         const Control c = kButtonPictures[k].control;
         ButtonFace& f = faces[k];
@@ -329,7 +370,7 @@ ButtonFaces button_faces(const Settings& s, const PadMap& pad, PlayedWith with, 
             f.kind = ButtonFace::Shoulders, f.colour = 0x33333A, f.words[0] = left.words[0], f.words[1] = right.words[0];
             continue;
         }
-        if (pad[c] == c && c <= kCtlY && names.faces[c] == "ABXY"[c]) continue;  // as the game has it
+        if (pad[c] == c && (touch || (c <= kCtlY && names.faces[c] == "ABXY"[c]))) continue;  // as the game has it
         f = pad_face(pad[c], names);
     }
     return faces;
@@ -342,7 +383,8 @@ std::vector<uint32_t> draw_button(const ButtonFace& f, uint32_t size) {
         case ButtonFace::Original: break;
         case ButtonFace::Key:
             if (!f.words[1].empty()) key(c, 6, 14, 56, 31.5f, f.words[0], 15), key(c, 6, 32.5f, 56, 50, f.words[1], 15);  // (the two triggers')
-            else key(c, 13, 14, 50, 50, f.words[0], 28, 8.5f);
+            else if (is_sign(f.words[0])) key(c, 13, 14, 44, 50, f.words[0], 28, 7);  // (narrower: the sign is clear of the next one, and near its own middle)
+            else key(c, 13, 14, 50, 50, f.words[0], 28, 11.5f);
             break;
         case ButtonFace::Keys:
             key(c, 18, 14, 34, 31.5f, f.words[0], 14);

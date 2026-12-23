@@ -349,6 +349,13 @@ std::expected<std::vector<Kit>, std::string> prepare_data_folders(std::vector<Ki
         std::error_code ec;
         fs::create_directories(long_path(kit.user), ec);
         if (ec) return std::unexpected("Can't make the folder " + show(kit.user) + ": " + ec.message());
+#if !defined(_WIN32)
+        // (claim_folder would fail, which is said as "already open".)
+        const int why = access(kit.user.c_str(), W_OK | X_OK) == 0 ? 0 : errno;
+        if (why)
+            return std::unexpected("Can't write in the folder " + show(kit.user) + ": " + std::generic_category().message(why) +
+                                   ". If the launcher was once started with sudo, the folder is root's: make it your account's again.");
+#endif
     }
     return kits;
 }

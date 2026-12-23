@@ -121,6 +121,7 @@ final class TouchControls extends View implements InputManager.InputDeviceListen
     void setArranging(boolean on, TouchLayout changed) {
         arranging = on;
         if (changed != null) layout = changed;
+        if (layout.spots[TouchLayout.HIDE].off) hidden = false;  // (nothing would bring them back)
         place();
         update();
     }

@@ -2,6 +2,7 @@
 // the photo camera, the scene's clock and its file, and when a scene may be
 // started again, on made-up memory. No game files.
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <chrono>
 #include <cmath>
@@ -18,6 +19,7 @@
 #include <vector>
 
 #include "../../tests/temp_folder.hpp"
+#include "bonus_books.hpp"
 #include "clock.hpp"
 #include "file_store.hpp"
 #include "host.hpp"
@@ -332,10 +334,10 @@ uint32_t nt(const char* fn, std::initializer_list<uint32_t> args) {
 // What the medals unlock is saved as it is set, once, and not with the console's own frame rate.
 void unlocked_by_medals(const std::filesystem::path& folder) {
     constexpr uint32_t seen = 0x26400, marks = seen + 0x10, state = 0x4E17C8;
-    const auto over = [&](uint8_t before, uint8_t after, uint32_t last = 0) {
+    const auto over = [&](uint8_t before, uint8_t after, uint32_t last = 0, uint32_t counts = 0) {
         walking("ghoulies_challenges_discodivas");
         set(0x506C6C, seen), set(seen + 8, marks), rt::st16(mem(), 0x506C90, 'M', 0);
-        set(state, 4), rt::st8(mem(), marks + 4, before, 0), rt::st8(mem(), marks, 0x81, 0), set(0x4E1A34, last);
+        set(state, 4), rt::st8(mem(), marks + 4, before, 0), rt::st8(mem(), marks, 0x81, 0), set(0x4E1A34, last), set(0x4E17CC, counts);
         frame();
         CHECK(g_called.empty());
         set(state, 5), rt::st8(mem(), marks + 4, after, 0);
@@ -349,6 +351,14 @@ void unlocked_by_medals(const std::filesystem::path& folder) {
     CHECK(g_called == saved && g_first == 0x01 && rt::ld8(mem(), marks, 0) == 0x81);
     over(0x30, 0x30);
     CHECK(g_called.empty());
+    // The run of every challenge is over: the save has it as not begun, once, with new marks or without.
+    const std::vector<uint32_t> begun_anew = {0x10E800, 0x10E850, 0xF3290, 0x10DA80};
+    over(0x30, 0x30, 1, 2);
+    CHECK(g_called == begun_anew && g_c.esp == 0x8000);
+    frame();
+    CHECK(g_called == begun_anew);
+    over(0x30, 0x70, 1, 2);
+    CHECK(g_called == begun_anew);
     over(0, 0x01);  // (not one of theirs)
     CHECK(g_called.empty());
     // No save was chosen.
@@ -601,6 +611,44 @@ void moments() {
     CHECK(!frame(kPhoto).photo && word(0x50EA9C) == 0x10 && get(kView + 0x10) == 50);
 }
 
+// Start twice to skip a cutscene: the second isn't the pause menu's.
+void start_twice() {
+    using FrameRate = platform::Settings::FrameRate;
+    const auto start = [](bool held) {
+        host::clock::advance_to(host::clock::now() + std::chrono::milliseconds(100));
+        platform::PadState s;
+        s.buttons = held ? platform::kPadStart : 0;
+        host::hold_back_start(mem(), 0, s);
+        return s.buttons != 0;
+    };
+    const auto cutscene = [](bool on) { set(0x4E1C34, on ? 3 : ~0u); };
+    const FrameRate rate = std::exchange(g_s.frame_rate, FrameRate::Display);
+    walking();
+    CHECK(!start(false) && start(true) && !start(false));  // in play: the game's
+    cutscene(true);
+    CHECK(!start(false) && start(true));
+    cutscene(false);
+    CHECK(start(true) && !start(false) && !start(true));  // the skip's own press goes on; the second is kept,
+    for (int k = 0; k < 8; ++k) CHECK(!start(true));      // ... held on to as well, until it's let go
+    CHECK(!start(false) && start(true) && !start(false));
+    // A cutscene that ends by itself, and the next one's skip.
+    cutscene(true);
+    for (int k = 0; k < 12; ++k) start(false);
+    cutscene(false);
+    CHECK(!start(false) && start(true) && !start(false));
+    cutscene(true);
+    CHECK(start(true));
+    cutscene(false);
+    CHECK(!start(false));
+    cutscene(true);
+    CHECK(start(true));
+    cutscene(false);
+    // With the console's frame rate, as on the console.
+    g_s.frame_rate = FrameRate::Original;
+    CHECK(!start(false) && start(true) && !start(false));
+    g_s.frame_rate = rate;
+}
+
 void fighting() {
     constexpr uint32_t mind = 0x28000, foe = 0x29000, foe_body = 0x2A000, lens = 0x2B000;
     const auto scene = [&] {
@@ -651,6 +699,148 @@ void fighting() {
     scene();
     put(0x4312DC, 0.1f);
     CHECK(stick() == right);
+
+    // Where the camera looks (fight_ahead): here -z, whatever Cooper looks at.
+    scene();
+    g_s.fight_ahead = true;
+    const auto rate = std::exchange(g_s.frame_rate, platform::Settings::FrameRate::Display);
+    set(foe + 0x124, 1);
+    const std::pair<int, int> ahead{0, 32700};
+    CHECK(stick() == ahead);
+    put(foe + 8, 5), put(foe + 0x10, -10);  // 27 degrees off the middle, and near
+    CHECK(stick().first > 9800 && stick().second > stick().first);
+    set(foe + 0x124, 0);  // it lies in wait
+    CHECK(stick() == ahead);
+    set(foe + 0x124, 1), put(foe + 0x10, -40);
+    CHECK(stick() == ahead);
+    g_s.frame_rate = platform::Settings::FrameRate::Original;
+    CHECK(stick() != ahead);
+    g_s.frame_rate = rate, g_s.fight_ahead = false;
+
+    // By himself (fight_auto): the one within reach that the room's rules let him hit, unless he walks away from it.
+    constexpr uint32_t rules = 0x2C000;
+    g_s.fight_auto = true;
+    const auto near_by = [&](uint32_t rule = ~0u) {
+        scene();
+        put(foe + 8, 10), set(foe + 0x124, 1), rt::st16(mem(), foe + 6, 40, 0);
+        if (rule == ~0u) return;
+        rt::st16(mem(), rules, 0x20, 0), set(rules + 4, rules + 0x40), set(rules + 8, rules + 0x60);
+        set(rules + 0x40, rule), rt::st16(mem(), rules + 0x58, 40, 0);
+        set(0x5064E0, rules), set(0x5064D8, 3);
+    };
+    near_by();
+    CHECK(stick(false) == right);
+    platform::PadState away;
+    away.thumbs[0] = -30000;
+    host::fight_nearest(mem(), away);
+    CHECK(away.thumbs[2] == 0);
+    put(foe + 8, 14);  // too far
+    CHECK(stick(false) == none);
+    near_by(), set(foe + 0x124, 0);  // not to be seen
+    CHECK(stick(false) == none);
+    near_by(0);  // all are to be beaten
+    CHECK(stick(false) == right);
+    for (const uint32_t rule : {7u, 9u, 12u, 16u, 17u}) {  // not this kind, only with weapons, nothing broken, few attacks, none beaten
+        near_by(rule);
+        CHECK(stick(false) == none);
+    }
+    near_by(9), set(kBody + 0x48, 0x2D000);
+    CHECK(stick(false) == right);
+    near_by(10), set(kBody + 0x48, 0x2D000);  // bare hands only, with something in them
+    CHECK(stick(false) == none);
+    g_s.fight_auto = false, near_by();
+    CHECK(stick(false) == none);
+}
+
+// An event for haunted chairs in a room whose chairs are all broken.
+void chairs_all_broken() {
+    constexpr uint32_t rules = 0x2C000, rule = rules + 0x40, places = 0x2D000, thing = 0x2E000, ghoul = 0x2F000;
+    const auto yard = [&](uint16_t who = 0x10) {
+        walking("ghoulies_chapter3c_scene4_1playcam");
+        put(0x5096C0, 0.5f);
+        set(rules + 4, rule), set(rules + 8, rule + 0x88), set(rule, 2), rt::st16(mem(), rule + 0x18, who, 0), set(rule + 0x1C, 0);
+        set(0x5064E0, rules), set(0x5064D8, 3);
+        rt::st16(mem(), places, 8, 0), set(places + 4, places + 0x20), set(places + 8, places + 0x28);
+        set(places + 0x20, 11), set(places + 0x24, thing), rt::st16(mem(), thing + 6, 0x20, 0);
+        set(0x512B74, places), set(0x51056C, 0), set(0x511B48, 0), set(0x512B78 + 4 * who, 0);
+    };
+    const auto ends_after = [&] {
+        for (int k = 1; k <= 8; ++k) {
+            host::play_frame(g_c, {});
+            if (word(rule + 0x1C)) return k;
+        }
+        return 0;
+    };
+    yard();
+    CHECK(ends_after() == 4);
+    yard(), rt::st16(mem(), thing + 6, 0x89, 0);  // a chair is left
+    CHECK(ends_after() == 0);
+    yard(), rt::st16(mem(), thing + 6, 0x89, 0), set(thing + 0x9A0, 1);  // its pieces are
+    CHECK(ends_after() == 4);
+    yard(0x15), rt::st16(mem(), thing + 6, 0x89, 0);  // for a television a chair is nothing
+    CHECK(ends_after() == 4);
+    yard(), set(0x51056C, 0x30000);  // one is on its way
+    CHECK(ends_after() == 0);
+    yard(), set(0x511B48, ghoul + 0x944), set(ghoul + 0x948, 0), rt::st16(mem(), ghoul + 6, 0x10, 0);  // and there
+    CHECK(ends_after() == 0);
+    yard(0x20);  // others come out of anything
+    CHECK(ends_after() == 0);
+    yard(), set(0x5064D8, 4);
+    CHECK(ends_after() == 0);
+    yard();
+    const auto rate = std::exchange(g_s.frame_rate, platform::Settings::FrameRate::Original);
+    CHECK(ends_after() == 0);
+    g_s.frame_rate = rate;
+    set(0x5064E0, 0), set(0x5064D8, 0), set(0x512B74, 0), set(0x51056C, 0), set(0x511B48, 0);
+}
+
+// The scene's bonus book: lying about, in a thing of the room, found.
+void bonus_books() {
+    CHECK(book_of("1", "1") == 0u && book_of("2a", "17") == 28u && book_of("5", "13") == kBooks - 1 && !book_of("2a", "18") && !book_of("6", "1") && !book_of("1", "0") && !book_of("1", ""));
+    constexpr uint32_t save = 0x26000, bits = 0x26100, thing = 0x27000, other = 0x28000, markers = 0x2C000;
+    walking("ghoulies_chapter2a_scene3_1playcam");  // the 15th book
+    CHECK(host::bonus_books(mem()).empty() && !host::missing_book(mem()));
+    set(0x506C54, save), set(save + 4, 13), set(save + 8, bits), rt::st8(mem(), bits, 0xFF, 0);
+    set(0x511AA4, thing + 0x900), set(thing + 0x904, other + 0x900);
+    rt::st16(mem(), thing + 0x1FC, 7, 0), put(thing + 8, 5), put(thing + 0x10, -30);
+    rt::st16(mem(), other + 0x1FC, 9, 0), put(other + 8, 20), put(other + 0x10, -40);
+    CHECK(!host::missing_book(mem()));
+    set(0x51108C, markers), set(markers, 2), set(markers + 4, 0x90);
+    set(markers + 8, 0x20), rt::st16(mem(), markers + 0xE, 7, 0);
+    set(markers + 0x28, 0x70), rt::st16(mem(), markers + 0x2E, 9, 0), write(markers + 0x28 + 0x2C, "aid_ghoulybox_powerups_bonusbooks_box");
+    const auto at = host::missing_book(mem());
+    CHECK(at && (*at)[0] == 20 && (*at)[2] == -40);
+    // A ghoul has it: over him, wherever else a thing names one; not once he has let it out.
+    constexpr uint32_t ghoul = 0x29000, gives = 0x2A000;
+    const uint32_t others = word(0x511B38);
+    set(0x511B38, ghoul + 0x934), set(ghoul + 0x938, 0), put(ghoul + 8, 33);
+    set(ghoul + 0xB98, gives), set(gives + 8, gives + 0x20), rt::st16(mem(), gives + 0x20, 0x288, 0);
+    set(gives + 0x24, gives + 0x40), set(gives + 0x28, gives + 0x40 + 2 * 0x288);
+    write(gives + 0x40 + 0x204, "aid_objparams_ghoulies_powerup_energyboost_25");
+    CHECK(host::missing_book(mem()).value_or(std::array<float, 3>{})[0] == 20);
+    write(gives + 0x40 + 0x288 + 0x204, "aid_objparams_ghoulies_powerup_book_chap2a_scene3");
+    CHECK(host::missing_book(mem()).value_or(std::array<float, 3>{})[0] == 33);
+    set(ghoul + 0xB98, 0);
+    CHECK(host::missing_book(mem()).value_or(std::array<float, 3>{})[0] == 20);
+    set(ghoul + 0xB98, gives);
+    rt::st16(mem(), thing + 6, 108, 0), set(thing + 0x940, 1);  // come out: it, not the thing
+    CHECK(host::missing_book(mem()).value_or(std::array<float, 3>{})[0] == 5);
+    set(0x511B38, others);
+    constexpr uint32_t lens = 0x2B000;
+    set(0x5077A8, lens), set(lens + 0x60, 640), set(lens + 0x64, 480), put(lens + 0x40, 0.75f), put(lens + 0x44, 480), put(lens + 0x68, 1), put(lens + 0x7C, 1), put(lens + 0x90, 1);
+    host::book_frame(mem(), true);
+    const auto mark = host::take_book_mark();
+    CHECK(mark && !mark->outside && mark->x > 0.5f && !host::take_book_mark());
+    host::book_frame(mem(), false);
+    CHECK(!host::take_book_mark());
+    auto list = host::bonus_books(mem());
+    CHECK(list.size() == 9 && list[0].found() == 8 && list[0].missing == std::vector<uint32_t>({9, 10, 11, 12}) && list[1].missing.size() == 17);
+    rt::st8(mem(), bits + 1, 1 << 6, 0);
+    list = host::bonus_books(mem());
+    CHECK(!host::missing_book(mem()) && list[1].found() == 1 && list[1].missing[2] == 4);
+    write(0x510E58, "aid_script_ghoulies_challenges_discodivas");
+    rt::st8(mem(), bits + 1, 0, 0);
+    CHECK(!host::missing_book(mem()));
 }
 
 void clock_in_play(const std::filesystem::path& folder) {
@@ -857,6 +1047,9 @@ int main() {
     walls();
     moments();
     fighting();
+    start_twice();
+    bonus_books();
+    chairs_all_broken();
     clock_in_play(folder);
     self_play();  // (last: it plays on from there)
     std::error_code ec;

@@ -136,8 +136,7 @@ final class DeviceBuild {
     // gigabytes are copied, not after. A copy there is already goes only once the new one is whole.
     static void makeRoomFor(Context context, File target, long needed, boolean build) throws IOException {
         long building = build ? buildRoom(work(context).resolve("kit")) : 0;
-        StorageVolume volume = context.getSystemService(StorageManager.class).getStorageVolume(target);
-        boolean elsewhere = volume != null && volume.isRemovable();
+        boolean elsewhere = onCard(context, target);
         try {
             if (elsewhere && building > 0) makeRoom(context, context.getFilesDir(), building);
             makeRoom(context, target, elsewhere ? needed : needed + building);
@@ -146,6 +145,12 @@ final class DeviceBuild {
             if (old < 256L << 20) throw e;
             throw new IOException(e.getMessage() + "\n\n" + context.getString(R.string.old_copy_room, DiscImport.megabytes(old)), e);
         }
+    }
+
+    // On a card or a stick: the build goes to the device's own storage.
+    static boolean onCard(Context context, File target) {
+        StorageVolume volume = context.getSystemService(StorageManager.class).getStorageVolume(target);
+        return volume != null && volume.isRemovable();
     }
 
     private static long buildRoom(Path kit) { return BUILD_ROOM + (kitComplete(kit) ? 0 : KIT_ROOM); }

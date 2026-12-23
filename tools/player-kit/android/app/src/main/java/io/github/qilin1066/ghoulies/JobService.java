@@ -8,7 +8,9 @@ import android.app.Service;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.ServiceInfo;
+import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
 import android.os.SystemClock;
 import android.util.Log;
 
@@ -19,6 +21,8 @@ public final class JobService extends Service {
     private static final int GO_ON_MOST = 4;  // times a build is taken up again by itself
     private static final int WORK_NOTE = 1, END_NOTE = 2;
     private final Runnable watcher = this::changed;
+    private final Runnable late = this::changed;  // what came too soon after the last change, a little later
+    private final Handler main = new Handler(Looper.getMainLooper());
     private static boolean running;
     private boolean watching;
     private long shownAt;
@@ -78,11 +82,16 @@ public final class JobService extends Service {
     @Override public void onDestroy() {
         running = false;
         Job.unwatch(watcher);
+        main.removeCallbacks(late);
         super.onDestroy();
     }
 
     // Android 15 lets such a service run six hours a day. What a build has compiled is kept.
+    // The note about it is written here: the service is gone before the work has ended.
     @Override public void onTimeout(int startId, int type) {
+        Job.unwatch(watcher);
+        main.removeCallbacks(late);
+        if (Job.current() != null && !Job.stopping() && !LauncherActivity.inFront()) note(getString(R.string.time_is_up));
         Job.stop(getString(R.string.time_is_up));
         stopSelf();
     }
@@ -97,8 +106,12 @@ public final class JobService extends Service {
         }
         // Android drops notifications that change too often: one a second is enough to read.
         long now = SystemClock.elapsedRealtime();
-        if (now - shownAt < 1000 && !Job.stopping()) return;
-        String text = Job.text() + Job.percent();
+        main.removeCallbacks(late);
+        if (now - shownAt < 1000 && !Job.stopping()) {
+            main.postDelayed(late, 1000 - (now - shownAt));
+            return;
+        }
+        String text = Job.stopping() + Job.text() + Job.percent();
         if (text.equals(shown)) return;
         shown = text;
         shownAt = now;

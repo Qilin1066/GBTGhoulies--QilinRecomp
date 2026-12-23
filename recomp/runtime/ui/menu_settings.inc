@@ -149,3 +149,11 @@
 {"Soft colours beside the pages", "display.beside"},
 {"The game's button pictures show my own", "controls.own_buttons"},
 {"Show the way", "comfort.show_way"},
+// ---- what helps in the story
+{"Show the scene's bonus book", "comfort.show_book"},
+{"Cooper fights by himself", "comfort.fight_auto"},
+// ---- the mouse
+{"The mouse turns the camera", "controls.mouse_camera"},
+{"Turn it the other way", "controls.mouse_invert"},
+{"The mouse works the game's menus", "controls.mouse_menus"},
+{"It hits where the camera looks", "controls.fight_ahead"},

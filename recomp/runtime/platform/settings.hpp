@@ -32,9 +32,12 @@ const char* control_label(Control c);  // as the menu shows it: "Left stick up"
 // Keys kept for the program: Escape and F1 (the menu), F3 (the frame times), F9 (a capture), F11 (full screen).
 bool key_reserved(const std::string& sdl_key_name);
 // The mouse's buttons among the keys, which SDL's key names don't have:
-// "Mouse Left" for SDL's button 1, and so on to 5; null for any other.
+// "Mouse Left" for SDL's button 1, and so on to 5; null for any other. The
+// wheel's two ways, "Mouse Wheel Up" and "Mouse Wheel Down", are kWheelUp and
+// kWheelDown: numbers no mouse's button has.
+inline constexpr uint32_t kWheelUp = 29, kWheelDown = 30;
 const char* mouse_button_name(uint32_t button);
-uint32_t mouse_button_from_name(const std::string& name);  // 1-5, in any case; 0: not one of them
+uint32_t mouse_button_from_name(const std::string& name);  // 1-5 or the wheel's, in any case; 0: not one of them
 
 // A controller's own buttons, triggers and stick directions, named by the
 // control each is by default (kCtlBlack: the right shoulder button, kCtlWhite
@@ -62,6 +65,7 @@ constexpr bool can_hold(Control c) { return c < kCtlLeftStickUp || c == kCtlLeft
 
 struct Settings {
     std::shared_ptr<const Settings> enhanced_display;  // set only during Original comparison
+    std::shared_ptr<const Settings> before_mouse;      // what play_with_mouse puts back; not kept in the file
     // [display]
     bool fullscreen = false;           // borderless, at the desktop's mode (F11 or Alt+Enter switch it)
     enum class Scaling : uint8_t { Integer, Fit, Stretch } scaling = Scaling::Fit;
@@ -182,6 +186,9 @@ struct Settings {
     uint32_t trigger_full = 100;       // where a trigger reads as fully pressed, 10-100 percent of its travel
     bool mouse_stick = false;          // moving the mouse pushes the right stick
     uint32_t mouse_speed = 100;        // ... this readily, 10-400 percent
+    bool mouse_camera = false;         // moving the mouse turns the game's camera by as much (host/comfort.cpp), in mouse_stick's place
+    bool mouse_invert = false;         // ... the other way round
+    bool mouse_menus = false;          // the mouse works the game's own menus, messages and book (Input::mouse_use)
     // The sticks start where the game's own dead zone ends (30% of each axis),
     // past at least 8% of their own: a small or slanting push counts as it is.
     bool stick_direct = false;
@@ -202,6 +209,7 @@ struct Settings {
     uint32_t gyro_speed = 100;         // 10-400 percent
     Control gyro_button = kControlCount;
     std::array<Hold, kControlCount> hold{};
+    bool fight_ahead = false;            // fight and fight_button hit where the camera looks, not at the nearest ghoul
     std::vector<std::string> walk_keys;  // held: the keyboard pushes the left stick only half way
     std::vector<std::string> fight_keys; // held: as fight_button
     std::vector<std::string> keys[kControlCount];  // SDL's key names ("Space", "W")
@@ -235,6 +243,8 @@ struct Settings {
     // An arrow to what the scene waits for (host/way.cpp): never, once nothing
     // has moved on for a minute, or always.
     enum class ShowWay : uint8_t { Off, Stuck, Always } show_way = ShowWay::Off;
+    bool show_book = false;            // an arrow to the scene's bonus book while it isn't found (host/books.cpp)
+    bool fight_auto = false;           // Cooper hits the ghouls in reach by himself (host/fight_nearest.cpp)
     bool show_sounds = false;          // sounds out of view marked at the screen's edge
     bool name_sounds = false;          // ... with the name of who makes them
     bool rumble_sounds = false;        // a foe heard out of view gives a pulse on its side of the controller
@@ -343,12 +353,27 @@ void apply_setup(Settings& s, Setup setup);
 // (mouse_stick), the attack buttons on its own.
 enum class KeyLayout : uint8_t { Default, NoKeypad, LeftHanded, Mouse };
 void apply_key_layout(Settings& s, KeyLayout layout);
+// All that a player with only a keyboard and a mouse needs, in one step: the
+// mouse turns the camera, its left button hits where that looks, it works the
+// game's menus, and the other keys are round W, A, S and D. Done again: as it
+// was before (Settings::before_mouse; after a new start ghoulies-before-mouse.ini
+// in `folder`, the settings'), or the default keys without either.
+bool plays_with_mouse(const Settings& s);
+void play_with_mouse(Settings& s, const std::filesystem::path& folder = {});
+// The mouse is the camera's: not with the console's frame rate, which keeps the console's controls.
+inline bool mouse_turns_camera(const Settings& s) { return s.mouse_camera && s.frame_rate != Settings::FrameRate::Original; }
+inline bool mouse_works_menus(const Settings& s) { return s.mouse_menus && s.frame_rate != Settings::FrameRate::Original; }
 
 // The controller's layout changed in one step, whatever it is now: the two
 // sticks exchanged; A with B and X with Y (Nintendo's letters are placed so);
 // the right stick's up and down, or left and right, turned round.
 enum class PadChange : uint8_t { SwapSticks, SwapFaces, InvertRightY, InvertRightX };
 void change_pad(PadMap& pad, PadChange change);
+// The right stick's left and right turn the camera, as the triggers do on the
+// console, and its place in a fight is taken by `fight_button` (the right
+// trigger where none is chosen); done again: as it was by default.
+bool stick_turns_camera(const PadMap& pad);
+void turn_with_stick(PadMap& pad, Control& fight_button);
 bool is_pad_kind(std::string_view kind);  // "054c:0ce6", as Settings::own_pads has them
 
 // Settings kept aside by the player, ghoulies-1.ini to ghoulies-3.ini beside
@@ -384,5 +409,8 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
 std::vector<std::string> shared_keys(const Settings& s);
 // The same as data, for the menu's own wording: each such key and its controls.
 std::vector<std::pair<std::string, std::vector<Control>>> shared_key_list(const Settings& s);
+// Whether the player has given the key to a control, to walking or to
+// fighting: the menu's own use of it (F2, F6, F8, F10) then steps aside.
+bool key_given(const Settings& s, std::string_view key);
 
 }  // namespace qilin::platform

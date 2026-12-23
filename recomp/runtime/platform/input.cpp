@@ -426,16 +426,50 @@ void Input::on_event(const SDL_Event& e) {
     if (e.type == SDL_EVENT_WINDOW_FOCUS_GAINED || e.type == SDL_EVENT_WINDOW_FOCUS_LOST) {
         focused_ = e.type == SDL_EVENT_WINDOW_FOCUS_GAINED;
         for (uint32_t n = 0; n < kPorts; ++n) apply_rumble(n);
-        if (!focused_) mouse_buttons_.store(0, std::memory_order_relaxed);
+        if (!focused_) {
+            const std::lock_guard lock(mouse_mutex_);
+            mouse_buttons_.store(0, std::memory_order_relaxed);
+            drop_mouse();
+        }
     }
     // The mouse's (a finger's on a touch screen, which SDL gives as the
     // mouse's too, isn't: it works the menu).
-    if ((e.type == SDL_EVENT_MOUSE_BUTTON_DOWN || e.type == SDL_EVENT_MOUSE_BUTTON_UP) && e.button.which != SDL_TOUCH_MOUSEID && e.button.button < 32) {
+    if ((e.type == SDL_EVENT_MOUSE_BUTTON_DOWN || e.type == SDL_EVENT_MOUSE_BUTTON_UP) && e.button.which != SDL_TOUCH_MOUSEID && e.button.button < kWheelUp) {
         const uint32_t bit = 1u << e.button.button;
-        if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN) mouse_buttons_.fetch_or(bit, std::memory_order_relaxed);
-        else mouse_buttons_.fetch_and(~bit, std::memory_order_relaxed);
+        const std::lock_guard lock(mouse_mutex_);
+        if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
+            mouse_buttons_.fetch_or(bit, std::memory_order_relaxed);
+            if (e.button.button < clicked_.size()) clicked_[e.button.button] = SDL_GetTicks();
+        } else {
+            mouse_buttons_.fetch_and(~bit, std::memory_order_relaxed);
+        }
     }
-    if (e.type == SDL_EVENT_MOUSE_MOTION && mouse_stick_ && e.motion.which != SDL_TOUCH_MOUSEID) {
+    if (e.type == SDL_EVENT_MOUSE_WHEEL && e.wheel.which != SDL_TOUCH_MOUSEID) {
+        // (A touchpad's scrolling comes in small parts of a step.)
+        const std::lock_guard lock(mouse_mutex_);
+        wheel_rest_ += std::clamp(e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -e.wheel.y : e.wheel.y, -10.0f, 10.0f);
+        const float steps = std::trunc(wheel_rest_);
+        wheel_rest_ -= steps;
+        if (steps != 0) wheel_[steps < 0].add(SDL_GetTicks(), uint32_t(std::abs(steps)));
+    }
+    if (e.type == SDL_EVENT_MOUSE_MOTION && mouse_use_ != MouseUse::Play && e.motion.which != SDL_TOUCH_MOUSEID) {
+        const std::lock_guard lock(mouse_mutex_);
+        if (mouse_use_ == MouseUse::Camera) {
+            turned_ += e.motion.xrel;
+        } else {
+            // A stroke of 80 counts one way is a press that way; one begun is
+            // forgotten in a fifth of a second's rest.
+            const uint64_t now = SDL_GetTicks();
+            if (now > stroke_at_ + 200) stroke_x_ = stroke_y_ = 0;
+            stroke_at_ = now;
+            stroke_x_ += e.motion.xrel, stroke_y_ += e.motion.yrel;
+            constexpr float kStroke = 80;
+            if (const float x = std::abs(stroke_x_), y = std::abs(stroke_y_); std::max(x, y) >= kStroke) {
+                strokes_[y >= x ? (stroke_y_ > 0 ? 1 : 0) : (stroke_x_ > 0 ? 3 : 2)].add(now, 1);
+                stroke_x_ = stroke_y_ = 0;
+            }
+        }
+    } else if (e.type == SDL_EVENT_MOUSE_MOTION && mouse_stick_ && e.motion.which != SDL_TOUCH_MOUSEID) {
         // 60 counts of quick movement are a full push at 100%.
         const float gain = float(mouse_speed_) / 100.0f / 60.0f;
         const std::lock_guard lock(mouse_mutex_);
@@ -479,6 +513,52 @@ void Input::settle_mouse(uint64_t now) const {
     if (std::abs(mouse_x_) < 0.02f && std::abs(mouse_y_) < 0.02f) mouse_x_ = mouse_y_ = 0;
 }
 
+void Input::Taps::add(uint64_t now, uint32_t more) {
+    const uint64_t done = (now - std::min(from, now)) / 100;
+    if (done >= count) from = now, count = std::min(more, 4u);
+    else count = std::min(count + more, uint32_t(done) + 4);  // (a wheel spun fast stops with the hand)
+}
+bool Input::Taps::down(uint64_t now) const { return now >= from && (now - from) / 100 < count && (now - from) % 100 < 50; }
+
+// A click let go before the game's next look (a touchpad's tap is both at
+// once) was never seen: each button counts as down for at least 50 ms.
+uint32_t Input::mouse_down(uint64_t now) const {
+    uint32_t down = mouse_buttons_.load(std::memory_order_relaxed);
+    for (uint32_t n = 0; n < clicked_.size(); ++n)
+        if (clicked_[n] && now < clicked_[n] + 50) down |= 1u << n;
+    mouse_wait_ &= down;
+    down &= ~mouse_wait_;
+    if (wheel_[0].down(now)) down |= 1u << kWheelUp;
+    if (wheel_[1].down(now)) down |= 1u << kWheelDown;
+    return down;
+}
+
+void Input::drop_mouse() {
+    for (Taps& t : wheel_) t = {};
+    for (Taps& t : strokes_) t = {};
+    clicked_ = {};
+    wheel_rest_ = stroke_x_ = stroke_y_ = turned_ = 0;
+}
+
+void Input::mouse_use(MouseUse use) {
+    const std::lock_guard lock(mouse_mutex_);
+    const MouseUse was = mouse_use_.exchange(use);
+    if (was == use) return;
+    mouse_x_ = mouse_y_ = 0;
+    if (was != MouseUse::Menus && use != MouseUse::Menus) return;
+    mouse_wait_ |= mouse_buttons_.load(std::memory_order_relaxed);
+    drop_mouse();
+}
+
+float Input::take_mouse_turn() {
+    const std::lock_guard lock(mouse_mutex_);
+    const uint64_t now = SDL_GetTicks(), last = std::exchange(turn_taken_, now);
+    const float counts = std::exchange(turned_, 0.0f);
+    if (now > last + 250 || !focused_) return 0;
+    // At 100%, 4500 counts all the way round.
+    return counts * 0.08f * float(mouse_speed_) / 100.0f * (mouse_invert_ ? -1.0f : 1.0f);
+}
+
 void Input::configure(const Settings& s) {
     response_.own_right_zone = s.right_stick_deadzone.has_value();
     response_.right_zone = std::min(s.right_stick_deadzone.value_or(0), 50u);
@@ -504,7 +584,8 @@ void Input::configure(const Settings& s) {
     if (std::exchange(shared_, s.shared_controllers) != s.shared_controllers)
         for (uint32_t n = 0; n < kPorts; ++n) forget_buttons(n), apply_rumble(n);
     mouse_speed_ = std::clamp(s.mouse_speed, 10u, 400u);
-    if (std::exchange(mouse_stick_, s.mouse_stick) != s.mouse_stick) {
+    mouse_invert_ = s.mouse_invert;
+    if (const bool stick = s.mouse_stick || mouse_turns_camera(s); std::exchange(mouse_stick_, stick) != stick) {
         const std::lock_guard lock(mouse_mutex_);
         mouse_x_ = mouse_y_ = 0;
     }
@@ -552,7 +633,7 @@ const PadMap& Input::layout(uint32_t port) const {
     return own == own_pads_.end() ? pad_ : own->second;
 }
 
-void Input::forget_buttons(uint32_t port) {
+void Input::forget_buttons(uint32_t port) const {
     pad_held_[port].store(0, std::memory_order_relaxed);
     kept_on_[port].store(0, std::memory_order_relaxed);
     toggle_down_[port].store(0, std::memory_order_relaxed);
@@ -576,7 +657,7 @@ bool Input::uses(uint32_t id) const {
 void Input::touch(const PadInputs& pressed) {
     const std::lock_guard lock(touched_mutex_);
     touched_ = pressed;
-    touching_ = std::ranges::any_of(pressed, [](int32_t v) { return v != 0; });
+    touch_used_ = touch_used_ || std::ranges::any_of(pressed, [](int32_t v) { return v != 0; });
 }
 
 uint32_t Input::connected_ports() const {
@@ -647,7 +728,7 @@ bool Input::own_inputs(uint32_t port, PadInputs& in) const {
     }
     if (port == 0) {
         const std::lock_guard lock(touched_mutex_);
-        if (touching_) {
+        if (touch_used_) {
             for (size_t i = 0; i < in.size(); ++i) in[i] = there ? std::max(in[i], touched_[i]) : touched_[i];
             return true;
         }
@@ -688,10 +769,20 @@ PadState Input::respond(PadInputs in, uint16_t held, const PadMap& pad) const {
 }
 
 PadState Input::mouse_and_keys() const {
-    PadState k = keyboard(keys_, walk_keys_, fight_keys_, mouse_buttons_.load(std::memory_order_relaxed), focused_, alt_enter_);
-    if (mouse_stick_ && focused_) {
-        const std::lock_guard lock(mouse_mutex_);
-        settle_mouse(SDL_GetTicks());
+    const std::lock_guard lock(mouse_mutex_);
+    const uint64_t now = SDL_GetTicks();
+    const uint32_t down = mouse_down(now);
+    const bool menus = mouse_use_ == MouseUse::Menus;
+    PadState k = keyboard(keys_, walk_keys_, fight_keys_, menus ? 0 : down, focused_, alt_enter_);
+    if (menus && focused_) {
+        if (down & (1u << SDL_BUTTON_LEFT)) k.analog[kPadA] = 255;
+        if (down & (1u << SDL_BUTTON_RIGHT)) k.analog[kPadB] = 255;
+        constexpr uint16_t kWays[] = {kPadUp, kPadDown, kPadLeft, kPadRight};
+        for (uint32_t n = 0; n < 4; ++n)
+            if (strokes_[n].down(now) || (n < 2 && wheel_[n].down(now))) k.buttons |= kWays[n];
+    }
+    if (mouse_stick_ && mouse_use_ == MouseUse::Play && focused_) {
+        settle_mouse(now);
         // From 30% on, as the game takes it, but the way the mouse went: its
         // dead zone on each axis bent a slanting move to the nearer one.
         int16_t x = int16_t(std::lround(mouse_x_ * 32767.0f)), y = int16_t(std::lround(mouse_y_ * 32767.0f));
@@ -784,6 +875,7 @@ void Input::add_turning(uint32_t port, bool wanted, PadState& s) const {
 PadState Input::pad_state(uint32_t port) const {
     PadState s;
     if (PadInputs in{}; own_inputs(port, in)) {
+        pad_there_[port].store(true, std::memory_order_relaxed);
         const std::lock_guard lock(hands_mutex_);
         SteadyHands& hands = hands_[port];
         if (steady_sticks_) {
@@ -812,6 +904,8 @@ PadState Input::pad_state(uint32_t port) const {
         if (gyro_ != Settings::Gyro::Off) add_turning(port, turning, s);
     } else {
         pad_held_[port].store(0, std::memory_order_relaxed);
+        // (One read through Windows' XInput goes without an event of SDL's: detach never hears of it.)
+        if (pad_there_[port].exchange(false, std::memory_order_relaxed)) forget_buttons(port);
     }
     return s;
 }
@@ -854,6 +948,8 @@ PadState Input::state(uint32_t port) const {
 
 void Input::hold_until_released() {
     for (auto& wait : wait_release_) wait.store(0xFFFFFFu | kFightBit, std::memory_order_relaxed);
+    const std::lock_guard lock(mouse_mutex_);
+    drop_mouse();
 }
 
 void Input::set_keys(const std::vector<std::string> (&names)[kControlCount]) {

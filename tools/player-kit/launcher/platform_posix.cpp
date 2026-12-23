@@ -195,7 +195,9 @@ bool claim_folder(const Kit& kit) {
     const std::string key = root.string();
     const std::string name = "launcher-" + sha256_hex(std::span(reinterpret_cast<const uint8_t*>(key.data()), key.size())).substr(0, 16) + ".lock";
     // Kept open (and locked) until the launcher ends.
-    const int fd = open((kit.user / name).c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    const std::string lock = (kit.user / name).string();
+    int fd = open(lock.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    if (fd < 0) fd = open(lock.c_str(), O_RDONLY | O_CLOEXEC);  // (root's, from a start with sudo: read is enough for a lock)
     if (fd < 0) return false;
     if (flock(fd, LOCK_EX | LOCK_NB) == 0) return true;
     close(fd);
@@ -554,7 +556,8 @@ std::expected<void, std::string> unpack(const fs::path& archive, const fs::path&
 std::expected<void, std::string> pack_staged(const fs::path& archive, const fs::path& from) {
     const fs::path tar = find_program("tar");
     if (tar.empty()) return std::unexpected(std::string("This system has no tar."));
-    const auto code = run(for_system(tool(tar, {archive.extension() == ".tar" ? "-cf" : "-czf",
+    // The account's name stays out of it: a crash report is sent to others.
+    const auto code = run(for_system(tool(tar, {"--numeric-owner", archive.extension() == ".tar" ? "-cf" : "-czf",
                                                 show(archive.lexically_relative(from)), "."}, from, {})));
     if (!code) return std::unexpected(code.error());
     if (*code != 0) return std::unexpected(describe_exit(*code));

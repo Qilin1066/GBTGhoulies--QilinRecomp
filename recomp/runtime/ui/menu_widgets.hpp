@@ -53,6 +53,9 @@ struct State {
     std::vector<std::string> words_wanted;
     bool changed_only = false;
     bool finding() const { return changed_only || !words_wanted.empty(); }
+    // The two while a popup asks something: what it holds isn't searched.
+    std::vector<std::string> words_aside;
+    bool changed_aside = false, shown_aside = false;
     const char* page = "";          // the page being searched, and its number
     int page_number = 0;
     // What the player chose to go to in Find: a section of its page, and the
@@ -458,7 +461,17 @@ inline void Reading(const std::string& text) {
     ::ImGui::GetWindowDrawList()->AddText(nullptr, 0.0f, at, ::ImGui::GetColorU32(ImGuiCol_Text), text.c_str(), nullptr, room);
 }
 inline void OpenPopup(const char* label) { ::ImGui::OpenPopup(named(label).c_str()); }
-inline bool BeginPopupModal(const char* label, bool* open, ImGuiWindowFlags flags) { return ::ImGui::BeginPopupModal(named(label).c_str(), open, flags); }
+inline bool BeginPopupModal(const char* label, bool* open, ImGuiWindowFlags flags) {
+    if (!::ImGui::BeginPopupModal(named(label).c_str(), open, flags)) return false;
+    State& g = g_state;
+    g.words_aside = std::exchange(g.words_wanted, {}), g.changed_aside = std::exchange(g.changed_only, false), g.shown_aside = g.shown;
+    return true;
+}
+inline void EndPopup() {
+    State& g = g_state;
+    g.words_wanted = std::exchange(g.words_aside, {}), g.changed_only = std::exchange(g.changed_aside, false), g.shown = g.shown_aside;
+    ::ImGui::EndPopup();
+}
 inline bool BeginTable(const char* id, int columns, ImGuiTableFlags flags) {
     if (g_state.finding() && !g_state.section_matches) return false;
     return wants_words() && ::ImGui::BeginTable(id, columns, flags);

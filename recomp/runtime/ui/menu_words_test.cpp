@@ -13,6 +13,7 @@
 #include "menu_scale.hpp"
 #include "menu_widgets.hpp"
 #include "platform/settings.hpp"
+#include "system_letters.hpp"
 
 using namespace qilin::ui;
 
@@ -181,6 +182,24 @@ void worked_with_keys() {
     CHECK(g.finding() == false && found("hud", false) == 1 && found("overscan", false) == 0 && found("daltonism", false) == 1);
     CHECK(found("shadows", false) == 1 && found("no such words", false) == 0 && found("", true) == 2 && found("hud", true) == 1);
     g.changed.clear();
+    // A question asked from the page found: its buttons are there, whatever word was looked for.
+    int answers = 0;
+    g.words_wanted = search_words("hud");
+    for (int k = 0; k < 2; ++k) {
+        ImGui::NewFrame();
+        ImGui::Begin("one page", nullptr, ImGuiWindowFlags_NoDecoration);
+        if (k == 0) menu_imgui::OpenPopup("Quit the game?");
+        if (menu_imgui::BeginPopupModal("Quit the game?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+            answers += menu_imgui::wants("Keep playing");
+            menu_imgui::Button("Keep playing");
+            menu_imgui::EndPopup();
+        }
+        CHECK(g.finding() && !menu_imgui::wants("Keep playing"));
+        ImGui::End();
+        ImGui::Render();
+    }
+    CHECK(answers == 2);
+    g.words_wanted.clear();
 }
 
 }  // namespace
@@ -216,6 +235,15 @@ int main(int argc, char** argv) {
     };
     for (const Phrase& p : kPhrases) drawable(p);
     for (const Phrase& p : kKeyWords) drawable(p);
+    // A device's name in Russian: with one of the system's fonts, where it has one, and none read for Latin's.
+    SystemLetters letters;
+    const int own = font->Sources.Size;
+    letters.need(font, "Lautsprecher (H\xC3\xB6rer)");
+    if (font->Sources.Size != own) std::fprintf(stderr, "a font was read for letters the menu's has\n"), ++failures;
+    letters.need(font, "\xD0\x94\xD0\xB8\xD0\xBD\xD0\xB0\xD0\xBC\xD0\xB8\xD0\xBA\xD0\xB8");
+    if (font->Sources.Size == own) std::printf("no font of the system's with Russian letters: not tried\n");
+    else if (!font->IsGlyphInFont(0x0414)) std::fprintf(stderr, "a font of the system's was read, and Russian letters still lack\n"), ++failures;
+    frame(640, 480, 100, false);
     for (ImTextureData* t : ImGui::GetPlatformIO().Textures) t->SetTexID(ImTextureID_Invalid), t->SetStatus(ImTextureStatus_Destroyed);
     ImGui::DestroyContext();
     if (failures) std::fprintf(stderr, "%d failed\n", failures);

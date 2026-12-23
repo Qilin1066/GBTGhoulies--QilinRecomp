@@ -31,6 +31,7 @@
 #include "speech.hpp"
 #include "steady_hands.hpp"
 #include "ui/menu_shortcut.hpp"
+#include "ui/named_controls.hpp"
 #include "ui/menu_scale.hpp"
 #include "ui/menu_text.hpp"
 #include "ui/touch_controls.hpp"
@@ -112,7 +113,7 @@ int main() {
         for (const char* key : {"name_sounds =", "rumble_sounds =", "read_menu =", "read_messages =", "reading_speed =", "stick_shift_stays =", "stick_keep =",
                                 "shortest_press =", "ignore_repeats =", "steady_sticks =", "menu_hold =", "fullscreen =", "scaling =", "smooth =", "fsr =", "sharpness =", "antialiasing =", "fsr3_mode =", "fsr3_frame_generation =", "performance_overlay =", "look =",
                                 "scanlines =", "mask =", "vsync =", "frame_rate =", "low_latency =", "anisotropy =", "texture_packs =", "texture_pack_size =",
-                                "frame_limit =", "unfocused_limit =", "battery_limit =", "brightness =", "contrast =", "gamma =", "saturation =", "colour_aid =", "adaptive_vsync =", "own_rotation =", "exclusive_fullscreen =", "hud_size =", "ambient_occlusion =", "glow =", "beside =", "own_buttons =", "show_way =", "smooth_hud =",
+                                "frame_limit =", "unfocused_limit =", "battery_limit =", "brightness =", "contrast =", "gamma =", "saturation =", "colour_aid =", "adaptive_vsync =", "own_rotation =", "exclusive_fullscreen =", "hud_size =", "ambient_occlusion =", "glow =", "beside =", "own_buttons =", "show_way =", "show_book =", "fight_auto =", "smooth_hud =",
                                 "shadow_resolution =", "shadow_softness =", "shadow_strength =", "shadow_distance =", "shadow_fade =",
                                 "shadow_limit =", "shadow_waver =",
                                 "dump_textures =", "aspect =", "resolution =", "hud =", "hud_placement =", "hud_inset_x =", "hud_inset_y =",
@@ -137,8 +138,10 @@ int main() {
         Settings b = parse_settings(settings_text(s), warnings);
         CHECK(warnings.empty() && settings_text(b) == settings_text(s));
         CHECK(b.stick_keep == kCtlLeftThumb && b.shortest_press == 60 && b.ignore_repeats == 250 && b.steady_sticks == 40 && b.reading_speed == 170);
+        b.fight_button = kCtlBlack, b.stick_deadzone = 31;  // (the first is on the Comfort page, the second isn't)
         default_comfort(b);  // (reading the menu aloud stays, as its text size does)
         CHECK(b.read_menu && b.reading_speed == 170 && !b.read_messages && !b.name_sounds);
+        CHECK(b.fight_button == kControlCount && b.stick_deadzone == 31);
         Settings e = default_settings();
         e.menu_text_size = 200, e.message_time = 300;
         apply_ease(e, Ease::See);
@@ -311,11 +314,13 @@ int main() {
                                     "skip_cutscenes = on\nquick_transitions = on ; a note\nskip_intro = on\n"
                                     "button_scene_fail = off\nscare_flash = off\nshow_hud = off\n"
                                     "damage_dealt = 150\ncamera_follow = 0\ncamera_distance = 125\ncamera_height = 200\nmark_ghouls = on\nscene_clock = on\nmedal_in_reach = on\n"
-                                    "show_way = stuck\n";
+                                    "show_way = stuck\n"
+                                    "show_book = on\n"
+                                    "fight_auto = on\n";
         const Settings made = parse_settings("", warnings);
         CHECK(made.button_fail && made.scare_flash && made.show_hud && !made.skip_intro);
         CHECK(made.damage_dealt == 100 && made.camera_follow == 100 && made.camera_distance == 100 && made.camera_height == 100 && !made.mark_ghouls && !made.scene_clock && !made.medal_in_reach);
-        CHECK(made.show_way == Settings::ShowWay::Off);
+        CHECK(made.show_way == Settings::ShowWay::Off && !made.show_book && !made.fight_auto);
         const Settings s = parse_settings(settings_text(parse_settings(changed, warnings)), warnings);
         CHECK(warnings.empty());
         CHECK(s.game_speed == 80 && s.damage_taken == 50 && s.reaper_time == 200 && s.message_time == 300 && s.button_time == 150);
@@ -323,7 +328,7 @@ int main() {
         CHECK(s.steady_lights && s.show_health && s.skip_cutscenes && s.quick_transitions && s.skip_intro);
         CHECK(!s.button_fail && !s.scare_flash && !s.show_hud);
         CHECK(s.damage_dealt == 150 && s.camera_follow == 0 && s.camera_distance == 125 && s.camera_height == 200 && s.mark_ghouls && s.scene_clock && s.medal_in_reach);
-        CHECK(s.show_way == Settings::ShowWay::Stuck);
+        CHECK(s.show_way == Settings::ShowWay::Stuck && s.show_book && s.fight_auto);
         CHECK(parse_settings("[comfort]\nshow_way = always\n", warnings).show_way == Settings::ShowWay::Always && warnings.empty());
         const Settings bad = parse_settings("[comfort]\ngame_speed = 40\ndamage_taken = 101\ncamera_shake = 101\ndamage_dealt = 50\ncamera_distance = 50\n", warnings);
         CHECK(warnings.size() == 5 && bad.damage_dealt == 100 && bad.camera_distance == 100 && bad.game_speed == 100 && bad.damage_taken == 100 && bad.camera_shake == 100);
@@ -1034,9 +1039,14 @@ int main() {
         s.keys[kCtlB] = {"Mouse Right"};
         const Settings b = parse_settings(settings_text(s), notes);
         CHECK(notes.empty() && b.right_stick_deadzone == 0u && b.stick_outer == 7 && b.stick_curve == 150 && b.trigger_deadzone == 9 && b.trigger_full == 55);
+        // The menu's F keys step aside for a key given to any row of its table.
+        Settings given = default_settings();
+        given.keys[kCtlA].push_back("f10"), given.fight_keys = {"F8"}, given.walk_keys = {"F6"};
+        CHECK(key_given(given, "F10") && key_given(given, "F8") && key_given(given, "F6") && !key_given(given, "F2") && !key_given(s, "F8"));
         CHECK(b.fight_keys == s.fight_keys && b.fight_button == kCtlBlack && !b.damage_taken && b.reaper_time == 1000);
         CHECK(b.mouse_stick && b.mouse_speed == 220 && b.walk_keys == s.walk_keys && b.menu_language == 4 && b.menu_contrast);
         CHECK(b.hold == s.hold && b.pad == s.pad && b.keys[kCtlB] == s.keys[kCtlB]);
+        CHECK(mouse_button_from_name("mouse wheel up") == kWheelUp && std::string(mouse_button_name(kWheelDown)) == "Mouse Wheel Down");
         CHECK(mouse_button_from_name("mouse right") == 3 && !mouse_button_from_name("M") && !mouse_button_name(6) && !mouse_button_name(0));
         const Settings bad = parse_settings("[controls]\nstick_curve = 20\nright_stick_deadzone = 51\ntoggled = left_stick_up\nrepeated = a, zz\n"
                                             "[controller]\na = paddle9\n[display]\nmenu_language = klingon\n", notes);
@@ -1109,12 +1119,58 @@ int main() {
             CHECK(shared_keys(s).empty() && s.mouse_stick == (l == KeyLayout::Mouse) && s.walk_keys == std::vector<std::string>{"V"} && s.fight_keys == std::vector<std::string>{"G"});
             for (const auto& list : s.keys) CHECK(!list.empty() && !key_reserved(list[0]));
         }
+        {
+            // Keyboard and mouse in one step: kept by the file, and back to what was there; after a new start to the default keys.
+            Settings t = default_settings();
+            CHECK(!t.mouse_camera && !t.mouse_invert && !t.mouse_menus && !t.fight_ahead && !plays_with_mouse(t));
+            t.keys[kCtlA] = {"P"}, t.fight_keys = {"U"}, t.mouse_stick = true;
+            const std::string before = settings_text(t);
+            play_with_mouse(t);
+            CHECK(plays_with_mouse(t) && mouse_turns_camera(t) && mouse_works_menus(t) && t.fight_ahead && !t.mouse_stick && t.own_buttons && shared_keys(t).empty());
+            for (const auto& list : t.keys) CHECK(!list.empty() && !key_reserved(list[0]));
+            t.mouse_invert = true;
+            std::vector<std::string> said;
+            Settings read = parse_settings(settings_text(t), said);
+            CHECK(said.empty() && settings_text(read) == settings_text(t) && read.mouse_invert && plays_with_mouse(read));
+            t.mouse_invert = false;
+            play_with_mouse(t);
+            CHECK(settings_text(t) == before && !t.before_mouse);
+            read.mouse_invert = false, play_with_mouse(read);
+            CHECK(settings_text(read) == settings_text(default_settings()));
+            play_with_mouse(read), apply_key_layout(read, KeyLayout::Default);
+            CHECK(settings_text(read) == settings_text(default_settings()));
+            t.mouse_camera = true, t.frame_rate = Settings::FrameRate::Original;
+            CHECK(!mouse_turns_camera(t));
+        }
         for (const PadChange c : {PadChange::SwapSticks, PadChange::SwapFaces, PadChange::InvertRightY, PadChange::InvertRightX}) {
             Settings t = default_settings();
             change_pad(t.pad, c);
             CHECK(t.pad != default_pad_map());
             change_pad(t.pad, c);
             CHECK(t.pad == default_pad_map());
+        }
+        {
+            // The camera on the right stick: whichever way round, and back.
+            Settings t = default_settings();
+            turn_with_stick(t.pad, t.fight_button);
+            CHECK(stick_turns_camera(t.pad) && t.pad[kCtlRightStickUp] == kControlCount && t.pad[kCtlRightStickLeft] == kControlCount && t.fight_button == kCtlRightTrigger);
+            std::swap(t.pad[kCtlLeftTrigger], t.pad[kCtlRightTrigger]);
+            turn_with_stick(t.pad, t.fight_button);
+            CHECK(t.pad == default_pad_map() && t.fight_button == kControlCount);
+            t.fight_button = kCtlBlack;  // (the player's own stays)
+            turn_with_stick(t.pad, t.fight_button);
+            turn_with_stick(t.pad, t.fight_button);
+            CHECK(t.fight_button == kCtlBlack);
+        }
+        {
+            // What a message names.
+            using qilin::ui::controls_named;
+            const auto is = [](std::string_view message, std::initializer_list<qilin::ui::NamedControl> named) { return controls_named(message) == std::vector<qilin::ui::NamedControl>(named); };
+            CHECK(is("Crivens: Press the A Button to pick up a weapon and move the Right Thumbstick. The Right Thumbstick, mind!", {{kCtlA, "A"}, {kCtlRightStickUp, "Right Thumbstick"}}));
+            CHECK(is("Drücken Sie A, um eine Waffe aufzuheben, und bewegen Sie den rechten Ministick", {{kCtlA, "A"}, {kCtlRightStickUp, "rechter Ministick"}}));
+            CHECK(is("en appuyant sur la touche B. Le stick analogique gauche", {{kCtlB, "B"}, {kCtlLeftStickUp, "stick analogique gauche"}}));
+            CHECK(is("el stick anal. der. suavemente, el botón A", {{kCtlRightStickUp, "stick anal. der."}, {kCtlA, "A"}}));
+            CHECK(is("il pulsante Avanti; la touche Appuyez; RESTARTED; THE BANANA Button", {}) && controls_named("").empty());
         }
     }
     {
@@ -1144,6 +1200,18 @@ int main() {
         CHECK(!load_profile(folder, 1, now) && !save_profile(folder, 0, s) && !save_profile(folder, kProfiles + 1, s));
         s.fullscreen = true, s.language = 4;
         CHECK(save_profile(folder, 2, s));
+        {
+            // The keys from before "Play with keyboard and mouse", after a new start too.
+            Settings t = default_settings();
+            t.keys[kCtlA] = {"P"}, t.fight_keys = {"U"};
+            const std::string before = settings_text(t);
+            play_with_mouse(t, folder);
+            std::vector<std::string> said;
+            Settings again = parse_settings(settings_text(t), said);
+            CHECK(said.empty() && plays_with_mouse(again) && !again.before_mouse);
+            play_with_mouse(again, folder);
+            CHECK(settings_text(again) == before && !std::filesystem::exists(folder / "ghoulies-before-mouse.ini"));
+        }
         now.language_mask = (1u << 1) | (1u << 2);  // the Japanese disc: no French
         now.unread = true;
         const auto loaded = load_profile(folder, 2, now);

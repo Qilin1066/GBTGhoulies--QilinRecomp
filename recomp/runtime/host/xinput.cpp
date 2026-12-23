@@ -15,14 +15,18 @@
 // and a game may open the new pad before closing the old handle.
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <cstdint>
 #include <cstdlib>
 #include <iterator>
 #include <string>
 #include <unordered_map>
 
+#include "clock.hpp"
 #include "host.hpp"
 #include "input.hpp"
 #include "sched.hpp"
+#include "settings.hpp"
 #include "strf.hpp"
 
 namespace qilin::host {
@@ -179,6 +183,16 @@ void x_input_close(rt::Context& c) {
     ret(c, c.eax, 4);
 }
 
+// What the mouse is for while the game stands as it does ([controls]
+// mouse_camera, mouse_menus). In photo mode it looks round as the right stick does.
+platform::Input::MouseUse mouse_for(const rt::Mem& m) {
+    using Use = platform::Input::MouseUse;
+    const platform::Settings* const set = d3d_config().settings;
+    if (!set || japan_layout() || photo_mode_on()) return Use::Play;
+    if (mouse_works_menus(*set) && game_menu_up(m)) return Use::Menus;
+    return mouse_turns_camera(*set) ? Use::Camera : Use::Play;
+}
+
 // DWORD XInputGetState(HANDLE hDevice, PXINPUT_STATE pState): the
 // controller's state as XINPUT_STATE { dwPacketNumber; XINPUT_GAMEPAD
 // { wButtons; bAnalogButtons[8]; sThumbLX, sThumbLY, sThumbRX, sThumbRY } },
@@ -189,11 +203,13 @@ void x_input_get_state(rt::Context& c) {
     const uint32_t out = arg(c, 1);
     if (!out) return ret(c, kErrorInvalidParameter, 8);
     if (pad->connection != connection_id(pad->port)) return ret(c, kErrorDeviceNotConnected, 8);
+    if (g_input && !pad->port) g_input->mouse_use(mouse_for(mem(c)));
     platform::PadState s = with_script(pad->port, g_input ? g_input->state(pad->port) : platform::PadState{});
     if (!s.connected) return ret(c, kErrorDeviceNotConnected, 8);
     // Photo mode's presses are its own: a moment let pass there must not have Cooper act on them.
     if (photo_mode_on()) s = {}, s.connected = true;
     fight_nearest(mem(c), s);
+    hold_back_start(mem(c), pad->port, s);
     if (s != pad->last) {
         ++pad->packet;
         pad->last = s;
@@ -232,7 +248,42 @@ void x_input_set_state(rt::Context& c) {
     ret(c, kErrorIoPending, 8);
 }
 
+// What hold_back_start knows of each port.
+struct StartPress {
+    bool held = false;       // the player holds Start, at the last look
+    bool cutscene = false;   // a cutscene ran then,
+    bool swallowed = false;  // ... this press is kept from the game until it's let go
+    clock::Clock::time_point pressed{}, until{};
+};
+std::array<StartPress, platform::Input::kPorts> g_start_press;
+
 }  // namespace
+
+// The game skips a cutscene as Start goes down (0x127B10) and opens the pause
+// menu as it goes down in play (0x11E9F0): who pressed twice to be sure of the
+// skip got the menu over the scene's first moment. For half a second after a
+// cutscene that ended within a second of a press, Start isn't given to the game.
+void hold_back_start(const rt::Mem& m, uint32_t port, platform::PadState& s) {
+    constexpr uint32_t kLevelOn = 0x5493E0, kCutscene = 0x4E1C34;  // as in comfort.cpp
+    if (port >= g_start_press.size() || japan_layout()) return;
+    StartPress& p = g_start_press[port];
+    if (const platform::Settings* set = d3d_config().settings; !set || set->frame_rate == platform::Settings::FrameRate::Original) {
+        p = {};
+        return;
+    }
+    const auto now = clock::now();
+    const bool cutscene = rt::ld32(m, kLevelOn, 0) && rt::ld32(m, kCutscene, 0) != ~0u;
+    if (p.cutscene && !cutscene && now - p.pressed < std::chrono::seconds(1)) p.until = now + std::chrono::milliseconds(500);
+    p.cutscene = cutscene;
+    const bool held = s.buttons & platform::kPadStart, down = held && !p.held;
+    p.held = held;
+    if (cutscene && down) p.pressed = now;
+    if (!held || cutscene) p.swallowed = false;
+    else if (down && now < p.until) p.swallowed = true;
+    if (p.swallowed) s.buttons = uint16_t(s.buttons & ~platform::kPadStart);
+}
+
+float take_mouse_turn() { return scripted_turn() + (g_input ? g_input->take_mouse_turn() : 0.0f); }
 
 platform::PadState held_anywhere() {
     platform::PadState all;

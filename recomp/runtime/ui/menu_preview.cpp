@@ -21,9 +21,12 @@
 // each, "picture NAME.png;DEGREES:LOUDNESS:!WHO;...". What else is drawn over
 // the game can be written into such a line: "clock TIME BEST" (the scene's),
 // "medal MEDAL HAS AT VALUE" (0 bronze to 3 platinum, -1 none), "photo" (photo
-// mode's words), "skip" (the storybook's prompt), "said WORDS" (a message).
+// mode's words), "skip" (the storybook's prompt), "said WORDS" (a message),
+// "way X Y" and "book X Y" (the arrows; 0-1 in the picture), "message WORDS"
+// (one of the game's, for the controls it names).
 #include <SDL3/SDL.h>
 
+#include <array>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -137,7 +140,7 @@ void show_marks(ui::Menu& menu, const std::string& line) {
         marks.push_back({azimuth, strength, kept.c_str(), foe});
     }
     menu.sound_marks(std::move(marks));
-    menu.scene_clock({}, {}, false), menu.medal_in_reach({}), menu.photo_mode(false, false), menu.skip_prompt(false), menu.way_mark({});
+    menu.scene_clock({}, {}, false), menu.medal_in_reach({}), menu.photo_mode(false, false), menu.skip_prompt(false), menu.way_mark({}), menu.book_mark({}), menu.message_up({});
     std::array<std::array<float, 4>, 4> corners{};
     size_t corner = 0;
     for (size_t at = line.find(';'); at != std::string::npos; at = line.find(';', at + 1)) {
@@ -152,6 +155,9 @@ void show_marks(ui::Menu& menu, const std::string& line) {
         else if (item == "photo") menu.photo_mode(true, true);
         else if (std::sscanf(item.c_str(), "way %f %f", &r[0], &r[1]) == 2)
             menu.way_mark(ui::Menu::WayMark{r[0], r[1], r[0] < 0 || r[0] > 1 || r[1] < 0 || r[1] > 1});
+        else if (std::sscanf(item.c_str(), "book %f %f", &r[0], &r[1]) == 2)
+            menu.book_mark(ui::Menu::WayMark{r[0], r[1], r[0] < 0 || r[0] > 1 || r[1] < 0 || r[1] > 1});
+        else if (item.starts_with("message ")) menu.message_up(item.substr(8));
         else if (item == "skip") menu.skip_prompt(true);
         else if (item.starts_with("said ")) menu.banner(item.substr(5));
     }
@@ -321,6 +327,10 @@ int main(int argc, char** argv) {
             m->play_tools = true;
             m->last_messages = [] { return std::vector<std::string>{"Crivens: The key is hidden somewhere in this room, sir.", "Look for the Grab icon."}; };
             m->scene_times = [] { return std::vector<std::pair<std::string, uint32_t>>{{"chapter1_scene2", 61300}, {"chapter2a_scene10", 83456}}; };
+            {
+                std::array<uint8_t, 13> found{0xFF, 0x0F, 0xF7, 0x5E, 0x21};
+                m->bonus_books(books_by_chapter(found));
+            }
             menu = std::move(m);
             if (open_menu) {
                 SDL_Event e;

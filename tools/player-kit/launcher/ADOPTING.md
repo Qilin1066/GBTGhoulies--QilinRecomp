@@ -238,6 +238,8 @@ What changes for a game of several:
 
 ## Changes that need the projects
 
+- Launcher 30: **nothing for projects to do**; copy the folder again. Faults only, on Linux and macOS: crash reports, repacked captures and copies of the saves no longer carry the account's name in the archive's headers, and a data folder that can't be written to (root's, after a start with sudo) is said as that, not as a launcher already open.
+- Launcher 29: **nothing for projects to do**; copy the folder again. A fault only: with no room for an image's files, and the image itself somewhere that can't be written, the message says how much room is needed and on which drive.
 - Launcher 28: **nothing for projects to do**; copy the folder again. Faults only: a disc being removed leaves its place in one rename, a disc moved with its download is known when the build is removed, and the room for a build is asked of its own drive only.
 - Launcher 27: **nothing for projects to do**; copy the folder again. New, optional: `SPEECH <speech.cpp>` for `qilin_launcher_program` (launcher.cmake), the project's own voice: `qilin::platform::say`, `stop_saying`, `can_say` and `screen_reader_runs` in a `speech.hpp` beside it. With it the More page offers "Read this window aloud" (F2, off by default; `read_aloud` in `launcher-settings.txt`), and `read_aloud.hpp` finds what is new in the window. A window's text that isn't shown through `launcher_widgets.hpp` or main.cpp's `wrapped` needs `g_reading.line`.
   - A disc's unpacked folder has its files' sizes beside it (`<folder>.files.txt`): one with files gone or cut short is said at the start, and choosing the image unpacks it anew instead of finding the damaged one. Folders of earlier launchers have no such note and are used as before.

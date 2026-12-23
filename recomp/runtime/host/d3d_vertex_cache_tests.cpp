@@ -370,6 +370,28 @@ int main() {
         tables.back() = 0, words.program[1] = 1;
         REQUIRE(!cache->find(words, tables.data()));
     }
+    // Memory made ready: what is taken holds its block, none is given twice,
+    // and what is left goes when it is dropped. A texture's first copy lies
+    // there, a later one in memory of its own.
+    {
+        host::ReadyBytes ready;
+        REQUIRE(!ready.take(100));
+        ready.ask();
+        for (int k = 0; k < 2000 && ready.ready() < host::ReadyBytes::kBlocks; ++k) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        REQUIRE(ready.ready() == host::ReadyBytes::kBlocks && !ready.take(host::ReadyBytes::kBlock));
+        std::vector<uint8_t> a(700001, 0x11), b(700001, 0x22);
+        host::Device::SharedBytes one, two;
+        one.assign(a.data(), a.data() + a.size(), &ready), two.assign(b.data(), b.data() + b.size(), &ready);
+        REQUIRE(ready.ready() == host::ReadyBytes::kBlocks - 1 && one.size() == a.size() && two.data() == one.data() + 700032);
+        const auto read_still = one.bytes;
+        one.assign(b.data(), b.data() + b.size(), &ready);
+        REQUIRE(std::memcmp(read_still.get(), a.data(), a.size()) == 0 && std::memcmp(one.data(), b.data(), b.size()) == 0 && one.bytes.use_count() == 1);
+        const uint8_t* const own = one.data();
+        one.assign(a.data(), a.data() + a.size(), &ready);
+        REQUIRE(one.data() == own && std::memcmp(own, a.data(), a.size()) == 0);
+        for (int k = 0; k < 2000 && ready.drop(); ++k) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        REQUIRE(ready.ready() == 0 && !ready.take(100) && std::memcmp(two.data(), b.data(), b.size()) == 0);
+    }
     auto stream = [&](uint32_t at, uint32_t count) {
         host::Vertices vertices;
         return host::stream_from_arena(c, d, layout, 0, at, at, 16, count, vertices);

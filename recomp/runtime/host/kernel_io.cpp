@@ -1119,7 +1119,10 @@ public:
         std::erase_if(saves_, [&](const Save& s) { return same_host_path(s.file, file); });
         waiting_ = !saves_.empty();
     }
-    bool waiting() const { return waiting_; }
+    static bool waiting() { return waiting_; }
+    // The process is about to end in a crash: the thread tries at once and
+    // goes on trying, as nothing may lock there (settle_file_work).
+    static void hurry(bool on) { hurry_ = on; }
     // As the run ends: the last tries, two seconds of them by the clock (a try
     // at a file another program holds takes one itself), and what is lost is said.
     void finish() {
@@ -1179,7 +1182,12 @@ private:
     void run() {
         auto pause = std::chrono::milliseconds(1000);
         for (std::unique_lock lock(mutex_);;) {
-            wake_.wait_for(lock, pause, [&] { return saves_.empty(); });
+            // (In short waits, for hurry.)
+            const auto until = std::chrono::steady_clock::now() + pause;
+            while (!saves_.empty() && std::chrono::steady_clock::now() < until) {
+                wake_.wait_for(lock, std::chrono::milliseconds(100));
+                if (hurry_) break;
+            }
             if (saves_.empty()) {
                 running_ = false;
                 return;
@@ -1193,7 +1201,7 @@ private:
     std::mutex writing_, mutex_;  // taken in this order
     std::condition_variable wake_;
     std::vector<Save> saves_;
-    std::atomic<bool> waiting_{false};
+    static inline std::atomic<bool> waiting_{false}, hurry_{false};
     bool running_ = false;
     std::thread thread_;
 };
@@ -3184,7 +3192,10 @@ void finish_file_work() {
 }
 const char* last_disc_file() { return g_last_disc_file; }
 void settle_file_work() {
-    for (int k = 0; k < 400 && g_file_work.load() > 0; ++k) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    // (A save that waits for the disk was lost here though the disk would take it by now: its next try can be five seconds off.)
+    LateSaves::hurry(true);
+    for (int k = 0; k < 400 && (LateSaves::waiting() || g_file_work.load() > 0); ++k) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    LateSaves::hurry(false);
 }
 
 void register_kernel_io(const IoConfig& cfg) {

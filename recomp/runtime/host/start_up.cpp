@@ -11,6 +11,7 @@
 #include <SDL3/SDL_video.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <charconv>
 #include <chrono>
@@ -27,6 +28,7 @@
 #include "../../../tools/player-kit/launcher/bring_forward.hpp"
 #include "../../../tools/player-kit/launcher/profile_redaction.hpp"
 #include "build_line.hpp"
+#include "crypto.hpp"
 #include "disc_image.hpp"
 #include "file_store.hpp"
 #include "host.hpp"
@@ -85,6 +87,27 @@ bool put_back(const fs::path& data, const fs::path& folder, const std::vector<sa
     if (!made.empty()) std::printf("qilin_run: the saves as they were are kept in %s\n", log_path(made).c_str());
     return saves::restore(data / "partition1", files, why);
 }
+
+// The folders of the saves in `files` the game would call damaged for their
+// signature: the console signs progress.xsv with a key of its own (its last 20
+// bytes: HMAC-SHA1 of the rest), every copy of the runtime with zeros
+// (kernel_crypto.cpp). One that's empty or full of zeros isn't of these.
+std::vector<std::string> signed_elsewhere(const std::vector<saves::File>& files) {
+    std::vector<std::string> folders;
+    for (const saves::File& f : files) {
+        const std::string_view name = f.name;
+        constexpr std::string_view kProgress = "/progress.xsv";
+        if (!name.ends_with(kProgress) || f.bytes.size() <= 20 || f.bytes.find_first_not_of('\0') == std::string::npos) continue;
+        const std::string_view folder = name.substr(0, name.size() - kProgress.size());
+        const auto* bytes = reinterpret_cast<const uint8_t*>(f.bytes.data());
+        const size_t body = f.bytes.size() - 20;
+        constexpr std::array<uint8_t, 16> kKey{};
+        const std::array<uint8_t, 20> ours = hmac_sha1(kKey.data(), kKey.size(), bytes, body);
+        if (!std::equal(ours.begin(), ours.end(), bytes + body)) folders.emplace_back(folder.substr(folder.find_last_of('/') + 1));
+    }
+    return folders;
+}
+constexpr const char* kSignedElsewhere = "signed by a console or an emulator, or changed since: the game calls it damaged";
 
 #if defined(__linux__)
 // The value after `key` and its ':' or '=' in a system's text file, unquoted.
@@ -226,9 +249,12 @@ int run_saves_command(const SavesCommand& command, const fs::path& data) {
     if (!writes && !saves::collect(data / "partition1", files, &why)) return fail("the saves can't be read: " + why);
     if (command.what == What::List) {
         const auto show = [](const std::vector<saves::File>& of, const char* indent) {
-            for (const saves::Save& s : saves::list(of))
-                std::printf("%s%s  %s  %s%s%s\n", indent, s.folder.c_str(), date(s.time).c_str(), s.name.empty() ? "(no name)" : s.name.c_str(),
-                            s.trouble.empty() ? "" : "  - damaged: ", s.trouble.c_str());
+            const std::vector<std::string> foreign = signed_elsewhere(of);
+            for (const saves::Save& s : saves::list(of)) {
+                const std::string trouble = !s.trouble.empty() ? "  - damaged: " + s.trouble
+                                            : std::ranges::count(foreign, s.folder) ? std::string("  - ") + kSignedElsewhere : std::string();
+                std::printf("%s%s  %s  %s%s\n", indent, s.folder.c_str(), date(s.time).c_str(), s.name.empty() ? "(no name)" : s.name.c_str(), trouble.c_str());
+            }
         };
         std::printf("Saves in %s:\n", utf8_path(data).c_str());
         show(files, "  ");
@@ -264,13 +290,21 @@ int run_saves_command(const SavesCommand& command, const fs::path& data) {
     }
     const auto put = saves::open(from, &why);
     if (!put) return fail(utf8_path(from) + " can't be used: " + why);
+    // A console's saves went in without a word, and the game then showed each as damaged.
+    const std::vector<std::string> foreign = signed_elsewhere(*put);
+    const std::vector<saves::Save> given = saves::list(*put);
+    if (command.what == What::Import && !given.empty() && std::ranges::all_of(given, [&](const saves::Save& s) { return std::ranges::count(foreign, s.folder) > 0; }))
+        return fail("the saves in " + utf8_path(from) + " are from a console or an emulator, which sign them with a key of their own, or were changed: "
+                    "the game would call them damaged. Your saves are left as they were");
     if (!platform::lock_folder(data, "qilin_run.lock", 0)) return fail("the game is running: close it first");
     if (!put_back(data, folder, *put, from, &why)) return fail("the saves are left as they were: " + why);
     // One asked for earlier in the menu, for the next start, would undo this one there; and one begun.
     saves::cancel_restore(data);
     saves::end_restore(data);
     std::printf("Put in place from %s:\n", utf8_path(from).c_str());
-    for (const saves::Save& s : saves::list(*put)) std::printf("  %s  %s\n", s.folder.c_str(), s.name.c_str());
+    for (const saves::Save& s : given)
+        std::printf("  %s  %s%s%s\n", s.folder.c_str(), s.name.c_str(), std::ranges::count(foreign, s.folder) ? "  - " : "",
+                    std::ranges::count(foreign, s.folder) ? kSignedElsewhere : "");
     return 0;
 }
 

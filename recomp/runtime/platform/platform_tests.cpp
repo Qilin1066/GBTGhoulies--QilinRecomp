@@ -380,6 +380,23 @@ int main() {
         for (SDL_Event e; SDL_PollEvent(&e);) input.on_event(e);
         CHECK(!input.uses(uint32_t(touch)) && input.uses(uint32_t(id)) && input.state(0).analog[kPadA] == 0);
     }
+    // The controls drawn on an iPhone's screen (Input::touch): a push that is
+    // kept goes on with no finger down, and the button's next press ends it.
+    {
+        Input input;  // (not started: no controller)
+        Settings set = default_settings();
+        set.stick_keep = kCtlWhite;
+        input.configure(set);
+        const auto press = [&](bool down) {
+            PadInputs now{};
+            if (down) now[kCtlWhite] = 32767;
+            input.touch(now);
+            return input.state(0).thumbs[1];
+        };
+        CHECK(!input.look(0, nullptr, nullptr));
+        CHECK(press(true) == 32767 && press(false) == 32767);
+        CHECK(press(true) == 0 && press(false) == 0);
+    }
     // A pad ignored at the four-port limit is promoted when a port opens.
     {
         std::array<SDL_JoystickID, 4> extra{};
@@ -755,6 +772,8 @@ int main() {
         CHECK(mouse.state(0).analog[kPadB] == 255);
         e.type = SDL_EVENT_MOUSE_BUTTON_UP;
         mouse.on_event(e);
+        CHECK(mouse.state(0).analog[kPadB] == 255);  // (a tap let go before the game looked still counts)
+        SDL_Delay(70);
         CHECK(mouse.state(0).analog[kPadB] == 0);
         SDL_Event move{};
         move.type = SDL_EVENT_MOUSE_MOTION;
@@ -783,6 +802,56 @@ int main() {
         away.type = SDL_EVENT_WINDOW_FOCUS_LOST;
         mouse.on_event(away);
         CHECK(mouse.state(0).analog[kPadB] == 0);
+    }
+    {
+        // The mouse as the camera's, the wheel as keys, and the game's menus.
+        using Use = Input::MouseUse;
+        Input mouse;
+        Settings with = default_settings();
+        with.mouse_camera = true, with.mouse_speed = 200;
+        with.keys[kCtlX] = {"Mouse Wheel Up"}, with.fight_keys = {"Mouse Left"};
+        mouse.set_keys(with.keys);
+        mouse.configure(with);
+        SDL_Event move{}, wheel{}, click{};
+        move.type = SDL_EVENT_MOUSE_MOTION, move.motion.xrel = 50;
+        wheel.type = SDL_EVENT_MOUSE_WHEEL, wheel.wheel.y = 0.5f;
+        click.button.button = SDL_BUTTON_LEFT;
+        const auto left = [&](bool down) { click.type = down ? SDL_EVENT_MOUSE_BUTTON_DOWN : SDL_EVENT_MOUSE_BUTTON_UP, mouse.on_event(click); };
+        mouse.mouse_use(Use::Camera);
+        mouse.on_event(move);
+        (void)mouse.take_mouse_turn();  // (nobody asked before: dropped)
+        mouse.on_event(move), mouse.on_event(move);
+        CHECK(mouse.state(0).thumbs[2] == 0 && std::abs(mouse.take_mouse_turn() - 16.0f) < 0.01f && mouse.take_mouse_turn() == 0);
+        with.mouse_invert = true, mouse.configure(with);
+        mouse.on_event(move);
+        CHECK(std::abs(mouse.take_mouse_turn() + 8.0f) < 0.01f);
+        mouse.on_event(move);
+        SDL_Delay(300);
+        CHECK(mouse.take_mouse_turn() == 0);
+        mouse.on_event(wheel);
+        CHECK(mouse.state(0).analog[kPadX] == 0);
+        mouse.on_event(wheel);
+        CHECK(mouse.state(0).analog[kPadX] == 255);
+        SDL_Delay(120);
+        CHECK(mouse.state(0).analog[kPadX] == 0);
+        // A button held as a menu comes or goes is neither's; then it is A, and the wheel and a stroke the D-pad.
+        left(true);
+        CHECK(mouse.state(0).fight);
+        mouse.mouse_use(Use::Menus);
+        CHECK(!mouse.state(0).fight && !mouse.state(0).analog[kPadA]);
+        left(false), (void)mouse.state(0), left(true);
+        CHECK(mouse.state(0).analog[kPadA] == 255 && !mouse.state(0).fight);
+        wheel.wheel.y = -1, mouse.on_event(wheel);
+        CHECK(mouse.state(0).buttons == kPadDown);
+        SDL_Delay(120);
+        mouse.on_event(move);
+        CHECK(!mouse.state(0).buttons);
+        mouse.on_event(move);
+        CHECK(mouse.state(0).buttons == kPadRight);
+        mouse.mouse_use(Use::Camera);
+        CHECK(!mouse.state(0).fight && !mouse.state(0).buttons);
+        left(false), (void)mouse.state(0), left(true);
+        CHECK(mouse.state(0).fight);
     }
     {
         // Focus events still reach the keyboard when gamepad support did not start.

@@ -16,20 +16,28 @@ New options that change how the game looks or plays are off, or neutral, until y
 ### Added
 
 - Display page: shade in corners, glow around lights, smoother HUD and text, and soft colours beside the storybook's pages in place of black.
-- Controls page: the game's button pictures can show your own keys or your controller's buttons, and a button or key can fight the nearest ghoul for you.
-- Comfort page: an arrow to what the scene waits for, the game's last messages to read again, a clock with best times for each scene, and the medal in reach in challenges.
+- Controls page: the game's button pictures can show your own keys or your controller's buttons, a line under a message that names a button says which of yours it is, and the right stick can turn the camera. A button or key can fight the nearest ghoul for you.
+- Playing with keyboard and mouse only, by one button on the Controls page: the mouse turns the camera and works the game's menus, its left button hits where you look, and the wheel can be set like a key.
+- Comfort page: an arrow to what the scene waits for, the game's last messages to read again, a clock with best times for each scene, and the medal in reach in challenges; an arrow to the scene's bonus book, a list of the books found, and Cooper fighting by himself.
 - This scene again (F6 twice, or the menu), and a photo mode (F8, or the menu).
 - For developers: `--virtual-time`, `--dump-scene`, `--log-sounds`, `--dump-heard`, and `--play SECONDS`, with which visited scenes play themselves.
 
 ### Fixed
 
-- Saves: a save the disk doesn't take is kept and tried again, and said on the screen; closing the game no longer loses one still waiting, nor what a medal had just unlocked.
+- Saves: a save the disk doesn't take is kept and tried again, and said on the screen; closing the game no longer loses one still waiting, nor what a medal had just unlocked, and a crash gives it a last try. Saves a console or an emulator signed, which the game calls damaged, are no longer put over your own.
 - Sound: distance now lowers sounds in the world, films in stereo are no longer lopsided, and looping sounds no longer tick.
 - Wide screens: the pause menu, the room behind it, the HUD and long lines of text keep their shape and place, and "21:9" fills a 3440x1440 screen.
 - A short stop every ten seconds, and stops while sounds and films were read from the disc.
 - Full screen: a monitor that sleeps or drops out no longer leaves the game on another screen.
 - "Reaper's time" reaches every room he comes to, and "Damage taken" every kind of harm.
 - Plainly wrong words in the disc's German, French, Spanish and Italian texts (and a few English ones) are mended as they are read, but for `frame_rate = original`; the settings menu uses the game's own words.
+- Pressing Start twice to skip a cutscene no longer opens the pause menu.
+- A key given to walking or fighting no longer does its function key's work too, and "Start this scene again" has its buttons when it was found with Find.
+- Names of sound devices, screens and folders in letters other than Latin ones are drawn in the settings menu.
+- Phones: the drawn controls, a kept push, the game's button pictures and the build's notifications follow what is really there.
+- The garbage yard (chapter 3c) could stay shut for good when all its chairs were broken early. The challenge of all the challenges starts afresh when it is chosen again after it was finished.
+- A very quick mouse click or touchpad tap could be missed.
+- Linux and macOS: crash reports and copies of the saves no longer carry your account's name, and the launcher no longer says it is already open after a start with sudo.
 - With `frame_rate = original`, nearly every effect was silent for the first half minute.
 
 ### Changed

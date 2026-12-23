@@ -9,12 +9,16 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
+#include <cmath>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
+#include "clock.hpp"
 #include "host.hpp"
 #include "menu_text.hpp"
 #include "screen_place.hpp"
@@ -94,6 +98,40 @@ void aim_begin(const rt::Mem& m) {
     stf(m, kHeight, std::bit_cast<float>(t_height) * float(chosen().camera_height) / 100);
 }
 
+// The mouse turns the camera itself (mouse_camera). The triggers only move the
+// place the camera is on its way to, which it reaches a quarter of a second
+// later. 0x78840 works that place out from where the camera is now (its
+// arguments: the camera's controller, its actor, the room, a pointer to a copy
+// of its place, two places to write to, Cooper's actor); the copy is turned round
+// Cooper before that, and so is the place of the actor's body (+0x18), which
+// the frame's move is added to. 0x72CB0 then goes from the actor's own place,
+// the last frame's, to that one, as after any move, and keeps out of the walls.
+// At +0xAC of the controller is whether the game brings the camera round by
+// itself, which a press of a trigger ends too, with +0xB0 set (0x78170).
+constexpr uint32_t kBringsRound = 0xAC, kTurnedByHand = 0xB0, kReversed = 0x5122D8, kBodyOf = 0x95C;
+constexpr auto kHandsOff = std::chrono::milliseconds(1500);  // for how long after a move it doesn't
+thread_local std::optional<clock::Clock::time_point> t_by_mouse;
+
+void mouse_turn(const rt::Context& c, const rt::Mem& m) {
+    if (!mouse_turns_camera(chosen())) return;
+    float turn = take_mouse_turn() / 57.2957795f;
+    if (!player_view(c).in_play || photo_mode_on()) return;
+    const auto given = [&](uint32_t n) { return rt::ld32(m, c.esp + 4 * n, 0); };
+    const uint32_t mind = given(1), camera = given(2), copy = given(4), who = given(7), body = camera ? rt::ld32(m, camera + kBodyOf, 0) : 0;
+    if (!mind || !body || !copy || !who) return;
+    const auto now = clock::now();
+    if (turn != 0) t_by_mouse = now;
+    if (!t_by_mouse || now - *t_by_mouse > kHandsOff) return;
+    rt::st32(m, mind + kBringsRound, 0, 0), rt::st32(m, mind + kTurnedByHand, 1, 0);
+    if (turn == 0) return;
+    if (rt::ld32(m, kReversed, 0)) turn = -turn;  // ("Reverse Controls!")
+    const float s = std::sin(turn), o = std::cos(turn), x0 = ldf(m, who + 8), z0 = ldf(m, who + 0x10);
+    for (const uint32_t at : {body + 0x18, copy}) {
+        const float x = ldf(m, at) - x0, z = ldf(m, at + 8) - z0;
+        stf(m, at, x0 + x * o - z * s), stf(m, at + 8, z0 + z * o + x * s);
+    }
+}
+
 // ---- Health
 
 // 0x130710 shows the player's health, each frame of play: it is up for the
@@ -143,7 +181,7 @@ void damage_end(const rt::Mem& m) {
 // actor), and beats him at 0; 0x23740 (ebx: the health) the damage a button
 // scene says as it ends (+8 of what [esp + 4] points to). Where less than a
 // point is due the health is one higher during the call.
-constexpr uint32_t kDrain = 0x8BE60, kSceneDamage = 0x23740, kBodyOf = 0x95C;
+constexpr uint32_t kDrain = 0x8BE60, kSceneDamage = 0x23740;
 struct Drained {
     uint32_t body = 0;
     uint16_t health = 0;
@@ -465,9 +503,10 @@ void mark_ghouls(const rt::Mem& m, bool wanted) {
 thread_local bool t_hud_hidden = false;
 
 void hud_begin(const rt::Mem& m) {
-    const bool wanted = (chosen().mark_ghouls || chosen().show_way != platform::Settings::ShowWay::Off) && marks_wanted(m);
+    const bool wanted = (chosen().mark_ghouls || chosen().show_book || chosen().show_way != platform::Settings::ShowWay::Off) && marks_wanted(m);
     mark_ghouls(m, wanted);
     way_frame(m, chosen(), wanted);
+    book_frame(m, wanted && chosen().show_book);
     const uint32_t flags = rt::ld32(m, kFlags, 0);
     // (The bit leaves the player themselves undrawn too, 0x28050: so only while the HUD is drawn, in photo mode as well.)
     t_hud_hidden = !(flags & kHudOff) && (photo_mode_on() || (!chosen().show_hud && !rt::ld32(m, kRoulette, 0)));
@@ -494,7 +533,20 @@ PlayerView player_view(const rt::Context& c) {
     return v;
 }
 
+bool game_menu_up(const rt::Mem& m) {
+    if (japan_layout()) return false;
+    return rt::ld32(m, kPauseMenu, 0) || rt::ld32(m, kMessage, 0) || rt::ld32(m, kBookPage, 0) ||
+           (!rt::ld32(m, kLevelOn, 0) && rt::ld32(m, kCutscene, 0) == ~0u);
+}
+
 const std::vector<std::string>& last_messages() { return t_messages; }
+
+// (States 1 to 3: it comes, is there, and goes.)
+std::string message_shown(const rt::Mem& m) {
+    if (japan_layout() || t_messages.empty()) return {};
+    const uint32_t state = rt::ld32(m, kMessage, 0);
+    return state >= 1 && state <= 3 ? t_messages.front() : std::string();
+}
 
 std::vector<GhoulMark> take_ghoul_marks() { return std::exchange(t_marks, {}); }
 
@@ -529,7 +581,7 @@ bool comfort_begin(rt::Context& c, uint32_t fn) {
         case kEffect: if (!chosen().scare_flash && red_flash(m, c.eax)) c.eax = 0; return true;
         case kDrawHud: hud_begin(m); return true;
         case kDistance: t_distance = rt::ld32(m, c.esp + 4, 0); return true;
-        case kAim: aim_begin(m); return true;
+        case kAim: aim_begin(m), mouse_turn(c, m); return true;
         case kTurn: case kSwing: case kFirstTime: case kWrong: return true;
         default: return false;
     }
@@ -543,7 +595,8 @@ bool comfort_end(rt::Context& c, uint32_t fn) {
                 c.xmm[0].u[0] = std::bit_cast<uint32_t>(std::bit_cast<float>(c.xmm[0].u[0]) * float(chosen().camera_turn_speed) / 100);
             return true;
         case kSwing:
-            if (chosen().camera_follow < 100)
+            if (mouse_turns_camera(chosen())) c.xmm[0].u[0] = 0;  // (the player's to turn)
+            else if (chosen().camera_follow < 100)
                 c.xmm[0].u[0] = std::bit_cast<uint32_t>(std::bit_cast<float>(c.xmm[0].u[0]) * float(chosen().camera_follow) / 100);
             return true;
         case kDistance:

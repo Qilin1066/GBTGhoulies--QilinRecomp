@@ -73,3 +73,12 @@
 {"Soft colours beside the pages", {"black bars sides ultrawide border ambient pillarbox", "schwarze balken ränder ultrabreit seiten", "bandes noires côtés bords ultra-large", "barras negras lados bordes ultrapanorámico", "bande nere lati bordi ultrawide"}},
 {"The game's button pictures show my own", {"prompts icons glyphs playstation keyboard nintendo", "symbole tasten anzeige playstation tastatur nintendo", "icônes touches playstation clavier nintendo", "iconos teclas playstation teclado nintendo", "icone tasti playstation tastiera nintendo"}},
 {"Show the way", {"stuck hint objective arrow where lost help", "festgefahren hinweis ziel pfeil wohin hilfe", "bloqué indice objectif flèche où perdu aide", "atascado pista objetivo flecha dónde perdido ayuda", "bloccato indizio obiettivo freccia dove perso aiuto"}},
+// ---- what helps in the story
+{"Show the scene's bonus book", {"collectible hidden missing arrow hint 100", "sammeln versteckt fehlt pfeil hinweis 100", "collection caché manquant flèche indice 100", "coleccionable escondido falta flecha pista 100", "collezione nascosto manca freccia indizio 100"}},
+{"Cooper fights by himself", {"auto attack one-handed combat automatic", "automatisch angreifen einhändig kampf", "attaque automatique une main combat", "ataque automático una mano combate", "attacco automatico una mano combattimento"}},
+{"Turn the camera with the right stick", {"modern controls look around triggers", "moderne steuerung umsehen trigger", "commandes modernes regarder gâchettes", "controles modernos mirar gatillos", "comandi moderni guardare grilletti"}},
+// ---- the mouse
+{"The mouse turns the camera", {"mouse look aim free pc controls", "maussteuerung umsehen zielen pc", "regarder viser pc", "mirar apuntar pc", "guardare mirare pc"}},
+{"Turn it the other way", {"mouse inverted x axis", "maus invertieren x-achse", "souris inverser axe x", "ratón invertir eje x", "mouse invertire asse x"}},
+{"The mouse works the game's menus", {"click pause book pointer", "klicken pause buch zeiger", "cliquer pause livre pointeur", "clic pausa libro puntero", "clic pausa libro puntatore"}},
+{"It hits where the camera looks", {"aim attack direction mouse", "zielen angriff richtung maus", "viser attaque direction souris", "apuntar ataque dirección ratón", "mirare attacco direzione mouse"}},

@@ -164,6 +164,29 @@ int main() {
         CHECK(!ec);
         CHECK(host::run_saves_command({host::SavesCommand::What::List, {}}, data) == 0);
     }
+    {   // --import-saves: a console's saves, signed with its own key, are refused, and what is there stays; beside one of the runtime's they go in.
+        using What = host::SavesCommand::What;
+        const std::filesystem::path data = scratch() / "import-to", from = scratch() / "import-from";
+        const auto put = [](const std::filesystem::path& root, const char* save, uint8_t key, char fill) {
+            const std::filesystem::path folder = root / "partition1" / "UDATA" / "4d530053" / save;
+            std::filesystem::create_directories(folder);
+            std::string bytes(1004, fill);
+            std::array<uint8_t, 16> k{};
+            k[0] = key;
+            const auto sign = host::hmac_sha1(k.data(), k.size(), reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size());
+            bytes.append(sign.begin(), sign.end());
+            std::ofstream(folder / "progress.xsv", std::ios::binary) << bytes;
+        };
+        const auto holds = [&](const char* save) {
+            std::ifstream in(data / "partition1" / "UDATA" / "4d530053" / save / "progress.xsv", std::ios::binary);
+            return char(in.get());
+        };
+        put(data, "000000000001", 0, 'a');
+        put(from, "000000000001", 7, 'b');
+        CHECK(host::run_saves_command({What::Import, utf8_path(from)}, data) == 1 && holds("000000000001") == 'a');
+        put(from, "000000000002", 0, 'c');
+        CHECK(host::run_saves_command({What::Import, utf8_path(from)}, data) == 0 && holds("000000000001") == 'b' && holds("000000000002") == 'c');
+    }
     // A texture's level let go leaves the texture's memory (a dying imp's
     // shadow stays on the GPU); a texture, a depth surface with memory of its
     // own and a vertex buffer free theirs.
@@ -1557,7 +1580,7 @@ int main() {
             for (uint32_t d = 0; d < 4; ++d) s.keys[platform::kCtlUp + d].clear();
             s.keys[platform::kCtlLeftStickUp] = {"Up"};
             const ui::ButtonFaces keys = faces(ui::PlayedWith::Keyboard, {}, plain);
-            CHECK(keys[0].kind == ButtonFace::Key && keys[0].words[0] == "Shift" && keys[1].kind == ButtonFace::Mouse && keys[1].words[0] == "3");
+            CHECK(keys[0].kind == ButtonFace::Key && keys[0].words[0] == "\x07" && keys[1].kind == ButtonFace::Mouse && keys[1].words[0] == "3");
             CHECK(keys[2].kind == ButtonFace::Original && keys[7].kind == ButtonFace::Keys && keys[7].words[0] == "\x01");
             // An Xbox controller: only what the first Xbox's hadn't, or what was exchanged.
             ui::ButtonFaces pad = faces(ui::PlayedWith::Controller, {}, plain);
@@ -1572,12 +1595,33 @@ int main() {
             pad = faces(ui::PlayedWith::Controller, sony, plain);
             CHECK(pad[0].words[0] == "x" && pad[6].kind == ButtonFace::Shoulders && pad[6].words[1] == "R2" && pad[7].kind == ButtonFace::Original);
             for (const ButtonFace& f : faces(ui::PlayedWith::Touch, sony, plain)) CHECK(f.kind == ButtonFace::Original && ui::draw_button(f, 64).empty());
+            // On the screen too the layout counts: B does what the game calls A.
+            const ui::ButtonFaces drawn_ones = faces(ui::PlayedWith::Touch, sony, other);
+            CHECK(drawn_ones[0].words[0] == "B" && drawn_ones[1].words[0] == "A" && drawn_ones[2].kind == ButtonFace::Original && drawn_ones[4].kind == ButtonFace::Original);
+            {  // what was played with last, while it's there
+                using enum ui::PlayedWith;
+                CHECK(ui::played_with({}, true, true) == Controller && ui::played_with({}, false, true) == Touch && ui::played_with({}, false, false) == Keyboard);
+                CHECK(ui::played_with(Controller, false, true) == Touch && ui::played_with(Controller, false, false) == Keyboard);
+                CHECK(ui::played_with(Controller, true, true) == Controller && ui::played_with(Keyboard, true, true) == Keyboard && ui::played_with(Touch, true, true) == Touch);
+            }
             for (const auto& all : {keys, pad})
                 for (const ButtonFace& f : all) {
                     if (f.kind == ButtonFace::Original) continue;
                     const std::vector<uint32_t> drawn = ui::draw_button(f, 128);
                     CHECK(drawn.size() == 128 * 128 && drawn[0] == 0 && std::ranges::any_of(drawn, [](uint32_t p) { return p >> 24 == 255; }));
                 }
+            // A key whose name is long has its sign, all of it where the next picture of a scary scene's row (24 further) doesn't cover it.
+            for (const char* name : {"Space", "Return", "Keypad Enter", "Right Shift", "Backspace", "Tab", "CapsLock"}) {
+                s.keys[platform::kCtlA] = {name};
+                const ButtonFace f = faces(ui::PlayedWith::Keyboard, {}, plain)[0];
+                const std::vector<uint32_t> drawn = ui::draw_button(f, 64);
+                CHECK(f.words[0].size() == 1 && f.words[0][0] < 0x20 && drawn.size() == 64 * 64);
+                bool ink = false, covered = false;
+                for (size_t y = 20; y < 42; ++y)
+                    for (size_t x = 16; x < 42; ++x)
+                        if ((drawn[y * 64 + x] & 255) < 0x80) (x < 37 ? ink : covered) = true;
+                CHECK(ink && !covered);
+            }
             // The letters are drawn: another word is another picture.
             CHECK(ui::draw_button({ButtonFace::Key, {"Q"}}, 128) != ui::draw_button({ButtonFace::Key, {"W"}}, 128));
         }

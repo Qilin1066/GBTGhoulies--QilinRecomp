@@ -904,6 +904,22 @@ std::optional<std::array<float, 3>> scene_waits_for(const rt::Mem& m, bool stuck
     return at;
 }
 
+// ---- For the player's fight_auto (fight_nearest.cpp)
+
+uint32_t ghoul_to_hit(const rt::Mem& m, uint32_t who, float within) {
+    const uint32_t body = rt::ld32(m, who + kBody, 0), holds = body ? rt::ld32(m, body + kHolds, 0) : 0;
+    const Rules r = rules(m);
+    if (!body || r.none || r.careful || (r.weapons && !holds) || (r.bare && holds)) return 0;
+    const Point me = place(m, who);
+    uint32_t nearest = 0;
+    each_node(m, kActors, kNode, [&](uint32_t q) {
+        if (rt::ld16(m, q + kKind, 0) != 1 || !alive(m, q) || !drawn(m, q) || std::ranges::find(r.spared, rt::ld16(m, q + 6, 0)) != r.spared.end()) return;
+        const Point at = place(m, q);
+        if (const float far = across(at, me); far <= within && std::abs(at[1] - me[1]) < 10) nearest = q, within = far;
+    });
+    return nearest;
+}
+
 platform::PadState self_play_presses(platform::PadState s) {
     if (!g.on) return s;
     s.connected = true;

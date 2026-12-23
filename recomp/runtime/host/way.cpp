@@ -2,7 +2,7 @@
 // part of the room to walk into, a thing to take or break, the key, a ghoul
 // that has to go, or the way out. What that is the scene's own script and
 // rules say (scene_waits_for, self_play.cpp); here is when it's shown, and
-// where in the picture.
+// where in the picture. (The arrow to a bonus book: books.cpp.)
 #include <array>
 #include <bit>
 #include <cstdint>

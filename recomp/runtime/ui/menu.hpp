@@ -20,11 +20,14 @@
 #include <functional>
 #include <string>
 
+#include "bonus_books.hpp"
 #include "button_pictures.hpp"
 #include "input.hpp"
 #include "medal_reach.hpp"
+#include "named_controls.hpp"
 #include "saves.hpp"
 #include "settings.hpp"
+#include "system_letters.hpp"
 #include "touch_controls.hpp"
 
 union SDL_Event;
@@ -149,6 +152,15 @@ public:
         bool outside;
     };
     void way_mark(const std::optional<WayMark>& mark) { way_mark_ = mark; }
+    // The same for the scene's bonus book (show_book).
+    void book_mark(const std::optional<WayMark>& mark) { book_mark_ = mark; }
+    // The books found, by chapter (empty: no save yet), as the menu opens; shown with play_tools.
+    void bonus_books(std::vector<ChapterBooks> books) { books_ = std::move(books); }
+    // The game's message that is up ("": none), with own_buttons: which of the
+    // player's own the sticks and buttons it names are is said under it.
+    void message_up(const std::string& words) {
+        if (words != message_) message_ = words, named_ = controls_named(words);
+    }
     // The game's last messages, the newest first (no list of them without it).
     std::function<std::vector<std::string>()> last_messages;
     // The game's button pictures for what was used last (button_pictures.hpp).
@@ -164,7 +176,10 @@ private:
     void draw_skip_prompt();
     void draw_sound_marks();
     void draw_ghoul_marks();
-    void draw_way_mark();
+    void draw_way_mark(const WayMark& mark, bool book);
+    std::string own_words(platform::Control c);  // of a control a message names; "": it is as the message has it
+    void draw_named_controls(const std::string& words);
+    void books_list();
     void see_player(const SDL_Event& e);
     void draw_photo_words();
     void place_clock();
@@ -213,6 +228,8 @@ private:
     // The controller drawn on an iPhone's or iPad's screen: whether it is to
     // be there now, a finger on it (false: beside it), and all let go.
     bool touch_wanted() const;
+    bool touch_there() const;  // the same, but for the menu being over them
+    PlayedWith played_with() const;
     bool touch(const SDL_Event& e);
     void let_touch_go();
     bool fingers(const SDL_Event& e);  // three at once on a touch screen: the menu
@@ -269,7 +286,10 @@ private:
     std::vector<SoundMark> sound_marks_;
     std::array<std::array<float, 4>, 4> hud_corners_{};
     std::vector<GhoulMark> ghoul_marks_;
-    std::optional<WayMark> way_mark_;
+    std::optional<WayMark> way_mark_, book_mark_;
+    std::vector<ChapterBooks> books_;
+    std::string message_;
+    std::vector<NamedControl> named_;  // what it names
     std::optional<PlayedWith> played_with_;  // none yet
     uint64_t banner_until_ = 0;
     FrameTimes frame_times_;
@@ -308,6 +328,7 @@ private:
     bool backups_listed_ = false;
     std::string saves_note_;                           // what the last press there did
     std::vector<std::string> sound_devices_;  // the playback devices, listed when the menu opens and its list does
+    SystemLetters letters_;  // for the names above and the folders'
 };
 
 }  // namespace qilin::ui

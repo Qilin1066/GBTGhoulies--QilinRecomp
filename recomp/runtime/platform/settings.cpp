@@ -316,8 +316,14 @@ const char* pad_input_name(Control input) {
 }
 
 static constexpr const char* kMouseButtons[] = {"Mouse Left", "Mouse Middle", "Mouse Right", "Mouse Back", "Mouse Forward"};  // SDL's 1 to 5
-const char* mouse_button_name(uint32_t button) { return button >= 1 && button <= std::size(kMouseButtons) ? kMouseButtons[button - 1] : nullptr; }
+static constexpr const char* kWheelNames[] = {"Mouse Wheel Up", "Mouse Wheel Down"};
+const char* mouse_button_name(uint32_t button) {
+    if (button == kWheelUp || button == kWheelDown) return kWheelNames[button - kWheelUp];
+    return button >= 1 && button <= std::size(kMouseButtons) ? kMouseButtons[button - 1] : nullptr;
+}
 uint32_t mouse_button_from_name(const std::string& name) {
+    if (same_key(name, kWheelNames[0])) return kWheelUp;
+    if (same_key(name, kWheelNames[1])) return kWheelDown;
     for (uint32_t k = 0; k < std::size(kMouseButtons); ++k)
         if (same_key(name, kMouseButtons[k])) return k + 1;
     return 0;
@@ -461,6 +467,7 @@ static void keep_run(Settings& to, const Settings& from) {
     if (!to.supports_language(to.language)) to.language = from.language;
     to.unread = from.unread;
     to.lines_refused = from.lines_refused;
+    to.before_mouse = from.before_mouse;
 }
 
 // `text`, changed from settings_text(s), in place of `s`.
@@ -529,7 +536,11 @@ void default_controls(Settings& s) {
 }
 void default_sound(Settings& s) { reset_sections(s, {"sound"}, {}); }
 // (Reading aloud stays: without it the player may not find the way back.)
-void default_comfort(Settings& s) { reset_sections(s, {"comfort"}, {"read_menu", "reading_speed"}); }
+// (The fighting button is on that page, though the file has it among the controls.)
+void default_comfort(Settings& s) {
+    reset_sections(s, {"comfort"}, {"read_menu", "reading_speed"});
+    s.fight_button = kControlCount, s.fight_ahead = false;
+}
 
 void apply_ease(Settings& s, Ease e) {
     const auto at_least = [](uint32_t& v, uint32_t least) { v = std::max(v, least); };
@@ -616,7 +627,45 @@ Preset preset_of(const Settings& s) {
     return Preset::None;
 }
 
+bool plays_with_mouse(const Settings& s) {
+    return s.mouse_camera && std::ranges::any_of(s.fight_keys, [](const std::string& k) { return same_key(k, "Mouse Left"); });
+}
+// (As it was, in the folder too: a player's own keys were gone for good once the game had been started again.)
+static std::filesystem::path before_mouse_file(const std::filesystem::path& folder) { return folder / "ghoulies-before-mouse.ini"; }
+void play_with_mouse(Settings& s, const std::filesystem::path& folder) {
+    if (plays_with_mouse(s)) {
+        const auto before = std::exchange(s.before_mouse, nullptr);
+        Settings kept = default_settings();
+        if (std::string text; !before && !folder.empty() && read_file(before_mouse_file(folder), text)) {
+            std::vector<std::string> warnings;
+            if (Settings read = parse_settings(text, warnings); !plays_with_mouse(read)) kept = std::move(read);
+        }
+        const Settings& was = before ? *before : kept;
+        std::ranges::copy(was.keys, s.keys);
+        s.walk_keys = was.walk_keys, s.fight_keys = was.fight_keys, s.fight_ahead = was.fight_ahead;
+        s.mouse_stick = was.mouse_stick, s.mouse_camera = was.mouse_camera, s.mouse_menus = was.mouse_menus, s.own_buttons = was.own_buttons;
+        std::error_code ec;
+        if (!folder.empty()) std::filesystem::remove(before_mouse_file(folder), ec);
+        return;
+    }
+    if (!folder.empty()) atomic_write(before_mouse_file(folder), settings_text(s));
+    s.before_mouse = std::make_shared<const Settings>(s);
+    default_keys(s);
+    s.keys[kCtlA] = {"Space", "E", "Mouse Right"};
+    s.keys[kCtlB] = {"F"};
+    s.keys[kCtlX] = {"R"};
+    s.keys[kCtlY] = {"Q"};
+    s.keys[kCtlBlack] = {"X"};
+    s.keys[kCtlWhite] = {"Z"};
+    s.keys[kCtlLeftThumb] = {"G"};
+    s.walk_keys = {"Left Ctrl"};
+    s.fight_keys = {"Mouse Left"};
+    s.mouse_stick = false;
+    s.fight_ahead = s.mouse_camera = s.mouse_menus = s.own_buttons = true;
+}
+
 void apply_key_layout(Settings& s, KeyLayout layout) {
+    if (plays_with_mouse(s)) play_with_mouse(s);  // (its other parts go with its keys)
     default_keys(s);
     s.mouse_stick = layout == KeyLayout::Mouse;
     const auto set = [&](std::initializer_list<std::pair<Control, std::vector<std::string>>> keys) {
@@ -653,6 +702,22 @@ void change_pad(PadMap& pad, PadChange change) {
         case PadChange::InvertRightY: swap(kCtlRightStickUp, kCtlRightStickDown); break;
         case PadChange::InvertRightX: swap(kCtlRightStickLeft, kCtlRightStickRight); break;
     }
+}
+
+bool stick_turns_camera(const PadMap& pad) {
+    return (pad[kCtlLeftTrigger] == kCtlRightStickLeft && pad[kCtlRightTrigger] == kCtlRightStickRight) ||
+           (pad[kCtlLeftTrigger] == kCtlRightStickRight && pad[kCtlRightTrigger] == kCtlRightStickLeft);
+}
+void turn_with_stick(PadMap& pad, Control& fight_button) {
+    const bool back = stick_turns_camera(pad);
+    for (const Control c : {kCtlLeftTrigger, kCtlRightTrigger, kCtlRightStickUp, kCtlRightStickDown, kCtlRightStickLeft, kCtlRightStickRight})
+        pad[c] = back ? c : kControlCount;
+    if (back) {
+        if (fight_button == kCtlRightTrigger) fight_button = kControlCount;
+        return;
+    }
+    pad[kCtlLeftTrigger] = kCtlRightStickLeft, pad[kCtlRightTrigger] = kCtlRightStickRight;
+    if (fight_button == kControlCount) fight_button = kCtlRightTrigger;
 }
 
 std::string settings_text(const Settings& s) {
@@ -860,6 +925,14 @@ std::string settings_text(const Settings& s) {
          "# saying how readily. The pointer is held in the window while playing.\n"
          "mouse_stick = " << on(s.mouse_stick) << "\n"
          "mouse_speed = " << s.mouse_speed << "\n"
+         "# on: moving the mouse turns the game's camera, by as much as it moves (at\n"
+         "# mouse_speed), in mouse_stick's place; mouse_invert: the other way round. Not\n"
+         "# with frame_rate = original.\n"
+         "mouse_camera = " << on(s.mouse_camera) << "\n"
+         "mouse_invert = " << on(s.mouse_invert) << "\n"
+         "# on: the mouse works the game's own menus, messages and book: its left button\n"
+         "# is A, the right one B, the wheel or a stroke of it the D-pad.\n"
+         "mouse_menus = " << on(s.mouse_menus) << "\n"
          "# on: the sticks start where the game's own dead zone (30 percent) ends, for\n"
          "# small and slanting pushes; at least 8 percent of their own is kept.\n"
          "stick_direct = " << on(s.stick_direct) << "\n"
@@ -901,9 +974,11 @@ std::string settings_text(const Settings& s) {
          "# right stick towards the nearest ghoul while held.\n"
          "fight = " << write_keys(s.fight_keys) << "\n"
          "fight_button = " << pad_input_name(s.fight_button) << "\n"
+         "# on: they hit where the camera looks, not at the nearest ghoul.\n"
+         "fight_ahead = " << on(s.fight_ahead) << "\n"
          "# The keyboard's keys for each of the Xbox controller's controls (SDL's\n"
-         "# names, or Mouse Left, Mouse Middle, Mouse Right, Mouse Back and Mouse\n"
-         "# Forward; several separated by commas; empty for none). A key on two\n"
+         "# names, or Mouse Left, Mouse Middle, Mouse Right, Mouse Back, Mouse Forward,\n"
+         "# Mouse Wheel Up and Mouse Wheel Down; several separated by commas; empty for none). A key on two\n"
          "# controls presses both.\n";
     for (uint32_t c = 0; c < kControlCount; ++c) {
         o << control_name(Control(c)) << " = " << write_keys(s.keys[c]) << "\n";
@@ -975,6 +1050,10 @@ std::string settings_text(const Settings& s) {
          "# A blue arrow to what the scene waits for (a door, a thing, a key): off,\n"
          "# stuck (once nothing has moved on for a minute), or always.\n"
          "show_way = " << (s.show_way == Settings::ShowWay::Always ? "always" : s.show_way == Settings::ShowWay::Stuck ? "stuck" : "off") << "\n"
+         "# on: a yellow arrow to the scene's bonus book, or what hides it, until it is found.\n"
+         "show_book = " << on(s.show_book) << "\n"
+         "# on: Cooper hits the ghouls within reach by himself, where the room's rules let him.\n"
+         "fight_auto = " << on(s.fight_auto) << "\n"
          "# on: an arrow at the screen's edge for each sound to the side or behind.\n"
          "show_sounds = " << on(s.show_sounds) << "\n"
          "# on: the name of who makes the sound beside each arrow.\n"
@@ -1050,6 +1129,11 @@ std::string settings_text(const Settings& s) {
         kept(section);
     }
     return o.str();
+}
+
+bool key_given(const Settings& s, std::string_view key) {
+    const auto has = [&](const std::vector<std::string>& keys) { return std::ranges::any_of(keys, [&](const std::string& k) { return same_key(k, key); }); };
+    return has(s.walk_keys) || has(s.fight_keys) || std::ranges::any_of(s.keys, has);
 }
 
 std::vector<std::pair<std::string, std::vector<Control>>> shared_key_list(const Settings& s) {
@@ -1288,6 +1372,14 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
                 ok = flag(&s.mouse_stick);
             } else if (key == "mouse_speed") {
                 ok = number(10, 400, &s.mouse_speed);
+            } else if (key == "mouse_camera") {
+                ok = flag(&s.mouse_camera);
+            } else if (key == "mouse_invert") {
+                ok = flag(&s.mouse_invert);
+            } else if (key == "mouse_menus") {
+                ok = flag(&s.mouse_menus);
+            } else if (key == "fight_ahead") {
+                ok = flag(&s.fight_ahead);
             } else if (key == "stick_direct") {
                 ok = flag(&s.stick_direct);
             } else if (key == "shared_controllers") {
@@ -1361,6 +1453,8 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
                 else if (lv == "always") s.show_way = Settings::ShowWay::Always;
                 else ok = false;
             }
+            else if (key == "show_book") ok = flag(&s.show_book);
+            else if (key == "fight_auto") ok = flag(&s.fight_auto);
             else if (key == "show_sounds") ok = flag(&s.show_sounds);
             else if (key == "name_sounds") ok = flag(&s.name_sounds);
             else if (key == "rumble_sounds") ok = flag(&s.rumble_sounds);

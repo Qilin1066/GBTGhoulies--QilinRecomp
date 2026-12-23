@@ -22,6 +22,7 @@
 #include <utility>
 #include <vector>
 
+#include "../ui/bonus_books.hpp"
 #include "../ui/medal_reach.hpp"
 #include "guest.hpp"
 #include "spoken_text.hpp"
@@ -206,7 +207,8 @@ void finish_file_work();
 // report: a plain buffer, so nothing locks.
 const char* last_disc_file();
 // The same from a fault handler or a crash, where nothing may lock: waits up
-// to two seconds for that work, which another thread is doing, to be done.
+// to two seconds for that work, which another thread is doing, to be done; a
+// save that waits for the disk is tried again meanwhile.
 void settle_file_work();
 
 // ---- A fault's report (guest_ram.cpp), for the handlers there and in crash.cpp.
@@ -340,6 +342,13 @@ struct WayMark {
 };
 std::optional<WayMark> take_way_mark();
 void way_frame(const rt::Mem& m, const platform::Settings& s, bool shown);
+// The same for the scene's bonus book while it isn't found, with show_book
+// (books.cpp); the place of that book, or of what it is in; and how many are
+// found, by chapter (nothing without a save).
+std::optional<WayMark> take_book_mark();
+void book_frame(const rt::Mem& m, bool shown);
+std::optional<std::array<float, 3>> missing_book(const rt::Mem& m);
+std::vector<ChapterBooks> bonus_books(const rt::Mem& m);
 // (self_play.cpp:) a place the scene's script or its rules want the player at,
 // the one that moves it on first; with `stuck` also what gives a hiding place
 // away. And how things stand in it, as a number: another once anything moved on.
@@ -347,6 +356,8 @@ std::optional<std::array<float, 3>> scene_waits_for(const rt::Mem& m, bool stuck
 uint64_t scene_standing(const rt::Mem& m);
 // The game's last messages in words, the newest first (comfort.cpp; Japan's build: none).
 const std::vector<std::string>& last_messages();
+// The words of the message that is up, "" without one.
+std::string message_shown(const rt::Mem& m);
 
 // DirectSound (dsound.cpp), over the software mixer; dump_wav non-empty
 // writes everything mixed there (--dump-audio).
@@ -403,6 +414,9 @@ bool set_input_script(std::string_view script, std::string* why, uint32_t port =
 // added, and the ports the script plugs in (bit n: port n).
 platform::PadState with_script(uint32_t port, platform::PadState s);
 uint32_t scripted_ports();
+float scripted_turn();  // the camera's, by a mouse of the script's ("ml", "mr"), in degrees to the right
+// The same with the player's own mouse, since the last call (xinput.cpp).
+float take_mouse_turn();
 uint64_t scripted_connection_id(uint32_t port);
 // Frames shown so far, for the script; the Direct3D layer counts each
 // with frame_shown().
@@ -443,6 +457,14 @@ bool walks_about(const rt::Mem& m, bool standstill = false);
 bool save_unfinished(const rt::Mem& m);
 // The fighting button (PadState::fight): the right stick towards the nearest ghoul (fight_nearest.cpp).
 void fight_nearest(const rt::Mem& m, platform::PadState& s);
+// One of the game's own menus is up: the pause menu, a message, a page of the
+// book, or there is no level and no cutscene (comfort.cpp).
+bool game_menu_up(const rt::Mem& m);
+// Start pressed twice to skip a cutscene: the second press, once the first
+// has ended it, isn't the pause menu's too (xinput.cpp).
+void hold_back_start(const rt::Mem& m, uint32_t port, platform::PadState& s);
+// The nearest ghoul to the actor `who` that he may hit by the rules of the room or the challenge, 0: none `within` (self_play.cpp).
+uint32_t ghoul_to_hit(const rt::Mem& m, uint32_t who, float within);
 std::vector<std::pair<std::string, uint32_t>> best_scene_times();  // "chapter1_scene2", milliseconds; in the story's order
 bool forget_scene_times();
 // The storybook's skip (story_skip.cpp), once a frame: A three times within

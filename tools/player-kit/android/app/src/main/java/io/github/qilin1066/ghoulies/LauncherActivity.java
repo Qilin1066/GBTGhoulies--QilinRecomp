@@ -351,7 +351,13 @@ public final class LauncherActivity extends Activity {
             long building = DeviceBuild.roomToBuild(this), copying = building + (3L << 30);
             File to = chosenPlace();
             long free = DeviceBuild.freeBytes(this, to != null ? to : getFilesDir());
-            if (free < copying) about += "\n\n" + getString(R.string.room_short, free >> 20, copying >> 20, building >> 20);
+            boolean tight = free < copying;
+            if (to != null && DeviceBuild.onCard(this, to)) {  // (the copy there, the build on the device)
+                long own = DeviceBuild.freeBytes(this, getFilesDir());
+                tight = own < building || free < copying - building;
+                if (own < building) free = own;
+            }
+            if (tight) about += "\n\n" + getString(R.string.room_short, free >> 20, copying >> 20, building >> 20);
         }
         playShortcut(supported && state == DeviceBuild.State.READY);
         say(status, supported ? getString(said) : getString(R.string.no_vulkan));

@@ -1,7 +1,8 @@
 // What a player may ask for while playing that the game has no way to: this
 // scene again from its beginning, a photo mode, a clock with the best time for
 // each scene, and the medal in reach in a challenge (docs/runtime.md, "While
-// playing"). Nothing here acts until it is asked for. All of it runs between two frames, from D3DDevice_Swap,
+// playing"). None of that acts until it is asked for; two mends of the game's own
+// are here as well (keep_unlocked, none_to_come). All of it runs between two frames, from D3DDevice_Swap,
 // with no hook of its own, and only in the USA's and Europe's layout.
 //
 // This scene again. The game starts a scene again by itself when the player is
@@ -34,6 +35,12 @@
 // script starts, so a player who closed the game at the message that tells of
 // it found the last challenge missing from the list. The marks are saved here
 // as they are set, the way the game does it at a script's start.
+//
+// The challenge of all the challenges, finished. The save has how far its run
+// is, the scene's number and the time so far, written at each script's start
+// (0xF2E80); nothing took them back at its end. Chosen again, it went on at
+// the last chapter with the whole of the old time, which no player could then
+// better. As it ends they are put back to a run that hasn't begun.
 //
 // The scene's clock counts the game's time step (0x5096C0) in the frames in
 // which the player is in control (scene_clock.hpp).
@@ -100,6 +107,18 @@ constexpr uint32_t kChallengeState = 0x4E17C8, kChallengeCounts = 0x4E17CC, kGoa
 // their fifth byte; the save's name; the marks put in the save, and the save
 // written, with what asks the player if it fails.
 constexpr uint32_t kSeen = 0x506C6C, kByMedals = 0x70, kSaveName = 0x506C90, kKeepSeen = 0xF3290, kWriteSave = 0x10DA80, kSaveFailed = 0xF32F0;
+constexpr uint32_t kRunScene = 0x10E800, kRunTime = 0x10E850;  // [esp + 4] into the save ebx names: how far that run is
+constexpr uint32_t kWholeRun = 2;                              // what is counted in it
+// A room's rules (0x5064E0, 0x88 bytes each: the kind, +0x18 whom it is about,
+// +0x1C one of them was seen; judged once a frame while 0x5064D8 is 3) and what
+// ghouls come out of: the places (0x512B74: a number, the thing), those on
+// their way, the actors there, how many of each kind were beaten. A thing that
+// is broken (0x1454F0) lets none out any more (0x148430).
+constexpr uint32_t kRules = 0x5064E0, kRulesState = 0x5064D8, kNoneLeft = 2;
+constexpr uint32_t kPlaces = 0x512B74, kComing = 0x51056C, kGhouls = 0x511B48, kGhoulNode = 0x944, kBeaten = 0x512B78, kBroken = 0x9A0;
+struct FurnitureGhoul { uint16_t ghoul, thing; };
+constexpr FurnitureGhoul kFurnitureGhouls[] = {{0x10, 0x89}, {0x15, 0xDA}};  // the haunted chair and a chair, the haunted television and a television
+constexpr float kSurelyNone = 2.0f;  // seconds
 constexpr uint32_t kFirstForNow = 0x4E1A34;  // the first mark (0x80) is set only while the last challenge is on, and isn't to be saved
 constexpr uint32_t kPoseWords = 8, kAngles = 0x100;  // from +8 on; the bit of +0x54 for a turn in angles
 
@@ -127,6 +146,8 @@ struct State {
     std::optional<SceneTimes> times;     // read as they are first needed
     uint8_t unlocked = 0;                // the medals' marks at the last frame
     bool unlocked_waits = false;         // new ones aren't in the save yet
+    bool run_over = false;               // the run of every challenge has ended
+    float none_to_come = 0;              // seconds for which a rule has waited for ghouls that can't come any more
 };
 State g;
 
@@ -429,7 +450,8 @@ void medal_frame(const rt::Mem& m, PlayNow& now) {
     now.medal = {reach.kind, reach.medal, reach.has, words(reach.at), words(value)};
 }
 
-// What the medals have just unlocked goes into the save as well.
+// What the medals have just unlocked goes into the save as well, and that the
+// run of every challenge is over.
 void keep_unlocked(rt::Context& c, const rt::Mem& m) {
     const uint32_t seen = rt::ld32(m, kSeen, 0), bits = seen ? rt::ld32(m, seen + 8, 0) : 0;
     const uint8_t before = std::exchange(g.unlocked, bits ? uint8_t(rt::ld8(m, bits + 4, 0) & kByMedals) : uint8_t(0));
@@ -437,13 +459,21 @@ void keep_unlocked(rt::Context& c, const rt::Mem& m) {
     // are up: on a slow drive they can be read before the medal's save is closed.)
     const uint32_t state = rt::ld32(m, kChallengeState, 0);
     if (!script_runs(m) || (state != 5 && state != 6) || !rt::ld16(m, kSaveName, 0)) {
-        g.unlocked_waits = false;
+        g.unlocked_waits = g.run_over = false;
         return;
     }
     if (g.unlocked & ~before) g.unlocked_waits = true;
+    if (rt::ld32(m, kChallengeCounts, 0) == kWholeRun && !std::exchange(g.run_over, true)) g.unlocked_waits = true;
     if (!g.unlocked_waits || save_being_written()) return;
     g.unlocked_waits = false;
-    const uint32_t esp = c.esp, eax = c.eax, ecx = c.ecx, edx = c.edx;
+    const uint32_t esp = c.esp, eax = c.eax, ecx = c.ecx, edx = c.edx, ebx = c.ebx;
+    if (g.run_over) {
+        c.ebx = kSaveName;
+        call_guest(c, kRunScene, {0});
+        c.ebx = kSaveName;
+        call_guest(c, kRunTime, {0});
+        c.ebx = ebx;
+    }
     const uint8_t first = uint8_t(rt::ld8(m, bits, 0));
     if (rt::ld32(m, kFirstForNow, 0)) rt::st8(m, bits, uint8_t(first & 0x7F), 0);
     call_guest(c, kKeepSeen, {});
@@ -451,6 +481,38 @@ void keep_unlocked(rt::Context& c, const rt::Mem& m) {
     c.eax = kSaveName;
     call_guest(c, kWriteSave, {kSaveFailed});
     c.esp = esp, c.eax = eax, c.ecx = ecx, c.edx = edx;
+}
+
+// "Beat all the haunted chairs" (0xCFDA0) isn't judged before one was seen, and
+// they come out of the room's own chairs. In the garbage yard (3c, scene 4) they
+// can all be broken before the event begins: none came, and the door stayed
+// shut for good. The rule then counts as if one had been seen, which ends it.
+// (The other two rooms with such a rule begin their event as the first chair or
+// television breaks.)
+void none_to_come(const rt::Mem& m) {
+    const float waited = std::exchange(g.none_to_come, 0.0f);
+    const uint32_t rules = rt::ld32(m, kRules, 0), places = rt::ld32(m, kPlaces, 0);
+    if (!script_runs(m) || !rules || !places || rt::ld32(m, kRulesState, 0) != 3 || rt::ld32(m, kComing, 0)) return;
+    const uint32_t first = rt::ld32(m, rules + 4, 0), end = std::min(rt::ld32(m, rules + 8, 0), first + 16 * 0x88);
+    for (uint32_t rule = first; rule < end; rule += 0x88) {
+        if (rt::ld32(m, rule, 0) != kNoneLeft || rt::ld32(m, rule + 0x1C, 0)) continue;
+        const uint16_t who = rt::ld16(m, rule + 0x18, 0);
+        const auto* kind = std::find_if(std::begin(kFurnitureGhouls), std::end(kFurnitureGhouls), [&](const FurnitureGhoul& k) { return k.ghoul == who; });
+        if (kind == std::end(kFurnitureGhouls) || rt::ld32(m, kBeaten + 4 * who, 0)) continue;
+        bool any = false;
+        const uint32_t place = rt::ld32(m, places + 4, 0), last = std::min(rt::ld32(m, places + 8, 0), place + 256 * 8);
+        for (uint32_t at = place; at < last && !any; at += 8)
+            if (const uint32_t thing = rt::ld32(m, at + 4, 0)) any = rt::ld16(m, thing + 6, 0) == kind->thing && !rt::ld32(m, thing + kBroken, 0);
+        uint32_t node = rt::ld32(m, kGhouls, 0);
+        for (int k = 0; node && k < 256 && !any; ++k, node = rt::ld32(m, node + 4, 0)) any = rt::ld16(m, node - kGhoulNode + 6, 0) == who;
+        if (any) continue;
+        g.none_to_come = waited + ldf(m, kTimeStep);
+        if (g.none_to_come < kSurelyNone) return;
+        g.none_to_come = 0;
+        rt::st32(m, rule + 0x1C, 1, 0);
+        std::printf("qilin_run: nothing is left that the event's ghouls could come out of; it ends\n");
+        return;
+    }
 }
 
 // QILIN_PLAY=FRAME:WHAT,...: what the keys and the menu ask for, at these
@@ -523,8 +585,12 @@ PlayNow play_frame(rt::Context& c, PlayAsk ask) {
         else if (ask.photo) now.said = photo_begins(m);
         if (now.said && (ask.again || ask.photo)) std::printf("qilin_run: %s\n", now.said);
     }
-    if (const auto* s = d3d_config().settings; s && s->frame_rate != platform::Settings::FrameRate::Original) keep_unlocked(c, m);
-    else g.unlocked_waits = false;
+    if (const auto* s = d3d_config().settings; s && s->frame_rate != platform::Settings::FrameRate::Original) {
+        keep_unlocked(c, m);
+        none_to_come(m);
+    } else {
+        g.unlocked_waits = g.run_over = false;
+    }
     if (const auto* s = d3d_config().settings; s && !g.photo) {
         if (s->scene_clock) clock_frame(m, now);
         else g.timer.missed(running_script(m));

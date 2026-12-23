@@ -107,6 +107,46 @@ void place() {
     CHECK(swing() == 0);
 }
 
+// The mouse turns the camera: its body's place and the copy of it, round Cooper; the actor itself is the game's to move.
+void by_mouse() {
+    constexpr uint32_t mind = 0x20000, camera = 0x21000, copy = 0x22000, who = 0x23000, body = 0x24000;
+    clear();
+    rt::st8(mem(), 0x30F144, 1, 0);
+    set(0x5493E0, 1), set(0x4E1C34, ~0u);
+    for (const auto& [n, v] : {std::pair{1u, mind}, {2u, camera}, {4u, copy}, {7u, who}}) set(g_c.esp + 4 * n, v);
+    const auto look = [&] {
+        put(who + 8, 10), put(who + 0x10, 20);
+        set(camera + 0x95C, body);
+        for (const uint32_t at : {camera + 8, body + 0x18, copy}) put(at, 10), put(at + 4, 5), put(at + 8, 80);
+        set(mind + 0xAC, 1), set(mind + 0xB0, 0);
+        run(0x78840, [] {});
+        CHECK(get(camera + 8) == 10 && get(camera + 0x10) == 80);
+        return std::pair{get(body + 0x18), get(body + 0x20)};
+    };
+    const auto moved = [&] { return look() != std::pair{10.0f, 80.0f}; };
+    const auto swing = [] { run(0x784B0, [] { g_c.xmm[0].u[0] = std::bit_cast<uint32_t>(-0.4f); }); return std::bit_cast<float>(g_c.xmm[0].u[0]); };
+    std::string why;
+    CHECK(host::set_input_script("0:mr/1000000", &why));
+    g_s.mouse_camera = true;
+    CHECK(!moved() && swing() == -0.4f && word(mind + 0xAC) == 1);  // the console's frame rate: its own camera
+    g_s.frame_rate = platform::Settings::FrameRate::Display;
+    const float turn = 2 / 57.2957795f;
+    const auto [x, z] = look();  // two degrees to the right: the camera, behind him, goes to the left
+    CHECK(near(x, 10 - 60 * std::sin(turn)) && near(z, 20 + 60 * std::cos(turn)) && get(copy) == x && get(copy + 8) == z && get(copy + 4) == 5);
+    CHECK(!word(mind + 0xAC) && word(mind + 0xB0) == 1 && swing() == 0);
+    set(0x5122D8, 1);
+    CHECK(look().first > 10);
+    set(0x5122D8, 0), set(0x4EE1EC, 2);
+    CHECK(!moved());
+    set(0x4EE1EC, 0), set(0x4E1C34, 3);
+    CHECK(!moved() && !host::game_menu_up(mem()));
+    set(0x4E1C34, ~0u);
+    CHECK(moved() && !host::game_menu_up(mem()));
+    set(0x5493E0, 0);
+    CHECK(host::game_menu_up(mem()));
+    CHECK(host::set_input_script("", &why));
+}
+
 // The marks over the ghouls: a camera at the origin that looks along -z, and
 // a list of actors.
 void ghouls() {
@@ -542,6 +582,9 @@ void pages() {
     page(u"Another");
     page(u"One line");
     CHECK(host::last_messages() == std::vector<std::string>({"One line", "Another"}));
+    CHECK(host::message_shown(mem()) == "One line");
+    set(0x4EE1EC, 0);
+    CHECK(host::message_shown(mem()).empty());
     for (char16_t k = u'a'; k < u'a' + 20; ++k) page(std::u16string(1, k));
     CHECK(host::last_messages().size() == 12 && host::last_messages()[0] == "t");
 }
@@ -608,6 +651,7 @@ int main() {
     speed();
     camera();
     place();
+    by_mouse();
     ghouls();
     jolt();
     health();

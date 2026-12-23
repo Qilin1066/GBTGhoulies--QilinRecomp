@@ -55,6 +55,7 @@
 #include "host.hpp"
 #include "fixed_function.hpp"
 #include "hash_bytes.hpp"
+#include "ready_bytes.hpp"
 #include "ready_pipelines.hpp"
 #include "threads.hpp"
 #include "build_line.hpp"
@@ -421,9 +422,12 @@ struct Device {
     struct SharedBytes {
         std::shared_ptr<uint8_t[]> bytes;
         size_t count = 0;
-        void assign(const uint8_t* from, const uint8_t* to) {
+        // `ready`: where a first copy may go. (A later one gets memory of its
+        // own: use_count is the block's there, all of its textures'.)
+        void assign(const uint8_t* from, const uint8_t* to, ReadyBytes* ready = nullptr) {
             const size_t n = size_t(to - from);
-            if (n != count || !bytes || bytes.use_count() != 1) bytes.reset(new uint8_t[n]), count = n;
+            if (!bytes && ready && (bytes = ready->take(n))) count = n;
+            else if (n != count || !bytes || bytes.use_count() != 1) bytes.reset(new uint8_t[n]), count = n;
             else std::atomic_thread_fence(std::memory_order_acquire);  // (after the last read of them there)
             std::memcpy(bytes.get(), from, n);
         }
@@ -461,6 +465,7 @@ struct Device {
         // (Billy Hatcher's rule).
         uint32_t pack_churn = 0, pack_changed = 0;
     };
+    ReadyBytes ready_texels;  // for the next scene's textures' copies, made while the storybook is up
     std::unordered_map<uint64_t, CachedTexture> textures;
     size_t texture_bucket = 0;       // where sweep_textures goes on
     uint64_t textures_dropped = 0;   // by sweep_textures: a pointer to one kept from before may be to nothing
@@ -607,6 +612,7 @@ struct Device {
     VertexRun* last_run = nullptr;  // the last draw's (stream_from_arena); null once any run has been dropped
     size_t run_bucket = 0;  // where age_vertex_runs goes on
     bool between_scenes = false;  // one asked for and not running yet, at the last Swap
+    uint32_t scene_from = 0;      // the swap it began to run at, until what it left of ready_texels is given back
     // Runs seen in one frame only so far, by key: the swap they were first
     // drawn in. A run takes room in the vertex arena once it's drawn again
     // in a later frame (stream_from_arena), within 16; after that it starts
@@ -1144,6 +1150,9 @@ void deliver_frame(Device& d) {
         if (!d.menu && host::scene_tour_frame_number() != UINT64_MAX)
             if (const auto way = take_way_mark())
                 std::printf("qilin_run: visit: frame %llu shows the way at %.3f %.3f%s\n", (unsigned long long)n, double(way->x), double(way->y), way->outside ? " (outside)" : "");
+        if (!d.menu && host::scene_tour_frame_number() != UINT64_MAX)
+            if (const auto book = take_book_mark())
+                std::printf("qilin_run: visit: frame %llu shows the book at %.3f %.3f%s\n", (unsigned long long)n, double(book->x), double(book->y), book->outside ? " (outside)" : "");
         // ... and the sounds' (qilin_menu_preview --marks draws them).
         if (!d.menu && !d.sounds_shown.empty()) {
             std::string line = strf("picture frame_%05llu.png", (unsigned long long)n);
@@ -2504,6 +2513,10 @@ void swap(rt::Context& c) {
             std::optional<ui::Menu::WayMark> way;
             if (const auto m = take_way_mark()) way = {0.5f + (m->x - 0.5f) * share.x, 0.5f + (m->y - 0.5f) * share.y, m->outside};
             d.menu->way_mark(way);
+            std::optional<ui::Menu::WayMark> book;
+            if (const auto m = take_book_mark()) book = {0.5f + (m->x - 0.5f) * share.x, 0.5f + (m->y - 0.5f) * share.y, m->outside};
+            d.menu->book_mark(book);
+            d.menu->message_up(d.config.settings && d.config.settings->own_buttons ? host::message_shown(mem(c)) : std::string());
         }
         see_sounds(c, d);
     }
@@ -2584,6 +2597,7 @@ void swap(rt::Context& c) {
     // the game's clock (its vblanks) and the sound's, so nothing jumps.
     if (d.menu && d.menu->open()) {
         stand_still(d, true);
+        d.menu->bonus_books(host::bonus_books(mem(c)));
         while (d.menu->open()) {
             pump_window(d);
             d.menu->tick();
@@ -2619,7 +2633,10 @@ void swap(rt::Context& c) {
     // while the game goes from one scene to the next, whose first frames would
     // find the arena full of the last one's, or fill pieces of it not made yet.
     const bool between = ld(c, host::layout_address(kLoaderState)) != 1;
-    if (between && !d.between_scenes) d.track.loaded.clear();
+    if (between && !d.between_scenes) d.track.loaded.clear(), d.ready_texels.ask();
+    if (!between && d.between_scenes) d.scene_from = d.swaps;
+    // (A scene's first second has what it needs of it.)
+    if (!between && d.scene_from && d.swaps - d.scene_from >= swaps_for(d, 30) && !d.ready_texels.drop()) d.scene_from = 0;
     d.between_scenes = between;
     age_vertex_runs(d, swaps_for(d, between ? 10 : 120), between ? 16 : 64);
     // A render target that was the back buffer becomes the new one (the
@@ -3904,7 +3921,7 @@ const Device::CachedTexture* stage_texture(rt::Context& c, Device& d, const char
         // quarter or an eighth of the memory, and no decoding here), from
         // the copy kept to compare with: a scene's first frame has 6 to 10 MB
         // of them, each in new memory.
-        e.texels.assign(texels, texels + shape.bytes);
+        e.texels.assign(texels, texels + shape.bytes, &d.ready_texels);
         gfx::TextureData t = shape.compressed && shape.depth == 1 && d.renderer->takes_blocks()
                                  ? gfx::texture_blocks(shape, e.texels.data(), e.texels.bytes)
                                  : gfx::decode_texture(shape, texels, palette);

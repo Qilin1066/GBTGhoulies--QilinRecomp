@@ -131,6 +131,7 @@ public:
     ::SDL_Gamepad* first_pad() const { return ports_[first_port()].pad; }
     bool uses(uint32_t id) const;  // the SDL gamepad `id` has a port (a fifth has none)
     bool on_screen(uint32_t id) const { return touch_ && id == touch_id_; }  // `id` is Android's own controls on the screen
+    bool has_on_screen() const { return touch_ != nullptr; }                 // those are there
     // The controllers' motors for a moment at the strength set, whatever
     // the game asks and even while they rest (the settings menu's Try it);
     // keep_rumbling ends it where the motors don't stop by themselves.
@@ -157,6 +158,17 @@ public:
     // response, the mouse, the controls that stay on or repeat, and the walk
     // keys. The settings menu gives them, at its start and as they change.
     void configure(const Settings& s);
+    // What the mouse's movement and buttons are for now (host/xinput.cpp says
+    // so at each look of the game's): Play, the keys' settings and mouse_stick;
+    // (which mouse_camera has too, where the camera isn't to be had);
+    // Camera, the same but its movement is kept for take_mouse_turn; Menus, the
+    // left button is A, the right one B, and the wheel or a stroke the D-pad.
+    // What is held as Menus begins or ends waits until it's let go.
+    enum class MouseUse : uint8_t { Play, Camera, Menus };
+    void mouse_use(MouseUse use);
+    // How far to turn the camera to the right, in degrees, for what the mouse
+    // moved since the last call; what it moved while nobody asked is dropped.
+    float take_mouse_turn();
     // For the settings menu's picture of the controller: port's own inputs,
     // and the state the game would read from them now (nothing held back or
     // kept on, and nothing changed by looking). False without a controller.
@@ -191,11 +203,12 @@ private:
     ::SDL_Gamepad* touch_ = nullptr;
     ::SDL_Gamepad* motors(uint32_t port) const;  // the gamepad that rumbles for the port, or null
     mutable std::mutex touched_mutex_;
-    PadInputs touched_{};      // touch()'s, while touching_
-    bool touching_ = false;
+    PadInputs touched_{};      // touch()'s, once it has been used
+    bool touch_used_ = false;  // (then there for good, at rest too: a push kept, or a button that stays on, is for when no finger is down)
     bool started_ = false;
     bool rumble_on_ = true;
     uint32_t rumble_paused_ = 0;  // pause_rumble(true)s not yet undone (the menu, and on iPadOS the app away, can overlap)
+    mutable std::array<std::atomic<bool>, kPorts> pad_there_{};  // pad_state found a controller at its last look
     mutable std::array<std::atomic<uint16_t>, kPorts> pad_held_{};  // the controller's digital buttons last read (map_pad's held)
     // hold_until_released: what still waits to be let go, the buttons' bits
     // and above them (16 up) the analog buttons' and triggers'.
@@ -223,7 +236,7 @@ private:
     PadState pad_state(uint32_t port) const;               // the port's controller alone (not connected: none)
     void add_turning(uint32_t port, bool wanted, PadState& s) const;
     void listen_to_gyro(::SDL_Gamepad* pad) const;         // its readings on or off, as the setting is
-    void forget_buttons(uint32_t port);                    // what was held or kept on there, as another controller takes it
+    void forget_buttons(uint32_t port) const;              // what was held or kept on there, as another controller takes it
     PadState mouse_and_keys() const;
     void keep_and_repeat(uint32_t port, PadState& s) const;
     struct Response {
@@ -253,6 +266,26 @@ private:
     mutable float mouse_x_ = 0, mouse_y_ = 0;  // -1 to 1, y up
     mutable uint64_t mouse_at_ = 0;            // SDL's milliseconds
     void settle_mouse(uint64_t now) const;     // (with the mutex held)
+    // Short presses made one after the other, each long enough for the game to
+    // see at 30 frames a second: the wheel's steps, a stroke's.
+    struct Taps {
+        uint64_t from = 0;
+        uint32_t count = 0;
+        void add(uint64_t now, uint32_t more);
+        bool down(uint64_t now) const;
+    };
+    // (These with the mutex held too.)
+    Taps wheel_[2], strokes_[4];               // up, down; and left, right
+    float wheel_rest_ = 0, stroke_x_ = 0, stroke_y_ = 0;
+    uint64_t stroke_at_ = 0;
+    std::array<uint64_t, 6> clicked_{};        // when each button went down (SDL's milliseconds), for one let go at once
+    mutable uint32_t mouse_wait_ = 0;          // buttons that wait to be let go
+    std::atomic<MouseUse> mouse_use_{MouseUse::Play};
+    bool mouse_invert_ = false;
+    float turned_ = 0;                         // the camera's, in the mouse's counts
+    uint64_t turn_taken_ = 0;
+    uint32_t mouse_down(uint64_t now) const;   // the buttons down, and the wheel's steps as kWheelUp and kWheelDown
+    void drop_mouse();                         // what it did, all but the buttons still held
     bool any_sdl_pad() const;  // a gamepad is open through SDL (Windows' XInput is read directly only when none is)
 };
 

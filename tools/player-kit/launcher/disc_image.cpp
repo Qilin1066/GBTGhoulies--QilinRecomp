@@ -345,7 +345,7 @@ std::expected<fs::path, std::string> place_with_room(const std::vector<fs::path>
     std::error_code work_error;
     const fs::path work_probe = build ? existing_parent(work, work_error) : fs::path{};
     std::uint64_t least = UINT64_MAX;  // of the places' needs, for the message
-    std::string blocked;
+    std::string blocked, where;        // where: those that could be used but for their room
     for (const fs::path& place : places) {
         std::error_code ec;
         // Check the nearest existing parent before making anything.
@@ -355,16 +355,18 @@ std::expected<fs::path, std::string> place_with_room(const std::vector<fs::path>
             continue;
         }
         const std::uint64_t wanted = build && need <= UINT64_MAX - build && same_drive(probe, work_probe) ? need + build : need;
-        least = std::min(least, wanted);
-        if (free_space(long_path(probe)) < wanted) continue;
+        if (free_space(long_path(probe)) < wanted) {
+            least = std::min(least, wanted);
+            where += (where.empty() ? "" : " or ") + show(place.root_name().empty() ? place : place.root_name());
+            continue;
+        }
         fs::create_directories(long_path(place), ec);
         if (!ec) return place;
         blocked = "Can't make the folder " + show(place) + ": " + ec.message() + ".";
     }
-    if (!blocked.empty()) return std::unexpected(blocked);
+    // (Room can be made; a drive that can't be written, the image's own perhaps, is no help to be told of.)
+    if (where.empty()) return std::unexpected(blocked);
     if (least > need) what += " and building the game";
-    std::string where;
-    for (const fs::path& place : places) where += (where.empty() ? "" : " or ") + show(place.root_name().empty() ? place : place.root_name());
     return std::unexpected(what + " needs about " + gigabytes(least) + " free on " + where + ". Make room and choose it again.");
 }
 
