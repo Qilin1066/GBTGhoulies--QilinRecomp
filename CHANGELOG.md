@@ -11,6 +11,44 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+## [0.54.0] - 2026-12-23
+
+New options that change how the game looks or plays are off, or neutral, until you turn them on.
+
+### Fixed
+
+- Characters' shadows no longer flicker, or change their flicker with movement, and have settings for softness, strength, resolution and distance.
+- At 60 frames a second and above, many things ran at the wrong speed (broken pieces, camera shakes, spinning keys, sparks, shaking free of a hold). They keep the console's speed at any frame rate; `frame_rate = original` is as it was.
+- FSR 3: a very busy scene could end the game with the graphics device lost.
+- Saves: a save that can't be written (a full disk, a drive gone for a moment) is put back as it was, and said on the screen. An import that fails part way leaves nothing behind. "Copy the saves now" no longer deletes the copy chosen to go back to.
+- Launcher: "Remove" never takes your own disc, also after the download's folder was moved. An unpacked disc that lost files, or was removed half way, isn't taken for a whole one. A cut-off update puts the old version back.
+- Android: a disc folder you put on a card yourself isn't tidied away, a failed backup leaves the one before it, and a card that isn't ready yet doesn't lose the chosen image.
+- Controllers: buttons pressed for another program in front no longer change settings, open the menu or leave Cooper walking.
+- Conversions of numbers out of range follow the processor's rule in builds made with GCC 14.
+
+### Added
+
+- Settings menu: a new layout with common settings first, a dot at what you have changed, single settings put back to their default, Find by everyday words, explanations for the settings, and German, French, Spanish and Italian.
+- Comfort page: the menu and messages read aloud, marks over the ghouls, arrows for where sounds come from, the camera's distance and height, the damage taken and given, easier button scenes, and quicker screens between scenes.
+- The game plays straight from a disc image (.iso, .xiso), and no longer copies the disc's files into its data folder. Copies made by earlier versions are removed.
+- Saves are copied at the start when they have changed (the newest 30 are kept), and can be put back from the menu or the launcher.
+- Launcher: four more languages, read aloud with F2, saves taken in and put back, a look for newer versions if you want it, and plainer messages about antivirus programs, room and folders.
+- Android: on-screen controls that can be moved and sized, playing from an image without copying it, memory cards and drives, and Android TV.
+- Sound: a voices slider of its own, and all speakers used on four-speaker and 7.1 systems.
+- Texture packs: BC7 DDS files, and replacements read ahead of the room that needs them.
+- For developers: `--visit SCENE[/FRAMES],...` starts any scene in a hidden run on a hard disk of its own, `--press scene:...` times presses by its frames, and `QILIN_CHECK_UNIFORMS=1` checks what the renderer no longer compares.
+
+### Changed
+
+- Less work for the processor, less graphics memory (vertex memory is taken as it is needed), and shorter loading at the start.
+- `ghoulies.ini` edited while the game runs is taken up when you come back to its window.
+
+### Known
+
+- The first time a room or an effect is seen there can still be a short stutter.
+- One report, not yet explained, of an invisible picture when starting in full screen. If you see it, set `fullscreen = off` in `ghoulies.ini`, or start with `--windowed`.
+- The macOS, iPhone, iPad and Android changes were built and checked, but not played on real devices. The translations haven't been read by native speakers.
+
 ## [0.53.2] - 2026-12-21
 
 - Add support for the Europe/Australia and Japan/Asia retail releases alongside the USA release.
