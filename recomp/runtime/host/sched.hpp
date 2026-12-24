@@ -60,9 +60,9 @@ void precise_wait_until(Clock::time_point t);
 // `least` to 2 ms, taken at once when longer and over some 16 waits when shorter.
 std::chrono::microseconds next_spin(std::chrono::microseconds was, std::chrono::microseconds late, std::chrono::microseconds least);
 // Windows: that spin follows the timer's lateness, as it does elsewhere,
-// rather than being 2 ms whatever happens. For a computer on its battery or
-// a window in the background, with a limit set for it (frame_pacing). A
-// timer suddenly later than it has been ends that one frame late.
+// rather than being 2 ms whatever happens: always but with the console's own
+// frame rate (frame_pacing). A timer suddenly later than it has been ends
+// that one frame late.
 void spare_processor(bool spare);
 // Windows: the process at above-normal priority (QILIN_PRIORITY=normal
 // leaves it), so a busy machine's other programs (a build, say) don't take

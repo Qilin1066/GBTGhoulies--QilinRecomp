@@ -80,7 +80,12 @@ final class Voice {
             speakWaiting();
             return;
         }
+        letGo();
+    }
+
+    private void letGo() {
         ++start;
+        ready = false;
         waiting.clear();
         notBefore = SystemClock.elapsedRealtime() + PAUSE;
         if (engine != null) engine.shutdown();
@@ -95,7 +100,10 @@ final class Voice {
             // Without a voice for it the player's own reads: better than silence.
             if (engine.isLanguageAvailable(wanted) >= TextToSpeech.LANG_AVAILABLE) engine.setLanguage(wanted);
             engine.setSpeechRate(words.rate / 100f * own / 100f);
-            engine.speak(words.text, TextToSpeech.QUEUE_ADD, null, "qilin");
+            if (engine.speak(words.text, TextToSpeech.QUEUE_ADD, null, "qilin") == TextToSpeech.ERROR) {
+                letGo();  // (updated or ended while the game runs: it would take no word any more)
+                return;
+            }
         }
     }
 

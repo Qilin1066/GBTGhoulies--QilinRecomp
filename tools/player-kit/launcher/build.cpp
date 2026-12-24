@@ -107,19 +107,36 @@ FileDigests::FileDigests(fs::path file, bool reuse) : file_(std::move(file)), re
     }
 }
 
-std::expected<std::string, std::string> FileDigests::digest(const fs::path& path, const std::atomic<bool>* cancel) {
+std::expected<std::string, std::string> FileDigests::digest(const fs::path& path, const std::atomic<bool>* cancel, std::atomic<std::uint64_t>* read) {
     std::error_code ec;
+    const auto known = [&](const std::string& digest) {
+        if (const auto size = read ? fs::file_size(long_path(path), ec) : 0; read && !ec) *read += size;
+        return digest;
+    };
     const auto absolute = fs::absolute(path, ec);
     const auto before = ec ? std::nullopt : file_stamp(path);
     const std::string key = before ? show(absolute) + "|" + before->key : std::string();
+    // Where the drive keeps no change time (FAT, some network drives): for as long as this object lasts,
+    // a build, its size and write time. The next start reads it again whatever they say, so what
+    // hid behind them only means another build then.
+    const auto size = before || ec ? 0 : fs::file_size(long_path(path), ec);
+    const auto written = before || ec ? fs::file_time_type{} : fs::last_write_time(long_path(path), ec);
+    std::string plain;
+    if (!before && !ec) plain = show(absolute) + "|" + std::to_string(size) + "|" + file_timestamp(written.time_since_epoch());
+    if (const auto it = this_run_.find(plain); it != this_run_.end()) return known(it->second);
     if (!key.empty() && key.find('\n') == std::string::npos) {
-        if (const auto it = used_.find(key); it != used_.end()) return it->second;
+        if (const auto it = used_.find(key); it != used_.end()) return known(it->second);
         if (const auto it = known_.find(key); reuse_ && it != known_.end()) {
             used_.emplace(key, it->second);
-            return it->second;
+            return known(it->second);
         }
     }
-    auto digest = sha256_file(path, cancel);
+    auto digest = sha256_file(path, cancel, read);
+    if (digest && !plain.empty() && written + std::chrono::seconds(4) < fs::file_time_type::clock::now()) {
+        std::error_code gone;
+        if (fs::file_size(long_path(path), gone) == size && !gone && fs::last_write_time(long_path(path), gone) == written && !gone)
+            this_run_.emplace(plain, *digest);
+    }
     if (!digest || key.empty() || key.find('\n') != std::string::npos) return digest;
     const auto now = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
     const auto after = file_stamp(path);
@@ -163,7 +180,7 @@ std::expected<std::string, std::string> build_input_identity(const fs::path& inp
         fingerprint.add(digest);
     };
     const auto add_file = [&](std::string_view name, const fs::path& path) -> std::expected<void, std::string> {
-        const auto digest = digests ? digests->digest(path, cancel) : sha256_file(path, cancel, read);
+        const auto digest = digests ? digests->digest(path, cancel, read) : sha256_file(path, cancel, read);
         if (!digest) return std::unexpected(digest.error());
         add_digest(name, *digest);
         return {};
@@ -199,6 +216,8 @@ std::expected<std::string, std::string> build_input_identity(const fs::path& inp
     }
     return fingerprint.hex();
 }
+
+std::string_view launcher_version() { return QILIN_LAUNCHER_VERSION; }
 
 namespace {
 
@@ -1078,6 +1097,8 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
     progress.done = 0;
     progress.total = 0;
     progress.cached = 0;
+    progress.check_bytes = 0;
+    progress.check_total = 0;
     progress.compile_bytes = 0;
     progress.compiled_bytes = 0;
     progress.compiler_ms = 0;
@@ -1124,7 +1145,8 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
     if (!identity) return failed(identity.error());
     log.line("Kit: " + *identity);
     FileDigests digests(kit.user / "input-hashes.txt", false);
-    const auto input_identity = build_input_identity(input, &cancel, &digests);
+    if (fs::is_directory(long_path(input), ec)) progress.check_total = folder_size(input);
+    const auto input_identity = build_input_identity(input, &cancel, &digests, &progress.check_bytes);
     if (cancel) return stopped();
     if (!input_identity) return failed(unreadable_input(kit, input_identity.error()));
 
@@ -1237,6 +1259,10 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
     progress.stage = Stage::Linking;
     const std::int64_t link_start = awake_ms();
     const fs::path linked = work / "obj" / from_utf8(kit.exe);  // moved to work/<exe> below
+    // A build stopped while a slow drive took its game: that file is let go first.
+    static std::shared_future<void> still_writing;  // (one build at a time)
+    while (still_writing.valid() && still_writing.wait_for(std::chrono::milliseconds(50)) != std::future_status::ready)
+        if (cancel) return stopped();
     settled([&] {
         ec.clear();
         fs::remove(long_path(linked), ec);
@@ -1275,7 +1301,10 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
     if (!executable_identity) return failed(executable_identity.error());
 
     // Stage beside the old one and swap: a failure leaves the old game working.
-    settle_on_disk(linked);  // (before built-with.txt vouches for it)
+    const Settling settling = settle_on_disk(linked, 0, &cancel);  // (before built-with.txt vouches for it)
+    still_writing = settling.writing;
+    if (cancel) return stopped();
+    if (!settling.failed.empty()) return failed("Can't write " + show(linked) + ". Is the drive full or read-only?");
     const fs::path game = kit.game_exe();
     const bool had_game = fs::exists(long_path(game), ec);
     if (ec) return failed("Can't check " + show(game) + ": " + ec.message() + ".");

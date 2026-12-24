@@ -58,6 +58,10 @@ public:
     bool draw(const Kit& kit, const std::filesystem::path& disc);
     // A check, build or install is running.
     bool busy() const { return task_ != Task::None; }
+    // A build or install is (busy() is a look for devices too).
+    bool working() const { return task_ == Task::Building || task_ == Task::Reinstalling; }
+    // The window has the focus again: Xcode may be there now, or an Apple ID in it.
+    void look_again();
     // The window is closing: stop what runs, Apple's tools with it, and wait for it.
     void stop();
 
@@ -79,11 +83,12 @@ public:
         std::vector<std::string> entitlements;
         std::string entitlements_setting;
         bool entitlements_required = false;
+        int oldest_ios = 0;           // the oldest iOS the kit's app runs on (0: not known)
     };
 
 private:
     enum class Task { None, Checking, Devices, Building, Reinstalling };
-    enum class Step { Idle, Compiling, Archiving, Signing, Installing, CheckingFiles, Copying, VerifyingFiles, Done };
+    enum class Step { Idle, Preparing, Compiling, Archiving, Signing, Installing, CheckingFiles, Copying, VerifyingFiles, Done };
 
     bool open_ = false;
     bool check_due_ = false;  // opened: everything is to be checked as soon as nothing runs
@@ -91,6 +96,7 @@ private:
     std::atomic<Task> task_{Task::None};
     std::atomic<bool> cancel_{false};
     std::thread worker_;
+    std::atomic<bool> devices_due_{false};          // a build failed: the device may be gone
     std::atomic<std::int64_t> devices_checked_{0};  // steady clock, milliseconds: devices are looked for again every few seconds
 
     std::mutex mutex_;  // guards what follows
@@ -112,7 +118,7 @@ private:
     void run(const Kit& kit, Task task);
     void check(const Kit& kit, bool devices_only);
     void build(const Kit& kit, bool reinstall);
-    void draw_checks(const Kit& kit, const Checked& c, const std::string& team, const std::string& device, bool idle);
+    void draw_checks(const Kit& kit, const Checked& c, const std::string& team, const std::string& device, bool settled);
     void draw_progress(const Kit& kit);
 };
 

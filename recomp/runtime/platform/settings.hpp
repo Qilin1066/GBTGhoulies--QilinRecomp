@@ -119,6 +119,14 @@ struct Settings {
     // The frame rate counter, top left (F3 switches it): frames a second, the
     // 1% and 0.1% lows, the worst frame and a graph of the last four seconds.
     bool performance_overlay = false;
+    // The game waits for its last frame to be on its way before it looks at the
+    // controls, where frames pile up before the display or the graphics card
+    // (gfx/short_queue.hpp): less lag still, and less slack. low_latency holds
+    // with it. Not with `original`.
+    bool shortest_delay = false;
+    // The graphics card that draws, by its name (gfx/card_choice.hpp), from the
+    // next start; empty: the best one, which draws too where this one can't.
+    std::string graphics_card;
     uint32_t draw_distance = 1;  // camera far plane and frustum
     uint32_t view_width = 100;   // percent of the game's own view in play, 100-150, on shapes other than 4:3 (host/aspect.cpp)
     uint32_t anisotropy = 1;           // texture filtering: 1 (the console's), 2, 4, 8 or 16
@@ -167,6 +175,10 @@ struct Settings {
 #else
     bool pause_unfocused = false;
 #endif
+    // ... and when the computer slept, or its screen went dark: a fight went on
+    // before anyone had taken up the controller again. (On a phone that is
+    // the app out of the front, pause_unfocused's.)
+    bool pause_asleep = true;
     // A phone or tablet that is too hot (phone.hpp): at most 30 frames a
     // second until it has cooled down.
     bool cool_when_hot = false;
@@ -236,6 +248,7 @@ struct Settings {
     // (host/comfort.cpp); as they are here, it plays as it was made.
     uint32_t game_speed = 100;         // 50-100 percent, while the player is in control
     uint32_t damage_taken = 100;       // 0-100 percent of what a hit takes from the player
+    uint32_t defeat_help = 0;          // 0-50 percent less from each hit for every defeat in this part of the story (host/comfort.cpp, damage_share)
     uint32_t damage_dealt = 100;       // 100-300 percent of what a hit takes from a ghoul
     uint32_t reaper_time = 100;        // 100-1000: how long the Grim Reaper's countdown lasts, in percent
     uint32_t message_time = 100;       // 100-400: the same for messages that close by themselves
@@ -254,12 +267,17 @@ struct Settings {
     bool show_health = false;          // the health stays on the screen
     bool show_hud = true;              // the health, score and countdowns are drawn at all
     bool mark_ghouls = false;          // an arrow over each ghoul in view
+    // How much health the ghouls in view have left, a bar over each: never, over those that lost some, or over all.
+    enum class GhoulHealth : uint8_t { Off, Hurt, Always } ghoul_health = GhoulHealth::Off;
+    bool room_rules = false;           // what a locked room asks, in words, and what is left of it (host/room_rules.cpp)
     // An arrow to what the scene waits for (host/way.cpp): never, once nothing
     // has moved on for a minute, or always.
     enum class ShowWay : uint8_t { Off, Stuck, Always } show_way = ShowWay::Off;
     bool show_book = false;            // an arrow to the scene's bonus book while it isn't found (host/books.cpp)
     bool fight_auto = false;           // Cooper hits the ghouls in reach by himself (host/fight_nearest.cpp)
     bool play_as_amber = false;        // the story played as Amber, from the next scene on (host/play_as.cpp)
+    bool other_ghouls = false;         // other ghouls in the story's rooms, from the room after the next on (host/other_ghouls.cpp),
+    uint32_t mansion = 1;              // ... by this number, 1-999: the same number, the same ghouls
     bool show_sounds = false;          // sounds out of view marked at the screen's edge
     bool name_sounds = false;          // ... with the name of who makes them
     bool rumble_sounds = false;        // a foe heard out of view gives a pulse on its side of the controller

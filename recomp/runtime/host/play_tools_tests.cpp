@@ -1146,6 +1146,36 @@ void goals_file() {
           chapters_done("ghoulies_chapter5_scene13_3book") == 5 && chapters_done("") == 0 && chapters_done("ghoulies_challenges_discodivas") == 0);
 }
 
+// What a room asks: a rule of each kind, its number as 0xD0F20 has it, and the order.
+void rooms_rules() {
+    constexpr uint32_t list = 0x2C000, first = list + 0x40, step = 0x88, counts = 0x512B78;
+    const auto clear = [] { for (uint32_t a = counts; a < counts + 6 * 0x3A24; a += 4) set(a, 0); };
+    clear();
+    const auto asked = [&](std::vector<std::array<uint32_t, 3>> of) {
+        rt::st16(mem(), list, step, 0), set(list + 4, first), set(list + 8, first + uint32_t(of.size()) * step);
+        for (uint32_t k = 0; k < of.size(); ++k) set(first + k * step, of[k][0]), set(first + k * step + 0x18, of[k][1]), set(first + k * step + 0x1C, of[k][2]);
+        set(0x5064E0, list);
+        return host::room_rules(mem());
+    };
+    const auto seconds = [](float s) { return std::bit_cast<uint32_t>(s); };
+    set(0x5064D8, 2), set(0x50653C, 0);
+    CHECK(asked({{0, 0, 0}}).empty());  // (the signs still fly to their places)
+    set(0x5064D8, 3);
+    set(counts + 4 * 60, 3), set(counts + 4 * 52, 9);                                          // three zombies, nine skeletons
+    using Rule = qilin::RoomRule;
+    CHECK(asked({{3, 5, 60}, {18, 52, 8}, {2, 37, 0}}) == std::vector<Rule>({{3, 2, 60}, {18, 0, 52}, {2, -1, 37}}));
+    CHECK(asked({{4, seconds(29.9f), 0}, {5, seconds(-0.1f), 0}, {6, 0, 0}, {1, 0, 0}}) == std::vector<Rule>({{5, 0, 0}, {1, -1, 0}, {4, 29, 0}}));  // what opens the doors first
+    // Of any kind: whoever beat them, but not the player's own defeats; and the blows, Cooper's and Amber's.
+    set(counts + 0xF4 * 4, 4), set(counts + 0xF4 * 60, 1), set(counts + 0xF4 * 60 + 4 * 4, 1), set(counts + 0xF4 * 23, 2);
+    set(counts + 5 * 0x3A24 + 0xF4 * 4, 3), set(counts + 5 * 0x3A24 + 0xF4 * 14, 1);
+    CHECK(asked({{14, 10, 0}, {16, 9, 0}, {16, 2, 0}}) == std::vector<Rule>({{14, 4, 0}, {16, 5, 0}, {16, 0, 0}}));
+    set(0x50653C, 1);  // as good as won: nothing is forbidden any more
+    CHECK(asked({{0, 0, 0}, {9, 0, 0}, {11, 0, 0}, {8, 60, 0}}) == std::vector<Rule>({{0, -1, 0}}));
+    set(0x50653C, 0), set(0x5064E0, 0), set(0x5064D8, 0), clear();
+    CHECK(host::room_rules(mem()).empty());
+    CHECK(room_rule_words({8, -1, 0}) != room_rule_words({8, -1, 60}) && !room_rule_words({kRoomRuleKinds, 0, 0}));
+}
+
 void goal_rules() {
     GoalScenes scenes;
     GoalsKept kept;
@@ -1727,6 +1757,7 @@ int main() {
     clock_in_play(folder);
     goals_file();
     goal_rules();
+    rooms_rules();
     goals_in_play(folder);
     run_rules();
     runs_file();

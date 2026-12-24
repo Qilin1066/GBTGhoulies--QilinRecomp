@@ -17,9 +17,11 @@
 #include <iterator>
 #include <memory>
 #include <optional>
+#include <random>
 #include <string_view>
 #include <utility>
 
+#include "device_lost.hpp"
 #include "gfx.hpp"
 #include "goals.hpp"
 #include "imgui.h"
@@ -209,7 +211,9 @@ void turn_quarter(ImDrawData& data) {
 }
 
 void check_vk(VkResult r) {
-    if (r != VK_SUCCESS) std::fprintf(stderr, "qilin: Vulkan error %d in the settings menu\n", int(r));
+    if (r == VK_SUCCESS) return;
+    std::fprintf(stderr, "qilin: Vulkan error %d in the settings menu\n", int(r));
+    gfx::overlay_failed(int(r));
 }
 
 #if defined(__ANDROID__)
@@ -394,22 +398,7 @@ Menu::Menu(platform::Window& window, gfx::Renderer& renderer, platform::Settings
     // Every controller works the menu, not only the first one SDL lists
     // (which can be a virtual pad, or a wheel's base).
     ImGui_ImplSDL3_SetGamepadMode(ImGui_ImplSDL3_GamepadMode_AutoAll);
-    g_format = VkFormat(o.format);
-    ImGui_ImplVulkan_InitInfo info{};
-    info.ApiVersion = VK_API_VERSION_1_3;
-    info.Instance = static_cast<VkInstance>(o.instance);
-    info.PhysicalDevice = static_cast<VkPhysicalDevice>(o.physical_device);
-    info.Device = static_cast<VkDevice>(o.device);
-    info.QueueFamily = o.queue_family;
-    info.Queue = static_cast<VkQueue>(o.queue);
-    info.DescriptorPoolSize = IMGUI_IMPL_VULKAN_MINIMUM_SAMPLED_IMAGE_POOL_SIZE;
-    info.MinImageCount = std::max<uint32_t>(2, o.min_images);
-    info.ImageCount = std::max(info.MinImageCount, o.images);
-    info.UseDynamicRendering = true;
-    info.PipelineInfoMain = pipeline_info();
-    info.CheckVkResultFn = check_vk;
-    if (!ImGui_ImplVulkan_Init(&info)) return;
-    vulkan_backend_ = true;
+    if (!start_drawing(o)) return;
     ok_ = true;
     // (Longer with only the keyboard, whose keys are still wanted when the title comes.)
     hint_until_ = SDL_GetTicks() + reading_ms(input_ && !input_->first_pad() ? 20000 : 10000);
@@ -433,6 +422,49 @@ Menu::Menu(platform::Window& window, gfx::Renderer& renderer, platform::Settings
                     {std::to_string(s_.lines_refused)}));
     else if (o.software)  // (a driver that isn't there: only the log said why the game crawls)
         banner(T("The processor draws the game, which is slow: no graphics card's driver was found. The log says what there is."));
+}
+
+bool Menu::start_drawing(const gfx::Overlay& o) {
+    g_format = VkFormat(o.format);
+    ImGui_ImplVulkan_InitInfo info{};
+    info.ApiVersion = VK_API_VERSION_1_3;
+    info.Instance = static_cast<VkInstance>(o.instance);
+    info.PhysicalDevice = static_cast<VkPhysicalDevice>(o.physical_device);
+    info.Device = static_cast<VkDevice>(o.device);
+    info.QueueFamily = o.queue_family;
+    info.Queue = static_cast<VkQueue>(o.queue);
+    info.DescriptorPoolSize = IMGUI_IMPL_VULKAN_MINIMUM_SAMPLED_IMAGE_POOL_SIZE;
+    info.MinImageCount = std::max<uint32_t>(2, o.min_images);
+    info.ImageCount = std::max(info.MinImageCount, o.images);
+    info.UseDynamicRendering = true;
+    info.PipelineInfoMain = pipeline_info();
+    info.CheckVkResultFn = check_vk;
+    vulkan_backend_ = ImGui_ImplVulkan_Init(&info);
+    return vulkan_backend_;
+}
+
+// ImGui's textures are made again from its own copy of their texels: its
+// backend marks them as wanted as it lets them go.
+void Menu::let_go() {
+    if (!ok_ || gone_) return;
+    renderer_.set_overlay({});
+    renderer_.finish_overlay();
+    drawing_ = textures_waiting_ = false;
+    if (vulkan_backend_) ImGui_ImplVulkan_Shutdown();
+    vulkan_backend_ = false;
+    gone_ = true;
+}
+bool Menu::take_up() {
+    gfx::Overlay o;
+    if (!gone_ || !renderer_.overlay(o) || !start_drawing(o)) return false;
+    gone_ = false;
+    return true;
+}
+void Menu::card_back(bool another) {
+    const char* const said = another ? T("The graphics card stopped or is gone: another one draws now, and the game goes on where it was.")
+                                     : T("The graphics card stopped and was started again: the game goes on where it was. If it happens often, update its driver.");
+    if (s_.pause_asleep && !open_) pause_for(said);
+    else banner(said);
 }
 
 Menu::~Menu() {
@@ -470,7 +502,11 @@ void Menu::phone(int32_t what) {
     switch (platform::PhoneEvent(what)) {
         case platform::PhoneEvent::Pause: pause_for(T("Paused.")); break;
         case platform::PhoneEvent::Call:
+#if defined(QILIN_IOS)
+            if (s_.pause_phone) pause_for(T("Paused: a call, an alarm or another app took the sound."));  // (which, it doesn't say)
+#else
             if (s_.pause_phone) pause_for(T("Paused: a call."));
+#endif
             break;
         case platform::PhoneEvent::Headphones:
             if (s_.pause_phone) pause_for(T("Paused: the headphones were unplugged."));
@@ -603,11 +639,11 @@ bool Menu::handle(const SDL_Event& e) {
     }
     // Or the next of the mouse's buttons (not a finger's touch, which the
     // system gives as the mouse's too: that works the menu).
-    if (capture_ >= 0 && e.type == SDL_EVENT_MOUSE_BUTTON_DOWN && e.button.which != SDL_TOUCH_MOUSEID) {
+    if (capture_ >= 0 && e.type == SDL_EVENT_MOUSE_BUTTON_DOWN && !platform::Input::on_the_screen(e.button.which)) {
         if (const char* name = platform::mouse_button_name(e.button.button)) bind_key(name);
         return true;
     }
-    if (capture_ >= 0 && e.type == SDL_EVENT_MOUSE_WHEEL && e.wheel.which != SDL_TOUCH_MOUSEID && e.wheel.y != 0) {
+    if (capture_ >= 0 && e.type == SDL_EVENT_MOUSE_WHEEL && !platform::Input::on_the_screen(e.wheel.which) && e.wheel.y != 0) {
         bind_key(platform::mouse_button_name((e.wheel.y > 0) != (e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED) ? platform::kWheelUp : platform::kWheelDown));
         return true;
     }
@@ -796,7 +832,7 @@ void Menu::see_player(const SDL_Event& e) {
             if (e.key.scancode == SDL_SCANCODE_AC_BACK) break;  // Android's Back, which opens the menu: no keyboard
             if (const char* name = SDL_GetScancodeName(e.key.scancode); name && !platform::key_reserved(name)) played_with_ = PlayedWith::Keyboard;
             break;
-        case SDL_EVENT_MOUSE_BUTTON_DOWN: played_with_ = e.button.which == SDL_TOUCH_MOUSEID ? PlayedWith::Touch : PlayedWith::Keyboard; break;
+        case SDL_EVENT_MOUSE_BUTTON_DOWN: played_with_ = platform::Input::on_the_screen(e.button.which) ? PlayedWith::Touch : PlayedWith::Keyboard; break;
         case SDL_EVENT_FINGER_DOWN: if (touch_wanted()) played_with_ = PlayedWith::Touch; break;
         case SDL_EVENT_GAMEPAD_BUTTON_DOWN: pad(e.gbutton.which); break;
         case SDL_EVENT_GAMEPAD_AXIS_MOTION: if (std::abs(int(e.gaxis.value)) > 16000) pad(e.gaxis.which); break;
@@ -997,11 +1033,15 @@ void Menu::toggle() {
     ImGui::GetIO().ClearInputMouse();
 }
 
-// The menu opened for the player (pause_unfocused, pause_controller_lost).
+// The menu opened for the player (pause_unfocused, pause_asleep, pause_controller_lost).
 void Menu::pause_for(const char* why) {
     if (!ok_ || open_) return;
     toggle();
     note_ = why;
+}
+
+void Menu::computer_slept() {
+    if (s_.pause_asleep) pause_for(T("Paused: the computer slept, or its screen went dark."));
 }
 
 void Menu::close() {
@@ -1038,7 +1078,7 @@ void Menu::tick() {
     window_.keep_pointer(open_ && !peek_);
     window_.hold_mouse((s_.mouse_stick || mouse_turns_camera(s_) || mouse_works_menus(s_)) && !open_ && ok_ && (SDL_GetWindowFlags(window_.sdl()) & SDL_WINDOW_INPUT_FOCUS));
     menu_imgui::g_state.lang = menu_lang(s_.menu_language, s_.language);
-    if (!ok_) return;
+    if (!ok_ || gone_) return;
     if (open_ && input_) input_->keep_rumbling();  // (Try it's end)
     // A screen plugged in or out, or the window dragged to another, with the
     // menu open: the list was the old one, and a choice from it another screen.
@@ -1065,7 +1105,7 @@ void Menu::tick() {
         for (const NamedControl& n : named_)
             if (const std::string own = own_words(n.control); !own.empty()) named += (named.empty() ? "" : "\n") + n.words + (menu_imgui::g_state.lang == Lang::French ? "\xc2\xa0: " : ": ") + own;
     const bool photo = !open_ && photo_words_;
-    const bool timed = !open_ && (!clock_.empty() || medal_.kind != MedalInReach::kNone || !run_.played.empty());
+    const bool timed = !open_ && ((s_.room_rules && !rules_.empty()) || !clock_.empty() || medal_.kind != MedalInReach::kNone || !run_.played.empty());
     const bool touch = touch_wanted();
     if (!touch) let_touch_go();  // (a controller connected with a finger on them)
     if (!open_ && !hint && !counter && !prompt && !fast && !marks && !ghouls && !way && !photo && named.empty() && !timed && !touch) {
@@ -1191,6 +1231,9 @@ void Menu::banner(std::string text, const std::string& also) {
 }
 
 bool Menu::banner_up() const { return SDL_GetTicks() < banner_until_; }
+void Menu::turned_off(const char* setting) {
+    banner(fill(T("{0} is off: the graphics card can't do it or has no memory left for it. A lower render resolution (the menu's Display page) needs less."), {T(setting)}));
+}
 void Menu::goal_reached(const char* name) { banner(fill(T("Goal reached: {0}"), {T(name)})); }
 void Menu::goals_known(uint32_t count) { banner(fill(T("Goals reached already: {0}. The list is on the menu's Extras page."), {std::to_string(count)})); }
 
@@ -1267,6 +1310,9 @@ std::string Menu::start_hint() const {
     if (input_ && !input_->first_pad() && !direct_count() && !walk.empty() && !s_.keys[kCtlStart].empty() && !s_.keys[kCtlA].empty()) {
         std::string words = fill(T("Without a controller: {0} is Start, {1} is A, {2} walk. F1 or Esc: settings"),
                                  {key_label(s_.keys[kCtlStart].front()), key_label(s_.keys[kCtlA].front()), walk});
+        // (A laptop often has no number pad: its player walked into the first fight and couldn't hit.)
+        if (!s_.mouse_stick && !plays_with_mouse(s_) && std::ranges::any_of(s_.keys[kCtlRightStickUp], [](const std::string& k) { return k.starts_with("Keypad "); }))
+            words += "\n" + std::string(T("Fighting is on the number pad. Without one: \"Keys without a number pad\" on the settings' Controls page."));
         if (const std::string name = unknown_pad(); !name.empty()) words += "\n" + fill(T(kUnknownPad), {name});
         return words;
     }
@@ -1320,8 +1366,17 @@ void Menu::draw_photo_words() {
     ImGui::End();
 }
 
-// The scene's clock with the best time under it, or the medal in reach, and the run's times: where
-// it goes and its words. Bottom left: the game's own numbers are along the
+std::string Menu::rule_words(const RoomRule& rule) const {
+    std::string number = std::to_string(rule.number);
+    if (room_rule_timed(rule)) {
+        const int32_t seconds = std::max(rule.number, 0);
+        number = std::to_string(seconds / 60) + (seconds % 60 < 10 ? ":0" : ":") + std::to_string(seconds % 60);
+    }
+    return fill(T(room_rule_words(rule)), {number, T(ghoul_name(rule.ghoul))});
+}
+
+// What the room asks (room_rules), the scene's clock with the best time under it, or the medal in reach,
+// and the run's times: where it goes and its words. Bottom left: the game's own numbers are along the
 // top, and the gauge of what Cooper holds is bottom right.
 void Menu::place_clock() {
     clock_lines_.assign({clock_, std::string()});
@@ -1343,6 +1398,19 @@ void Menu::place_clock() {
         clock_lines_.push_back(fill(T("Real time {0}"), {run_.real}));
     }
     std::erase(clock_lines_, std::string());
+    rule_lines_ = 0;
+    if (s_.room_rules) {  // (a long one on a narrow window or in large letters goes on in the next line)
+        const float room = ImGui::GetMainViewport()->WorkSize.x * 0.6f;
+        for (const RoomRule& rule : rules_) {
+            const std::string words = rule_words(rule);
+            const char *at = words.c_str(), *const end = at + words.size();
+            while (at < end) {
+                const char* to = std::max(ImGui::GetFont()->CalcWordWrapPosition(ImGui::GetFontSize(), at, end, room), at + 1);
+                clock_lines_.insert(clock_lines_.begin() + ptrdiff_t(rule_lines_++), std::string(at, to));
+                for (at = to; at < end && *at == ' ';) ++at;
+            }
+        }
+    }
     float wide = 0;
     for (const std::string& line : clock_lines_) wide = std::max(wide, ImGui::CalcTextSize(line.c_str()).x);
     const ImVec2 pad = ImGui::GetStyle().WindowPadding;
@@ -1358,7 +1426,7 @@ void Menu::draw_clock() {
     const ImVec2 at(clock_box_[0], clock_box_[1]), end(at.x + clock_box_[2], at.y + clock_box_[3]), pad = ImGui::GetStyle().WindowPadding;
     dl->AddRectFilled(at, end, ImGui::GetColorU32(ImGuiCol_WindowBg, 0.5f), ImGui::GetStyle().WindowRounding);
     for (size_t k = 0; k < clock_lines_.size(); ++k)
-        dl->AddText(ImVec2(at.x + pad.x, at.y + pad.y + ImGui::GetTextLineHeightWithSpacing() * float(k)), ImGui::GetColorU32(k ? ImGuiCol_TextDisabled : ImGuiCol_Text),
+        dl->AddText(ImVec2(at.x + pad.x, at.y + pad.y + ImGui::GetTextLineHeightWithSpacing() * float(k)), ImGui::GetColorU32(k > rule_lines_ ? ImGuiCol_TextDisabled : ImGuiCol_Text),
                     clock_lines_[k].c_str());
 }
 
@@ -1502,15 +1570,23 @@ void Menu::draw_sound_marks() {
 
 // An arrow over each ghoul's head, pointing down at it, light with a dark
 // edge so it's seen on any picture; over the Grim Reaper a red one with a
-// second above it, told from the others by its shape too.
+// second above it, told from the others by its shape too. The health a ghoul
+// has left (ghoul_health) is a bar between the two: how much is told by its
+// length on a dark ground, not by a colour.
 void Menu::draw_ghoul_marks() {
     const ImGuiViewport* vp = ImGui::GetMainViewport();
     ImDrawList* dl = ImGui::GetBackgroundDrawList();
     const float r = std::max(9.0f, vp->Size.y * 0.02f), edge = std::max(2.0f, r * 0.2f);
     for (const GhoulMark& m : ghoul_marks_) {
-        const float high = r * (m.reaper ? 2.9f : 1.7f);  // (a head at the picture's top: still whole)
-        const float x = vp->Pos.x + vp->Size.x * m.x, y = std::max(vp->Pos.y + vp->Size.y * m.y, vp->Pos.y + high + edge);
-        for (int k = 0; k < (m.reaper ? 2 : 1); ++k) {
+        const bool bar = m.health >= 0;
+        const float above = bar ? r * 0.75f + edge : 0, high = above + (m.arrow ? r * (m.reaper ? 2.9f : 1.7f) : 0);  // (a head at the picture's top: still whole)
+        const float x = vp->Pos.x + vp->Size.x * m.x, bottom = std::max(vp->Pos.y + vp->Size.y * m.y, vp->Pos.y + high + edge), y = bottom - above;
+        if (bar) {
+            const float half = r * 2.2f, low = bottom - r * 0.2f, top = low - r * 0.55f;
+            dl->AddRectFilled(ImVec2(x - half - edge, top - edge), ImVec2(x + half + edge, low + edge), IM_COL32(15, 10, 15, 220), edge);
+            dl->AddRectFilled(ImVec2(x - half, top), ImVec2(x - half + std::max(2 * half * std::min(m.health, 1.0f), edge), low), IM_COL32(255, 190, 80, 245));
+        }
+        for (int k = 0; k < (!m.arrow ? 0 : m.reaper ? 2 : 1); ++k) {
             const float tip = y - r * 0.2f - float(k) * r * 1.2f;
             const ImVec2 a(x, tip), b(x - r, tip - r * 1.4f), c(x + r, tip - r * 1.4f);
             dl->AddTriangleFilled(a, b, c, m.reaper ? IM_COL32(255, 70, 50, 235) : IM_COL32(120, 255, 110, 235));
@@ -2108,6 +2184,9 @@ void Menu::display_page() {
     window_place_settings();
 #endif
     if (ImGui::Checkbox("Pause when another window takes the focus", &s_.pause_unfocused)) changed();
+#if !defined(QILIN_IOS) && !defined(__ANDROID__)
+    if (ImGui::Checkbox("Pause when the computer sleeps", &s_.pause_asleep)) changed();
+#endif
 
     ImGui::SeparatorText("Picture");
     {
@@ -2208,7 +2287,7 @@ void Menu::display_page() {
         percent("Glow around lights", s_.glow);
         remark("Shade and glow update when play resumes.");
     }
-    if (ImGui::Fold("Texture packs and graphics device", "display.texture_pack*,display.dump_textures")) {
+    if (ImGui::Fold("Texture packs and graphics device", "display.texture_pack*,display.dump_textures,display.graphics_card")) {
         if (ImGui::Checkbox("Texture packs", &s_.texture_packs)) changed();
         ImGui::SameLine();
         if (ImGui::Button("Reload")) reload_textures_ = true, note_ = T("Texture packs are read again when play resumes.");
@@ -2219,6 +2298,14 @@ void Menu::display_page() {
         aside("(larger ones are made smaller, to save graphics memory)");
         remark("(textures/load and textures/dump in the data folder: <width>x<height>_<hash>.png or .dds)");
         ImGui::TextDisabled("Graphics device: %s.", renderer_.device_name().c_str());
+        // Which of several draws. (One chosen that is gone is there to be changed too, or the screen said so at every start.)
+        if (const std::vector<std::string>& cards = renderer_.cards(); cards.size() > 1 || !s_.graphics_card.empty()) {
+            std::vector<std::pair<std::string, std::string>> choices = {{"", "The best one"}};
+            for (const std::string& card : cards) choices.emplace_back(card, card);
+            if (pick("Graphics card", &s_.graphics_card, choices, s_.graphics_card + " " + T("(can't be used now)"))) changed();
+            if (renderer_.config().gpu >= 0) remark("The option --gpu chooses the graphics card in this run, not this setting.");
+            else if (s_.graphics_card != renderer_.config().card) remark("The graphics card changes at the game's next start.");
+        }
     }
 }
 
@@ -2234,6 +2321,8 @@ void Menu::frame_rate_settings() {
     if (ImGui::offered(s_.vsync, "Adaptive vsync (a late frame at once, may tear)", "Vsync (off: the lowest latency, may tear)") &&
         ImGui::Checkbox("Adaptive vsync (a late frame at once, may tear)", &s_.adaptive_vsync)) changed();
     if (ImGui::Checkbox("Low latency (with vsync: at most one frame waiting)", &s_.low_latency)) changed();
+    if (ImGui::offered(s_.frame_rate != Rate::Original, "Shortest delay (sooner on the screen, may stutter more)", "Frame rate") &&
+        ImGui::Checkbox("Shortest delay (sooner on the screen, may stutter more)", &s_.shortest_delay)) changed();
     // `under`: a rate a little below the display's, for one that follows
     // the game's (at its own rate and above, vsync makes frames wait again).
     const auto limit = [&](const char* label, uint32_t* value, std::initializer_list<uint32_t> rates, uint32_t under = 0) {
@@ -2245,9 +2334,11 @@ void Menu::frame_rate_settings() {
         }
         if (pick(label, value, choices, std::to_string(*value))) changed();
     };
+    // (The limit counts the game's own frames: with one generated between each two the display gets twice as many.)
+    const bool between = s_.fsr3 != platform::Settings::Fsr3::Off && s_.fsr3_fg;
     if (ImGui::offered(s_.frame_rate == Rate::Display || s_.frame_rate == Rate::Unlimited, "Frame rate limit", "Frame rate"))
         limit("Frame rate limit", &s_.frame_limit, {0, 30, 40, 48, 60, 72, 75, 90, 100, 120, 144, 165, 200, 240},
-              hz >= 48 ? std::min(uint32_t(hz - hz * hz / 3600.0f), 500u) : 0);
+              hz >= 48 ? std::min(uint32_t(hz - hz * hz / 3600.0f), 500u) / (between ? 2 : 1) : 0);
     const bool above = s_.frame_rate != Rate::Original;  // (at 30 there's nothing to save)
     if (ImGui::offered(above, "Limit on battery", "Frame rate")) limit("Limit on battery", &s_.battery_limit, {0, 30, 40, 45, 60, 90, 120});
     if (ImGui::offered(above, "Limit in the background", "Frame rate")) {
@@ -2798,6 +2889,7 @@ void Menu::extras_page() {
     }
     same_line_if_fits(ImGui::CalcTextSize(T("Photo mode")).x + 2 * ImGui::GetStyle().FramePadding.x);
     if (ImGui::Button("Photo mode")) photo_asked_ = !photo_on_, close_asked_ = true;  // (on already: on with it)
+    if (ImGui::FoldedList("What this room asks")) rules_list();
     if (last_messages && ImGui::FoldedList("The game's last messages")) {
         const auto messages = last_messages();
         if (messages.empty()) remark("None since the game started.");
@@ -2805,6 +2897,18 @@ void Menu::extras_page() {
     }
     if (ImGui::Checkbox("Play the story as Amber", &s_.play_as_amber)) changed();
     if (s_.play_as_amber) aside(s_.frame_rate == platform::Settings::FrameRate::Original ? "(not at 30 frames a second, the original)" : "(from the next scene on)");
+    if (ImGui::Checkbox("Other ghouls in the rooms", &s_.other_ghouls)) changed();
+    if (s_.other_ghouls) {
+        aside(s_.frame_rate == platform::Settings::FrameRate::Original ? "(not at 30 frames a second, the original)" : "(from the room after the next on)");
+        int mansion = int(s_.mansion);
+        const auto pick = [&](int number) { s_.mansion = uint32_t(std::clamp(number, 1, 999)), changed(); };
+        if (ImGui::SliderInt("Number of the mansion", &mansion, 1, 999, "%d", ImGuiSliderFlags_AlwaysClamp)) pick(mansion);
+        if (ImGui::Button("One lower")) pick(int(s_.mansion) - 1);
+        same_line_if_fits(ImGui::CalcTextSize(T("One higher")).x + 2 * ImGui::GetStyle().FramePadding.x);
+        if (ImGui::Button("One higher")) pick(int(s_.mansion) + 1);
+        same_line_if_fits(ImGui::CalcTextSize(T("Roll a new number")).x + 2 * ImGui::GetStyle().FramePadding.x);
+        if (ImGui::Button("Roll a new number")) pick(1 + int(std::random_device()() % 999));
+    }
     ImGui::SeparatorText("Books and goals");
     if (ImGui::FoldedList("Bonus books found")) books_list();
     if (ImGui::Checkbox("Show the scene's bonus book", &s_.show_book)) changed();
@@ -2815,6 +2919,13 @@ void Menu::extras_page() {
     if (s_.scene_clock && scene_times) best_times();
     run_section();
     if (ImGui::Checkbox("Medal in reach in challenges", &s_.medal_in_reach)) changed();
+}
+
+// What the locked room the player is in asks, as the menu was opened.
+void Menu::rules_list() {
+    if (rules_.empty()) remark("Nothing now. A room asks something while its doors are locked.");
+    for (const RoomRule& rule : rules_) menu_imgui::Reading(rule_words(rule));
+    if (std::ranges::any_of(rules_, room_rule_forbids)) remark("Breaking a rule or running out of time brings the Grim Reaper.");
 }
 
 // The best time for each scene, and all of them forgotten.
@@ -3065,6 +3176,8 @@ void Menu::comfort_page() {
     ImGui::SeparatorText("Easier play");
     percent("Game speed in play", &s_.game_speed, 50, 100);
     percent("Damage from hits", &s_.damage_taken, 0, 100);
+    percent("Less damage after each defeat", &s_.defeat_help, 0, 50);
+    aside("(0%: as the console played it)");
     percent("Damage ghouls take", &s_.damage_dealt, 100, 300);
     percent("Grim Reaper's countdown", &s_.reaper_time, 100, 1000);
     aside("(higher: longer)");
@@ -3095,6 +3208,10 @@ void Menu::comfort_page() {
     if (ImGui::Checkbox("Keep the health on the screen", &s_.show_health)) changed();
     if (s_.show_health && !s_.show_hud) aside("(nothing to keep: \"Show health, score and countdowns\" is off)");
     if (ImGui::Checkbox("Mark the ghouls", &s_.mark_ghouls)) changed();
+    static const char* const kBars[] = {"Never", "Once they are hurt", "Always"};
+    int ghoul_health = int(s_.ghoul_health);
+    if (ImGui::Combo("Show the ghouls' health", &ghoul_health, kBars, 3)) s_.ghoul_health = platform::Settings::GhoulHealth(ghoul_health), changed();
+    if (ImGui::Checkbox("What a locked room asks, in words", &s_.room_rules)) changed();
     static const char* const kWays[] = {"Never", "When I am stuck for a minute", "Always"};
     int show_way = int(s_.show_way);
     if (ImGui::Combo("Show the way", &show_way, kWays, 3)) s_.show_way = platform::Settings::ShowWay(show_way), changed();

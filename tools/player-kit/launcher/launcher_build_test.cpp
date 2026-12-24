@@ -2066,6 +2066,18 @@ int main(int argc, char** argv) {
             fs::rename(sized, moved, ec);
             const Prepared found = prepare_input(ek, moved);
             CHECK(found.ok && found.input == fits.input);
+            // Another image in its old place has a folder of its own, and leaves that one alone.
+            put(sized, "xboximage other than it");
+            const Prepared newcomer = prepare_input(ek, sized);
+            CHECK(newcomer.ok && newcomer.input != found.input && fs::exists(found.input / "default.xbe", ec));
+            fs::remove(sized, ec);
+            // What an unpacking cut off left goes before the room is asked, also where there is none.
+            const fs::path cut = ek.discs() / ".extract-cut";
+            fs::create_directories(cut, ec);
+            put(cut / "stopped.txt", "stopped");
+            set_env("QILIN_FREE_SPACE_MB", "1");
+            CHECK(!prepare_input(ek, unsized).ok && !fs::exists(cut, ec));
+            set_env("QILIN_FREE_SPACE_MB", nullptr);
             fs::remove(moved, ec);
             fs::remove(unsized, ec);
         }

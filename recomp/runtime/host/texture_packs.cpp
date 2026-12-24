@@ -24,6 +24,7 @@
 #include <system_error>
 
 #include "../platform/file_store.hpp"
+#include "inflate.hpp"
 #include "path.hpp"
 
 namespace qilin::host {
@@ -102,6 +103,31 @@ size_t chain_texels(uint32_t w, uint32_t h, uint32_t levels) {
     return total;
 }
 
+// Whether a PNG's pixels unpack to about as many bytes as its header's picture
+// has (`raw`). The decoder unpacks all there are before it looks, up to 4 GB: a
+// 16x16 picture's file of a few MB could take that. Small ones can't hold much.
+bool png_unpacks(SDL_IOStream* in, uint64_t file, uint64_t raw) {
+    constexpr size_t kSmall = size_t{64} << 10;
+    std::vector<uint8_t> packed, plain;
+    for (uint64_t at = 8; at + 12 <= file;) {
+        uint8_t head[8];
+        if (SDL_SeekIO(in, static_cast<Sint64>(at), SDL_IO_SEEK_SET) < 0 || SDL_ReadIO(in, head, sizeof head) != sizeof head) return false;
+        const uint64_t length = uint32_t{head[0]} << 24 | uint32_t{head[1]} << 16 | uint32_t{head[2]} << 8 | head[3];
+        if (!std::memcmp(head + 4, "CgBI", 4)) return false;  // (Apple's own kind: unpacked another way, its colours in another order)
+        if (!std::memcmp(head + 4, "IEND", 4)) break;
+        if (!std::memcmp(head + 4, "IDAT", 4)) {
+            const size_t from = packed.size(), more = static_cast<size_t>(std::min(length, file - at - 8));
+            packed.resize(from + more);
+            if (more && SDL_ReadIO(in, packed.data() + from, more) != more) return false;
+        }
+        at += 12 + length;
+    }
+    if (packed.size() <= kSmall) return true;
+    // (Some files have a few zeros too many: twice as much is let through.)
+    plain.reserve(static_cast<size_t>(raw) + 2 * kSmall);
+    return Inflater().run(packed, plain, static_cast<size_t>(raw) * 2 + 2 * kSmall);
+}
+
 // `levels`: how many finish_rgba makes, whose room is taken with the texels'.
 bool load_png(const std::filesystem::path& file, bool levels, uint32_t& width, uint32_t& height, std::vector<uint32_t>& rgba,
               std::string& error) {
@@ -113,8 +139,8 @@ bool load_png(const std::filesystem::path& file, bool levels, uint32_t& width, u
     // (What's wrong said so a pack's author can mend it: the file's size, a
     // picture of another kind saved under a .png name, the picture's size.)
     const auto size = SDL_GetIOSize(stream.get());
-    if (size < 24) return error = "it's too short to be a PNG (" + std::to_string(std::max<Sint64>(size, 0)) + " bytes)", false;
-    uint8_t header[24];
+    if (size < 26) return error = "it's too short to be a PNG (" + std::to_string(std::max<Sint64>(size, 0)) + " bytes)", false;
+    uint8_t header[26];
     constexpr uint8_t signature[] = {137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 'I', 'H', 'D', 'R'};
     if (SDL_ReadIO(stream.get(), header, sizeof header) != sizeof header || std::memcmp(header, signature, sizeof signature))
         return error = "it isn't a PNG (another kind of picture with a .png name?)", false;
@@ -127,6 +153,10 @@ bool load_png(const std::filesystem::path& file, bool levels, uint32_t& width, u
     if (w > static_cast<uint32_t>(std::numeric_limits<int>::max() / 4) ||
         h > static_cast<uint32_t>(std::numeric_limits<int>::max()) || uint64_t{w} * h > rgba.max_size())
         return error = "PNG dimensions exceed the pixel buffer limits", false;
+    // (A row's bytes, by the bits of a channel and the channels of the picture's kind, and one before each.)
+    const uint32_t channels = header[25] == 2 ? 3 : header[25] == 4 ? 2 : header[25] == 6 ? 4 : 1;
+    if (!png_unpacks(stream.get(), static_cast<uint64_t>(size), h * ((uint64_t{w} * channels * std::min<uint32_t>(header[24], 16) + 7) / 8 + 1)))
+        return error = "it can't be decoded (damaged, cut short, or not the picture its first bytes say)", false;
     if (SDL_SeekIO(stream.get(), 0, SDL_IO_SEEK_SET) != 0) return error = SDL_GetError(), false;
     using Surface = std::unique_ptr<SDL_Surface, decltype(&SDL_DestroySurface)>;
     Surface loaded(SDL_LoadPNG_IO(stream.get(), false), SDL_DestroySurface);
@@ -165,15 +195,19 @@ std::string lower_ascii(std::string s) {
     return s;
 }
 
-// Every file under `folder` that may be of a pack, and what stopped the look, if anything did.
-std::vector<std::filesystem::path> pack_files(const std::filesystem::path& folder, std::error_code& ec) {
+// Every file under `folder` that may be of a pack, and what stopped the look, if
+// anything did. A link isn't followed: a pack's could name any file, on another computer too.
+std::vector<std::filesystem::path> pack_files(const std::filesystem::path& folder, std::error_code& ec, std::vector<std::filesystem::path>& links) {
     std::vector<std::filesystem::path> files;
-    ec.clear();
+    ec.clear(), links.clear();
     for (auto it = std::filesystem::recursive_directory_iterator(folder, std::filesystem::directory_options::skip_permission_denied, ec);
          !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
         std::error_code entry_error;
         const std::string lower = lower_ascii(qilin::utf8_path(it->path().filename()));
-        if (it->is_directory(entry_error)) {
+        if (it->is_symlink(entry_error)) {
+            it.disable_recursion_pending();
+            if (!lower.starts_with('.')) links.push_back(it->path());
+        } else if (it->is_directory(entry_error)) {
             // (".git", "__MACOSX" and the like hold no pictures.)
             if (lower.ends_with(".off") || lower.starts_with('.') || lower == "__macosx") it.disable_recursion_pending();
         } else if (it->is_regular_file(entry_error) && !lower.starts_with('.')) {
@@ -369,13 +403,25 @@ uint64_t pack_needs(const uint8_t (&head)[kPackHead], uint64_t file_bytes, bool 
         return needs ? file_bytes + (head[24] == 16 ? needs * 12 / 7 : needs) : 0;  // (16 bits a channel: twice as large until the end)
     }
     if (std::memcmp(head, "DDS ", 4)) return 0;
-    const uint32_t h = little(12), w = little(16), levels = little(28);
-    // Blocks taken as they are: the file and a copy. (32-bit pixels: a file as
-    // large as the picture; blocks take a quarter of that at the most.)
-    const bool blocks = file_bytes < uint64_t{w} * h * 2;
-    if (blocks && options.blocks && (levels > 1 || !mipmapped) && std::max(w, h) <= kMostBlocks) return file_bytes * 2;
+    const uint32_t h = little(12), w = little(16);
     const uint64_t needs = decoded(w, h);
-    return needs ? file_bytes + needs : 0;
+    if (!needs) return 0;
+    // Blocks taken as they are (load_dds): the file and a copy. Of the levels
+    // its header promises those that are there count: with the largest alone
+    // the others are made, from its texels.
+    const uint32_t kind = little(84), format = little(128);
+    const bool more = kind == 0x30315844u;  // "DX10": the format after the header
+    const bool bc7 = more && (format == 98 || format == 99), bc1 = more ? format == 71 || format == 72 : kind == 0x31545844u;
+    const bool blocks = (little(80) & 4) && (!more || bc7 || (format >= 71 && format <= 78));
+    const auto level = [&](uint32_t l) { return uint64_t{(std::max(w >> l, 1u) + 3) / 4} * ((std::max(h >> l, 1u) + 3) / 4) * (bc1 ? 8 : 16); };
+    const uint32_t most = options.max_size ? std::min(options.max_size, kMostBlocks) : kMostBlocks;
+    const uint32_t all = static_cast<uint32_t>(std::bit_width(std::max(w, h))), promised = std::clamp(little(28), 1u, all);
+    uint64_t end = more ? 148 : 128;
+    uint32_t levels = 0, first = 0;
+    while (levels < promised && end + level(levels) <= file_bytes) end += level(levels++);
+    while (options.max_size && first + 1 < levels && std::max(w, h) >> first > options.max_size) ++first;
+    if (blocks && (bc7 ? options.bc7 : options.blocks) && (levels > 1 || !mipmapped || all == 1) && std::max(w, h) >> first <= most) return file_bytes * 2;
+    return file_bytes + needs;
 }
 
 PackReading pack_reading(uint64_t computer_mb) {
@@ -550,24 +596,26 @@ void TexturePacks::index_load() {
     found_ = "Texture packs: no replacements in " + qilin::utf8_path(load_) + ".";
     if (!std::filesystem::is_directory(load_, ec)) return;
     constexpr size_t kNamed = 8;
-    size_t misnamed = 0, archives = 0, other_kinds = 0, twice = 0;
+    size_t misnamed = 0, linked = 0, archives = 0, other_kinds = 0, twice = 0;
     const auto say = [&](size_t& count, const std::filesystem::path& file, const char* what) {
         if (++count <= kNamed) std::fprintf(stderr, "qilin: texture packs: %s %s\n", qilin::utf8_path(file).c_str(), what);
         else if (count == kNamed + 1) std::fprintf(stderr, "qilin: texture packs: (more like it aren't named)\n");
     };
     std::filesystem::path top = load_;
-    std::vector<std::filesystem::path> files = pack_files(top, ec);
+    std::vector<std::filesystem::path> links, files = pack_files(top, ec, links);
 #if defined(_WIN32)
     // A folder whose path has 248 letters or more ends the look there, and the
     // files after it are missed: with the system's mark for long paths it goes on.
-    if (std::error_code whole_error, again; ec) {
+    // A file of 260 or more in a shorter folder is found, but opens only with it.
+    if (std::error_code whole_error, again; ec || std::ranges::any_of(files, [](const std::filesystem::path& file) { return file.native().size() >= 260; })) {
         const std::filesystem::path whole = std::filesystem::absolute(load_, whole_error).make_preferred();
         if (const std::wstring& name = whole.native(); !whole_error && !name.starts_with(L"\\\\")) {
             std::filesystem::path marked(L"\\\\?\\" + name);
-            if (auto more = pack_files(marked, again); more.size() > files.size()) files = std::move(more), top = std::move(marked), ec = again;
+            if (auto more = pack_files(marked, again, links); more.size() >= files.size()) files = std::move(more), top = std::move(marked), ec = again;
         }
     }
 #endif
+    for (const std::filesystem::path& link : links) say(linked, link, "is a link to another place: not followed");
     // For duplicate names, use a stable relative-path order independent of
     // directory enumeration.
     const auto place = [&](const std::filesystem::path& file) {
@@ -671,16 +719,18 @@ bool TexturePacks::update() {
                 sharp_.clear();
                 std::erase_if(unreadable_, [this](const std::string& name) { return !index_.contains(name); });
             } else if (pictures) {
-                index_.clear(), ready_.clear(), requested_.clear(), gone_.clear(), unreadable_.clear(), ahead_.clear(), sharp_.clear(), ready_bytes_ = 0;
+                index_.clear(), shown_.clear(), ready_.clear(), requested_.clear(), gone_.clear(), unreadable_.clear(), ahead_.clear(), sharp_.clear(), ready_bytes_ = 0;
                 left_out_ = LeftOut::No;
                 index_load();
             }
+            if (dump_config_changed_ || reloaded_) unsaved_ = kNone;
             if (!dump_.empty()) {
                 std::error_code ec;
                 std::filesystem::create_directories(dump_, ec);
                 if (ec) {
                     std::fprintf(stderr, "qilin: texture packs: can't make %s: %s; not dumping\n", qilin::utf8_path(dump_).c_str(), ec.message().c_str());
                     dump_.clear();
+                    unsaved_ = kToSay;
                 } else {
                     std::fprintf(stderr, "qilin: texture packs: dumping the textures drawn to %s\n", qilin::utf8_path(dump_).c_str());
                 }
@@ -763,6 +813,7 @@ std::shared_ptr<const PackImage> TexturePacks::replacement(const std::string& na
     if (const auto* mine = own_picture(name)) return *mine;
     if (const auto it = ready_.find(name); it != ready_.end()) {
         it->second.drawn = ++replaced_;
+        if (index_.contains(name)) shown_.insert(name);
         return it->second.image;
     }
     ask(name, mipmapped);
@@ -783,7 +834,7 @@ std::vector<std::string> TexturePacks::status() {
         const auto made = size_t(std::ranges::count_if(ready_, [&](const auto& r) { return sharp_.contains(r.first); }));
         const size_t known = ready_.size() - made + unreadable_.size();
         const size_t reading = requested_.size() > known ? requested_.size() - known : 0;
-        std::string line = "texture packs: " + std::to_string(index_.size()) + " replacements, " + std::to_string(ready_.size() - made + gone_.size()) + " read";
+        std::string line = "texture packs: " + std::to_string(index_.size()) + " replacements, " + std::to_string(ready_.size() - made + gone_.size()) + " read, " + std::to_string(shown_.size()) + " drawn";
         if (reading) line += ", " + std::to_string(reading) + " being read";
         if (!unreadable_.empty()) line += ", " + std::to_string(unreadable_.size()) + " can't be read";
         lines.push_back(std::move(line));
@@ -891,12 +942,23 @@ void TexturePacks::wait_idle() {
 // to four were read at once whatever their size, 10 GB for four of 16384x16384.
 bool TexturePacks::read(const Job& job, PackImage& image, std::string& error) {
     uint64_t needs = 0;
+    bool looked = false;
     {
         std::error_code ec;
         const auto bytes = std::filesystem::file_size(job.file, ec);
         uint8_t head[kPackHead]{};
         std::ifstream in(job.file, std::ios::binary);
-        if (!ec && in.read(reinterpret_cast<char*>(head), sizeof head)) needs = pack_needs(head, bytes, job.mipmapped, job.options);
+        in.read(reinterpret_cast<char*>(head), sizeof head);
+        looked = !ec && in.gcount() >= 32;
+        if (looked) needs = pack_needs(head, bytes, job.mipmapped, job.options);
+    }
+    // Something else under a .dds name is told by its first bytes: it was read whole, however large, to say so.
+    if (looked && !needs && lower_ascii(qilin::utf8_path(job.file.extension())) == ".dds") {
+        std::string start(128, '\0');
+        std::ifstream in(job.file, std::ios::binary);
+        in.read(start.data(), static_cast<std::streamsize>(start.size()));
+        start.resize(static_cast<size_t>(in.gcount()));
+        return load_dds(start, job.mipmapped, job.options, image, error);
     }
     if (needs > reading_.one) {
         char text[200];
@@ -929,15 +991,20 @@ void TexturePacks::run() {
         if (job.save) {
             // (A file already there is kept: a pack's author may have edited it in place.)
             const NewPng result = save_new_png(job.file, job.width, job.height, job.pixels.data(), error);
-            if (result == NewPng::failed)
-                std::fprintf(stderr, "qilin: texture packs: %s can't be written: %s\n", qilin::utf8_path(job.file).c_str(), error.c_str());
             const size_t bytes = job.pixels.capacity() * sizeof(uint32_t);
             std::vector<uint32_t>().swap(job.pixels);
             lock.lock();
             dump_bytes_ -= bytes;
             saved_ += result == NewPng::written;
             // An in-flight failure from an old folder must not reopen a dump in the new one.
-            if (result == NewPng::failed && job.generation == dump_generation_) failed_dumps_.push_back(std::move(job.name));
+            if (result == NewPng::failed && job.generation == dump_generation_) {
+                // (The first few: with a full disk it's every texture.)
+                if (failed_dumps_.size() < 8) std::fprintf(stderr, "qilin: texture packs: %s can't be written: %s\n", qilin::utf8_path(job.file).c_str(), error.c_str());
+                else if (failed_dumps_.size() == 8) std::fprintf(stderr, "qilin: texture packs: (more that can't be written aren't named)\n");
+                failed_dumps_.push_back(std::move(job.name));
+                int none = kNone;
+                unsaved_.compare_exchange_strong(none, kToSay);
+            }
         } else if (!job.texels.empty()) {
             auto image = std::make_unique<PackImage>();
             const auto began = std::chrono::steady_clock::now();

@@ -472,7 +472,7 @@ void Input::on_event(const SDL_Event& e) {
     }
     // The mouse's (a finger's on a touch screen, which SDL gives as the
     // mouse's too, isn't: it works the menu).
-    if ((e.type == SDL_EVENT_MOUSE_BUTTON_DOWN || e.type == SDL_EVENT_MOUSE_BUTTON_UP) && e.button.which != SDL_TOUCH_MOUSEID && e.button.button < kWheelUp) {
+    if ((e.type == SDL_EVENT_MOUSE_BUTTON_DOWN || e.type == SDL_EVENT_MOUSE_BUTTON_UP) && !on_the_screen(e.button.which) && e.button.button < kWheelUp) {
         const uint32_t bit = 1u << e.button.button;
         const std::lock_guard lock(mouse_mutex_);
         if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
@@ -483,7 +483,7 @@ void Input::on_event(const SDL_Event& e) {
             mouse_buttons_.fetch_and(~bit, std::memory_order_relaxed);
         }
     }
-    if (e.type == SDL_EVENT_MOUSE_WHEEL && e.wheel.which != SDL_TOUCH_MOUSEID) {
+    if (e.type == SDL_EVENT_MOUSE_WHEEL && !on_the_screen(e.wheel.which)) {
         // (A touchpad's scrolling comes in small parts of a step.)
         const std::lock_guard lock(mouse_mutex_);
         wheel_rest_ += std::clamp(e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -e.wheel.y : e.wheel.y, -10.0f, 10.0f);
@@ -496,7 +496,7 @@ void Input::on_event(const SDL_Event& e) {
         const std::lock_guard lock(mouse_mutex_);
         quick_keys_.press(size_t(e.key.scancode));
     }
-    if (e.type == SDL_EVENT_MOUSE_MOTION && mouse_use_ != MouseUse::Play && e.motion.which != SDL_TOUCH_MOUSEID) {
+    if (e.type == SDL_EVENT_MOUSE_MOTION && mouse_use_ != MouseUse::Play && !on_the_screen(e.motion.which)) {
         const std::lock_guard lock(mouse_mutex_);
         if (mouse_use_ == MouseUse::Camera) {
             turned_ += e.motion.xrel;
@@ -513,7 +513,7 @@ void Input::on_event(const SDL_Event& e) {
                 stroke_x_ = stroke_y_ = 0;
             }
         }
-    } else if (e.type == SDL_EVENT_MOUSE_MOTION && mouse_stick_ && e.motion.which != SDL_TOUCH_MOUSEID) {
+    } else if (e.type == SDL_EVENT_MOUSE_MOTION && mouse_stick_ && !on_the_screen(e.motion.which)) {
         // 60 counts of quick movement are a full push at 100%.
         const float gain = float(mouse_speed_) / 100.0f / 60.0f;
         const std::lock_guard lock(mouse_mutex_);
@@ -630,6 +630,13 @@ bool Input::only_touched(SDL_Gamepad* pad, int button) {
     // as SDL's own mappings for them say (SDL_gamepad.c: "capacitive touch sticks").
     const uint32_t vendor = SDL_GetGamepadVendor(pad), product = SDL_GetGamepadProduct(pad);
     return (vendor == 0x28de && (product == 0x1205 || (product >= 0x1302 && product <= 0x1305))) || (vendor == 0x0f0d && (product == 0x01ab || product == 0x0196));
+}
+
+bool Input::on_the_screen(uint32_t mouse) {
+#if defined(QILIN_IOS) || defined(__ANDROID__)
+    if (mouse == SDL_PEN_MOUSEID) return true;
+#endif
+    return mouse == SDL_TOUCH_MOUSEID;
 }
 
 void Input::show_health(float part) {
@@ -1070,12 +1077,13 @@ void Input::keep_and_repeat(uint32_t port, PadState& s, bool glance) const {
     }
     const Moment moment = moment_.load(std::memory_order_relaxed);
     const uint64_t now = SDL_GetTicks();
-    bool up = false;
+    uint32_t repeating = 0;
     {
         const std::lock_guard lock(hands_mutex_);
-        up = glance ? hands_[port].repeats.up(now) : hands_[port].repeats.look(now);
+        Repeats& repeats = hands_[port].repeats;
+        repeating = glance ? repeats.down(now, held & repeated_) : repeats.look(now, held & repeated_);
     }
-    if (up && (moment == Moment::Play || moment == Moment::Menus)) on &= ~repeated_;
+    if ((moment == Moment::Play || moment == Moment::Menus)) on &= ~repeated_ | repeating;
     const uint32_t changed = held ^ on;
     s.buttons = uint16_t(s.buttons ^ (changed & 0xFFFF));
     for (uint32_t i = 0; i < 8; ++i)

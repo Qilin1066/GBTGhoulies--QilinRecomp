@@ -171,7 +171,7 @@ bool player(const rt::Mem& m, uint32_t actor) { return rt::ld16(m, actor + kKind
 
 void damage(rt::Context& c, const rt::Mem& m) {
     t_unharmed = 0;
-    const uint32_t taken = chosen().damage_taken, dealt = chosen().damage_dealt;
+    const uint32_t taken = damage_share(m, chosen()), dealt = chosen().damage_dealt;
     if ((taken >= 100 && dealt <= 100) || int32_t(c.eax) <= 0 || rt::ld32(m, c.esp, 0) == kKillReturns) return;
     const uint32_t actor = rt::ld32(m, c.esi + 8, 0);
     if (!player(m, actor)) {
@@ -200,6 +200,7 @@ struct Drained {
     uint32_t body = 0;
     uint16_t health = 0;
     bool due = false;
+    uint32_t taken = 100;  // (as it began: a defeat in the call changes it)
 };
 thread_local Drained t_drained;
 struct Said {
@@ -209,12 +210,12 @@ thread_local Said t_said;
 
 void drain_begin(const rt::Mem& m, uint32_t hold) {
     t_drained = {};
-    const uint32_t held = rt::ld32(m, hold + 0x20, 0), taken = chosen().damage_taken;
+    const uint32_t held = rt::ld32(m, hold + 0x20, 0), taken = damage_share(m, chosen());
     if (taken >= 100 || !held || !player(m, held)) return;
     const uint32_t body = rt::ld32(m, held + kBodyOf, 0);
     const uint16_t health = rt::ld16(m, body + kHealth, 0);
     if (!health) return;
-    t_drained = {body, health, t_owed + taken >= 100};
+    t_drained = {body, health, t_owed + taken >= 100, taken};
     if (!t_drained.due) rt::st16(m, body + kHealth, uint16_t(health + 1), 0);
 }
 void drain_end(const rt::Mem& m) {
@@ -222,12 +223,12 @@ void drain_end(const rt::Mem& m) {
     if (!was.body) return;
     const uint32_t given = was.health + (was.due ? 0u : 1u);
     if (rt::ld16(m, was.body + kHealth, 0) >= given) return rt::st16(m, was.body + kHealth, was.health, 0);  // nothing was taken in this call
-    t_owed = t_owed + chosen().damage_taken - (was.due ? 100u : 0u);
+    t_owed = t_owed + was.taken - (was.due ? 100u : 0u);
 }
 
 void scene_damage_begin(const rt::Mem& m, uint32_t body, uint32_t said) {
     t_said = {};
-    const uint32_t damage = rt::ld32(m, said + 8, 0), taken = chosen().damage_taken;
+    const uint32_t damage = rt::ld32(m, said + 8, 0), taken = damage_share(m, chosen());
     const uint16_t health = rt::ld16(m, body + kHealth, 0);
     if (taken >= 100 || int32_t(damage) <= 0 || !health || !player(m, rt::ld32(m, body + 8, 0))) return;
     const uint64_t takes = uint64_t(damage) * taken + t_owed;
@@ -499,8 +500,11 @@ bool marks_wanted(const rt::Mem& m) {
 }
 
 void mark_ghouls(const rt::Mem& m, bool wanted) {
+    using Health = platform::Settings::GhoulHealth;
+    const Health bars = chosen().ghoul_health;
+    const bool arrows = chosen().mark_ghouls;
     t_marks.clear();
-    if (!wanted || !chosen().mark_ghouls) return;
+    if (!wanted || (!arrows && bars == Health::Off)) return;
     const ScreenPlaces places(m);
     if (!places.known()) return;
     // (No level has near so many actors: a list that ran in a ring would end.)
@@ -508,20 +512,25 @@ void mark_ghouls(const rt::Mem& m, bool wanted) {
     for (uint32_t node = rt::ld32(m, kActors, 0); node && left; node = rt::ld32(m, node + 4, 0), --left) {
         const uint32_t actor = node - kNode, kind = rt::ld16(m, actor + kKind, 0), body = rt::ld32(m, actor + kBody, 0);
         if ((kind != 1 && kind != 5) || rt::ld32(m, actor + kPlays, 0) || !body || !drawn(m, actor)) continue;
-        if (!rt::ld16(m, body + 0x94, 0) && rt::ld16(m, body + 0x96, 0)) continue;  // beaten
+        const uint32_t health = rt::ld16(m, body + kHealth, 0), whole = rt::ld16(m, body + 0x96, 0);
+        if (!health && whole) continue;  // beaten
+        const bool bar = kind == 1 && whole && (bars == Health::Always || (bars == Health::Hurt && health < whole));
+        if (!arrows && !bar) continue;
         Point at = actor_place(m, actor);
         if (const uint32_t data = rt::ld32(m, body + 8, 0)) at[1] += ldf(m, data + 0x34) * ldf(m, body + 0x884);
         const auto [x, y, ahead] = places.of(at);
-        if (ahead && x >= 0 && x <= 1 && y >= -0.25f && y <= 1) t_marks.push_back({x, std::max(y, 0.0f), kind == 5});
+        if (ahead && x >= 0 && x <= 1 && y >= -0.25f && y <= 1)
+            t_marks.push_back({x, std::max(y, 0.0f), kind == 5, arrows, bar ? std::min(float(health) / float(whole), 1.0f) : -1.0f});
     }
 }
 thread_local bool t_hud_hidden = false;
 
 void hud_begin(const rt::Mem& m) {
-    const bool wanted = (chosen().mark_ghouls || chosen().show_book || chosen().show_way != platform::Settings::ShowWay::Off) && marks_wanted(m);
+    const bool wanted = (chosen().mark_ghouls || chosen().ghoul_health != platform::Settings::GhoulHealth::Off || chosen().room_rules || chosen().show_book || chosen().show_way != platform::Settings::ShowWay::Off) && marks_wanted(m);
     mark_ghouls(m, wanted);
     way_frame(m, chosen(), wanted);
     book_frame(m, wanted && chosen().show_book);
+    rules_frame(m, wanted && chosen().room_rules);
     const uint32_t flags = rt::ld32(m, kFlags, 0);
     // (The bit leaves the player themselves undrawn too, 0x28050: so only while the HUD is drawn, in photo mode as well.)
     t_hud_hidden = !(flags & kHudOff) && (photo_mode_on() || (!chosen().show_hud && !rt::ld32(m, kRoulette, 0)));
@@ -592,6 +601,17 @@ bool message_page_up(const rt::Mem& m) {
     if (japan_layout() || !rt::ld32(m, kMessage, 0) || !rt::ld32(m, kFrame, 0)) return false;
     const uint32_t now = rt::ld32(m, kNow, 0);
     return rt::ld32(m, kPictureCamera, 0) == kDialog || (now < kCount && rt::ld8(m, kWiped + kSize * now, 0));
+}
+
+// The game counts the defeats in a part of the story at 0x506C8C (0x12AD2B),
+// for its own help: as a script is asked for (0x11EB30) the count begins anew,
+// but where a defeat asked for the same one again (0x430D94). What the challenges
+// (0x4E17C8: 1 without one) give is won without this.
+uint32_t damage_share(const rt::Mem& m, const platform::Settings& s) {
+    constexpr uint32_t kDefeats = 0x506C8C, kChallengeState = 0x4E17C8, kMostHelp = 75;
+    if (!s.defeat_help || japan_layout() || rt::ld32(m, kChallengeState, 0) > 1) return s.damage_taken;
+    const uint32_t less = std::min(s.defeat_help * std::min(rt::ld32(m, kDefeats, 0), 100u), kMostHelp);
+    return (s.damage_taken * (100 - less) + 99) / 100;
 }
 
 std::vector<GhoulMark> take_ghoul_marks() { return std::exchange(t_marks, {}); }

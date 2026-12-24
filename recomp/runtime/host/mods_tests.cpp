@@ -242,6 +242,12 @@ void in_the_game(const fs::path& root) {
     const std::vector<ModShown> list = mods::shown({"Second", "Gone"}, false);
     CHECK(list.size() == 4 && list[0].name == "First" && list[0].files == 2 && list[1].name == "Notes" && !list[1].files && list[2].files == 1 && list[3].name == "Gone" && !list[3].there);
 
+    // One dropped in as it was downloaded is listed, as what has to be unpacked.
+    write_text(folder / "Better.ZIP", "PK");
+    const std::vector<ModShown> packed = mods::shown({}, false);
+    CHECK(packed.size() == 4 && packed[3].name == "Better.ZIP" && packed[3].archive && !packed[0].archive);
+    fs::remove(folder / "Better.ZIP");
+
     // Links to other places aren't followed (where the system lets one be made).
     write_text(root / "elsewhere" / "c", second);
     std::error_code ec, ec2, ec3;

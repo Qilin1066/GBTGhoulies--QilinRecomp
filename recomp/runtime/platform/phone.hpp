@@ -11,7 +11,7 @@ namespace qilin::platform {
 // By the numbers GameActivity.java gives nativeTell: keep them the same.
 enum class PhoneEvent : int32_t {
     Pause = 0,       // the app's own wish (the on-screen controls are being arranged)
-    Call = 1,        // a call rings or has begun
+    Call = 1,        // a call rings or has begun (iPadOS: that, an alarm or another app took the sound)
     Headphones = 2,  // unplugged or out of reach: the sound would go on aloud
     Hot = 3,         // the device slows itself down against heat
     Cool = 4,        // ... no longer

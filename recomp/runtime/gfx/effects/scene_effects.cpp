@@ -8,6 +8,8 @@
 #include <stdexcept>
 #include <string>
 
+#include "loud.hpp"
+
 #if defined(__GNUC__)
 #pragma GCC diagnostic ignored "-Wmissing-field-initializers"  // (as in renderer.cpp)
 #endif
@@ -280,7 +282,8 @@ void SceneEffects::run(VkCommandBuffer cmd, VkDescriptorPool pool, Pass p, VkIma
     VkRenderingAttachmentInfo color{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
     color.imageView = target;
     color.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-    color.loadOp = keep ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    if (keep) color.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+    else load_nothing(color);
     color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
     VkRenderingInfo info{VK_STRUCTURE_TYPE_RENDERING_INFO};
     info.renderArea = area;

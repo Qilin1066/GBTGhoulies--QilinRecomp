@@ -20,7 +20,7 @@ Bottom left, under the scene's time if that is on, are the two times and, from t
 ## What is noted with a run
 | Noted | When, at any time in the run | The best run? |
 | --- | --- | --- |
-| `fight` | `damage_taken` under 100, `damage_dealt` over 100, `fight_auto` | no |
+| `fight` | `damage_taken` under 100, `defeat_help` after a defeat in that part, `damage_dealt` over 100, `fight_auto` | no |
 | `buttons` | `button_scene_time` over 100, `button_scene_auto`, the penalty or failing off | no |
 | `slow` | `game_speed` under 100 | no |
 | `reaper` | `reaper_time` over 100 | no |
@@ -28,6 +28,7 @@ Bottom left, under the scene's time if that is on, are the two times and, from t
 | `cutscenes` | `skip_cutscenes` is on, or pages of the book were skipped (A three times, then once more), or a room's cutscene ran fast (`fast_cutscenes`) | yes |
 | `quick` | `quick_transitions` is on | yes |
 | `mods` | mods were in use, whatever they change ([mods.md](mods.md)) | no |
+| `ghouls` | a room was played whose ghouls `other_ghouls` had changed | no |
 
 None of it stops a run. The best run, which the others are held against, is the one with the least played time that has none of those with "no" or "never". While there is none, it is the quickest that is whole. A part of a scene played with the clock off is only noticed if the clock was turned off and on again in the same start of the game; a whole scene always is.
 

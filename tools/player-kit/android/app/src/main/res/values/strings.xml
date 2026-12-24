@@ -107,6 +107,7 @@
     <string name="sticks_float">Sticks start where the thumb lands</string>
     <string name="touch_buzz">Vibrate at a touch</string>
     <string name="usual_places">Reset</string>
+    <string name="undo_reset">Undo reset</string>
     <string name="done">Done</string>
     <string name="place">Disc kept on: %1$s</string>
     <string name="place_title">Where to keep the disc</string>

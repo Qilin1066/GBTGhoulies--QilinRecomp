@@ -40,16 +40,25 @@ uint32_t computers_language(const platform::Settings& settings);
 // game by a double click saw nothing of: a box says why (the log has its line
 // already). None where somebody else says it: a run nobody watches (`box`
 // false), a log kept in a file (the launcher shows its end), Android and iOS.
-// watch_start: from now on, the stops of report_fatal (fatal.hpp) too.
+// watch_start: from now on, the stops of report_fatal (fatal.hpp) too, those
+// while the game is played as well (its window went without a word).
 enum class NoStart {
     NoGame,   // no disc was given: the program itself was double-clicked
     Disc,     // the disc, moved, unplugged or damaged
     Release,  // another release's disc
     Picture,  // no window, or no Vulkan
     Stopped,  // anything else
+    InPlay,   // not a start: the game was being played
 };
 void watch_start(const std::filesystem::path& data, bool box);
 void say_no_start(NoStart what, std::string_view why);
+// The last run crashed, or stood still and was ended by force, without the
+// launcher: its report (kept_report.hpp, crash-new.txt in the data folder) is
+// looked for as the game starts, and take_last_end gives the sentence for the
+// player, once: the report is crash-report.txt from then on, in the place of
+// an earlier one. "" where there is nothing to say.
+void look_for_last_end(const std::filesystem::path& data);
+std::string take_last_end();
 // The data folder is in use by another copy, whose window can't be brought
 // forward. (Its settings are only read, for the language.)
 void say_running_already(const std::filesystem::path& data, bool box);
@@ -71,7 +80,7 @@ void check_disc_folder(const std::filesystem::path& disc, bool box);
 bool reset_settings(const std::filesystem::path& data);
 // Two starts in a row that ended before a frame was shown (a crash, or
 // ended by force): the player is asked whether to start with the defaults.
-// True: they were reset. Counts this start until its first frame or its
+// True: they were reset. Counts this start until its first frames or its
 // orderly end.
 bool note_start(const std::filesystem::path& data, bool ask);
 

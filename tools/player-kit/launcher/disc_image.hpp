@@ -134,10 +134,12 @@ std::string dolphin_missing(const Kit& kit, bool frontend, std::string_view exte
 // with what went wrong. Anything else: the path as it is.
 // How far preparing an image is, for a bar (extract_disc_images only).
 struct PrepareProgress {
-    enum class Step { None, Reading, Extracting };
+    // Settling: what was unpacked goes onto the drive itself (settle_on_disk). Checking: the image read
+    // once more, where nothing else says whether it changed (written just before, or its details changed meanwhile).
+    enum class Step { None, Reading, Extracting, Checking, Settling };
     std::atomic<Step> step{Step::None};
-    std::atomic<std::uint64_t> done{0};   // Reading: of `total`; Extracting: bytes written
-    std::atomic<std::uint64_t> total{0};  // the image's size (what comes out of it isn't known before)
+    std::atomic<std::uint64_t> done{0};   // in bytes
+    std::atomic<std::uint64_t> total{0};  // 0: not known (Extracting, from a recompiler that can't say)
 };
 
 struct Prepared {

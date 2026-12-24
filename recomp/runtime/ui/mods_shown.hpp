@@ -12,6 +12,7 @@ struct ModShown {
     size_t files = 0;       // that stand in for one of the disc's
     size_t left_out = 0;    // damaged, found so in this run
     std::string first_out;  // the first of those
+    bool archive = false;   // no folder: a .zip or the like, which has to be unpacked
 };
 
 }  // namespace qilin

@@ -24,6 +24,7 @@
 #include "extras.hpp"
 #include "folder_list.hpp"
 #include "kit.hpp"
+#include "own_crash.hpp"
 #include "platform.hpp"
 #include "process.hpp"
 #include "tidy.hpp"
@@ -42,6 +43,24 @@ int main(int argc, char** argv) {
     // Its folder, which is removed first and last: a new one here, or the one
     // named, which must be called cleanup... and lie directly in the current
     // folder (by whatever path that is named: a link, another case).
+    if (argc == 4 && std::string_view(argv[1]) == "--crash") {  // a launcher that falls, one way or another
+#if defined(_WIN32)
+        SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+#if defined(_MSC_VER)
+        _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+#endif
+#endif
+        const std::string_view way = argv[2];
+        keep_own_crashes(argv[3], "the test, stopped:");
+        if (way == "closing") own_crashes_over();
+        if (way == "exception") std::thread([] { throw std::runtime_error("the test's"); }).join();
+        if (way == "abort") std::abort();
+        if (way != "none") {
+            void (*volatile nowhere)() = nullptr;
+            nowhere();
+        }
+        std::_Exit(0);
+    }
     if (argc > 3) return 2;
     const auto root = argc > 1 ? fs::absolute(argv[1]).lexically_normal()
                                : fs::current_path() / ("cleanup-check-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
@@ -463,6 +482,10 @@ int main(int argc, char** argv) {
                   "a bad sector isn't explained");
             check(extraction_advice(image, "cannot write default.xbe (is the disk full?)", root, 5'000'000'000).find("make room") != std::string::npos,
                   "a full drive isn't explained");
+            check(extraction_advice(image, "cannot finish writing C:/a.bin (is the disk full?)", root, 1).find("make room") != std::string::npos,
+                  "a drive full at a file's end isn't explained");
+            check(extraction_advice(image, "cannot make a temporary extraction directory", root / "pulled out", 1).find("was taken out") != std::string::npos,
+                  "the unpacking's drive taken out isn't explained");
             check(extraction_advice(image, "not an Xbox disc image", root, 1).empty(), "another failure is explained as a drive's");
             fs::remove(image);
             check(extraction_advice(image, "", root, 1).find("it isn't there any more") != std::string::npos, "a drive taken out isn't explained");
@@ -560,7 +583,11 @@ int main(int argc, char** argv) {
             // Files put on the drive are as they were, through a link nothing.
             link(root / "settled" / "link");
             write(root / "settled" / "a.bin", "bytes");
-            settle_on_disk(root / "settled");
+            std::atomic<std::uint64_t> on_drive{0};
+            check(settle_on_disk(root / "settled", 0, nullptr, &on_drive).failed.empty(), "putting files on the drive fails");
+            check(on_drive >= 5, "files put on the drive aren't counted");  // (libc++ on Windows goes into the link)
+            const std::atomic<bool> stop{true};
+            check(settle_on_disk(root / "settled", 0, &stop).failed.empty(), "a Stop while files go onto the drive is called a failure");
             settle_on_disk(root / "settled" / "a.bin");
             settle_on_disk(root / "settled" / "none");
             check(read_file(root / "settled" / "a.bin").value_or("") == "bytes" && whole(), "putting files on the drive changed them");
@@ -646,6 +673,20 @@ int main(int argc, char** argv) {
     check(plain_path(L"\\\\?\\Volume{1}\\kit") == fs::path(L"\\\\?\\Volume{1}\\kit"), "plain_path changed a volume path");
     check(plain_path(L"C:\\Games") == fs::path(L"C:\\Games"), "plain_path changed a plain path");
 #endif
+    // The launcher's own crash: a report for the next start, once; none for a crash as it closes.
+    for (const auto& [way, left] : {std::pair{"crash", "called from:"}, {"exception", "nobody caught: the test's"}, {"abort", "gave up (abort)"}, {"closing", ""}, {"none", ""}}) {
+        const auto folder = root / "own crash";
+        fs::remove_all(folder);
+        fs::create_directories(folder);
+        Command c;
+        c.exe = fs::absolute(argv[0]);
+        c.args = {"--crash", way, show(folder)};
+        (void)run(c);
+        const bool told = take_own_crash(folder);
+        const std::string report = read_file(folder / kOwnCrashReport).value_or("");
+        check(told == (*left != 0) && (!told || (report.starts_with("the test, stopped:\n") && report.find(left) != std::string::npos)), way);
+        check(!take_own_crash(folder), "a crash is told of twice");
+    }
     // Once the launcher closes, no build tool starts any more. (Last: for good.)
     {
         stop_build_tools(true);

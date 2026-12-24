@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "../ui/bonus_books.hpp"
+#include "../ui/room_rules.hpp"
 #include "../ui/goals.hpp"
 #include "../ui/run_clock.hpp"
 #include "../ui/medal_reach.hpp"
@@ -354,12 +355,24 @@ struct PlayerView {
 };
 PlayerView player_view(const rt::Context& c);
 // Where the ghouls' heads were in the game's picture as it drew its last
-// frame, with mark_ghouls (comfort.cpp): given once.
+// frame, with mark_ghouls or ghoul_health (comfort.cpp): given once.
 struct GhoulMark {
     float x, y;    // 0-1 across and down the picture
     bool reaper;   // the Grim Reaper
+    bool arrow = true;   // marked (mark_ghouls)
+    float health = -1;   // 0-1 of its whole health is left (ghoul_health); below 0: not shown
 };
 std::vector<GhoulMark> take_ghoul_marks();
+// What a hit takes from the player now, in percent of the game's own:
+// damage_taken, and less by defeat_help for the defeats in this part of the
+// story. Not in the challenges.
+uint32_t damage_share(const rt::Mem& m, const platform::Settings& s);
+// What a locked room asks (room_rules.cpp): as it stands; for this frame, with
+// the setting room_rules, given once; and for the log.
+std::vector<RoomRule> room_rules(const rt::Mem& m);
+void rules_frame(const rt::Mem& m, bool shown);
+std::vector<RoomRule> take_room_rules();
+std::string room_rules_log(const rt::Mem& m);
 // Where what the scene waits for is in the game's picture, with show_way
 // (way.cpp): given once.
 struct WayMark {
@@ -421,8 +434,16 @@ bool game_clock_paused();
 // scheduler's clock thread, each millisecond (a gap of seconds between two
 // looks is a sleep). game_clock_slept: the sleep left out up to `now`, for the
 // clocks kept elsewhere (the display's vblanks).
-void game_clock_look(std::chrono::steady_clock::time_point now);
+// `boot_ahead`: how far the system's clock that runs on in a sleep is ahead of
+// the steady one where that stands still (Linux, Android), else 0.
+std::chrono::nanoseconds boot_clock_ahead();
+void game_clock_look(std::chrono::steady_clock::time_point now, std::chrono::nanoseconds boot_ahead = boot_clock_ahead());
 std::chrono::nanoseconds game_clock_slept(std::chrono::steady_clock::time_point now);
+// How often the computer has slept in this run, on every system (under the
+// menu too, but not while a phone's app is out of the front), and whether it
+// woke within the last minute: drives and networks take their time to be back.
+uint32_t times_slept(std::chrono::steady_clock::time_point now);
+bool woke_lately(std::chrono::steady_clock::time_point now);
 // The time no one was at the game up to `now`, whether or not it stood still
 // under the menu then: the computer's sleep, and on a phone another app in
 // front (game_left, from true to false). For the clock of a whole run.
@@ -465,7 +486,10 @@ uint32_t scene_tour_number();  // which of --visit's scenes runs, from 1
 // with frame_shown().
 uint64_t frames_shown();
 void frame_shown();
-inline std::atomic<void (*)()> g_first_frame{nullptr};  // called with the first (start_up.cpp)
+// The start has come to a picture: not at the first frame, which the render
+// thread may still have to draw (what it can't do ends the run a frame or two later).
+inline constexpr uint64_t kStartedFrames = 10;
+inline std::atomic<void (*)()> g_start_over{nullptr};  // called then (start_up.cpp)
 // A held on any controller (the keyboard's too, and --press's), as the
 // game would read it now.
 bool a_held_anywhere();
@@ -548,7 +572,7 @@ std::vector<GoalShown> goals_shown();
 std::vector<std::string> story_scripts(const rt::Mem& m);
 // The clock for a whole run (run_clock.cpp, comfort.run_clock), once a frame
 // after play_frame: what is said of it (menu_phrases.inc, with {0} to {2} in it) and shown.
-bool plays_with_help(const platform::Settings& s);  // what keeps a run from being the best one is on (run_clock.hpp's notes)
+bool plays_with_help(const rt::Mem& m, const platform::Settings& s, std::string_view script);  // what keeps a run from being the best one is on (run_clock.hpp's notes)
 struct RunNow {
     const char* said = nullptr;
     std::array<std::string, 3> values;

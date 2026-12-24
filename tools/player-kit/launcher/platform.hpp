@@ -90,7 +90,7 @@ bool on_network(const std::filesystem::path& path);
 bool same_drive(const std::filesystem::path& a, const std::filesystem::path& b);
 
 // Milliseconds the computer was awake: a build that slept half the night in
-// the middle took no longer for it (Windows' steady_clock counts the sleep).
+// the middle took no longer for it (Windows' and macOS's steady_clock count the sleep).
 std::int64_t awake_ms();
 
 // The computer kept from falling asleep by itself while this lives, on the
@@ -138,14 +138,15 @@ std::string host_architecture();
 
 // HTTPS, sending only a generic program name: a short answer as text...
 inline constexpr std::size_t kMaxFetchedTextBytes = 64u << 20;
-// (`cancel` ends it at once on Linux and macOS; on Windows, when the server answers.)
+// (`cancel` ends it at once.)
 std::expected<std::string, std::string> fetch_text(const std::string& url, const std::vector<std::string>& headers,
                                                    const std::atomic<bool>* cancel = nullptr);
 // ...or a download to a file. `received` counts as it goes; `cancel` stops it.
-// A connection that breaks on the way is taken up again where it stopped, a
-// few times, so a large download needn't start over.
+// A connection that breaks on the way is taken up again where it stopped, for
+// some minutes (download_tries.hpp), so a large download needn't start over
+// after a sleep or a lost network. `waiting`: set from the break until more arrives.
 std::expected<void, std::string> download(const std::string& url, const std::filesystem::path& to, std::atomic<std::uint64_t>& received,
-                                          const std::atomic<bool>& cancel);
+                                          const std::atomic<bool>& cancel, std::atomic<bool>* waiting = nullptr);
 // A release download unpacked into `into` (a .zip, .tar.gz or .dmg).
 std::expected<void, std::string> unpack(const std::filesystem::path& archive, const std::filesystem::path& into,
                                         const std::filesystem::path& log, const std::atomic<bool>* cancel = nullptr);

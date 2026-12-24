@@ -216,7 +216,7 @@ def main(arguments):
     except Wrong as wrong:
         print(f"{source}: {wrong}", file=sys.stderr)
         return 1
-    except (KeyError, TypeError, ValueError, struct.error) as error:
+    except (KeyError, TypeError, ValueError, struct.error, RecursionError) as error:
         print(f"{source}: it isn't as this script writes them: {error!r}", file=sys.stderr)
         return 1
     except OSError as error:

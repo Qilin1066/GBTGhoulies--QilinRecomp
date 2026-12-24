@@ -376,7 +376,7 @@ SceneLook scene_look(const rt::Mem& m) {
 void clock_frame(const rt::Mem& m, PlayNow& now) {
     const SceneLook scene = scene_look(m);
     if (played_part(scene.script) && std::ranges::find(g.story, scene.script) == g.story.end()) g.story = story_scripts(m);
-    const auto done = g.timer.frame(scene.script, g.story, scene.seconds, scene.over, d3d_config().settings && plays_with_help(*d3d_config().settings));
+    const auto done = g.timer.frame(scene.script, g.story, scene.seconds, scene.over, d3d_config().settings && plays_with_help(m, *d3d_config().settings, scene.script));
     if (g.timer.running() && scene.shown) {
         now.clock = clock_words(g.timer.ms());
         const auto best = times().find(g.timer.scene());

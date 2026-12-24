@@ -23,13 +23,13 @@ Playing
 1. Unpack the download anywhere you can write to (your home folder is
    fine): double-click it in your file manager, or in a terminal
    "tar xzf @PACKAGE@-*.tar.gz". Building the game needs about 2 GB free,
-   and a disc image as much again as its own size (it is unpacked).
+   and a disc image about 3 GB more (it is unpacked).
 2. Open the @PACKAGE@ folder and double-click "Play @TITLE@"
    (if your file manager asks, choose Execute or Run). From a terminal:
    ./"Play @TITLE@"
-3. Click "Choose your disc" and select the Xbox image or the extracted
-   disc folder. You can also drag either onto the window. The launcher
-   checks which game and release you selected.
+3. Click "Choose your disc" and select the Xbox image, or "Choose an
+   extracted disc's folder". You can also drag either onto the window. The
+   launcher checks which game and release you selected.
 4. Wait for the first build: a few minutes on a desktop PC. Your game
    files never leave your computer.
 5. Click Play. The window hides while the game runs. "Add to the
@@ -62,8 +62,9 @@ terminal, in the folder, chmod -R u+x .)
 
 A controller that isn't found at all: your distribution's steam-devices
 package (or steam itself) has the rules that let your account read it. Then
-connect it again. More than one graphics card, and the wrong one draws: "More",
-the options for the game, --gpu 1 (or 0; work/run-errors.log lists them).
+connect it again. More than one graphics card, and the wrong one draws: the
+settings menu (F1), Display, "Texture packs and graphics device", "Graphics
+card"; it changes at the next start.
 
 
 Steam Deck
@@ -96,8 +97,9 @@ Raspberry Pi
   while: much longer than on a desktop PC, and longer on a Pi 4 than a Pi
   5, and on a 2 GB Pi, which compiles fewer files at a time. Leave it
   running. Later builds take compiled files from the cache.
-- Copy the extracted disc onto the Pi (its SD card or a USB drive) first:
-  the game reads its files from that folder while it runs.
+- Copy the disc image or the extracted disc onto the Pi (its SD card or a
+  USB drive) first. An extracted disc has to stay there: the game reads its
+  files from that folder while it runs.
 - "Add to the applications menu" (once the game is built) puts @TITLE@
   in the Raspberry Pi menu, under Games.
 
@@ -116,6 +118,9 @@ controller, or the keyboard as controller 1:
   triggers             Left Shift, Right Shift or O
   Start, Back          Enter, Backspace or Tab
   stick clicks         F, H
+
+The right stick fights. A keyboard without a numeric keypad: in the settings
+menu, Controls, "Keys without a number pad" puts it on the arrow keys.
 
 F1 or Esc, or Back and Start together on a controller: the settings menu
 (the game pauses), in English, German, French, Spanish or Italian: the

@@ -47,8 +47,9 @@ inline constexpr RunNote kRunNotes[] = {
     {"cutscenes", "cutscenes or pages of the book skipped", false},
     {"quick", "quicker screens between scenes", false},
     {"mods", "mods in place of the disc's files", true},  // (whatever they change)
+    {"ghouls", "other ghouls in the rooms", true},
 };
-enum RunNotes : uint32_t { kNoteFight = 1, kNoteButtons = 2, kNoteSlow = 4, kNoteReaper = 8, kNoteGap = 16, kNoteCutscenes = 32, kNoteQuick = 64, kNoteMods = 128 };
+enum RunNotes : uint32_t { kNoteFight = 1, kNoteButtons = 2, kNoteSlow = 4, kNoteReaper = 8, kNoteGap = 16, kNoteCutscenes = 32, kNoteQuick = 64, kNoteMods = 128, kNoteGhouls = 256 };
 
 // The run's times, in milliseconds, as a scene ended.
 struct RunSplit {

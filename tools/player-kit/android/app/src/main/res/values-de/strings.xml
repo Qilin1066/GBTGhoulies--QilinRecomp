@@ -105,6 +105,7 @@
     <string name="sticks_float">Sticks beginnen dort, wo der Daumen aufsetzt</string>
     <string name="touch_buzz">Bei Berührung vibrieren</string>
     <string name="usual_places">Zurücksetzen</string>
+    <string name="undo_reset">Zurücksetzen aufheben</string>
     <string name="done">Fertig</string>
     <string name="place">Disc liegt auf: %1$s</string>
     <string name="place_title">Wo die Disc liegen soll</string>

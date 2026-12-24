@@ -30,6 +30,9 @@ struct TextureData {
     // pack's picture, tens of megabytes, isn't copied to be handed over).
     std::shared_ptr<const void> owner;
     std::span<const uint8_t> borrowed;
+    // A larger picture drawn in one of the game's own textures' place: what
+    // gives way first where the GPU's memory runs short (g_short, gfx.hpp).
+    bool replaces = false;
     std::span<const uint8_t> texels() const { return owner ? borrowed : std::span<const uint8_t>(rgba); }
     bool has_complete_data() const;
     size_t level_bytes(uint32_t level) const;

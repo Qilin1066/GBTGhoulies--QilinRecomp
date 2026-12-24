@@ -9,14 +9,18 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdio>
+#include <string_view>
 
 namespace qilin {
 
 inline void (*g_fatal_hook)(const char* message) = nullptr;
 // Keeps a stop to show at the next start (iPadOS: a stop in a fault handler,
 // or on a thread that can't show a message). Called from the fault handler,
-// so the hook may only write(2) and the like: no allocation, no locks.
+// so the hook may only write(2) and the like: no allocation, no locks. A
+// freeze is kept too (kFroze, host/kept_report.cpp); a length of 0: it is over.
 inline void (*g_keep_stop_hook)(const char* message, size_t length) = nullptr;
+
+inline constexpr std::string_view kFroze = "the game froze";
 
 // Called just before a stop outside the host's own code (the renderer's, over
 // a lost GPU) ends the program: the host's part of the report, and the time
@@ -41,6 +45,10 @@ inline void finish_log(bool in_handler = false) {
 // and a program that falls there, or never comes back, ends with this code:
 // nothing was lost, and the launcher would say that the game had stopped.
 inline std::atomic<int> g_leaving{-1};
+
+// What the log says of this thread's stop beside the message (rt::trap's
+// registers), for a report kept elsewhere; set just before report_fatal.
+inline thread_local std::string_view g_stop_details;
 
 // Called just before the runtime ends the program over `message`.
 inline void report_fatal(const char* message) {

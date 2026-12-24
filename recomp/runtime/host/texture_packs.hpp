@@ -15,6 +15,7 @@
 // that can't be read is said in the log and the game's own texture drawn.
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -74,7 +75,7 @@ bool load_dds(const std::string& bytes, bool mipmapped, const PackOptions& optio
 // The most memory a picture takes while it is read and made ready, by its
 // file's first bytes (kPackHead of them) and size: the decoder's two copies,
 // then one of them beside the texels with their levels. 0 for what isn't one.
-inline constexpr size_t kPackHead = 32;
+inline constexpr size_t kPackHead = 148;  // (a DDS file's header with its second part; a shorter file's rest is 0)
 uint64_t pack_needs(const uint8_t (&head)[kPackHead], uint64_t file_bytes, bool mipmapped, const PackOptions& options);
 // What the pictures being read may take, in bytes: all of them together (one
 // that needs more is read alone), and one of them, which isn't read past it.
@@ -138,6 +139,8 @@ public:
     bool has(const std::string& name) const { return own_picture(name) || index_.contains(name) || sharp_.contains(name); }
     // (Read, drawn and let go before this was asked: read again.)
     bool ready(const std::string& name);
+    // Decoded and in memory now: replacement() gives it without a file read.
+    bool at_hand(const std::string& name) const { return ready_.contains(name); }
     // (Shared: its texels go to the renderer as they are, and may be let go here meanwhile.)
     std::shared_ptr<const PackImage> replacement(const std::string& name, bool mipmapped);
     // Asked for, and its file can't be read.
@@ -164,13 +167,22 @@ public:
     bool sharpening() const { return options_.sharpen > 0 && options_.blocks; }
     bool sharpens(const std::string& name) const { return sharpening() && !own_.contains(name) && !index_.contains(name) && !plain_.contains(name); }
     bool sharpen(const std::string& name, const gfx::TextureShape& shape, const uint8_t* texels, bool wrap_x, bool wrap_y);
+    bool from_pack(const std::string& name) const { return index_.contains(name); }  // (a file of the load folder's)
     bool made_sharper(const std::string& name) const { return sharp_.contains(name); }  // (or being made so: the game's own may still be to save)
     // Never this one, nor what was made of it: it holds light or shadow, not a surface's picture.
     void keep_plain(const std::string& name, const char* why);
     // True once for each look at the load folder, after a file of it that can't be used.
     bool take_left_out() { return left_out_ == LeftOut::ToSay && (left_out_ = LeftOut::Said, true); }
-    // The system is short of memory: the replacements already drawn are let go (the GPU has them).
-    void low_memory() { let_go(0); }
+    // True once for each look at the dump folder, after a texture that couldn't be saved to it.
+    bool take_unsaved() {
+        int to_say = kToSay;
+        return unsaved_.compare_exchange_strong(to_say, kSaid);
+    }
+    // The system is short of memory: the replacements already drawn are let go
+    // (the GPU has them), and no more are read before they're drawn.
+    void low_memory() { ahead_.clear(), let_go(0); }
+    // The app is out of the front: those drawn are let go, as another app may want the room.
+    void rest() { let_go(0); }
     // Lines for the frame time counter's details: none while neither packs nor dumping are on.
     std::vector<std::string> status();
     // What the last look at the load folder found, in a sentence for the screen.
@@ -219,6 +231,9 @@ private:
     std::unordered_set<std::string> sharp_, plain_;  // asked to be made sharper; never to be (keep_plain)
     std::unordered_set<std::string> unreadable_;  // asked for, and not a picture that can be read
     enum class LeftOut { No, ToSay, Said } left_out_ = LeftOut::No;  // (take_left_out)
+    std::unordered_set<std::string> shown_;       // of the load folder's, drawn since it was looked at
+    enum : int { kNone, kToSay, kSaid };
+    std::atomic<int> unsaved_{kNone};             // (take_unsaved)
     std::vector<std::string> ahead_;              // to be read before they're asked for (read_ahead)
     uint64_t generation_ = 0, pictures_ = 0;
     uint64_t files_ = 0;  // pictures_ as the load folder was last indexed

@@ -33,6 +33,7 @@
 
 #include "fatal.hpp"
 #include "host.hpp"
+#include "kept_report.hpp"
 #include "trouble.hpp"
 #include "build_line.hpp"
 
@@ -74,8 +75,8 @@ namespace {
     std::fprintf(stderr, "qilin: stopped: the computer has no %zu KB of memory left for the game (%s): close other programs\n", bytes >> 10, why.c_str());
     const std::string_view report = trouble_report();
     std::fwrite(report.data(), 1, report.size(), stderr);
+    settle_file_work();  // (before the stop is shown, which waits for the player)
     qilin::report_fatal("The computer has no memory left for the game.");  // shown on iPadOS (fatal.hpp)
-    settle_file_work();
     std::_Exit(3);
 }
 
@@ -309,30 +310,22 @@ int g_read_only_count = 0;
     const size_t n = past_4g ? sizeof wrapped - 1 : read_only ? sizeof written_ro - 1 : sizeof plain - 1;
     char* digits = std::strchr(line, '0');  // the eight digits
     for (int k = 7; k >= 0; --k) digits[7 - k] = "0123456789ABCDEF"[(guest >> (4 * k)) & 0xF];
-    // The build's line first (build_line.hpp), with its end.
+    const auto log = [](std::string_view text) {
 #if defined(_WIN32)
-    DWORD written = 0;
-    const HANDLE err = GetStdHandle(STD_ERROR_HANDLE);
-    if (qilin::g_build_line_size) {
-        WriteFile(err, qilin::g_build_line, DWORD(qilin::g_build_line_size), &written, nullptr);
-        WriteFile(err, "\n", 1, &written, nullptr);
-    }
-    WriteFile(err, line, DWORD(n), &written, nullptr);
-    char where[512];
-    WriteFile(err, where, DWORD(describe_fault(where, sizeof where, pc)), &written, nullptr);
-    const std::string_view report = trouble_report();
-    WriteFile(err, report.data(), DWORD(report.size()), &written, nullptr);
+        DWORD written = 0;
+        WriteFile(GetStdHandle(STD_ERROR_HANDLE), text.data(), DWORD(text.size()), &written, nullptr);
 #else
-    if (qilin::g_build_line_size) {
-        [[maybe_unused]] const ssize_t build = write(2, qilin::g_build_line, qilin::g_build_line_size);
-        [[maybe_unused]] const ssize_t end = write(2, "\n", 1);
-    }
-    [[maybe_unused]] const ssize_t written = write(2, line, n);
-    char where[512];
-    [[maybe_unused]] const ssize_t place = write(2, where, describe_fault(where, sizeof where, pc));
-    const std::string_view report = trouble_report();
-    [[maybe_unused]] const ssize_t rest = write(2, report.data(), report.size());
+        [[maybe_unused]] const ssize_t written = write(2, text.data(), text.size());
 #endif
+    };
+    const auto say = [&](std::string_view text) { log(text), kept_report::add(text); };
+    // The build's line first (build_line.hpp), with its end; the kept file has it.
+    kept_report::begin();
+    if (qilin::g_build_line_size) log({qilin::g_build_line, qilin::g_build_line_size}), log("\n");
+    say({line, n});
+    char where[512];
+    say({where, describe_fault(where, sizeof where, pc)});
+    say(trouble_report());
     qilin::keep_stop(line + 16, n - 17);  // shown at the next start where nobody sees the log (fatal.hpp): from "guest memory", less the line's end
     settle_file_work();  // a save the game was writing keeps its history's copy, as at rt::trap's stops
     std::fflush(stdout);  // the log's last lines, which _Exit drops

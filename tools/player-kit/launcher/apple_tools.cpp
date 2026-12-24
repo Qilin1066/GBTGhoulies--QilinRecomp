@@ -8,6 +8,7 @@
 
 #include "imgui.h"
 #include "kit_text.hpp"
+#include "launcher_widgets.hpp"
 #include "platform.hpp"
 #include "process.hpp"
 
@@ -32,9 +33,15 @@ bool button(const char* label) {
     // As the launcher's big buttons (main.cpp).
     const ImGuiStyle& style = ImGui::GetStyle();
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(style.FramePadding.x * 2.5f, style.FramePadding.y * 2.0f));
-    const bool pressed = ImGui::Button(label);
+    const bool pressed = widgets::Button(label);
     ImGui::PopStyleVar();
     return pressed;
+}
+// Next to the last one if `label`'s button fits there (main.cpp's same_line_if_fits).
+void beside(const char* label) {
+    const ImGuiStyle& style = ImGui::GetStyle();
+    const float right = ImGui::GetItemRectMax().x + style.ItemSpacing.x + widgets::CalcTextSize(label).x + style.FramePadding.x * 5.0f;
+    if (right <= ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x) ImGui::SameLine();
 }
 
 }  // namespace
@@ -204,14 +211,12 @@ bool AppleTools::draw(const Kit& kit) {
         return false;
     }
     if (state != State::Done) {
-        ImGui::TextWrapped("Looking for Apple's compiler...");
+        widgets::Text("Looking for Apple's compiler...");
         ImGui::Spacing();
         if (button("Not now")) give_up();
         return true;
     }
-    ImGui::PushStyleColor(ImGuiCol_Text, kWarning);
-    ImGui::TextWrapped("%s", last.message.c_str());
-    ImGui::PopStyleColor();
+    widgets::TextColored(kWarning, "%s", last.message.c_str());
     ImGui::Spacing();
     const bool can_install = last.result == AppleToolsCheck::Result::Missing || last.result == AppleToolsCheck::Result::Broken;
     if (can_install) {
@@ -233,23 +238,17 @@ bool AppleTools::draw(const Kit& kit) {
             }
         }
         ImGui::EndDisabled();
-        ImGui::SameLine();
+        beside("Check again");
     }
     if (button("Check again")) start_check(kit);
-    ImGui::SameLine();
+    beside("Not now");
     if (button("Not now")) give_up();
     if (can_install) {
         ImGui::Spacing();
-        ImGui::PushStyleColor(ImGuiCol_Text, kQuiet);
-        ImGui::TextWrapped("%s", g_installer ? "Apple's installer is starting: follow its window, then click Check again when it has finished."
-                                             : "Apple's installer opens a window of its own: click Install there and agree to Apple's licence.");
-        ImGui::PopStyleColor();
+        widgets::TextColored(kQuiet, g_installer ? "Apple's installer is starting: follow its window, then click Check again when it has finished."
+                                                 : "Apple's installer opens a window of its own: click Install there and agree to Apple's licence.");
     }
-    if (!install_error_.empty()) {
-        ImGui::PushStyleColor(ImGuiCol_Text, kWarning);
-        ImGui::TextWrapped("%s", install_error_.c_str());
-        ImGui::PopStyleColor();
-    }
+    if (!install_error_.empty()) widgets::TextColored(kWarning, "%s", install_error_.c_str());
     return true;
 }
 

@@ -13,7 +13,7 @@
 
 namespace qilin::platform {
 
-enum class IosText : uint8_t { NoDisc, NoDiscMore, SeveralDiscs, SeveralDiscsMore, AppFolder, CheckAgain, Quit, OnIpad, OnIphone, LogIs, Stopped, StoppedBefore, NoStart, Count };
+enum class IosText : uint8_t { NoDisc, NoDiscMore, SeveralDiscs, SeveralDiscsMore, AppFolder, CheckAgain, Quit, OnIpad, OnIphone, LogIs, Stopped, StoppedBefore, NoStart, Froze, Count };
 
 inline constexpr const char* kIosLanguages[] = {"en", "de", "fr", "es", "it", "ja", "ko", "zh"};
 
@@ -62,6 +62,13 @@ inline constexpr const char* kIosTexts[][std::size(kIosLanguages)] = {
      "{0} si è fermato l'ultima volta", "前回 {0} が停止しました", "지난번에 {0}이(가) 중지되었습니다", "{0} 上次停止了"},
     {"The game couldn't start ({1}).", "Das Spiel konnte nicht starten ({1}).", "Le jeu n'a pas pu démarrer ({1}).", "El juego no pudo iniciarse ({1}).",
      "Il gioco non è riuscito ad avviarsi ({1}).", "ゲームを開始できませんでした ({1})。", "게임을 시작할 수 없었습니다({1}).", "遊戲無法啟動（{1}）。"},
+    {"The game froze: its picture stood still for 15 seconds or more, until the app was closed.",
+     "Das Spiel ist eingefroren: Das Bild stand 15 Sekunden oder länger still, bis die App geschlossen wurde.",
+     "Le jeu s'est figé : l'image est restée immobile 15 secondes ou plus, jusqu'à la fermeture de l'app.",
+     "El juego se congeló: la imagen estuvo parada 15 segundos o más, hasta que se cerró la app.",
+     "Il gioco si è bloccato: l'immagine è rimasta ferma per 15 secondi o più, finché l'app non è stata chiusa.",
+     "ゲームが固まりました。アプリが閉じられるまで、画面が 15 秒以上止まっていました。", "게임이 멈췄습니다. 앱이 종료될 때까지 화면이 15초 이상 움직이지 않았습니다.",
+     "遊戲當住了：畫面停住 15 秒以上，直到 App 關閉為止。"},
 };
 static_assert(std::size(kIosTexts) == size_t(IosText::Count));
 

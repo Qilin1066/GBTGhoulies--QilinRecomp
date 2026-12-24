@@ -29,6 +29,22 @@ int main() {
         game_left(false);
         const auto left = game_clock_away(t + 40s) - from;
         if (left < 0ns || left > 5s) return 15;
+        // How often it slept: the two gaps above where the steady clock runs on in a sleep (in the pause too, but not
+        // the one with another app in front); elsewhere the other clock alone tells, once for each.
+        const auto slept = times_slept(t + 40s);
+#if defined(__linux__)
+        if (slept != 0) return 16;
+#else
+        if (slept != 2) return 16;
+#endif
+        game_clock_look(t + 41s, 100s);
+        const auto from_here = times_slept(t + 41s);
+        game_clock_look(t + 42s, 100s + 5ms);
+        if (times_slept(t + 42s) != from_here) return 17;
+        game_clock_look(t + 43s, 8h);
+        game_clock_look(t + 44s, 8h);
+        if (times_slept(t + 44s) != from_here + 1) return 18;
+        if (!woke_lately(t + 80s) || woke_lately(t + 104s)) return 19;
     }
     clock::use_virtual();
     clock::spend(1ms);

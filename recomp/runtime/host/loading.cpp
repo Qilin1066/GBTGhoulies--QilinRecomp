@@ -65,9 +65,29 @@ void read_on(rt::Context& c, const rt::Mem& m) {
 // down, it returns at once.
 constexpr uint32_t kDiscError = 0x32700, kNoDiscError = 0x4DD8F8;
 
+// Error 2 with "push 2" before the call is no file's: so say the hundred places
+// that ask for a resource by its name (0x35E90) and get none. Each goes from
+// there to the screen at once, so the look-up's own stack is still below: the
+// last it pushed was the record it made (0x35F7C), which begins with the name.
+std::string missing_resource(const rt::Context& c, const rt::Mem& m) {
+    constexpr uint32_t kRecord = 0x20, kLongest = 0x80;
+    const uint32_t from = rt::ld32(m, c.esp, 0);
+    if (rt::ld8(m, from - 7, 0) != 0x6A || rt::ld8(m, from - 6, 0) != 2) return {};
+    const uint32_t record = rt::ld32(m, c.esp - kRecord, 0);
+    std::string name;
+    for (uint32_t k = 0; k < kLongest; ++k) {
+        const char letter = char(rt::ld8(m, record + k, 0));
+        if (!letter) break;
+        name += letter;
+    }
+    return name.starts_with("aid_") ? name : std::string();
+}
+
 void disc_error(const rt::Context& c, const rt::Mem& m) {
     if (rt::ld32(m, kNoDiscError, 0)) return;
-    const std::string what = strf("error %u, the file opened last: %s", rt::ld32(m, c.esp + 4, 0), last_disc_file());
+    const std::string missing = missing_resource(c, m);
+    const std::string what = strf("error %u, the file opened last: %s", rt::ld32(m, c.esp + 4, 0), last_disc_file()) +
+                             (missing.empty() ? missing : strf(", no file that is loaded has %s (asked for at 0x%X)", missing.c_str(), rt::ld32(m, c.esp, 0)));
     note_event("the game's disc-error screen", what);
     std::fprintf(stderr, "qilin: the game stops at its disc-error screen (%s). A file named above as missing or unreadable is the likely cause: extract the whole disc again.\n",
                  what.c_str());

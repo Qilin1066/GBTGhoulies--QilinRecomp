@@ -490,11 +490,11 @@ if(WIN32)
 endif()
 
 # ---- Runtime host side: native replacements (HLE) for code that isn't lifted ----
-add_library(qilin_host STATIC recomp/runtime/host/host.cpp recomp/runtime/host/ready_bytes.cpp recomp/runtime/host/disc_image.cpp recomp/runtime/host/xapi.cpp recomp/runtime/host/game_fixes.cpp recomp/runtime/host/time_world.cpp recomp/runtime/host/time_actors.cpp recomp/runtime/host/time_ui.cpp recomp/runtime/host/time_more.cpp recomp/runtime/host/comfort.cpp recomp/runtime/host/play_as.cpp recomp/runtime/host/story_skip.cpp recomp/runtime/host/fast_scene.cpp recomp/runtime/host/scene_tour.cpp recomp/runtime/host/self_play.cpp recomp/runtime/host/play_tools.cpp recomp/runtime/host/fight_nearest.cpp recomp/runtime/host/loading.cpp recomp/runtime/host/scene_start.cpp recomp/runtime/host/scene_setup.cpp recomp/runtime/host/cloth.cpp recomp/runtime/host/kept_files.cpp recomp/runtime/host/scene_files.cpp recomp/runtime/host/kernel.cpp recomp/runtime/host/kernel_crypto.cpp recomp/runtime/host/unpack.cpp recomp/runtime/host/game_words.cpp recomp/runtime/host/way.cpp recomp/runtime/host/books.cpp recomp/runtime/host/goals.cpp recomp/runtime/host/run_clock.cpp recomp/runtime/host/mods.cpp recomp/runtime/host/sched.cpp
+add_library(qilin_host STATIC recomp/runtime/host/host.cpp recomp/runtime/host/ready_bytes.cpp recomp/runtime/host/disc_image.cpp recomp/runtime/host/xapi.cpp recomp/runtime/host/game_fixes.cpp recomp/runtime/host/time_world.cpp recomp/runtime/host/time_actors.cpp recomp/runtime/host/time_ui.cpp recomp/runtime/host/time_more.cpp recomp/runtime/host/comfort.cpp recomp/runtime/host/play_as.cpp recomp/runtime/host/story_skip.cpp recomp/runtime/host/fast_scene.cpp recomp/runtime/host/scene_tour.cpp recomp/runtime/host/self_play.cpp recomp/runtime/host/play_tools.cpp recomp/runtime/host/fight_nearest.cpp recomp/runtime/host/loading.cpp recomp/runtime/host/scene_start.cpp recomp/runtime/host/scene_setup.cpp recomp/runtime/host/cloth.cpp recomp/runtime/host/kept_files.cpp recomp/runtime/host/scene_files.cpp recomp/runtime/host/kernel.cpp recomp/runtime/host/kernel_crypto.cpp recomp/runtime/host/unpack.cpp recomp/runtime/host/game_words.cpp recomp/runtime/host/way.cpp recomp/runtime/host/books.cpp recomp/runtime/host/room_rules.cpp recomp/runtime/host/goals.cpp recomp/runtime/host/run_clock.cpp recomp/runtime/host/mods.cpp recomp/runtime/host/other_ghouls.cpp recomp/runtime/host/sched.cpp
                               recomp/runtime/host/clock.cpp recomp/runtime/host/tsc.cpp
                               recomp/runtime/host/kernel_io.cpp recomp/runtime/host/xinput.cpp recomp/runtime/host/input_script.cpp recomp/runtime/host/device_script.cpp
                               recomp/runtime/host/call_guest.cpp recomp/runtime/host/d3d.cpp
-                              recomp/runtime/host/dsound.cpp recomp/runtime/host/sound_log.cpp recomp/runtime/host/guest_ram.cpp recomp/runtime/host/crash.cpp recomp/runtime/host/aspect.cpp recomp/runtime/host/texture_packs.cpp recomp/runtime/host/sharp_textures.cpp
+                              recomp/runtime/host/dsound.cpp recomp/runtime/host/sound_log.cpp recomp/runtime/host/guest_ram.cpp recomp/runtime/host/crash.cpp recomp/runtime/host/kept_report.cpp recomp/runtime/host/aspect.cpp recomp/runtime/host/texture_packs.cpp recomp/runtime/host/sharp_textures.cpp
                               recomp/runtime/host/profiler.cpp recomp/runtime/host/precise_wait.cpp
                               recomp/runtime/host/start_up.cpp recomp/runtime/host/threads.cpp recomp/runtime/host/trouble.cpp
                               recomp/runtime/host/ready_pipelines.cpp
@@ -521,12 +521,12 @@ target_include_directories(qilin_trouble_tests PRIVATE recomp/runtime)
 target_link_libraries(qilin_trouble_tests PRIVATE qilin_warnings)
 add_test(NAME qilin_trouble_tests COMMAND qilin_trouble_tests)
 # Passes by crashing: a fall as the game closes ends with the run's exit code.
-add_executable(qilin_leaving_test recomp/runtime/host/leaving_test.cpp recomp/runtime/host/crash.cpp)
+add_executable(qilin_leaving_test recomp/runtime/host/leaving_test.cpp recomp/runtime/host/crash.cpp recomp/runtime/host/kept_report.cpp)
 target_include_directories(qilin_leaving_test PRIVATE recomp/runtime recomp/runtime/platform)
 target_compile_definitions(qilin_leaving_test PRIVATE QILIN_VERSION="${PROJECT_VERSION}")
 target_link_libraries(qilin_leaving_test PRIVATE qilin_warnings Threads::Threads)
 add_executable(qilin_log_thread_test recomp/runtime/host/log_thread_test.cpp recomp/runtime/host/log_thread.cpp
-                                     recomp/runtime/host/threads.cpp recomp/runtime/host/crash.cpp)
+                                     recomp/runtime/host/threads.cpp recomp/runtime/host/crash.cpp recomp/runtime/host/kept_report.cpp)
 target_include_directories(qilin_log_thread_test PRIVATE recomp/runtime recomp/runtime/platform)
 target_compile_definitions(qilin_log_thread_test PRIVATE QILIN_VERSION="${PROJECT_VERSION}")
 target_link_libraries(qilin_log_thread_test PRIVATE qilin_warnings Threads::Threads)
@@ -534,6 +534,13 @@ foreach(ending order files exit terminate abort crash stop stuck)
     add_test(NAME qilin_log_thread_${ending}_test COMMAND qilin_log_thread_test ${ending})
     set_tests_properties(qilin_log_thread_${ending}_test PROPERTIES TIMEOUT 20)
 endforeach()
+# When a crash's or a freeze's report is left for the next start, and when not.
+add_executable(qilin_kept_report_test recomp/runtime/host/kept_report_test.cpp recomp/runtime/host/crash.cpp recomp/runtime/host/kept_report.cpp)
+target_include_directories(qilin_kept_report_test PRIVATE recomp/runtime recomp/runtime/platform)
+target_compile_definitions(qilin_kept_report_test PRIVATE QILIN_VERSION="${PROJECT_VERSION}")
+target_link_libraries(qilin_kept_report_test PRIVATE qilin_warnings Threads::Threads)
+add_test(NAME qilin_kept_report_test COMMAND qilin_kept_report_test)
+set_tests_properties(qilin_kept_report_test PROPERTIES TIMEOUT 20)
 add_test(NAME qilin_leaving_test COMMAND qilin_leaving_test)
 add_test(NAME qilin_leaving_exception_test COMMAND qilin_leaving_test exception)
 add_test(NAME qilin_leaving_abort_test COMMAND qilin_leaving_test abort)
@@ -586,13 +593,18 @@ add_executable(qilin_loading_tests recomp/runtime/host/loading_tests.cpp
 target_link_libraries(qilin_loading_tests PRIVATE qilin_host qilin_warnings)
 foreach(part reads kept saves held)  # each waits for real, as long as the game would
     add_test(NAME qilin_loading_tests_${part} COMMAND qilin_loading_tests ${part})
-    set_tests_properties(qilin_loading_tests_${part} PROPERTIES TIMEOUT 10)
+    set_tests_properties(qilin_loading_tests_${part} PROPERTIES TIMEOUT 30)  # (seven to nine seconds of waits, more beside other work)
 endforeach()
 add_executable(qilin_mods_tests recomp/runtime/host/mods_tests.cpp
     recomp/runtime/dispatch.cpp tools/player-kit/link_check.cpp)
 target_link_libraries(qilin_mods_tests PRIVATE qilin_host qilin_warnings)
 add_test(NAME qilin_mods_tests COMMAND qilin_mods_tests)
 set_tests_properties(qilin_mods_tests PROPERTIES TIMEOUT 10)
+add_executable(qilin_other_ghouls_tests recomp/runtime/host/other_ghouls_tests.cpp
+    recomp/runtime/dispatch.cpp tools/player-kit/link_check.cpp)
+target_link_libraries(qilin_other_ghouls_tests PRIVATE qilin_host qilin_warnings)
+add_test(NAME qilin_other_ghouls_tests COMMAND qilin_other_ghouls_tests)
+set_tests_properties(qilin_other_ghouls_tests PROPERTIES TIMEOUT 10)
 add_executable(qilin_scene_start_tests recomp/runtime/host/scene_start_tests.cpp
     recomp/runtime/dispatch.cpp tools/player-kit/link_check.cpp)
 target_link_libraries(qilin_scene_start_tests PRIVATE qilin_host qilin_warnings)

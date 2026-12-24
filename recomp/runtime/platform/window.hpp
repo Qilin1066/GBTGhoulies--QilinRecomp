@@ -96,6 +96,9 @@ public:
     // True once if a full-screen window's picture didn't reach the screen
     // (window_sight.hpp): its swapchain is to be made anew, borderless for certain.
     bool take_unseen() { return sight_.take_remake(); }
+    // The screen went dark since the last call: a laptop closed or sent to
+    // sleep, whose programs may run on for minutes (Windows; elsewhere never).
+    static bool take_screen_dark();
     // The system said since the last call that it is short of memory.
     bool take_low_memory() { return std::exchange(low_memory_, false); }
     // `on_held` is told (inside pump, on its thread) when the system keeps

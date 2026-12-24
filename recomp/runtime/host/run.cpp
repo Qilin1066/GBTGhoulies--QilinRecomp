@@ -38,6 +38,7 @@
 #include "game_file.hpp"
 #include "host.hpp"
 #include "mods.hpp"
+#include "other_ghouls.hpp"
 #include "ready_pipelines.hpp"
 #include "settings.hpp"
 #include "sched.hpp"
@@ -248,9 +249,7 @@ int qilin_game_main(int argc, char** argv) {
 int main(int argc, char** argv) {
 #endif
     host::announce_build(std::string(game::kTitle).c_str());  // the log's first line (iPadOS: made already)
-#if !defined(QILIN_IOS)
-    host::report_crashes();  // (the iPad has its own: platform/ios.cpp)
-#endif
+    host::report_crashes();
     host::g_lifted_function_at = lifted_function_at;
     host::g_guest_function_at = guest_function_at;
     const qilin::CommandLine command_line(argc, argv);
@@ -713,6 +712,7 @@ int main(int argc, char** argv) {
         std::printf("qilin_run: removed %zu unfinished temporary file%s left in the data folder by an earlier run\n", stale,
                     stale == 1 ? "" : "s");
     if (!selftest) host::look_after_saves(data_folder, settings, boxes);
+    if (boxes) host::look_for_last_end(data_folder);
     if (reset) reset = host::reset_settings(data_folder);
 #if !defined(QILIN_IOS) && !defined(__ANDROID__)  // (there the system ends a start for reasons of its own)
     if (boxes && host::note_start(data_folder, !reset)) reset = true;
@@ -851,6 +851,8 @@ int main(int argc, char** argv) {
     // (With --virtual-time the game makes its copies of the disc's files, which mods would get into.)
     if (!settings.mods.empty() && host::clock::is_virtual_console()) std::printf("qilin_run: the mods are left out with --virtual-time\n");
     host::mods::start(data_folder / "mods", host::clock::is_virtual_console() ? std::vector<std::string>() : settings.mods, disc);
+    // (With --virtual-time for the same reason only where it is asked for: QILIN_OTHER_GHOULS, a developer's, and a data folder of its own.)
+    if (!host::clock::is_virtual_console() || std::getenv("QILIN_OTHER_GHOULS")) host::other_ghouls::start(data_folder / "other_ghouls", disc);
     // The warm-up within a third of the computer's memory. (QILIN_WARM_DISC, a developer's: in a
     // headless run too, with all that is read ahead of the game as with a window.)
     const int memory_mb = SDL_GetSystemRAM();

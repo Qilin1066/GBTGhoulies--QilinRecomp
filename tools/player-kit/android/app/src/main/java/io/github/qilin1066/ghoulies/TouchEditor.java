@@ -22,12 +22,13 @@ import java.nio.file.StandardCopyOption;
 // the middle makes it (or all of them) larger, smaller, clearer or gone. Over the paused game
 // (GameActivity) or on a screen of its own (TouchLayoutActivity).
 final class TouchEditor extends FrameLayout {
-    private TouchLayout layout;
+    private TouchLayout layout, before;  // before: as it was until "Reset", which takes that back until something else is changed
     private final Runnable done;
     private TouchControls controls;
     private final ScrollView panel;
     private final TextView sizeText, opacityText;
     private final CheckBox shown, buzz, floating;
+    private final Button reset;
     private boolean filling;
 
     static File file(Context context) { return new File(context.getFilesDir(), "touch-layout.txt"); }
@@ -64,8 +65,10 @@ final class TouchEditor extends FrameLayout {
         floating = box(rows, R.string.sticks_float, on -> layout.floating = on);
         buzz = box(rows, R.string.touch_buzz, on -> layout.buzz = on);
         LinearLayout ends = new LinearLayout(getContext());
-        button(ends, R.string.usual_places, () -> {
-            layout = new TouchLayout();
+        reset = button(ends, R.string.usual_places, () -> {
+            TouchLayout other = before == null ? new TouchLayout() : before;
+            before = before == null ? layout : null;
+            layout = other;
             show();
         });
         button(ends, R.string.done, this::finish);
@@ -120,20 +123,22 @@ final class TouchEditor extends FrameLayout {
         return view;
     }
 
-    // The controls anew, under the panel.
+    // The controls anew, over the panel (TouchControls.onPanel).
     private void show() {
         removeAllViews();
         controls = new TouchControls(getContext(), null, TouchControls.ALWAYS, layout);
-        controls.onEditorChange(this::fill);
-        addView(controls, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
+        controls.setEditor(panel, this::fill);
+        controls.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);  // (a screen reader's finger finds the panel)
         LayoutParams middle = new LayoutParams(dp(300), LayoutParams.WRAP_CONTENT, Gravity.CENTER_HORIZONTAL | Gravity.BOTTOM);
         middle.topMargin = dp(60);  // (the buttons along the top stay in reach)
         middle.bottomMargin = dp(8);
         addView(panel, middle);
+        addView(controls, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
         fill();
     }
 
     private void changed() {
+        before = null;
         controls.place();
         fill();
     }
@@ -141,6 +146,8 @@ final class TouchEditor extends FrameLayout {
     private void fill() {
         int one = controls.chosen();
         filling = true;
+        if (controls.dragging()) before = null;
+        reset.setText(before == null ? R.string.usual_places : R.string.undo_reset);
         panel.setVisibility(controls.dragging() ? View.INVISIBLE : View.VISIBLE);
         sizeText.setText(getContext().getString(one < 0 ? R.string.size_all : R.string.size_one,
             one < 0 ? layout.size : layout.spots[one].size));

@@ -44,6 +44,7 @@
 
 #include "clock.hpp"
 #include "host.hpp"
+#include "kept_report.hpp"
 #include "strf.hpp"
 #include "threads.hpp"
 #include "time.hpp"
@@ -654,7 +655,7 @@ bool watch_frames(Clock::time_point now, std::chrono::seconds most) {
     const bool slept = now - looked > std::chrono::seconds(5);  // the computer did, or this thread was held up
     looked = now;
     if (const uint64_t shown = frames_shown(); shown != frames || !shown || slept || game_clock_paused()) {
-        if (said && shown != frames) std::fprintf(stderr, "qilin: the game draws again\n");
+        if (said && shown != frames) std::fprintf(stderr, "qilin: the game draws again\n"), kept_report::end_freeze();
         if (shown != frames) said = false;
         frames = shown;
         changed = now;
@@ -662,7 +663,10 @@ bool watch_frames(Clock::time_point now, std::chrono::seconds most) {
     }
     if (said || now - changed < most) return false;
     said = true;
-    std::fprintf(stderr, "qilin: no frame for %d seconds. The game's threads:\n", int(most.count()));
+    // (Kept as well: a player ends it by force, and without the launcher the log goes with it.)
+    kept_report::begin_freeze();
+    const auto say = [](std::string_view text) { std::fwrite(text.data(), 1, text.size(), stderr), kept_report::add(text); };
+    say(strf("qilin: no frame for %d seconds. The game's threads:\n", int(most.count())));
     for (const auto& t : s().threads) {
         if (t->terminated) continue;
         std::string doing = t.get() == s().current ? "runs" : t->suspend ? "suspended" : t->ready ? "ready" : t->waiting ? "waits for" : "neither runs nor waits";
@@ -671,16 +675,16 @@ bool watch_frames(Clock::time_point now, std::chrono::seconds most) {
         if (t->waiting && !t->object_count) doing += " a time";
         if (t->waiting && t->deadline != Clock::time_point::max())
             doing += strf(", %lld ms left", static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(t->deadline - clock::now()).count()));
-        std::fprintf(stderr, "  thread %u, priority %d: %s\n", t->id, t->priority, doing.c_str());
+        say(strf("  thread %u, priority %d: %s\n", t->id, t->priority, doing.c_str()));
         // Where it is in the game. (One that waits stands still; the running one's stack is read as it goes.)
         const uint32_t esp = t.get() == s().threads.front().get() ? mc().esp : t->ctx.esp;
         char calls[1024];
-        std::fwrite(calls, 1, describe_calls(calls, sizeof calls, mc(), esp, ld(mc(), t->kthread + kThreadStackBase)), stderr);
+        say({calls, describe_calls(calls, sizeof calls, mc(), esp, ld(mc(), t->kthread + kThreadStackBase))});
     }
     char more[8192];
     size_t n = describe_run(more, sizeof more);
     n += describe_events(more + n, sizeof more - n);
-    std::fwrite(more, 1, n, stderr);
+    say({more, n});
     return true;
 }
 

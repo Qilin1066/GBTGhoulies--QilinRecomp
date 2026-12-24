@@ -35,7 +35,8 @@ The menu says under each mod how many files stand in for the disc's. The game's 
 
 | What you see | Why |
 |---|---|
-| "It has no file named as one of the disc's" | The folders `bundles`, `demand` and so on aren't directly in the mod's folder (often there is one folder too many), or the names are wrong. |
+| "An archive isn't read" | A `.zip`, `.7z` or `.rar` lies in `mods` as it was downloaded: unpack it into a folder of its own there. |
+| "It has no file named as one of the disc's" | The folders `bundles`, `demand` and so on aren't directly in the mod's folder (often there is one folder too many), or the names are wrong. Or it holds pictures alone: that is a [texture pack](texture-packs.md), whose place is `textures/load`. |
 | "A file of the mod … is damaged and was left out" | The file isn't laid out as the game's are, and the game would have stopped at it. The next mod's file, or the disc's, is used. The log says what is wrong with it. |
 | "A file of the mod … is gone and was left out" | It was there as the game started and isn't any more. The next mod's file, or the disc's, is used. |
 | "The game stopped at a file of the mod …" | The game's own "problem with the disc" screen came after it opened that file. Turn the mod off. |

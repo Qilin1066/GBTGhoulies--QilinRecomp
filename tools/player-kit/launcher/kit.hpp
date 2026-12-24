@@ -40,6 +40,7 @@
 #include <cstdint>
 #include <expected>
 #include <filesystem>
+#include <future>
 #include <map>
 #include <optional>
 #include <string>
@@ -193,8 +194,15 @@ std::expected<void, std::string> write_file(const std::filesystem::path& path, s
 // A file, or a folder's files of at least `smallest` bytes, onto the drive itself
 // before a note that calls them whole is written: a power cut soon after can leave
 // the note, and files of the right length with nothing in them. Best effort (a
-// drive that can't, a file another program holds); ends early when `cancel` is set.
-void settle_on_disk(const std::filesystem::path& path, std::uintmax_t smallest = 0, const std::atomic<bool>* cancel = nullptr);
+// drive that can't, a file another program holds). `done` counts the bytes of the files that are.
+// It is done on a thread of its own, as a slow drive can take a minute for one large file, which
+// nothing cuts short: `cancel` is answered at once all the same.
+struct Settling {
+    std::string failed;                // why the drive didn't take them (full, taken out), or ""
+    std::shared_future<void> writing;  // set where `cancel` left a file being written: it is open until this is ready
+};
+Settling settle_on_disk(const std::filesystem::path& path, std::uintmax_t smallest = 0, const std::atomic<bool>* cancel = nullptr,
+                        std::atomic<std::uint64_t>* done = nullptr);
 // `read`: counts the bytes as they are read, for a bar.
 std::expected<std::string, std::string> sha256_file(const std::filesystem::path& path, const std::atomic<bool>* cancel = nullptr,
                                                     std::atomic<std::uint64_t>* read = nullptr);

@@ -29,6 +29,8 @@
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+
+#include <atomic>
 #endif
 
 namespace qilin::platform {
@@ -77,6 +79,41 @@ std::vector<PlaceRect> usable_areas(std::vector<SDL_DisplayID>* which = nullptr)
 bool SDLCALL on_windows_message(void* user, MSG* msg) {
     if (msg->message == WM_ENTERSIZEMOVE || msg->message == WM_ENTERMENULOOP) static_cast<Window*>(user)->held(true);
     return true;
+}
+
+// Told by the system, on a thread of its own, as the screens go dark or light
+// up, from Windows 8 on. (WM_POWERBROADCAST goes to the window's procedure
+// alone, SDL's, past the hook above.)
+std::atomic<bool> g_screen_dark{false};
+ULONG CALLBACK on_power(void*, ULONG type, void* setting) {
+    const auto* const now = static_cast<const POWERBROADCAST_SETTING*>(setting);
+    if (type == PBT_POWERSETTINGCHANGE && now && now->DataLength >= sizeof(DWORD)) {
+        DWORD state = 1;  // 0: off, 1: on, 2: dimmed
+        std::memcpy(&state, now->Data, sizeof state);
+        // (How it is now comes at once: dark from the start, it isn't one gone dark.)
+        static std::atomic<bool> lit{false};
+        const bool was = lit.exchange(state != 0);
+        g_screen_dark.store(state == 0 && was);
+    }
+    return 0;
+}
+void watch_screen_dark() {
+    // GUID_SESSION_DISPLAY_STATUS, and what powrprof.h has (not linked: it is there on every Windows).
+    static constexpr GUID kDisplay{0x2B84C20E, 0xAD23, 0x4DDF, {0x93, 0xDB, 0x05, 0xFF, 0xBD, 0x7E, 0xFC, 0xA5}};
+    struct Subscribe {
+        ULONG(CALLBACK* callback)(void*, ULONG, void*);
+        void* context;
+    };
+    static Subscribe subscribe{on_power, nullptr};
+    static bool asked = false;
+    if (std::exchange(asked, true)) return;
+    const HMODULE lib = LoadLibraryExA("powrprof.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!lib) return;
+    using Register = DWORD(WINAPI*)(const GUID*, DWORD, HANDLE, void**);
+    const auto ask = reinterpret_cast<Register>(reinterpret_cast<void*>(GetProcAddress(lib, "PowerSettingRegisterNotification")));
+    void* registered = nullptr;  // (for as long as the program runs)
+    constexpr DWORD kCallback = 2;  // DEVICE_NOTIFY_CALLBACK
+    if (ask) (void)ask(&kDisplay, kCallback, &subscribe, &registered);
 }
 #endif
 #if defined(__ANDROID__)
@@ -278,6 +315,7 @@ std::unique_ptr<Window> Window::create(const std::string& title, uint32_t width,
 #endif
 #if defined(_WIN32)
     SDL_SetWindowsMessageHook(on_windows_message, w.get());
+    if (!hidden) watch_screen_dark();
 #elif defined(__ANDROID__)
     SDL_AddEventWatch(on_android_app_event, w.get());
 #endif
@@ -483,6 +521,14 @@ bool Window::take_fullscreen_switch(bool* on) {
     fullscreen_switched_ = false;
     *on = fullscreen_asked_;
     return true;
+}
+
+bool Window::take_screen_dark() {
+#if defined(_WIN32)
+    return g_screen_dark.exchange(false);
+#else
+    return false;
+#endif
 }
 
 void Window::held(bool on) {

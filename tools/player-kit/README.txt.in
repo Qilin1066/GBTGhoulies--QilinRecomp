@@ -15,13 +15,13 @@ Changes: CHANGELOG.md on the project's page.
 Playing
 -------
 1. Unzip the download anywhere. Building the game needs about 2 GB free,
-   and a disc image as much again as its own size (it is unpacked).
+   and a disc image about 3 GB more (it is unpacked).
 2. Open the folder and double-click "Play @TITLE@.exe".
-3. Click "Choose your disc" and pick your Xbox disc image (.iso or .xiso)
-   or the folder you extracted the disc into (the one holding default.xbe),
-   or drag either onto the window. It tells you straight away if it's the
-   wrong game or another release. A disc image is extracted once, on your
-   PC, into the data folder's discs folder (it needs that much free space).
+3. Click "Choose your disc" and pick your Xbox disc image (.iso or .xiso);
+   for a folder you extracted the disc into (the one holding default.xbe),
+   "Choose an extracted disc's folder". Or drag either onto the window. It
+   tells you straight away if it's the wrong game or another release. A disc
+   image is extracted once, on your PC, into the data folder's discs folder.
 4. Wait for the first build: a few minutes (up to 15 on a slower PC). Your
    game files never leave your PC.
 5. Click Play. The window hides while the game runs. "Add a desktop
@@ -72,6 +72,9 @@ as the Xbox controller, or the keyboard as controller 1:
   Start, Back          Enter, Backspace or Tab
   stick clicks         F, H
 
+The right stick fights. A keyboard without a numeric keypad: in the settings
+menu, Controls, "Keys without a number pad" puts it on the arrow keys.
+
 F1 or Esc, or Back and Start together on a controller: the settings menu
 (the game pauses), in English, German, French, Spanish or Italian. Its foot
 says what the chosen setting does and what it costs. Its pages: the display
@@ -80,7 +83,8 @@ wide screens and where its corners sit, the render resolution, SMAA, AMD FSR
 1, AMD FSR 3 and its frame generation, a CRT look, brightness, contrast,
 gamma, saturation and an aid for colour blindness, vsync, the frame rate and
 limits on it, frame times on F3, the characters' shadows, texture filtering,
-texture packs and saving the game's textures, the graphics card in use,
+texture packs and saving the game's textures, the graphics card in use and,
+where there are several, which one draws,
 pausing when another window takes the focus; "Original" shows the console's
 picture for comparison), the controls
 (rumble and its strength, the sticks' dead zone, pausing when a controller

@@ -17,6 +17,7 @@
 #include <string_view>
 
 #include "desktop_text.hpp"
+#include "download_tries.hpp"
 #include "hash.hpp"
 #include "ios_text.hpp"
 #include "json.hpp"
@@ -225,6 +226,18 @@ void test_kit() {
     CHECK(time_left_text(5400) == "about 1 hour 30 minutes left" && time_left_text(-1).empty());
     // Half of the source in 100 compiler seconds on 4 cores after 30 s: 50 s in all.
     CHECK(compile_time_left(50, 100, 100, 4, 30) == 20.0 && compile_time_left(50, 100, 100, 4, 80) == 0.0 && !compile_time_left(0, 100, 0, 4, 9));
+    // A download whose connection breaks: on while more arrives, five minutes without any, two tries for one that never began.
+    {
+        constexpr std::int64_t kLong = DownloadTries::kPatience;
+        DownloadTries offline;
+        CHECK(offline.again(0, 0) && offline.again(0, 100) && !offline.again(0, 200));
+        DownloadTries broken;
+        CHECK(broken.again(500, 1000) == 2000 && broken.again(500, 3000) == 4000 && broken.again(500, 60'000) == 8000);
+        CHECK(broken.again(500, 90'000) == 15000 && broken.again(500, 999 + kLong) == 15000);
+        CHECK(broken.again(501, 1000 + kLong) == 2000);               // one more byte: five minutes anew
+        CHECK(broken.again(100, 2000 + kLong) == 4000);               // begun again from the start: not more than ever
+        CHECK(!broken.again(400, 1000 + 2 * kLong));
+    }
     CHECK(duration_text(0) == "1 second" && duration_text(89) == "89 seconds" && duration_text(372) == "6 minutes" && duration_text(3900) == "1 hour 5 minutes");
     // The game's options as switches, and the line they make.
     {
@@ -488,11 +501,29 @@ void test_ios() {
         CHECK(built("Unable to find a destination\n{ name:Any iOS Device, error:iOS 18.2 is not installed. To use with Xcode").find("Components") != std::string::npos);
         CHECK(built("error: PLA Update available: agree to the latest Program License Agreement").find("developer.apple.com") != std::string::npos);
         CHECK(built("You have not agreed to the Xcode license agreements.").starts_with("Xcode's licence"));
-        CHECK(built("cp LICENSE.txt\nld: symbol not found") == "Building the iPad app failed.");
+        CHECK(built("cp LICENSE.txt\nld: symbol not found") .starts_with("Building the iPad app failed. Try again"));
+        CHECK(built("Warning: unable to build chain to self-signed root\nQilinGame.app: errSecInternalComponent").find("Always Allow") != std::string::npos);
         CHECK(built("ld: write() failed, No space left on device").starts_with("This Mac's disk is full"));
         CHECK(install_failure("NSPOSIXErrorDomain error 28 - No space left on device", "iPad").starts_with("iPad hasn't enough free space"));
-        CHECK(install_failure("something else", "iPad") == "Installing on iPad failed.");
+        CHECK(install_failure("something else", "iPad").starts_with("Installing on iPad failed. Unplug it"));
+        // Apple's words for it on its forums (threads 652164, 133408), said when the app is installed.
+        CHECK(install_failure("The maximum number of apps for free development profiles has been reached.", "iPad").starts_with("Apple's limit for free Apple IDs"));
+        CHECK(identifier_taken("error: Failed Registering Bundle Identifier: The app identifier \"io.github.x\" cannot be registered to your development team "
+                               "because it is not available. Change your bundle identifier to a unique string to try again."));
+        CHECK(!identifier_taken("error: Failed Registering Bundle Identifier: Access forbidden"));
     }
+    // The oldest iOS the kit is built for (docs/platforms.md's flags), and a device older than that.
+    {
+        CHECK(oldest_ios("-target arm64-apple-ios16.0 -O2") == 16 && oldest_ios("-target arm64-apple-ios17") == 17 && oldest_ios("-O2 -arch arm64") == 0);
+        Device old;
+        old.os_version = "15.8.3";
+        CHECK(old.too_old(16) && !old.too_old(15) && !old.too_old(0));
+        old.os_version = "16.0";
+        CHECK(!old.too_old(16));
+        old.os_version.clear();
+        CHECK(!old.too_old(16));
+    }
+    CHECK(date_text(2026, 11, 5, 6, 14, 3) == "Saturday 5 December 2026 at 14:03" && date_text(2026, 12, 5, 6, 0, 0) == "an unknown date");
     // An iPhone on iOS 15 has no Developer Mode to turn on.
     {
         Device old;
@@ -884,11 +915,15 @@ void test_ios() {
 // The window's words in other languages: every phrase whole and still in the
 // code, no text of the window without one, and what messages come out as.
 void test_words() {
-    std::string code, window;
-    const auto source = [](const std::filesystem::path& path) {
+    std::string code, window, panel;
+    const auto source = [](const std::filesystem::path& path, bool comments = true) {
         std::ifstream in(path, std::ios::binary);
         std::string text((std::istreambuf_iterator<char>(in)), {});
         std::erase(text, '\r');
+        for (std::size_t at = 0; !comments && (at = text.find("'\"'", at)) != std::string::npos;) text[at + 1] = ' ';  // (no text begins there)
+        for (std::size_t at = 0; !comments && (at = text.find("//", at)) != std::string::npos;)  // (not an address's)
+            if (at == 0 || text[at - 1] == ' ' || text[at - 1] == '\n') text.erase(at, text.find('\n', at) - at);
+            else at += 2;
         for (std::size_t at = 0; (at = text.find('"', at)) != std::string::npos;) {  // literals in pieces put together
             const std::size_t next = text.find_first_not_of(" \n", at + 1);
             const bool pieces = next != std::string::npos && next > at + 1 && text[next] == '"' && text.find('\n', at) < next;
@@ -902,6 +937,7 @@ void test_words() {
         if ((!name.ends_with(".cpp") && !name.ends_with(".hpp")) || name.find("test") != std::string::npos) continue;
         const std::string text = source(entry.path());
         if (name == "main.cpp") window = text;
+        if (name.starts_with("ios_")) panel += source(entry.path(), false);
         code += text;
     }
     CHECK(window.size() > 10000);
@@ -976,6 +1012,41 @@ void test_words() {
     }
     CHECK(texts > 60);
 
+    // "Play on iPad" puts its messages together from pieces: each sentence of a piece is in some phrase.
+    // (Not what goes to a log, nor what is looked for in a tool's answer.)
+    std::string table;
+    for (const LauncherPhrase& phrase : kLauncherPhrases) {
+        std::string english = with_nouns(phrase.english);
+        for (std::size_t at = next_place(english, 0); at != std::string::npos; at = next_place(english, at)) english.replace(at, 3, "\n");
+        table += english + "\n";
+    }
+    const std::set<std::string_view> not_shown = {"No space left on device", "Extended Virtual Addressing", "Increased Memory Limit",
+                                                  "Increased Debugging Memory Limit", "Apple Development:", "(Personal Team)"};
+    texts = 0;
+    for (std::size_t at = panel.find('"'); at != std::string::npos; at = panel.find('"', at)) {
+        std::size_t end = at + 1;
+        while (end < panel.size() && panel[end] != '"') end += panel[end] == '\\' ? 2 : 1;
+        if (end >= panel.size()) break;
+        const std::string literal = panel.substr(at + 1, end - at - 1);
+        const std::size_t statement = panel.find_last_of(";{}", at);
+        const std::string before = panel.substr(statement + 1, at - statement - 1);
+        at = end + 1;
+        const std::size_t first = literal.find_first_not_of(" (");
+        if (first == std::string::npos || literal[first] < 'A' || literal[first] > 'Z' || literal.find(' ', first + 1) == std::string::npos) continue;
+        if (before.find("log.line(") != std::string::npos || before.ends_with("says(text, ") || before.ends_with("says(found.text, ") || not_shown.contains(literal)) continue;
+        for (std::size_t from = 0; from < literal.size();) {
+            const std::size_t stop = std::min(literal.find(". ", from), literal.size());
+            std::string sentence = literal.substr(from, stop - from);
+            from = stop + 2;
+            if (const std::size_t place = sentence.find("%s"); place != std::string::npos) sentence.resize(place);
+            sentence.erase(0, std::min(sentence.find_first_not_of(' '), sentence.size()));
+            while (sentence.ends_with(' ') || sentence.ends_with('.')) sentence.pop_back();
+            ++texts;
+            if (table.find(sentence) == std::string::npos) std::printf("the iPad's panel, not in launcher_phrases.inc: %s\n", sentence.c_str()), ++failures;
+        }
+    }
+    CHECK(texts > 100);
+
     CHECK(language_of("de") == Language::German && language_of("fr_CA") == Language::French && language_of("es-419") == Language::Spanish);
     CHECK(!language_of("") && !language_of("den") && !language_of("ja") && language_of("en") == Language::English);
     const auto german = [](std::string_view text) { return translate(Language::German, text); };
@@ -994,6 +1065,35 @@ void test_words() {
     }
     CHECK(german("Something nobody has translated. The update was stopped.") == "Something nobody has translated. Das Update wurde angehalten.");
     CHECK(german("A {0} in a name") == "A {0} in a name");
+    // Apple's tools on a Mac, whose screen this test's own computer mostly doesn't have: every sentence.
+    CHECK(german("Building the game needs Apple's command line tools: Apple's compiler, free from Apple (its licence doesn't let it come with this download). "
+                 "This Mac doesn't have them yet. Install them with Apple's installer below (a few minutes), then click Check again.").starts_with("Zum Erstellen des Spiels"));
+    CHECK(german("Apple's compiler (/usr/bin/clang++) doesn't start (exit code 1). Installing Apple's command line tools again usually mends that; then click Check again.")
+              .find("startet nicht (") != std::string::npos);
+    // "Play on iPad", which only a Mac shows: messages as they are put together, no sentence of them left in English.
+    {
+        using namespace qilin::launcher::ios;
+        const std::string details = " The details are in work/ios/build.log (Show build.log opens it).", ipad = "Player's iPad";
+        std::vector<std::string> said;
+        for (const char* text : {"No space left on device", "Unable to find a destination", "Unable to find a destination: iOS 18.2 is not installed", "maximum App ID limit",
+                                 "register the device", "Program License Agreement", "No Account for Team", "Xcode license", "errSecInternalComponent", "else"})
+            said.push_back(build_failure(text, "TEAM123456", ipad) + details);
+        for (const char* text : {"maximum number of apps", "Developer Mode", "locked", "not paired", "storage", "disconnected", "else"})
+            said.push_back(install_failure(text, ipad) + details);
+        said.push_back("The game is installed on " + ipad + ". But the disc wasn't seen on it (deleting the app deletes that too), and isn't at /Volumes/USB/game.iso any more "
+                       "to be copied. If the game asks for it, connect its drive or choose it again, then install once more.");
+        said.push_back("Copying the disc: game.iso (1 of 2, 1.0 GB of 2.0 GB)");
+        said.push_back(ipad + " (iPad Air (5th generation), iPadOS 18.1, over Wi-Fi)");
+        for (const std::string& text : said)
+            for (const Language language : {Language::German, Language::French, Language::Spanish, Language::Italian}) {
+                const std::string other = translate(language, text);
+                for (const char* word : {" the ", " then ", " again", " is ", " it ", " of ", " over ", "Show "})
+                    if (other.find(word) != std::string::npos) std::printf("still English (%s): %s\n", word, other.c_str()), ++failures;
+            }
+        CHECK(german("Works on " + ipad + " until " + date_text(2026, 11, 5, 6, 14, 3) + " (a free Apple ID's apps work for 7 days; then reinstall it: your saves stay).")
+                  .starts_with("L\xC3\xA4uft auf Player's iPad bis Samstag, 5. Dezember 2026 um 14:03 Uhr (Apps"));
+        CHECK(german("[to do] Your iPad (or iPhone)") == "[noch zu tun] Dein iPad (oder iPhone)");
+    }
     CHECK(german("Choose your ROM set") == "Choose your ROM set");  // (another project's word: English, not half of each)
     CHECK(translate(Language::French, "Building the game from your disc. This happens once (and after an update): a few minutes, up to 15 on a slower computer.")
               .find("quelques minutes") != std::string::npos);

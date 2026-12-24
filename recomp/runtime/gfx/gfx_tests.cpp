@@ -17,17 +17,20 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 #if defined(_WIN32)
 #include <process.h>
 #else
 #include <unistd.h>
 #endif
 
+#include "device_lost.hpp"
 #include "flash_watch.hpp"
 #include "fsr3/fsr3_upscale.hpp"
 #include "gfx.hpp"
 #include "nv2a_shaders.hpp"
 #include "pipeline_recipe.hpp"
+#include "short_queue.hpp"
 #include "spare_batches.hpp"
 #include "spirv.hpp"
 #include "state_guard.hpp"
@@ -490,6 +493,24 @@ void graphics_regressions(gfx::Renderer& r, const gfx::Config& cfg) {
         CHECK(pixel(shot, 1) == R && pixel(shot, 2) == G && pixel(shot, 3) == B && pixel(shot, 4) == B);
         for (uint32_t k = 0; k < 6; ++k) CHECK(pixel(shot, 5 + k) == (k & 1 ? G : R));
 
+        // More of them than there are images for: the images go round, the
+        // back buffer's pass ended once a round, and each draw still sees
+        // what its texture held then.
+        r.clear(nullptr, 0, gfx::kClearColor, black, 1, 0);
+        d.textures[0] = 0, column(0), d.textures[0] = target;
+        const auto one_by_one = r.counts();
+        const float* const three[3] = {red, green, blue};
+        const auto place = [](int k) { return gfx::Rect{1 + k % 30, 5 + k / 30, 1, 1}; };
+        for (int k = 0; k < 70; ++k) into(three[k % 3], nullptr), d.scissor = place(k), draw(cs);
+        const auto rounds = r.counts();
+        if (std::getenv("QILIN_TEST_THREADED") == nullptr)
+            CHECK(rounds.passes - one_by_one.passes == 72 && rounds.early_passes - one_by_one.early_passes == 68);
+        const auto round = r.read_back_buffer();
+        for (int k = 0; k < 70; ++k) {
+            const auto* p = &round.rgba[(size_t(place(k).y) * round.width + size_t(place(k).x)) * 4];
+            CHECK((std::array<int, 3>{p[0], p[1], p[2]}) == (k % 3 == 0 ? R : k % 3 == 1 ? G : B));
+        }
+
         // New texels for a texture no draw has sampled in this submission
         // leave the pass open; after a draw that has, they come after it.
         gfx::TextureData one;
@@ -515,6 +536,36 @@ void graphics_regressions(gfx::Renderer& r, const gfx::Config& cfg) {
         d.textures[0] = target, column(3);
         const auto filmed = r.read_back_buffer();
         CHECK(pixel(filmed, 1) == G && pixel(filmed, 2) == B && pixel(filmed, 3) == B);
+
+        // What a draw covers, told (DrawCmd::covers): the pass is that part
+        // of the texture alone, and the rest holds the clear's 0 all the same,
+        // in images that go round from draw to draw and frame to frame, where
+        // a later draw needs more, and after one that didn't say.
+        const auto wide = r.create_render_target(256, 128);
+        const auto parts_before = r.counts().part_passes;
+        for (int k = 0; k < 32; ++k) {
+            const gfx::Rect at{k / 8 * 60 + (k * 37) % 50, k / 8 * 20 + (k * 23) % 50, 5, 6}, more{k / 8 * 60 + (k * 53) % 50, k / 8 * 20 + (k * 11) % 50, 7, 3};
+            r.set_render_target(wide, 0), r.clear(nullptr, 0, gfx::kClearColor, black, 1, 0);
+            d.textures[0] = film;  // (blue)
+            d.scissor = d.covers = at, draw(cs);
+            if (k % 3) d.scissor = d.covers = more, draw(cs);
+            if (k == 3) d.covers = {}, draw(cs);
+            d.covers = {};
+            r.set_render_target(0, gfx::Renderer::kDeviceDepth);
+            d.textures[0] = wide, column(3);
+            if (k % 4 != 3) continue;
+            const auto held = r.read_render_target(wide);
+            const auto in = [](const gfx::Rect& p, int x, int y) { return x >= p.x && y >= p.y && x < p.x + int(p.w) && y < p.y + int(p.h); };
+            int wrong = 0;
+            for (int y = 0; y < 128; ++y)
+                for (int x = 0; x < 256; ++x)
+                    wrong += (held.rgba[(size_t(y) * 256 + size_t(x)) * 4 + 2] == 255) != (in(at, x, y) || (k % 3 && in(more, x, y)));
+            CHECK(wrong == 0);
+            if (k % 8 == 7) r.present();
+        }
+        if (std::getenv("QILIN_TEST_THREADED") == nullptr && !r.device_name().contains("Apple"))  // (Metal has no such passes)
+            CHECK(r.counts().part_passes - parts_before >= 12);
+        r.destroy_texture(wide);
         r.destroy_texture(film), r.destroy_texture(target);
         d.scissor = {0, 0, cfg.width, cfg.height};
     }
@@ -1287,10 +1338,232 @@ void shader_code_checks() {
     CHECK(gfx::shader_code_count().translated == after.translated + 1 && gfx::shader_code_count().kept == after.kept);
 }
 
+// When the game waits for its own frames (Picture::shortest), by the waits of
+// frames given in: with time to spare, not without, and one late frame changes nothing.
+void loss_watch_checks() {
+    using namespace std::chrono_literals;
+    gfx::LossWatch watch;
+    const auto t = std::chrono::steady_clock::time_point{} + 100h;
+    CHECK(watch.goes_on(t) && watch.goes_on(t + 1min));
+    CHECK(!watch.goes_on(t + 5min));  // the third in ten minutes
+    CHECK(watch.goes_on(t + 10min + 1s));  // (the first is long ago by now)
+    CHECK(!watch.goes_on(t + 10min + 2s));
+}
+
+// A lost device, met by the render thread at a submission: nothing reaches
+// the renderer from then on, reads are black in their size, and one made anew
+// has the targets under their ids, the frame buffers' numbers and the
+// settings of before. What main checks after this, it checks on that one.
+void lost_device(gfx::Renderer& r, const gfx::Config& cfg) {
+    const float red[4] = {1, 0, 0, 1}, blue[4] = {0, 0, 1, 1};
+    const auto black = [](const gfx::Image& im, uint32_t w, uint32_t h) {
+        return im.width == w && im.height == h && im.rgba.size() == size_t(w) * h * 4 && std::ranges::all_of(im.rgba, [](uint8_t v) { return v == 0; });
+    };
+    gfx::TextureData two;
+    two.width = two.height = 2, two.rgba.assign(16, 255);
+    const uint32_t texture = r.create_texture(two), target = r.create_render_target(32, 16);
+    const uint32_t depth = r.create_depth_target(32, 16);
+    r.set_render_target(target, depth);
+    r.clear(nullptr, 0, gfx::kClearColor, red, 1, 0);
+    r.set_render_target(0, gfx::Renderer::kDeviceDepth);
+    if (r.back_index() == 0) r.present();  // (a new renderer's begins as 0)
+    CHECK(pixel_is(r.read_render_target(target), 3, 3, 255, 0, 0, 255));
+    gfx::Picture picture = r.picture();
+    picture.brightness = 0.75f;
+    r.set_picture(picture);
+    r.flush();
+    vkQueueSubmit2 = [](VkQueue, uint32_t, const VkSubmitInfo2*, VkFence) -> VkResult { return VK_ERROR_DEVICE_LOST; };  // (volk's own again as a device is made)
+    CHECK(!r.lost());
+    r.clear(nullptr, 0, gfx::kClearColor, red, 1, 0);
+    r.present(), r.present();
+    r.finish_overlay();
+    CHECK(r.lost() && r.lost_why().find("VK_ERROR_DEVICE_LOST") != std::string::npos);
+    const uint32_t back = r.back_index(), front = r.front_index();
+    const uint64_t frames = r.frames_presented();
+    const std::string card = r.device_name();
+    CHECK(black(r.read_back_buffer(), cfg.width, cfg.height) && black(r.read_render_target(target), 32, 16));
+    uint32_t first = 0;
+    CHECK(!r.arena_alloc(8, &first) && r.arena_attribute(0, 0) != nullptr);
+    const uint32_t meanwhile = r.create_texture(two), late = r.create_render_target(8, 8, 2);
+    CHECK(meanwhile && late);
+    r.destroy_texture(texture), r.destroy_texture(meanwhile);
+    std::string why;
+    gfx::Config other = cfg;
+    other.only_card = "a card that isn't there";
+    CHECK(!gfx::Renderer::create(other, &why) && why.find("not the one there was") != std::string::npos);
+    const bool again = r.renew(false, &why);
+    CHECK(again);
+    if (!again) {
+        std::fprintf(stderr, "no renderer again: %s\n", why.c_str());
+        std::exit(1);
+    }
+    CHECK(!r.lost() && r.back_index() == back && r.front_index() == front && r.frames_presented() == frames && r.device_name() == card);
+    CHECK(r.picture() == picture && r.config().scale_x == cfg.scale_x);
+    CHECK(black(r.read_render_target(target), 32, 16) && black(r.read_render_target(late), 8, 8));
+    r.set_render_target(target, depth);
+    r.clear(nullptr, 0, gfx::kClearColor | gfx::kClearDepth, blue, 1, 0);
+    r.set_render_target(0, gfx::Renderer::kDeviceDepth);
+    r.clear(nullptr, 0, gfx::kClearColor, red, 1, 0);
+    r.present();
+    CHECK(pixel_is(r.read_render_target(target), 3, 3, 0, 0, 255, 255) && pixel_is(r.read_front_buffer(), 3, 3, 255, 0, 0, 255));
+    CHECK(r.arena_alloc(8, &first));
+    r.arena_free(first, 8);
+    r.destroy_texture(target), r.destroy_texture(late), r.destroy_texture(depth);
+    picture.brightness = 1.0f;
+    r.set_picture(picture);
+    CHECK(r.validation_errors() == 0);
+    std::puts("a lost device: a renderer made anew goes on");
+}
+
+// A cyan triangle over the top left corner, its positions and colours the
+// draw's own, through a vertex program and the combiners.
+struct CyanTriangle {
+    gfx::vsh::Program prog;
+    gfx::nv2a::CombinerSetup setup{};
+    std::vector<uint32_t> vs, fs;
+    float pos[3][4] = {{0, 0, 0.5f, 1}, {40, 0, 0.5f, 1}, {0, 40, 0.5f, 1}}, col[3][4] = {{0, 1, 1, 1}, {0, 1, 1, 1}, {0, 1, 1, 1}};
+    std::vector<float> vsu = std::vector<float>(gfx::nv2a::kVsUniformVec4s * 4, 0.0f), fsu = std::vector<float>(gfx::nv2a::kFsUniformVec4s * 4, 0.0f);
+    gfx::DrawCmd d;
+    CyanTriangle(const gfx::Config& cfg, uint64_t vs_key, uint64_t fs_key) {
+        gfx::vsh::Instruction to_pos;
+        to_pos.mac = gfx::vsh::Mac::Mov;
+        to_pos.a.kind = gfx::vsh::Src::Input;
+        to_pos.out_mask = 0xF;
+        to_pos.out_address = gfx::vsh::kPos;
+        gfx::vsh::Instruction to_d0 = to_pos;
+        to_d0.a.index = 3;
+        to_d0.out_address = gfx::vsh::kD0;
+        to_d0.final = true;
+        prog.code = {to_pos, to_d0};
+        setup.final_abcd = 0x00000004u, setup.final_efgh = 0x00001400u;
+        vs = gfx::nv2a::vertex_program(prog, 0b1001), fs = gfx::nv2a::combiners(setup);
+        vsu[gfx::nv2a::kVsPixels * 4] = vsu[gfx::nv2a::kVsPixels * 4 + 1] = 1.0f;
+        vsu[gfx::nv2a::kVsScreen * 4] = 2.0f / float(cfg.width), vsu[gfx::nv2a::kVsScreen * 4 + 1] = 2.0f / float(cfg.height);
+        vsu[gfx::nv2a::kVsScreen * 4 + 2] = 1.0f;
+        d.vs_key = vs_key, d.fs_key = fs_key, d.vs_code = &vs, d.fs_code = &fs, d.vs_program = &prog, d.fs_setup = &setup;
+        d.inputs = 0b1001, d.vertex_count = 3;
+        d.attributes[0] = &pos[0][0], d.attributes[3] = &col[0][0];
+        d.vs_uniforms = vsu.data(), d.fs_uniforms = fsu.data();
+        d.scissor = {0, 0, cfg.width, cfg.height};
+    }
+    CyanTriangle(const CyanTriangle&) = delete;
+    CyanTriangle& operator=(const CyanTriangle&) = delete;
+};
+
+// From here on every one of Vulkan's calls that can fail does, as on a card
+// that is gone: the few that may say so say the device is lost, the others
+// what they have for a failure. (`submits`: work is still taken and done, so
+// that something else meets the loss.) volk's own again as a device is made.
+template <VkResult R, typename... A>
+void answers(VkResult(VKAPI_PTR*& call)(A...)) {
+    call = [](A...) -> VkResult { return R; };
+}
+void card_gone(bool submits) {
+    answers<VK_ERROR_DEVICE_LOST>(vkGetFenceStatus);
+    if (!submits) {
+        answers<VK_ERROR_DEVICE_LOST>(vkQueueSubmit2);
+        answers<VK_ERROR_DEVICE_LOST>(vkWaitForFences);
+        answers<VK_ERROR_DEVICE_LOST>(vkDeviceWaitIdle);
+        answers<VK_ERROR_DEVICE_LOST>(vkQueueWaitIdle);
+        answers<VK_ERROR_OUT_OF_DEVICE_MEMORY>(vkResetFences);
+        answers<VK_ERROR_OUT_OF_HOST_MEMORY>(vkBeginCommandBuffer);
+        answers<VK_ERROR_OUT_OF_HOST_MEMORY>(vkEndCommandBuffer);
+    }
+    answers<VK_ERROR_DEVICE_LOST>(vkCreateGraphicsPipelines);
+    answers<VK_ERROR_DEVICE_LOST>(vkCreateComputePipelines);
+    answers<VK_ERROR_MEMORY_MAP_FAILED>(vkMapMemory);
+    answers<VK_ERROR_OUT_OF_DEVICE_MEMORY>(vkAllocateMemory);
+    answers<VK_ERROR_OUT_OF_DEVICE_MEMORY>(vkCreateBuffer);
+    answers<VK_ERROR_OUT_OF_DEVICE_MEMORY>(vkCreateImage);
+    answers<VK_ERROR_OUT_OF_HOST_MEMORY>(vkCreateImageView);
+    answers<VK_ERROR_OUT_OF_HOST_MEMORY>(vkCreateSampler);
+    answers<VK_ERROR_OUT_OF_HOST_MEMORY>(vkCreateShaderModule);
+    answers<VK_ERROR_OUT_OF_HOST_MEMORY>(vkCreateDescriptorPool);
+    answers<VK_ERROR_OUT_OF_HOST_MEMORY>(vkAllocateDescriptorSets);
+    answers<VK_ERROR_OUT_OF_HOST_MEMORY>(vkCreateFence);
+    answers<VK_ERROR_OUT_OF_HOST_MEMORY>(vkCreateSemaphore);
+    answers<VK_ERROR_OUT_OF_HOST_MEMORY>(vkGetPipelineCacheData);
+}
+
+// The card gone for good in the middle of the work, first met by something
+// else each time: the run goes on, nothing is given up for want of memory,
+// and the renderer made anew draws.
+void card_gone_checks(gfx::Renderer& r, const gfx::Config& cfg) {
+    enum class Met { Texture, Pipeline, Vertices, Scale };
+    CyanTriangle triangle(cfg, 0x51A0, 0x51A1);
+    const float black[4] = {0, 0, 0, 1};
+    const auto draws = [&](uint8_t mask) {
+        r.clear(nullptr, 0, gfx::kClearColor, black, 1, 0);
+        triangle.d.write_mask = mask;
+        r.draw(triangle.d);
+        return pixel_is(r.read_back_buffer(), 5, 5, 0, 255, mask == 0xF ? 255 : 0, 255);
+    };
+    gfx::TextureData two;
+    two.width = two.height = 2, two.rgba.assign(16, 255);
+    const auto menu_throws = [] {
+        const gfx::Catching with(gfx::Catches::Loss);
+        try {
+            gfx::overlay_failed(VK_ERROR_MEMORY_MAP_FAILED);
+        } catch (const gfx::DeviceLost&) {
+            return true;
+        }
+        return false;
+    };
+    for (const Met met : {Met::Texture, Met::Pipeline, Met::Vertices, Met::Scale}) {
+        CHECK(draws(0xF) && !r.lost() && !menu_throws());  // (read back: nothing is under way)
+        uint32_t first = 0;
+        CHECK(r.arena_alloc(8, &first));
+        card_gone(met == Met::Scale);
+        CHECK(menu_throws());
+        switch (met) {
+            case Met::Texture: r.destroy_texture(r.create_texture(two)); break;
+            case Met::Pipeline: triangle.d.write_mask = 0xB, r.draw(triangle.d); break;
+            case Met::Vertices: CHECK(r.arena_attribute(15, first) != nullptr); break;  // (on this thread, the game's)
+            case Met::Scale: r.set_resolution_scale(2, 2); break;
+        }
+        r.present();
+        const gfx::Image none = r.read_back_buffer();
+        CHECK(none.width == cfg.width && none.height == cfg.height && std::ranges::all_of(none.rgba, [](uint8_t v) { return v == 0; }));
+        CHECK(r.lost());
+        std::string why;
+        if (!r.renew(false, &why)) {
+            std::fprintf(stderr, "no renderer again: %s\n", why.c_str());
+            std::exit(1);
+        }
+        const uint32_t scale = met == Met::Scale ? 2 : 1;
+        CHECK(!r.lost() && r.resolution_scale_x() == scale && r.resolution_scale_y() == scale);
+        CHECK(draws(0xF) && draws(0xB));
+    }
+    r.set_resolution_scale(1, 1);
+    CHECK(r.validation_errors() == 0);
+    std::puts("a card gone for good, met by a texture, a pipeline, vertices and a new resolution: each time a renderer made anew goes on");
+}
+
+void short_queue_checks() {
+    gfx::ShortQueue q;
+    const auto frames = [&](int n, double display, double card) {
+        for (int k = 0; k < n; ++k) q.frame(display, card);
+        return q.on();
+    };
+    CHECK(!frames(500, 0.5, 1.5));  // nothing piles up (a rate under the display's, a card with time left)
+    CHECK(!frames(7, 9, 0) && !frames(1, 0, 0) && !frames(7, 9, 0) && frames(1, 9, 0));  // eight in a row, at the display
+    CHECK(frames(1, 0, 0) && frames(1, 9, 0) && frames(2, 0, 0) && frames(1, 9, 0));     // a late frame, then two
+    CHECK(!frames(3, 0, 0));                         // a heavy room: the game runs ahead again
+    CHECK(!frames(15, 9, 0) && frames(1, 9, 0));     // it lasted for a moment only: twice as many now
+    CHECK(frames(200, 0, 5) && !frames(3, 0, 1.5));  // the card's waits hold it too
+    CHECK(!frames(7, 0, 5) && frames(1, 0, 5));      // it lasted: eight again
+    for (const int n : {16, 32, 64, 128, 256, 256}) {  // on for a moment again and again: ever more rarely
+        CHECK(!frames(3, 0, 0));
+        CHECK(!frames(n - 1, 9, 0) && frames(1, 9, 0));
+    }
+}
+
 void format_checks(const std::string& fixture_id) {
     flash_checks();
     state_guard_checks();
     spare_batches_checks();
+    short_queue_checks();
+    loss_watch_checks();
     shader_code_checks();
 
     // The PNG writer (no GPU needed): a picture with flat, smooth and noisy
@@ -2682,7 +2955,11 @@ int main(int argc, char** argv) {
         }
         vkAllocateMemory = allocate;
         CHECK(went_on && left < 0 && without.rgba == off.rgba);
-        CHECK(lit(1, white).rgba == off.rgba);  // (off for the rest of the run)
+        CHECK(lit(1, white).rgba == off.rgba);  // (off until it is turned off and on again)
+        lit(0, white), r->present();
+        CHECK(lit(1, white).rgba == on.rgba);
+        r->set_picture({});
+        for (int k = 0; k < 2; ++k) r->clear(nullptr, 0, gfx::kClearColor, dark, 1, 0), r->present();  // (both frame buffers plain, as the render resolution's test compares them)
 
         // Memory refused once, by either name for it, for a target and for a
         // large texture's staging buffer: what is given back is waited for,
@@ -2707,6 +2984,107 @@ int main(int argc, char** argv) {
                 if (id) r->destroy_texture(id);
             }
         r->set_picture({});
+        for (int k = 0; k < 2; ++k) r->present();
+        CHECK(r->validation_errors() == 0);
+
+        // No memory for a render resolution: from 1x half as much until it
+        // fits, else back to the one before. None for SMAA's images: without it.
+        static VkDeviceSize most = 0;
+        const auto short_of = [&](VkDeviceSize bytes) {
+            most = bytes;
+            vkAllocateMemory = [](VkDevice device, const VkMemoryAllocateInfo* info, const VkAllocationCallbacks* with, VkDeviceMemory* memory) -> VkResult {
+                return info->allocationSize <= most ? allocate(device, info, with, memory) : VK_ERROR_OUT_OF_DEVICE_MEMORY;
+            };
+        };
+        const VkDeviceSize one = VkDeviceSize(r->config().width) * r->config().height * 4;
+        const gfx::Image plain = r->read_front_buffer();
+        gfx::g_refused = 0;
+        CHECK(r->resolution_scale_x() == 1);
+        short_of(one * 24);  // (4x: 16, and what the driver rounds up)
+        r->set_resolution_scale(8, 8);
+        const uint32_t fits = r->resolution_scale_x();
+        CHECK(fits > 1 && fits < 8 && fits == r->resolution_scale_y() && gfx::g_refused.exchange(0) == gfx::kRefusedScale);
+        CHECK(r->read_front_buffer().rgba == plain.rgba);
+        if (fits > 1) {
+            r->set_resolution_scale(8, 7);
+            CHECK(r->resolution_scale_x() == fits && r->resolution_scale_y() == fits && gfx::g_refused.exchange(0) == gfx::kRefusedScale);
+        }
+        short_of(0);
+        gfx::Picture smoothed;
+        smoothed.smaa = true;
+        r->set_picture(smoothed);
+        const gfx::Image off_again = r->read_shown(r->config().width * fits, r->config().height * fits);
+        CHECK(!off_again.rgba.empty() && gfx::g_refused.exchange(0) == gfx::kRefusedSmaa);
+        r->present();
+        CHECK(gfx::g_refused == 0);  // (said once)
+        for (int k = 0; k < 2; ++k) r->set_picture({}), r->present(), r->set_picture(smoothed);
+        r->read_shown(r->config().width * fits, r->config().height * fits);
+        CHECK(gfx::g_refused.exchange(0) == gfx::kRefusedSmaa);  // (turned off and on: tried again)
+        // With replacement pictures on the GPU those give way first: neither
+        // told nor lowered for good, but asked of the host (g_short); without
+        // them, or once they are gone, as above.
+        {
+            r->set_picture({});
+            r->present();
+            gfx::TextureData picture;
+            picture.width = picture.height = 8, picture.rgba.assign(8 * 8 * 4, 0x66), picture.replaces = true;
+            vkAllocateMemory = allocate;
+            const uint32_t held = r->create_texture(picture);
+            r->read_back_buffer();  // (made)
+            short_of(0), gfx::g_short_bytes = 0;
+            r->set_picture(smoothed);
+            r->read_shown(r->config().width * fits, r->config().height * fits);
+            CHECK(gfx::g_refused == 0 && gfx::g_short.exchange(0) == gfx::kRefusedSmaa && gfx::g_short_bytes.exchange(0) > 0);
+            r->set_resolution_scale(8, 7);
+            CHECK(r->resolution_scale_x() == fits && gfx::g_refused == 0 && gfx::g_short.exchange(0) == gfx::kRefusedScale);
+            r->destroy_texture(held);
+            r->try_refused(gfx::kRefusedSmaa);
+            r->present();
+            r->read_shown(r->config().width * fits, r->config().height * fits);
+            CHECK(gfx::g_short == 0 && gfx::g_refused.exchange(0) == gfx::kRefusedSmaa);
+            // (Room again: it is drawn with, without the player's doing.)
+            vkAllocateMemory = allocate;
+            r->try_refused(gfx::kRefusedSmaa);
+            r->present();
+            r->read_shown(r->config().width * fits, r->config().height * fits);
+            r->set_picture({});
+            r->set_resolution_scale(fits, fits);
+            CHECK(gfx::g_short == 0 && gfx::g_refused == 0 && r->resolution_scale_x() == fits);
+            r->present();
+            gfx::g_short_bytes = 0;
+        }
+        // The game's next target there is no memory for: a lower render
+        // resolution (or, for a target of its own scale, that), and it's made.
+        // A screenshot there is none for is an empty image.
+        r->set_picture({});
+        if (fits > 1) {
+            short_of(one * 3);  // (1x, and what the driver rounds up)
+            CHECK(r->read_presented(r->config().width * 4, r->config().height * 4).rgba.empty());
+            // (And where only its way back is refused, FSR 1's images just made for it.)
+            left = 3;
+            vkAllocateMemory = [](VkDevice device, const VkMemoryAllocateInfo* info, const VkAllocationCallbacks* with, VkDeviceMemory* memory) -> VkResult {
+                return left-- > 0 ? allocate(device, info, with, memory) : VK_ERROR_OUT_OF_DEVICE_MEMORY;
+            };
+            gfx::Picture larger;
+            larger.fsr = true;
+            r->set_picture(larger);
+            CHECK(r->read_presented(r->config().width * 5, r->config().height * 5).rgba.empty() && left == -1 && gfx::g_refused == 0);
+            r->set_picture({});
+            short_of(one * 3);
+            const uint32_t own = r->create_render_target(r->config().width, r->config().height, 4);
+            CHECK(r->validation_errors() == 0);  // (asked of the render thread: it has made it)
+            CHECK(own && r->resolution_scale_x() == fits && gfx::g_refused == 0);
+            const uint32_t next = r->create_render_target(r->config().width, r->config().height);
+            const uint32_t depth = r->create_depth_target(r->config().width, r->config().height);
+            CHECK(r->read_front_buffer().rgba.size() == plain.rgba.size());
+            CHECK(next && depth && r->resolution_scale_x() == 1 && r->resolution_scale_y() == 1 && gfx::g_refused.exchange(0) == gfx::kRefusedScale);
+            CHECK(r->read_render_target(next).rgba.size() == size_t(one));
+            for (const uint32_t id : {own, next, depth}) r->destroy_texture(id);
+        }
+        vkAllocateMemory = allocate;
+        r->set_picture({});
+        r->set_resolution_scale(1, 1);
+        CHECK(r->resolution_scale_x() == 1 && gfx::g_refused == 0);
         for (int k = 0; k < 2; ++k) r->present();
         CHECK(r->validation_errors() == 0);
     }
@@ -3104,6 +3482,7 @@ int main(int argc, char** argv) {
         CHECK(r->validation_errors() == 0);
     }
 
+    if (threaded) lost_device(*r, cfg), card_gone_checks(*r, cfg);
     shadow_regressions(*r, cfg);
     level_with_camera(*r, cfg);
 
@@ -3119,37 +3498,18 @@ int main(int argc, char** argv) {
         gfx::Config kept = cfg;
         kept.pipeline_cache = (dir / "cache.bin").string();
         const auto library = dir / "pipeline_library.bin";
-        gfx::vsh::Program prog;
-        gfx::vsh::Instruction to_pos;
-        to_pos.mac = gfx::vsh::Mac::Mov;
-        to_pos.a.kind = gfx::vsh::Src::Input;
-        to_pos.out_mask = 0xF;
-        to_pos.out_address = gfx::vsh::kPos;
-        gfx::vsh::Instruction to_d0 = to_pos;
-        to_d0.a.index = 3;
-        to_d0.out_address = gfx::vsh::kD0;
-        to_d0.final = true;
-        prog.code = {to_pos, to_d0};
-        gfx::nv2a::CombinerSetup setup{};
-        setup.final_abcd = 0x00000004u, setup.final_efgh = 0x00001400u;
-        const auto vs = gfx::nv2a::vertex_program(prog, 0b1001), fs = gfx::nv2a::combiners(setup);
-        const float pos[3][4] = {{0, 0, 0.5f, 1}, {40, 0, 0.5f, 1}, {0, 40, 0.5f, 1}}, col[3][4] = {{0, 1, 1, 1}, {0, 1, 1, 1}, {0, 1, 1, 1}};
-        std::vector<float> vsu(gfx::nv2a::kVsUniformVec4s * 4, 0.0f), fsu(gfx::nv2a::kFsUniformVec4s * 4, 0.0f);
-        vsu[gfx::nv2a::kVsPixels * 4] = vsu[gfx::nv2a::kVsPixels * 4 + 1] = 1.0f;
-        vsu[gfx::nv2a::kVsScreen * 4] = 2.0f / float(cfg.width), vsu[gfx::nv2a::kVsScreen * 4 + 1] = 2.0f / float(cfg.height);
-        vsu[gfx::nv2a::kVsScreen * 4 + 2] = 1.0f;
-        gfx::DrawCmd d;
-        d.vs_key = 1, d.fs_key = 2, d.vs_code = &vs, d.fs_code = &fs, d.vs_program = &prog, d.fs_setup = &setup;
-        d.inputs = 0b1001, d.vertex_count = 3;
-        d.attributes[0] = &pos[0][0], d.attributes[3] = &col[0][0];
-        d.vs_uniforms = vsu.data(), d.fs_uniforms = fsu.data();
-        d.scissor = {0, 0, cfg.width, cfg.height};
+        CyanTriangle triangle(cfg, 1, 2);
+        gfx::DrawCmd& d = triangle.d;
         std::uintmax_t sizes[2] = {};
+        // The cache file is another card's: it stays, and this card has its own beside it.
+        const uint32_t foreign[10] = {32, 1, 0xFFFF1234, 0x5678};
+        std::ofstream(dir / "cache.bin", std::ios::binary).write(reinterpret_cast<const char*>(foreign), sizeof foreign);
         for (int run = 0; run < 2; ++run) {
             std::string why;
             auto again = gfx::Renderer::create(kept, &why);
             CHECK(again != nullptr);
             if (!again) break;
+            CHECK(again->config().pipeline_cache == kept.pipeline_cache);  // (as given: another card may take over with it)
             const std::uintmax_t at_start = std::filesystem::file_size(library);
             CHECK(at_start == (run ? 16 + (sizes[0] - 16) / 2 : 16));
             const float black[4] = {0, 0, 0, 1};
@@ -3168,6 +3528,8 @@ int main(int argc, char** argv) {
             damage.put('\xFA');
         }
         CHECK(sizes[0] > 16 && sizes[1] == sizes[0]);
+        CHECK(std::filesystem::file_size(dir / "cache.bin") == sizeof foreign);
+        CHECK(std::ranges::any_of(std::filesystem::directory_iterator(dir), [](const auto& e) { return e.path().filename().string().starts_with("cache-"); }));
         // Given ahead of the draws, to a renderer that never made them: drawn
         // the same, with the pipelines made ahead. One given with another
         // shader's sources under its key isn't used, nor kept.

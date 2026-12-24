@@ -56,6 +56,13 @@ The game's messages are in two files beside each other, `run.log` and `run-error
 Tick **Original** in the settings menu. If the fault goes, one of the display settings causes it: untick it and change them one by one. If it stays, press **F9** while it shows: the next 12 frames are saved to a file in the data folder's `captures` folder. Send that file with your report.
 
 - **Full screen shows nothing, but the game runs** (its sound is heard, or its small picture is in the taskbar): press F11 for a window. On Windows, untick **The graphics driver may take over the whole screen** in the settings menu's Display page (`exclusive_fullscreen = off`), then try full screen again. In a report, send the log's lines that begin with "qilin_run: window:", "qilin: window:" and "qilin_run: full screen:": they say which screen the window was on, how its images were made, and whether the picture was on the screen.
+- "The graphics card has no memory for this render resolution", "… is off: the graphics card can't do it or has no memory left for it": the game goes on with less in this run, and your settings stay as they are. It can come in the middle of a scene too, when the memory runs out there. Lower *Render resolution* or turn the setting off (Display page). What was turned off is tried again once a lower render resolution is set, or the setting is turned off and on.
+- "The game had to stop: …" (a box, when the game was started without the launcher): what follows is the reason, and often what to do about it. The saves are kept: start the game again and go on from the last save. The box names the file that says more, `crash-report.txt` in the data folder: send it with a problem report.
+- "The game crashed or froze the last time (…)": said once, over the picture, after a start without the launcher whose window went without a word, or that stood still and was ended by force. Your saves are as they were. `crash-report.txt` in the data folder (**Open the data folder** on the Game page) says what happened: send it with a problem report. The next such report takes its place.
+- "The graphics card stopped and was started again", "… another one draws now": the card's driver was updated or reset, or the card was unplugged. The game stood still meanwhile and goes on; a picture it had drawn only once, like the one behind the pause screen, can stay black until it is opened again. The third time in ten minutes the game stops. If it happens often, update the driver, and take back any overclocking.
+- "The best graphics card couldn't be started": the game is drawn by another one. Update the first one's driver and restart the computer; the log says what the driver answered.
+- "The graphics card chosen on the menu's Display page isn't there or couldn't be started": the best one draws. Connect or switch on the one chosen, or choose *The best one* under *Texture packs and graphics device*.
+- **The wrong graphics card draws** (a laptop with two): settings menu, **Display**, **Texture packs and graphics device**, **Graphics card**. It changes at the next start.
 - "FSR 3 is off: this device has …": this graphics card can't run it. SMAA and FSR 1 don't need what it lacks.
 - "Texture packs: no replacements in …": the files have to be in `textures/load`, unpacked, with their names unchanged: [the guide](texture-packs.md).
 
@@ -76,6 +83,7 @@ Tick **Original** in the settings menu. If the fault goes, one of the display se
 - "no controllers connected": the keyboard is controller 1 until one is there. A controller plugged in later is picked up.
 - "… isn't known to SDL as a gamepad": put a `gamecontrollerdb.txt` with its mapping into the data folder, then press **Read gamecontrollerdb.txt again** on the Controls page.
 - "… is connected, but this account may not read it" (Linux): install the distribution's `steam-devices` package (the udev rules for controllers), then connect the controller again.
+- **The keyboard walks but can't fight:** the right stick fights, which is on the number pad. Without one: **Keys without a number pad** on the Controls page puts it on the arrow keys.
 - "a fifth controller isn't used": the Xbox has four ports. Disconnect one.
 - It is there, but does nothing: press a button on it once the other has been let go for a second, or Start. With **The controller in your hands plays** off, or the console's frame rate: **Make it controller 1** on the Controls page.
 - The camera or Cooper moves alone: raise the **Stick dead zone**, or press **Dead zone from the sticks at rest**.
@@ -90,7 +98,7 @@ Tick **Original** in the settings menu. If the fault goes, one of the display se
 ## Reporting a problem
 
 1. **Copy details for a report** (Game page, under *About*) puts the version, the graphics card and the changed settings on the clipboard. It holds no folder or device names.
-2. If the game stopped, **Save crash report** in the launcher packs the logs and the newest F9 capture into one file.
+2. If the game stopped, **Save crash report** in the launcher packs the logs and the newest F9 capture into one file. Without the launcher, send `crash-report.txt` from the data folder.
 3. Say where in the game it happened, and whether it happens again there.
 
 The data folder is `%LOCALAPPDATA%\qilin\ghoulies` on Windows, `~/.local/share/qilin/ghoulies` on Linux and `~/Library/Application Support/qilin/ghoulies` on a Mac. **Open the data folder** on the Game page opens it.

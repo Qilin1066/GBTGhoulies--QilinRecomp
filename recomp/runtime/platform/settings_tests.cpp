@@ -30,12 +30,14 @@
 
 #include "../../tests/temp_folder.hpp"
 #include "file_store.hpp"
+#include "gfx/card_choice.hpp"
 #include "ios_texts.hpp"
 #include "path.hpp"
 #include "settings.hpp"
 #include "speech.hpp"
 #include "steady_hands.hpp"
 #include "ui/goals.hpp"
+#include "ui/room_rules.hpp"
 #include "ui/menu_shortcut.hpp"
 #include "ui/named_controls.hpp"
 #include "ui/menu_scale.hpp"
@@ -118,13 +120,13 @@ int main() {
         for (const char* section : {"[display]", "[controls]", "[sound]", "[console]"}) CHECK(has(text, section));
         for (const char* key : {"name_sounds =", "rumble_sounds =", "read_menu =", "read_messages =", "reading_speed =", "stick_shift_stays =", "stick_keep =",
                                 "shortest_press =", "ignore_repeats =", "steady_sticks =", "menu_hold =", "fullscreen =", "scaling =", "smooth =", "fsr =", "sharpness =", "antialiasing =", "fsr3_mode =", "fsr3_frame_generation =", "performance_overlay =", "look =",
-                                "scanlines =", "mask =", "vsync =", "frame_rate =", "low_latency =", "anisotropy =", "texture_packs =", "sharp_textures =", "texture_pack_size =",
-                                "frame_limit =", "unfocused_limit =", "battery_limit =", "brightness =", "contrast =", "gamma =", "saturation =", "colour_aid =", "adaptive_vsync =", "own_rotation =", "exclusive_fullscreen =", "hud_size =", "view_width =", "ambient_occlusion =", "glow =", "beside =", "own_buttons =", "show_way =", "show_book =", "fight_auto =", "play_as_amber =", "smooth_hud =",
+                                "scanlines =", "mask =", "vsync =", "frame_rate =", "low_latency =", "shortest_delay =", "anisotropy =", "texture_packs =", "sharp_textures =", "texture_pack_size =",
+                                "frame_limit =", "unfocused_limit =", "battery_limit =", "brightness =", "contrast =", "gamma =", "saturation =", "colour_aid =", "adaptive_vsync =", "own_rotation =", "exclusive_fullscreen =", "hud_size =", "view_width =", "ambient_occlusion =", "glow =", "beside =", "own_buttons =", "show_way =", "show_book =", "fight_auto =", "play_as_amber =", "other_ghouls =", "mansion =", "room_rules =", "ghoul_health =", "defeat_help =", "smooth_hud =",
                                 "shadow_resolution =", "shadow_softness =", "shadow_strength =", "shadow_distance =", "shadow_fade =",
                                 "shadow_limit =", "shadow_waver =",
                                 "dump_textures =", "aspect =", "resolution =", "hud =", "hud_placement =", "hud_inset_x =", "hud_inset_y =",
                                 "any_controller =", "dpad_walks =", "light_bar =", "trigger_rumble =", "trigger_resistance =", "rumble =", "rumble_strength =", "stick_deadzone =", "volume =", "music_volume =", "effects_volume =", "speech_volume =", "movie_volume =", "balance =", "mono =", "night_mode =",
-                                "headphones =", "show_sounds =", "delay =", "mute_unfocused =", "channels =", "device =",
+                                "headphones =", "show_sounds =", "delay =", "mute_unfocused =", "channels =", "device =", "graphics_card =",
                                 "language ="})
             CHECK(has(text, key));
         // Every control of the Xbox controller has a line, and the defaults give the keyboard the face buttons.
@@ -260,15 +262,21 @@ int main() {
         // A held button that repeats, 15, 10 and 7 looks a second: by turns. From 20 a second on, by the clock.
         for (const uint64_t apart : {67, 100, 140}) {
             Repeats hold;
-            bool before = hold.look(1000);
+            bool before = hold.look(1000, 4);
+            CHECK(before);
             for (uint64_t now = 1000 + apart; now < 5000; now += apart) {
-                CHECK(hold.up(now) != before && hold.look(now) != before);
+                CHECK((hold.down(now, 4) != 0) != before && (hold.look(now, 4) != 0) != before);
                 before = !before;
             }
         }
         {
             Repeats hold;
-            for (uint64_t now = 1000; now < 3000; now += 16) CHECK(hold.look(now) == ((now / 50 & 1) != 0));
+            for (uint64_t now = 1010; now < 3000; now += 16) CHECK((hold.look(now, 1) != 0) == (((now - 1010) / 50 & 1) == 0));
+            // A tap of one look is a press whenever it comes, beside another that is held too.
+            for (uint64_t now = 5000, k = 0; now < 7000; now += 16, ++k) {
+                const bool tap = k % 7 == 3;
+                CHECK(((hold.look(now, tap ? 9 : 1) & 8) != 0) == tap);
+            }
         }
         // The gyroscope's readings, 4 ms apart, read together at a slow frame's end: each has its own time.
         {
@@ -337,7 +345,7 @@ int main() {
         s.own_rotation = true;
         s.exclusive_fullscreen = false;
         s.frame_rate = Settings::FrameRate::Unlimited;
-        s.low_latency = false;
+        s.low_latency = false, s.shortest_delay = true;
         s.performance_overlay = true;
         s.anisotropy = 16;
         s.draw_distance = 16, s.view_width = 133;
@@ -392,7 +400,7 @@ int main() {
         CHECK(parse_settings("[display]\nfsr3_frame_generation = on\n", warnings).fsr3_fg);
         CHECK(parse_settings("[display]\nfsr3_mode = performance\n", warnings).fsr3 == Settings::Fsr3::Off);
         CHECK(warnings.empty());
-        CHECK(b.frame_rate == Settings::FrameRate::Unlimited && !b.low_latency && b.performance_overlay && b.anisotropy == 16 && b.draw_distance == 16 && b.view_width == 133);
+        CHECK(b.frame_rate == Settings::FrameRate::Unlimited && !b.low_latency && b.shortest_delay && !Settings{}.shortest_delay && b.performance_overlay && b.anisotropy == 16 && b.draw_distance == 16 && b.view_width == 133);
         CHECK(!b.texture_packs && b.dump_textures && b.texture_pack_size == 2048);
         CHECK(b.hud_size == 150 && b.frame_limit == 117 && b.unfocused_limit == 15);
         CHECK(b.aspect_w == 21 && b.aspect_h == 9 && b.resolution == 3 && b.hud == Settings::Hud::Middle);
@@ -426,11 +434,14 @@ int main() {
                                     "show_way = stuck\n"
                                     "show_book = on\n"
                                     "fight_auto = on\n"
-                                    "play_as_amber = on\n";
+                                    "play_as_amber = on\n"
+                                    "other_ghouls = on\nmansion = 417\n"
+                                    "room_rules = on\nghoul_health = hurt\ndefeat_help = 25\n";
         const Settings made = parse_settings("", warnings);
         CHECK(made.button_fail && made.scare_flash && made.show_hud && !made.skip_intro && !made.fast_cutscenes);
         CHECK(made.damage_dealt == 100 && made.camera_follow == 100 && made.camera_distance == 100 && made.camera_height == 100 && !made.mark_ghouls && !made.scene_clock && !made.medal_in_reach && !made.goals && !made.run_clock);
-        CHECK(made.show_way == Settings::ShowWay::Off && !made.show_book && !made.fight_auto && !made.play_as_amber);
+        CHECK(made.show_way == Settings::ShowWay::Off && !made.show_book && !made.fight_auto && !made.play_as_amber && !made.other_ghouls && made.mansion == 1);
+        CHECK(!made.room_rules && made.ghoul_health == Settings::GhoulHealth::Off && made.defeat_help == 0);
         const Settings s = parse_settings(settings_text(parse_settings(changed, warnings)), warnings);
         CHECK(warnings.empty());
         CHECK(s.game_speed == 80 && s.damage_taken == 50 && s.reaper_time == 200 && s.message_time == 300 && s.button_time == 150);
@@ -438,7 +449,10 @@ int main() {
         CHECK(s.steady_lights && s.show_health && s.skip_cutscenes && s.fast_cutscenes && s.quick_transitions && s.skip_intro);
         CHECK(!s.button_fail && !s.scare_flash && !s.show_hud);
         CHECK(s.damage_dealt == 150 && s.camera_follow == 0 && s.camera_distance == 125 && s.camera_height == 200 && s.mark_ghouls && s.scene_clock && s.medal_in_reach && s.goals && s.run_clock);
-        CHECK(s.show_way == Settings::ShowWay::Stuck && s.show_book && s.fight_auto && s.play_as_amber);
+        CHECK(s.show_way == Settings::ShowWay::Stuck && s.show_book && s.fight_auto && s.play_as_amber && s.other_ghouls && s.mansion == 417);
+        CHECK(parse_settings("[comfort]\nmansion = 1000\n", warnings).mansion == 1 && std::exchange(warnings, {}).size() == 1);
+        CHECK(s.room_rules && s.ghoul_health == Settings::GhoulHealth::Hurt && s.defeat_help == 25);
+        CHECK(parse_settings("[comfort]\nghoul_health = always\n", warnings).ghoul_health == Settings::GhoulHealth::Always && warnings.empty());
         CHECK(parse_settings("[comfort]\nshow_way = always\n", warnings).show_way == Settings::ShowWay::Always && warnings.empty());
         const Settings bad = parse_settings("[comfort]\ngame_speed = 40\ndamage_taken = 101\ncamera_shake = 101\ndamage_dealt = 50\ncamera_distance = 50\n", warnings);
         CHECK(warnings.size() == 5 && bad.damage_dealt == 100 && bad.camera_distance == 100 && bad.game_speed == 100 && bad.damage_taken == 100 && bad.camera_shake == 100);
@@ -697,6 +711,67 @@ int main() {
         // The defaults keep nothing extra.
         CHECK(default_settings().unknown.empty());
     }
+    // A file 0.54.0 wrote, every setting off its default ('|' ends a line): each is known, means the same and is written back.
+    {
+        std::string text =
+            R"([display]|fullscreen = on|scaling = integer|smooth = on|fsr = on|sharpness = 55|antialiasing = fsr3|)"
+            R"(fsr3_mode = balanced|fsr3_frame_generation = on|look = crt|scanlines = 45|mask = 20|brightness = 120|contrast = 110|)"
+            R"(gamma = 90|saturation = 80|colour_aid = deuteranopia|vsync = off|adaptive_vsync = on|own_rotation = on|)"
+            R"(frame_rate = unlimited|frame_limit = 141|unfocused_limit = 30|battery_limit = 40|low_latency = off|)"
+            R"(performance_overlay = on|anisotropy = 16|draw_distance = 4|shadow_resolution = 2|shadow_softness = 50|)"
+            R"(shadow_strength = 70|shadow_distance = 2|shadow_fade = off|shadow_limit = 10|shadow_waver = off|texture_packs = off|)"
+            R"(dump_textures = on|texture_pack_size = 2048|aspect = 21:9|resolution = 3|hud = middle|hud_placement = custom|)"
+            R"(hud_inset_x = 7|hud_inset_y = 9|hud_size = 130|menu_text_size = 125|menu_language = german|menu_contrast = on|)"
+            R"(pause_unfocused = on|cool_when_hot = on|)"
+            R"([controls]|pause_controller_lost = on|pause_phone = off|touch_controls = always|touch_size = 120|touch_opacity = 70|)"
+            R"(touch_height = 20|rumble = off|rumble_strength = 60|stick_deadzone = 12|right_stick_deadzone = 14|stick_outer = 5|)"
+            R"(stick_curve = 150|trigger_deadzone = 11|trigger_full = 80|mouse_stick = on|mouse_speed = 250|stick_direct = on|)"
+            R"(shared_controllers = on|stick_shift = white|stick_shift_stays = on|stick_keep = black|shortest_press = 50|)"
+            R"(ignore_repeats = 40|steady_sticks = 3|menu_hold = on|gyro = right|gyro_speed = 140|gyro_button = left_trigger|)"
+            R"(toggled = x|repeated = a, b|walk = Left Ctrl|a = Z|b = X|x = ;|y = Mouse Left|black = C|white = V|)"
+            R"(left_trigger = Mouse Right|right_trigger = B|start = Return, P|back = F10|dpad_up = T|dpad_down = G|)"
+            R"(dpad_left = Keypad 1|dpad_right = Keypad 2|left_stick_up = Y|left_stick_down = N|left_stick_left = R|)"
+            R"(left_stick_right = U|right_stick_up = M|right_stick_down = ","|right_stick_left = Keypad 7|)"
+            R"(right_stick_right = Keypad 9|left_stick_click = =|right_stick_click = \|)"
+            R"([controller]|a = x|b = y|x = black|y = white|black = left_trigger|white = right_trigger|left_trigger = start|)"
+            R"(right_trigger = back|start = dpad_up|back = dpad_down|dpad_up = dpad_left|dpad_down = dpad_right|)"
+            R"(dpad_left = left_stick_up|dpad_right = left_stick_down|left_stick_up = left_stick_left|)"
+            R"(left_stick_down = left_stick_right|left_stick_left = right_stick_up|left_stick_right = right_stick_down|)"
+            R"(right_stick_up = right_stick_left|right_stick_down = right_stick_right|right_stick_left = left_stick_click|)"
+            R"(right_stick_right = right_stick_click|left_stick_click = paddle1|right_stick_click = touchpad|)"
+            R"([controller 045e:0b13]|a = b|b = a|x = x|)"
+            R"([comfort]|game_speed = 80|damage_taken = 50|damage_dealt = 150|reaper_time = 200|message_time = 300|)"
+            R"(button_scene_time = 250|button_scene_penalty = off|button_scene_auto = on|button_scene_fail = off|hold_to_shake = on|)"
+            R"(camera_shake = 25|camera_turn_speed = 130|camera_follow = 70|camera_distance = 120|camera_height = 90|)"
+            R"(steady_lights = on|scare_flash = off|show_health = on|show_hud = off|mark_ghouls = on|show_sounds = on|)"
+            R"(name_sounds = on|rumble_sounds = on|read_menu = on|read_messages = on|reading_speed = 160|skip_cutscenes = on|)"
+            R"(quick_transitions = on|skip_intro = on|)"
+            R"([sound]|volume = 150|music_volume = 60|effects_volume = 90|speech_volume = 95|movie_volume = 70|balance = -20|)"
+            R"(mono = on|night_mode = on|headphones = on|delay = 100|mute_unfocused = on|channels = 6|)"
+            R"(device = Speakers (Realtek; 'HD')|)"
+            R"([console]|language = 3|)"
+            R"([saves]|backup = off|folder = "D:\\Saves # 1; old"|)";
+        std::ranges::replace(text, '|', '\n');
+        std::vector<std::string> warnings;
+        const Settings s = parse_settings(text, warnings);
+        CHECK(warnings.empty() && s.unknown.empty());
+        const auto now = setting_lines(s), untouched = setting_lines(default_settings());
+        std::istringstream in(text);
+        std::string section;
+        for (std::string line; std::getline(in, line);) {
+            if (line.front() == '[') {
+                section = line.substr(1, line.size() - 2) + ".";
+                continue;
+            }
+            const size_t at = line.find(" = ");
+            const std::string name = section + line.substr(0, at), value = line.substr(at + 3);
+            CHECK(now.contains(name) && now.at(name) == value);
+            CHECK(section == "controller 045e:0b13." || (untouched.contains(name) && untouched.at(name) != value));
+        }
+        // What is new since keeps to its default.
+        for (const auto& [name, value] : untouched)
+            CHECK(now.contains(name) && (now.at(name) == value || text.contains("\n" + name.substr(name.find('.') + 1) + " = ")));
+    }
     // What 0.54.0 refuses: beside the nearest it takes, which counts only while it is as written.
     {
         const Control misc2 = Control(kExtraMisc2);
@@ -728,11 +803,11 @@ int main() {
         CHECK(warnings.empty() && back.menu_text_size == 150 && back.pause_unfocused && !back.pause_controller_lost);
         back = parse_settings("[controls]\npause_controller_lost = on\n[display]\nmenu_text_size = 74\nmenu_text_size = 201\n", warnings);
         CHECK(warnings.size() == 2 && back.menu_text_size == 100 && back.pause_controller_lost && !back.pause_unfocused);
-        CHECK(s.pause_phone && !s.cool_when_hot);
-        s.pause_phone = false, s.cool_when_hot = true;
+        CHECK(s.pause_phone && s.pause_asleep && !s.cool_when_hot);
+        s.pause_phone = s.pause_asleep = false, s.cool_when_hot = true;
         warnings.clear();
         back = parse_settings(settings_text(s), warnings);
-        CHECK(warnings.empty() && !back.pause_phone && back.cool_when_hot);
+        CHECK(warnings.empty() && !back.pause_phone && !back.pause_asleep && back.cool_when_hot);
         s.touch_controls = Settings::TouchShown::Never, s.touch_size = 150, s.touch_opacity = 80, s.touch_height = 0;
         back = parse_settings(settings_text(s), warnings);
         CHECK(warnings.empty() && back.touch_controls == Settings::TouchShown::Never && back.touch_size == 150 && back.touch_opacity == 80 && back.touch_height == 0);
@@ -777,6 +852,31 @@ int main() {
             for (const char* place : {"{0}", "{1}"}) CHECK(std::string_view(row[0]).contains(place) == std::string_view(said).contains(place));
         }
     CHECK(ios_text(IosText::NoStart, "de", "X", "2") == "Das Spiel konnte nicht starten (2)." && ios_text(IosText::Quit, "nl") == "Quit");
+    // The graphics card by its name: kept in the file, found again in another order, gone, unable to draw, and two alike.
+    {
+        using qilin::gfx::Card;
+        const auto id = [](uint8_t n) { std::array<uint8_t, 16> u{}; u[0] = n; return u; };
+        const auto chosen = [](std::vector<Card> cards, const std::string& wanted) {
+            Settings s;
+            s.graphics_card = wanted;
+            std::vector<std::string> none;
+            const std::string kept = parse_settings(settings_text(s), none).graphics_card;
+            CHECK(none.empty() && kept == wanted);
+            qilin::gfx::label_cards(cards);
+            const int at = qilin::gfx::choose_card(cards, kept);
+            return at < 0 ? std::string("none") : cards[size_t(at)].label + "/" + std::to_string(cards[size_t(at)].id[0]);
+        };
+        const Card fast{"Fast #1 ; \"Ti\"", id(1), false, 4}, twin{"Fast #1 ; \"Ti\"", id(2), false, 4}, small{"Small (TM)", id(3), false, 3}, cpu{"llvmpipe", id(4), true, 1};
+        Card broken = small;
+        broken.score = 0;
+        CHECK(chosen({fast, small, cpu}, "") == fast.name + "/1" && chosen({fast, small, cpu}, small.name) == "Small (TM)/3" && chosen({cpu, small, fast}, small.name) == "Small (TM)/3");
+        CHECK(chosen({fast, cpu}, small.name) == fast.name + "/1" && chosen({broken, fast}, small.name) == fast.name + "/1");
+        CHECK(chosen({fast, small, twin}, twin.name + " (2)") == twin.name + " (2)/2" && chosen({fast, twin}, "") == fast.name + "/1");
+        // Listed twice, it is one card, and no second one is offered; the processor is no choice, but draws where nothing else can.
+        CHECK(chosen({fast, fast, small}, fast.name + " (2)") == fast.name + "/1" && chosen({broken, cpu}, "llvmpipe") == "/4" && chosen({broken}, "") == "none");
+        std::vector<std::string> none;
+        CHECK(parse_settings("[display]\ngraphics_card = Radeon ; 780M\n", none).graphics_card == "Radeon ; 780M" && none.empty());
+    }
     // ';' comments after a section's name and after a value; a key that is
     // ';', and a device's name holding one, aren't comments.
     {
@@ -1017,7 +1117,7 @@ int main() {
             return joined;
         };
         const std::string pages = source_of({"ui/menu.cpp", "ui/saves_section.cpp", "ui/run_section.cpp", "ui/mods_section.cpp"});
-        const std::string joined = pages + source_of({"platform/settings.cpp", "ui/menu_widgets.hpp", "ui/goals.hpp", "ui/run_clock.hpp", "host/spoken_text.hpp", "host/comfort.cpp", "host/start_up.cpp"});
+        const std::string joined = pages + source_of({"platform/settings.cpp", "ui/menu_widgets.hpp", "ui/goals.hpp", "ui/run_clock.hpp", "ui/room_rules.hpp", "host/spoken_text.hpp", "host/comfort.cpp", "host/start_up.cpp"});
         // Messages put together elsewhere, which the table has whole: each of
         // a phrase's own pieces has to be in one of these.
         const std::string elsewhere = source_of({"host/d3d.cpp", "host/play_tools.cpp", "host/run_clock.cpp", "host/texture_packs.cpp", "host/mods.cpp", "platform/saves.cpp"});
@@ -1048,6 +1148,12 @@ int main() {
         // (The goals' words are in a table of their own.)
         for (const qilin::Goal& goal : qilin::kGoals)
             for (const char* words : {goal.name, goal.what, goal.group, qilin::fair_words(goal.fair)}) CHECK(!words || find_phrase(words));
+        // Every rule of a room and every kind of ghoul one may be about has its words in the table.
+        for (uint32_t kind = 0; kind < qilin::kRoomRuleKinds; ++kind)
+            for (const uint32_t ghoul : {0u, 60u})
+                if (const char* const words = qilin::room_rule_words({kind, 1, ghoul})) CHECK(find_phrase(words));
+                else CHECK(kind == 6);
+        for (uint32_t kind = 0; kind < qilin::kActorKinds; ++kind) CHECK(find_phrase(qilin::ghoul_name(kind)));
         for (const Phrase& p : kPhrases) {
             CHECK(english.insert(p.english).second);
             std::string literal;
@@ -1098,7 +1204,7 @@ int main() {
                 // The report's text, the log's, addresses and ImGui's names.
                 "Grabbed by the Ghoulies QilinRecomp ", "\\nSystem: ", "\\nGraphics: ", "Window: ", ", full screen, ",
                 " Hz\\nSettings not at their defaults:\\n", "qilin: Vulkan error %d in the settings menu\\n",
-                "qilin_run: the settings can't be saved to %s\\n", "file://", "file:///", "partition1", "Settings", "pages", "keys", "hold", "letters", "runs", "QILIN_TEXT_SCALE"};
+                "qilin_run: the settings can't be saved to %s\\n", "file://", "file:///", "partition1", "Settings", "pages", "keys", "hold", "letters", "runs", "QILIN_TEXT_SCALE", "Keypad "};
             const auto letters = [](const std::string& text) {  // two together, but for a format's and what ImGui hides
                 size_t run = 0;
                 for (size_t i = 0; i < text.size(); ++i) {
@@ -1493,7 +1599,7 @@ int main() {
 
         Settings now = default_settings();
         CHECK(!load_profile(folder, 1, now) && !save_profile(folder, 0, s) && !save_profile(folder, kProfiles + 1, s));
-        s.fullscreen = true, s.language = 4;
+        s.fullscreen = true, s.language = 4, s.graphics_card = "Another computer's", now.graphics_card = "Mine";
         CHECK(save_profile(folder, 2, s));
         {
             // The keys from before "Play with keyboard and mouse", after a new start too.
@@ -1525,7 +1631,7 @@ int main() {
         now.language_mask = (1u << 1) | (1u << 2);  // the Japanese disc: no French
         now.unread = true;
         const auto loaded = load_profile(folder, 2, now);
-        CHECK(loaded && loaded->volume == 41 && !loaded->fullscreen && loaded->language == 1 && loaded->language_mask == now.language_mask && loaded->unread);
+        CHECK(loaded && loaded->volume == 41 && !loaded->fullscreen && loaded->language == 1 && loaded->language_mask == now.language_mask && loaded->unread && loaded->graphics_card == "Mine");
         fs::remove_all(folder, ec);
     }
     {

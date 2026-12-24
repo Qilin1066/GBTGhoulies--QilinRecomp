@@ -125,7 +125,7 @@
 {"Adaptive vsync (a late frame at once, may tear)",
  "Smoother when the computer can't quite keep up: a late frame doesn't wait for the screen's next turn. Not every graphics card can."},
 {"Frame rate limit",
- "Never more frames a second than this. A lower limit makes less heat and noise, and a battery lasts longer."},
+ "Never more frames a second than this. A lower limit makes less heat and noise, and a battery lasts longer. A little below the screen's own rate, it also shortens the delay with G-Sync or FreeSync."},
 {"Limit in the background",
  "The same while another window is in front, so the game takes less of the computer."},
 {"HUD placement",
@@ -348,3 +348,24 @@
 // ---- cutscenes fast (host/fast_scene.cpp)
 {"Holding Start plays the rooms' cutscenes fast",
  "Hold it for a moment in a room's cutscene: it runs some eight times as fast, without sound, until you let go or it is over. Nothing is left out. Messages, scary scenes with buttons and films keep their speed. A short press does what it always did."},
+// ---- several graphics cards
+{"Graphics card",
+ "Which one draws the game, where the computer has several. In a laptop, the one in the processor is quieter and spares the battery, and the other is faster. If the one chosen is gone, the best one draws."},
+// ---- the shortest delay (gfx/short_queue.hpp)
+{"Shortest delay (sooner on the screen, may stutter more)",
+ "A press is seen sooner where finished pictures would wait: with vsync, or on a graphics card at its limit. The price: a picture that takes long is seen as a stutter more often. Low latency counts as on with it. Where nothing waits, nothing changes."},
+// ---- the computer asleep
+{"Pause when the computer sleeps",
+ "The game stops and this menu opens, so that no fight goes on before you are back. Closed laptops and handhelds put to sleep count too."},
+// ---- what a room asks, the ghouls' health, help after a defeat
+{"What a locked room asks, in words",
+ "While the doors are locked, what has to be done and what must not be done stands bottom left, with the numbers of the game's own signs: how many ghouls, how much time. The same is on the Extras page, under \"What this room asks\", whatever is chosen here."},
+{"Show the ghouls' health",
+ "A bar over each ghoul in view: the more of it is full, the more health is left. It shows whom to finish first and which weapon does more. The console has nothing like it; the fight itself stays the same."},
+{"Less damage after each defeat",
+ "Makes the game easier, but only where it beat you: with each defeat in the same part of the story hits take this much less there, down to a quarter. The next part begins with whole hits again. Not in the challenges. With it, goals that ask for skill don't count there, and best times are marked."},
+// ---- other ghouls in the rooms
+{"Other ghouls in the rooms",
+ "A reason to play the story again: in 19 of its rooms imps, ninja imps, skeletons and zombies take each other's places, chosen by the mansion's number. What a room asks changes with them. Some rooms get harder: if one is too hard, untick this and start the game again. All other rooms, bosses, the challenges and your save stay as they are. In a room with other ghouls goals that ask for skill don't count, and best times and runs are marked."},
+{"Number of the mansion",
+ "The same number puts the same ghouls into the same rooms, for everybody: tell a friend yours to play the same mansion. A new number begins with the room after the next, which is chosen already. With a keyboard, Ctrl and a click let you type it."},

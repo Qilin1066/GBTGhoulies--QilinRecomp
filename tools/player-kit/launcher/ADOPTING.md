@@ -238,8 +238,17 @@ What changes for a game of several:
 
 ## Changes that need the projects
 
+- Launcher 37: **nothing for projects to do**; copy the folder again. Slow drives, network drives and poor connections.
+  - `{qilin} extract <image> --size` (launcher 36) is asked before every unpacking, for the bar and the room needed. A recompiler that doesn't know it: a bar without an end, and the image's size, as before.
+  - Putting an unpacked disc on the drive is a step of its own with a bar, and Stop is answered at once in it (`settle_on_disk` returns the file still being written). A drive that loses what was written (full, taken out) is said; the disc isn't called whole.
+  - A download whose connection breaks goes on where it stopped for as long as something more arrives within five minutes (`download_tries.hpp`), and Stop no longer waits for a connection gone quiet on Windows.
+  - An unpacked disc found again for an image that was moved is noted as that image's: another image put in the old place doesn't take it away. An unpacking cut off goes before the room for the next is asked.
+  - The launcher's own crash leaves `launcher-crash.txt` in the data folder (what stopped it, and where as module and offset), and the next start says so once (`own_crash.cpp`, in `launcher.cmake`).
+  - The Mac's screen about Apple's command line tools, and "Play on iPad", are translated and read aloud, as the rest of the window is.
+  - "Play on iPad": Stop while it works, and the Mac doesn't fall asleep meanwhile; Xcode and the Apple ID are checked again when the window gets the focus back; a device whose iOS is older than the kit's `-target` is told so before the build; the messages for Apple's limit of apps, an identifier of another team's and a keychain that refused say what to do.
+  - `--setup` and RecompLauncher say how far an unpacking is. A disc image or folder on a drive without change times (FAT, exFAT) is no longer read a second time in the same unpacking or build, unless its size or write time changed.
 - Launcher 36: **nothing for projects to do**; copy the folder again. Faults, and one thing a recompiler may learn.
-  - An image is mostly larger than the files in it. Where there is no room for the image's size, `{qilin} extract <image> --size` is asked what the files need (one number, in bytes, and exit 0); a recompiler that doesn't know `--size` fails, and the image's size counts as before.
+  - An image is mostly larger than the files in it. `{qilin} extract <image> --size` is asked what the files need (one number, in bytes, and exit 0); a recompiler that doesn't know `--size` fails, and the image's size counts as before.
   - A disc's folder, or an image, that was moved is the same disc: the game isn't built, nor the image unpacked, again. (Not a `.cue` or `.gdi`, whose tracks are found from where it is.)
   - An unpacked disc, a game just built and an update's larger files are on the drive before the note that calls them whole: a power cut soon after could leave files of the right length with nothing in them.
   - A launcher the player renamed leaves no `<name>.old` after an update, and a file of that name isn't deleted.
@@ -280,7 +289,7 @@ What changes for a game of several:
   - The object cache no longer takes a Linux kernel's update for another processor. The way it names one changed, so the first build after this compiles everything once.
 - Launcher 25: **nothing for projects to do**; copy the folder again. The window speaks German, French, Spanish and Italian too (`launcher_text.hpp`, `launcher_phrases.inc`): the system's language, or the one chosen on the More page (`language` in `launcher-settings.txt`).
   - The code goes on writing its messages in English; the finished text is matched with a phrase that has `{0}` where its values are. A new text of the window needs its phrase: `qilin_launcher_words_test` names one without, and one whose English is gone.
-  - The terminal, RecompLauncher, the logs and "Copy the message" stay English. So do "Play on iPad", Apple's tools, Dolphin's messages and the rarer failures.
+  - The terminal, RecompLauncher, the logs and "Copy the message" stay English. So do "Play on iPad", Dolphin's messages and the rarer failures.
   - `input_noun` is translated for "disc" only, `input_hint` and `build_time` for the first game's words and the default. A project with others adds its sentences to `launcher_phrases.inc` in the master.
 - Launcher 24: **nothing for projects to do**; copy the folder again. New, optional: `identify_images`, `run_options`, `run_once` and `saves_commands` (above).
   - Started a second time, it brings its own window forward, or the running game's, and ends (`bring_forward.hpp`). A game can do the same: include that header, call `qilin::bring_forward(<its own path>)` where it finds its data in use and, for Linux, `qilin::raise_when_asked` once its window is open (Linux without Wayland, which lets no window come forward by itself; macOS does it for apps).

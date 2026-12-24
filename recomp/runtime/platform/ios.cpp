@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <vector>
 
@@ -107,16 +108,27 @@ const std::string& device_language() {
     return language;
 }
 
+// `key`'s number in a notification's facts, or `none`.
+int number_in(CFDictionaryRef info, CFStringRef key, int none) {
+    const void* const number = info ? CFDictionaryGetValue(info, key) : nullptr;
+    int value = none;
+    if (!number || CFGetTypeID(number) != CFNumberGetTypeID() || !CFNumberGetValue(static_cast<CFNumberRef>(number), kCFNumberIntType, &value)) return none;
+    return value;
+}
+
 // AVAudioSession's word that the sound goes another way: the headphones
 // unplugged or out of reach (its reason 2, the old device gone), after which
 // the speaker plays on aloud.
 void on_route_change(CFNotificationCenterRef, void*, CFNotificationName, const void*, CFDictionaryRef info) {
-    if (!info) return;
-    const void* const reason = CFDictionaryGetValue(info, CFSTR("AVAudioSessionRouteChangeReasonKey"));
-    int value = 0;
-    if (reason && CFGetTypeID(reason) == CFNumberGetTypeID() && CFNumberGetValue(static_cast<CFNumberRef>(reason), kCFNumberIntType, &value) &&
-        value == 2)
-        push_phone_event(PhoneEvent::Headphones);
+    if (number_in(info, CFSTR("AVAudioSessionRouteChangeReasonKey"), 0) == 2) push_phone_event(PhoneEvent::Headphones);
+}
+
+// ... and that something took it: a call that rings in a banner, over the game,
+// which stays in front. (Its type 1, begun. Reason 1 is the app's own time in
+// the background, told on its return.)
+void on_interruption(CFNotificationCenterRef, void*, CFNotificationName, const void*, CFDictionaryRef info) {
+    if (number_in(info, CFSTR("AVAudioSessionInterruptionTypeKey"), 0) == 1 && number_in(info, CFSTR("AVAudioSessionInterruptionReasonKey"), 0) != 1)
+        push_phone_event(PhoneEvent::Call);
 }
 
 // NSProcessInfo's thermal state: 0 nominal, 1 fair, 2 serious, 3 critical.
@@ -135,6 +147,8 @@ void watch_phone() {
     on_heat(nullptr, nullptr, nullptr, nullptr, nullptr);
     const CFNotificationCenterRef center = CFNotificationCenterGetLocalCenter();
     CFNotificationCenterAddObserver(center, nullptr, on_route_change, CFSTR("AVAudioSessionRouteChangeNotification"), nullptr,
+                                    CFNotificationSuspensionBehaviorDeliverImmediately);
+    CFNotificationCenterAddObserver(center, nullptr, on_interruption, CFSTR("AVAudioSessionInterruptionNotification"), nullptr,
                                     CFNotificationSuspensionBehaviorDeliverImmediately);
     CFNotificationCenterAddObserver(center, nullptr, on_heat, CFSTR("NSProcessInfoThermalStateDidChangeNotification"), nullptr,
                                     CFNotificationSuspensionBehaviorDeliverImmediately);
@@ -222,10 +236,11 @@ void start(const char* game, const char* title) {
     // (show_fatal): read now, shown once the log is in place.
     std::string last_stop;
     if (std::FILE* f = qilin::open_file(data / kLastStop, "r")) {
-        char text[1024];
-        last_stop.assign(text, std::fread(text, 1, sizeof text, f));
+        char said[1024];
+        last_stop.assign(said, std::fread(said, 1, sizeof said, f));
         std::fclose(f);
         std::filesystem::remove(data / kLastStop, ec);
+        if (last_stop.starts_with(qilin::kFroze)) last_stop.replace(0, qilin::kFroze.size(), text(IosText::Froze));
     }
     if (const std::string file = qilin::utf8_path(data / kLastStop); file.size() < sizeof g_last_stop_file)
         std::memcpy(g_last_stop_file, file.c_str(), file.size() + 1);
@@ -291,7 +306,13 @@ bool ask(const char* title, const char* text, const char* yes, const char* no) {
 }
 
 void keep_stop(const char* message, size_t length) {
+    static std::atomic<bool> of_a_freeze{false};
     if (!g_last_stop_file[0]) return;
+    if (!length) {  // the freeze is over; a stop kept since stays
+        if (of_a_freeze.exchange(false)) unlink(g_last_stop_file);
+        return;
+    }
+    of_a_freeze = std::string_view(message, length) == qilin::kFroze;
     const int fd = open(g_last_stop_file, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) return;
     [[maybe_unused]] const ssize_t written = write(fd, message, length);

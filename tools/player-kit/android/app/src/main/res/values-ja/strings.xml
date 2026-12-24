@@ -105,6 +105,7 @@
     <string name="sticks_float">親指を置いた所をスティックの中心にする</string>
     <string name="touch_buzz">触れたときに振動</string>
     <string name="usual_places">元に戻す</string>
+    <string name="undo_reset">リセットを取り消す</string>
     <string name="done">完了</string>
     <string name="place">ディスクの保存先: %1$s</string>
     <string name="place_title">ディスクの保存先</string>

@@ -69,6 +69,7 @@
 #include "launcher_text.hpp"
 #include "read_aloud.hpp"
 #include "launcher_widgets.hpp"
+#include "own_crash.hpp"
 #include "platform.hpp"
 #include "process.hpp"
 #include "profile_redaction.hpp"
@@ -254,7 +255,12 @@ std::pair<std::string, float> build_progress(const Kit& kit, const BuildProgress
     const int done = build.done;
     const int total = build.total;
     switch (stage) {
-        case Stage::Checking: return {"Checking " + kit.the_input(), 0.01f};
+        case Stage::Checking: {
+            const std::uint64_t all = build.check_total, read = std::min<std::uint64_t>(build.check_bytes, all);
+            if (!all) return {"Checking " + kit.the_input(), 0.01f};
+            return {"Checking " + kit.the_input() + ": " + show_bytes(read) + " of " + show_bytes(all),
+                    0.01f * static_cast<float>(static_cast<double>(read) / static_cast<double>(all))};
+        }
         case Stage::Recompiling: {
             std::string label = kit.boot.empty() ? std::string("Recompiling into C++") : "Recompiling " + kit.boot + " into C++";
             if (total > 1) label += ": step " + std::to_string(std::min(done + 1, total)) + " of " + std::to_string(total);
@@ -273,6 +279,35 @@ std::pair<std::string, float> build_progress(const Kit& kit, const BuildProgress
         case Stage::Done: return {"Done", 1.0f};
     }
     return {"", 0.0f};
+}
+
+// The same for a disc image being prepared: no number where how much it will be isn't known, no words before it begins.
+std::pair<std::string, std::optional<float>> prepare_progress(const PrepareProgress& prepare) {
+    const auto step = prepare.step.load();
+    const std::uint64_t total = prepare.total, done = total ? std::min<std::uint64_t>(prepare.done, total) : prepare.done.load();
+    const std::string so_far = show_bytes(done) + " of " + show_bytes(total);
+    std::optional<float> fraction;
+    if (total) fraction = static_cast<float>(static_cast<double>(done) / static_cast<double>(total));
+    switch (step) {
+        case PrepareProgress::Step::None: break;
+        case PrepareProgress::Step::Reading: return {"Reading " + so_far, fraction};
+        case PrepareProgress::Step::Extracting: return {"Unpacking: " + (total ? so_far : show_bytes(done) + " written"), fraction};
+        case PrepareProgress::Step::Checking: return {"Checking the image once more: " + so_far, fraction};
+        case PrepareProgress::Step::Settling: return {"Writing to the drive: " + so_far, fraction};
+    }
+    return {};
+}
+
+// prepare_input with `say` told how far it is, now and then (its bytes move
+// all the time, so not at each change), for who has no window.
+template <typename Say>
+Prepared prepare_saying(const Kit& kit, const fs::path& chosen, const std::optional<DolphinTool>& dolphin, bool frontend, std::chrono::milliseconds every, Say say) {
+    PrepareProgress progress;
+    auto work = std::async(std::launch::async, [&] { return prepare_input(kit, chosen, dolphin, frontend, nullptr, &progress); });
+    std::string last;
+    while (work.wait_for(every) != std::future_status::ready)
+        if (const std::string now = prepare_progress(progress).first; !now.empty() && now != last) say(last = now);
+    return work.get();
 }
 
 // A message on one line of RecompLauncher's protocol: identify's message may hold line breaks,
@@ -294,6 +329,7 @@ int recomplauncher_main(bool prepare, int argc, char** argv) {
         return fail("RecompLauncher must supply an absolute RECOMPLAUNCHER_DATA folder.");
 
     auto loaded = load_kits(own_path(), plain_path(from_utf8(data)));
+    if (!loaded && restore_cut_off_update(own_path())) loaded = load_kits(own_path(), plain_path(from_utf8(data)));
     if (!loaded) return fail(loaded.error());
     auto& kits = *loaded;
     const bool several = kits.size() > 1;
@@ -426,7 +462,10 @@ int recomplauncher_main(bool prepare, int argc, char** argv) {
                 std::printf("progress 0.005 Reading %s: a minute or two\n", name.c_str());
             std::fflush(stdout);
         }
-        const Prepared prepared = prepare_input(kit, input, dolphin, true);
+        const Prepared prepared = prepare_saying(kit, input, dolphin, true, std::chrono::seconds(1), [](const std::string& now) {
+            std::printf("progress 0.005 %s\n", now.c_str());
+            std::fflush(stdout);
+        });
         if (!prepared.ok || prepared.input.empty()) {
             std::printf("wrong-input %s %s\n", std::string(input_id).c_str(), one_protocol_line(prepared.message).c_str());
             return 1;
@@ -499,8 +538,11 @@ int setup_main(const std::string& chosen, const std::string& wanted) {
     for (const std::string& note : {folder_note(kits->front()), room_note(kits->front()), refusal_note()})
         if (!note.empty()) std::printf("%s\n", note.c_str());
     std::fflush(stdout);
-    const Prepared prepared = prepare_input(kits->front(), disc);
-    if (!prepared.ok || prepared.input.empty()) return fail(prepared.message);
+    const Prepared prepared = prepare_saying(kits->front(), disc, std::nullopt, false, std::chrono::seconds(5), [](const std::string& now) {
+        std::printf("%s\n", now.c_str());
+        std::fflush(stdout);
+    });
+    if (!prepared.ok || prepared.input.empty()) return fail(prepared.message + (prepared.ok ? std::string() : missing_files_note(kits->front())));
     const Routed routed = identify_input(*kits, prepared.input, preferred);
     if (routed.game < 0) return fail(routed.check.message);
     std::printf("%s\n", routed.check.message.c_str());
@@ -842,8 +884,14 @@ public:
         if (!path.empty() && from_utf8(path).is_absolute() && fs::exists(long_path(from_utf8(path)), ec)) offer_disc(from_utf8(path));
     }
     bool want_quit() const { return quit_; }
+    void crashed_before(const fs::path& report) {
+        crash_note_ = "The launcher stopped unexpectedly the last time. What happened is written in " + show(report) + ": send it with a problem report.";
+    }
     // The window has the focus again: the player may have made room, or moved something.
     void look_again() {
+#if defined(__APPLE__)
+        ios_.look_again();
+#endif
         if ((place_note_.empty() && driver_note_.empty()) || busy_ || broken_ || games_.empty()) return;
         run_task([this, kit = games_.front().kit] {
             const std::string now = place_note(kit), driver = driver_note();
@@ -876,6 +924,7 @@ private:
     bool play_now_ = false;     // --play: a download of one game: straight into it when it is ready
     std::vector<std::string> extra_;   // the game's options given after `--`
     std::string place_note_;           // what is wrong with this folder for a build (folder_note, room_note, refusal_note)
+    std::string crash_note_;           // this launcher's own crash in a run before, told once
     std::string driver_note_;          // what check_vulkan said, while a disc is still to be chosen
     std::int64_t build_started_ = 0;   // awake_ms
     LauncherSettings settings_;
@@ -894,7 +943,7 @@ private:
     int shown_bar_ = -2;               // the taskbar's: percent, -1 moving, -2 none
     std::optional<bool> awake_;        // the computer is kept from sleeping
     bool was_working_ = false;
-    std::uint64_t download_start_ = 0;
+    std::int64_t download_start_ = 0, download_drawn_ = 0;  // awake_ms, less what was waited for the connection
     PrepareProgress prepare_;
     std::vector<Game> games_;
     bool broken_ = false;       // the download itself is incomplete: only a message
@@ -1107,7 +1156,11 @@ private:
     void show_state() {
         if (games_.empty()) return;
         const bool installing = update_ == UpdateState::Installing;
-        const bool working = building_ >= 0 || preparing_ || installing;
+        bool ios_works = false;
+#if defined(__APPLE__)
+        ios_works = ios_.working();
+#endif
+        const bool working = building_ >= 0 || preparing_ || installing || ios_works;
         std::string title = games_.front().kit.download_title + " QilinRecomp";
         std::optional<float> fraction;
         if (building_ >= 0) {
@@ -1119,6 +1172,9 @@ private:
                 fraction = static_cast<float>(static_cast<double>(download_.received) / static_cast<double>(total));
         } else if (preparing_) {
             title = "Reading the " + games_.front().kit.input_noun + " - " + title;
+            fraction = prepare_progress(prepare_).second;
+        } else if (ios_works) {
+            title = "Building for the iPad - " + title;
         } else if (broken_) {
             title = "Can't start - " + title;
         } else if (!several()) {
@@ -1313,7 +1369,7 @@ private:
         const Kit& first = games_.front().kit;
         const std::string name = show(disc.filename());
         const std::string checking = !is_disc_image(first, disc) ? "Checking " + name + "..."
-                                     : first.extract_disc_images ? "Extracting " + name + ": a minute or two..."
+                                     : first.extract_disc_images ? "Extracting " + name + ": a minute or two, longer on a slow drive..."
                                      : is_native_image(first, disc) ? "Reading " + name + ": a minute or two..."
                                                                                    : std::string(kDolphinNote) + ": " + name + ", a minute or two...";
         if (!several()) {
@@ -1349,6 +1405,8 @@ private:
             if (input.empty()) {
                 routed.check.ok = prepared.ok;
                 routed.check.message = prepared.message;
+                // (The recompiler gone from the kit since the start: an antivirus, most likely.)
+                if (!prepared.ok && !refused && !cancel_) routed.check.message += missing_files_note(kits.front());
             } else {
                 routed = identify_input(kits, input, preferred);
             }
@@ -1724,10 +1782,11 @@ private:
         update_ = UpdateState::Installing;
         download_.received = 0;
         download_.total = 0;
+        download_.waiting = false;
         download_.verifying = false;
         download_.unpacking = false;
         cancel_ = false;
-        download_start_ = SDL_GetTicks();
+        download_start_ = download_drawn_ = awake_ms();
         run_task([this, kit = games_.front().kit, release = *release_] {
             auto installed = install_update(kit, release, download_, cancel_);
             post([this, installed] {
@@ -2183,13 +2242,8 @@ void App::draw_notes() {
 // A disc being prepared (hashed, Dolphin fetched, a Wii disc unpacked: minutes) can be stopped.
 void App::draw_stop_preparing() {
     if (!preparing_) return;
-    const std::uint64_t done = prepare_.done, total = prepare_.total;
-    const auto step = prepare_.step.load();
-    if (step == PrepareProgress::Step::Reading && total)
-        ImGui::ProgressBar(static_cast<float>(static_cast<double>(done) / static_cast<double>(total)), ImVec2(-1, 0),
-                           ("Reading " + show_bytes(done) + " of " + show_bytes(total)).c_str());
-    else if (step == PrepareProgress::Step::Extracting)
-        ImGui::ProgressBar(-1.0f * static_cast<float>(ImGui::GetTime()), ImVec2(-1, 0), ("Unpacking: " + show_bytes(done) + " written").c_str());
+    if (const auto [label, fraction] = prepare_progress(prepare_); !label.empty())
+        ImGui::ProgressBar(fraction ? *fraction : -1.0f * static_cast<float>(ImGui::GetTime()), ImVec2(-1, 0), label.c_str());
     ImGui::BeginDisabled(cancel_);
     if (ImGui::Button(cancel_ ? "Stopping..." : "Stop")) cancel_ = true;
     ImGui::EndDisabled();
@@ -2286,26 +2340,28 @@ void App::draw_update() {
         case UpdateState::Installing: {
             const std::uint64_t total = download_.total;
             const std::uint64_t got = download_.received;
+            const float stop_width = ImGui::CalcTextSize("Stop").x + ImGui::GetStyle().FramePadding.x * 2 + ImGui::GetStyle().ItemSpacing.x;
             if (download_.unpacking) {
-                ImGui::ProgressBar(-1.0f * static_cast<float>(ImGui::GetTime()), ImVec2(-1, 0), "Unpacking and installing...");
+                ImGui::ProgressBar(-1.0f * static_cast<float>(ImGui::GetTime()), ImVec2(-stop_width, 0), "Unpacking and installing...");
             } else {
                 // Its size unknown (GitHub gave none): moving, not stuck at nothing.
-                const bool verifying = download_.verifying;
-                std::string text = verifying ? "Verifying download..." :
+                const bool verifying = download_.verifying, waiting = download_.waiting;
+                const std::int64_t now = awake_ms(), last = std::exchange(download_drawn_, now);
+                if (waiting) download_start_ += now - last;
+                std::string text = verifying ? "Verifying download..." : waiting ? "The connection was lost: trying again..." :
                     "Downloading " + show_bytes(got) + (total ? " of " + show_bytes(total) : std::string());
                 // At the speed so far, once a few seconds have shown one.
-                if (const std::uint64_t passed = SDL_GetTicks() - download_start_; !verifying && total > got && got && passed > 3000)
+                if (const std::int64_t passed = now - download_start_; !verifying && !waiting && total > got && got && passed > 3000)
                     text += ", " + time_left_text(static_cast<double>(total - got) / static_cast<double>(got) * static_cast<double>(passed) / 1000.0);
-                const float stop_width = ImGui::CalcTextSize("Stop").x + ImGui::GetStyle().FramePadding.x * 2 + ImGui::GetStyle().ItemSpacing.x;
                 ImGui::ProgressBar(!verifying && total ? static_cast<float>(static_cast<double>(got) / static_cast<double>(total))
                                          : -1.0f * static_cast<float>(ImGui::GetTime()),
                                    ImVec2(-stop_width, 0), text.c_str());
-                // The download can be stopped (install_update minds cancel_): nothing is changed then.
-                ImGui::SameLine();
-                ImGui::BeginDisabled(cancel_);
-                if (ImGui::Button("Stop")) cancel_ = true;
-                ImGui::EndDisabled();
             }
+            // Both can be stopped (install_update minds cancel_ until it puts the new version in place): nothing is changed then.
+            ImGui::SameLine();
+            ImGui::BeginDisabled(cancel_);
+            if (ImGui::Button("Stop")) cancel_ = true;
+            ImGui::EndDisabled();
             return;
         }
         default: break;
@@ -2359,6 +2415,10 @@ void App::draw() {
     }
     ImGui::Separator();
     ImGui::Spacing();
+    if (!crash_note_.empty() && page_ == Page::Main) {
+        coloured(kWarning, crash_note_);
+        ImGui::Spacing();
+    }
 
     if (broken_) {
         coloured(kWarning, broken_text_);
@@ -2942,6 +3002,13 @@ int main(int argc, char** argv) {
     ImGui_ImplSDLRenderer3_Init(renderer);
 
     App app(window, wanted_game, play_now, std::move(extra));
+    if (loaded && claimed) {
+        const Kit& kit = loaded->front();
+        const fs::path folder = kit.shared_user();
+        if (take_own_crash(folder)) app.crashed_before(folder / kOwnCrashReport);
+        keep_own_crashes(folder, "The launcher of " + kit.title + " QilinRecomp " + kit.version + " (launcher " + std::string(launcher_version()) + "), " +
+                                     release_asset_suffix() + ", stopped:");
+    }
     app.start(std::move(loaded), claimed);
 #if defined(__linux__)
     qilin::raise_when_asked([window] {
@@ -3039,6 +3106,7 @@ int main(int argc, char** argv) {
         SDL_RenderPresent(renderer);
     }
     app.stop();
+    own_crashes_over();
     ImGui_ImplSDLRenderer3_Shutdown();
     ImGui_ImplSDL3_Shutdown();
     ImGui::DestroyContext();

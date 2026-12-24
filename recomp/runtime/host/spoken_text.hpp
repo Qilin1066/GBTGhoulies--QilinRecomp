@@ -161,8 +161,10 @@ public:
     // `turned`: which way the camera looks, in degrees, growing to the right.
     // `keep`: false on a page of the book: nothing past its end.
     std::vector<SoundHeard> next(const std::vector<SoundHeard>& now, float turned, bool keep, uint64_t now_ms) {
-        // (By the frame at 60 a second and faster; a slow one takes as much as those it stands for.)
-        const float lasts = std::pow(0.97f, std::max(1.0f, float(std::min<uint64_t>(now_ms - std::min(asked_, now_ms), 1000)) / 16.7f));
+        // (By the frame at 60 a second, 16 or 17 ms; a slower one takes as much as those it stands for, a quicker one its share.)
+        const uint64_t apart = std::min<uint64_t>(now_ms - std::min(asked_, now_ms), 1000);
+        const float frames = float(apart) / 16.7f;
+        const float lasts = std::pow(0.97f, apart < 15 ? frames : std::max(1.0f, frames));
         asked_ = now_ms;
         for (Kept& k : kept_) k.heard = false;
         for (const SoundHeard& s : now) {

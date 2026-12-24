@@ -4,6 +4,9 @@
 #include <atomic>
 #include <chrono>
 #include <mutex>
+#if defined(__linux__)
+#include <time.h>
+#endif
 
 #include "clock.hpp"
 #include "host.hpp"
@@ -33,6 +36,24 @@ std::atomic<int64_t> g_slept{0};   // ns left out for sleep (in g_skipped too)
 int64_t g_away = 0;                // ns asleep or left (game_left), in a pause too (under the lock, as the next)
 int64_t g_left_since = 0;          // another app in front since then, ns on the clock; 0: none
 
+// The sleeps themselves, for what is to happen after one (times_slept): how
+// many, and when the last was over. Linux's and Android's steady clock stands
+// still meanwhile, so there it is another clock of the system's that tells
+// (boot_clock_ahead), and a gap between two looks is only a process held up.
+#if defined(__linux__)
+constexpr bool kSteadyRunsOn = false;
+#else
+constexpr bool kSteadyRunsOn = true;
+#endif
+std::atomic<uint32_t> g_sleeps{0};
+std::atomic<int64_t> g_woke{0};     // ns on the clock; 0: never
+std::atomic<int64_t> g_ahead{-1};   // boot_clock_ahead at the last look; -1: none yet
+void note_sleep_locked(int64_t now) {
+    if (g_left_since) return;  // (a phone's app out of the front: not the computer's sleep to the player)
+    g_woke.store(now, std::memory_order_relaxed);
+    g_sleeps.fetch_add(1, std::memory_order_release);
+}
+
 int64_t ns_of(clock::Clock::time_point t) {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count();
 }
@@ -49,6 +70,7 @@ void close_gap_locked(int64_t now) {
     while (last && now - last > kAsleep) {
         if (!g_looked.compare_exchange_weak(last, now, std::memory_order_acq_rel)) continue;
         if (!g_left_since) g_away += now - last - kKept;  // (else in the time it was left)
+        if constexpr (kSteadyRunsOn) note_sleep_locked(now);
         if (!g_paused.load(std::memory_order_relaxed)) {
             g_slept.fetch_add(now - last - kKept, std::memory_order_relaxed);
             g_skipped.fetch_add(now - last - kKept, std::memory_order_relaxed);
@@ -93,17 +115,46 @@ void game_clock_pause(bool on) {
 
 bool game_clock_paused() { return g_paused.load(std::memory_order_relaxed); }
 
-void game_clock_look(clock::Clock::time_point now) {
+std::chrono::nanoseconds boot_clock_ahead() {
+#if defined(__linux__)
+    const auto read = [](clockid_t id) {
+        timespec t{};
+        clock_gettime(id, &t);
+        return int64_t(t.tv_sec) * 1000000000 + t.tv_nsec;
+    };
+    const int64_t steady = read(CLOCK_MONOTONIC);
+    return std::chrono::nanoseconds(std::max<int64_t>(read(CLOCK_BOOTTIME) - steady, 0));
+#else
+    return std::chrono::nanoseconds(0);
+#endif
+}
+
+void game_clock_look(clock::Clock::time_point now, std::chrono::nanoseconds boot_ahead) {
     if (clock::is_virtual()) return;
     close_gap(now);
     // (Another reader may have moved the look on past `now` meanwhile: kept.)
     int64_t last = g_looked.load(std::memory_order_relaxed);
     if (last < ns_of(now)) g_looked.compare_exchange_strong(last, ns_of(now), std::memory_order_acq_rel);
+    // (A second: more than lies between the readings of the two clocks.)
+    if (const int64_t before = g_ahead.exchange(boot_ahead.count(), std::memory_order_relaxed); before >= 0 && boot_ahead.count() - before > 1'000'000'000) {
+        const std::lock_guard lock(g_lock);
+        note_sleep_locked(ns_of(now));
+    }
 }
 
 std::chrono::nanoseconds game_clock_slept(clock::Clock::time_point now) {
     close_gap(now);
     return std::chrono::nanoseconds(g_slept.load(std::memory_order_relaxed));
+}
+
+uint32_t times_slept(clock::Clock::time_point now) {
+    close_gap(now);
+    return g_sleeps.load(std::memory_order_acquire);
+}
+
+bool woke_lately(clock::Clock::time_point now) {
+    const int64_t woke = g_woke.load(std::memory_order_relaxed);
+    return woke && ns_of(now) - woke < 60'000'000'000;
 }
 
 void game_left(bool on) {
