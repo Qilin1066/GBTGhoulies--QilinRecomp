@@ -1138,11 +1138,14 @@ int main() {
         // With presses that count from 80 ms on, a step of the wheel still is one.
         with.shortest_press = 80, mouse.configure(with), mouse.on_event(wheel);
         CHECK(!mouse.state(0).buttons);
-        bool counted = false;  // (looked for, not slept for: on a busy computer a sleep of 95 ms outlasted it)
-        for (int k = 0; k < 100 && !counted; ++k) SDL_Delay(5), counted = mouse.state(0).buttons == kPadDown;
-        CHECK(counted);
-        SDL_Delay(200);
-        CHECK(!mouse.state(0).buttons);
+        // (Looked for, not slept for: on a busy computer a sleep of 95 ms outlasted it, and one seen late lasts a look more.)
+        const auto soon = [&](uint16_t buttons) {
+            bool there = false;
+            for (int k = 0; k < 200 && !there; ++k) SDL_Delay(5), there = mouse.state(0).buttons == buttons;
+            return there;
+        };
+        CHECK(soon(kPadDown));
+        CHECK(soon(0));
         // So it is at 20 frames a second, where the first look at it comes late.
         SDL_Delay(120);
         const uint64_t stepped = SDL_GetTicks();
@@ -1152,8 +1155,7 @@ int main() {
         SDL_Delay(50), (void)mouse.state(0), SDL_Delay(50);
         const bool late = mouse.state(0).buttons == kPadDown;
         CHECK(late || SDL_GetTicks() - stepped > 170);  // (a busy computer slept longer than asked: it says nothing then)
-        SDL_Delay(200);
-        CHECK(!mouse.state(0).buttons);
+        CHECK(soon(0));
         with.shortest_press = 0, mouse.configure(with);
         mouse.on_event(move);
         CHECK(!mouse.state(0).buttons);
