@@ -46,6 +46,7 @@
     <string name="no_room">「%3$s」に %1$d MB の空き容量が必要ですが、空きは %2$d MB です。空き容量を増やしてから、もう一度お試しください。</string>
     <string name="step_failed">%1$s に失敗しました (%2$d)。詳しくはトラブルシューティング用ログをご覧ください。</string>
     <string name="folder_unreadable">このフォルダを読み取れません。選び直すか、先に端末のストレージへコピーしてください。</string>
+    <string name="folder_loading">このフォルダのファイル一覧をまだ読み込み中です。接続を確認するか、先に端末のストレージへコピーしてください。</string>
     <string name="no_disc_in_folder">ここには default.xbe がありません。Xbox ディスクイメージか、ディスクを展開したフォルダ (default.xbe と bundles、demand、xwavebank フォルダがあるもの) を選んでください。</string>
     <string name="folder_has_image">このフォルダにあるのはディスクイメージ %1$s で、展開したディスクではありません。戻って「ディスクイメージを選ぶ」を使ってください。</string>
     <string name="several_discs">このフォルダには展開したディスクが複数あります。このゲームのフォルダを選んでください。</string>

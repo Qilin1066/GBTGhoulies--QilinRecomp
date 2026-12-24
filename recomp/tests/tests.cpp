@@ -294,7 +294,8 @@ std::vector<uint8_t> make_xbe() {
         0x0F, 0x77,                    // 120B2 emms
         0x0F, 0x2B, 0x07,              // 120B4 movntps xmmword ptr [edi], xmm0
         0xA1, 0x0C, 0x20, 0x80, 0xFE,  // 120B7 mov eax, [0xFE80200C] (the APU's sample counter)
-        0xC3,                          // 120BC ret
+        0x0F, 0xE7, 0x07,              // 120BC movntq qword ptr [edi], mm0
+        0xC3,                          // 120BF ret
     };
     std::memcpy(&d[0x14A0], libops, sizeof libops);
     // 12070 (.rdata, lifted by hand in main): x87 stacks whose depth is known
@@ -1073,6 +1074,33 @@ int main(int argc, char** argv) {
         }
     }
     {
+        // A declared entry right after a jump table that a weak seed (the
+        // table follows padding) decoded on through: it is owned when the
+        // declared ones are seeded, and is code again once that seed is
+        // dropped as data.
+        auto bytes = make_xbe();
+        std::memset(&bytes[0x102A], 0xCC, 0x16);  // up to 11010's table at 11040
+        const uint8_t setter[] = {
+            0x8B, 0x44, 0x24, 0x04,              // 1104C mov eax, [esp+4]
+            0x8B, 0x0D, 0x00, 0x20, 0x01, 0x00,  // 11050 mov ecx, [12000]
+            0x89, 0x41, 0x08,                    // 11056 mov [ecx+8], eax
+            0xC2, 0x04, 0x00,                    // 11059 ret 4
+        };
+        std::memcpy(&bytes[0x104C], setter, sizeof setter);
+        auto x5 = Xbe::parse(bytes);
+        CHECK(x5.has_value());
+        if (x5) {
+            Decoder d5(*x5);
+            CfgConfig declared = cc;
+            declared.entries = {0x1104C};
+            Cfg after_table(*x5, d5, declared);
+            after_table.run();
+            const auto& g = after_table.functions();
+            CHECK(!g.contains(0x11040));
+            CHECK(g.contains(0x1104C) && g.at(0x1104C).insns == (std::vector<uint32_t>{0x1104C, 0x11050, 0x11056, 0x11059}));
+        }
+    }
+    {
         // A table of pointers into unaligned library code (fmod's dispatch
         // table): an entry right after a jmp nothing owns is found only so
         // (one right after a ret already was, by the data-pointer sweep).
@@ -1227,7 +1255,7 @@ int main(int argc, char** argv) {
               rt::frndint(0x0E7F, -2.5) == -2.0);  // nearest-even, down, up, toward zero
         CHECK(rt::fist64(0x027F, -3.5) == uint64_t(-4) && rt::fist64(0x027F, 1e19) == 0x8000000000000000ull);
         CHECK(rt::fxam_codes(0, true, 0.0) == 0x4100u && rt::fxam_codes(0, false, -1.0) == 0x0600u &&
-              rt::fxam_codes(0, false, 0.0) == 0x4000u && rt::fxam_codes(0, false, 1e-310) == 0x4400u &&
+              rt::fxam_codes(0, false, 0.0) == 0x4000u && rt::fxam_codes(0, false, 1e-310) == 0x0400u &&
               rt::fxam_codes(0x4700, false, rt::dfrom(0x7FF0000000000000ull)) == 0x0500u);
         {
             std::vector<uint8_t> mem(256);
@@ -1653,7 +1681,7 @@ int main(int argc, char** argv) {
     {
         Function lib;
         lib.start = 0x120A0;
-        lib.insns = {0x120A0, 0x120A4, 0x120A7, 0x120A9, 0x120AC, 0x120AF, 0x120B2, 0x120B4, 0x120B7, 0x120BC};
+        lib.insns = {0x120A0, 0x120A4, 0x120A7, 0x120A9, 0x120AC, 0x120AF, 0x120B2, 0x120B4, 0x120B7, 0x120BC, 0x120BF};
         auto r = lifter.lift(lib);
         CHECK(r.has_value());
         if (r) {
@@ -1666,6 +1694,7 @@ int main(int argc, char** argv) {
             CHECK(r->contains("ftop = 0u; ftag = 0xFFu;") && r->contains("ftag = 0u;"));  // MMX takes the x87 stack; emms frees it
             CHECK(r->contains("rt::st64(m, uint32_t(edi), mm0, 0x120AFu);"));
             CHECK(r->contains("rt::st128(m, uint32_t(edi), xmm0, true, 0x120B4u);"));  // movntps: aligned, as movaps
+            CHECK(r->contains("rt::st64(m, uint32_t(edi), mm0, 0x120BCu);"));          // movntq: as movq
             CHECK(r->contains("eax = rt::mmio_read32(0xFE80200Cu, 0x120B7u);"));
         }
     }
@@ -2388,8 +2417,9 @@ int main(int argc, char** argv) {
         CHECK(rem(64.0, 8.0, &codes_) == 0.0 && codes_ == 0u);                           // q = 8: its low three bits are 0
         CHECK(rem(1e300, 3.0, &codes_) == std::fmod(1e300, 3.0) && !(codes_ & 0x0400u)); // reduced fully in one step
         CHECK(rem(6.0, 1.7976931348623157e308, &codes_) == 6.0 && codes_ == 0u);         // 8 * b overflows
-        const double nan = rem(1.0, 0.0, &codes_);
-        CHECK(nan != nan);
+        // The x87's NaNs, on every host: the indefinite, and an operand's own, quietened.
+        CHECK(rt::dbits(rem(1.0, 0.0, &codes_)) == rt::kX87Indefinite && rt::dbits(rem(INFINITY, 3.0, &codes_)) == rt::kX87Indefinite);
+        CHECK(rt::dbits(rem(1.0, rt::dfrom(0x7FF0000000000005ull), &codes_)) == 0x7FF8000000000005ull);
     }
 
     // ---------------------------------------------------------------- JSON

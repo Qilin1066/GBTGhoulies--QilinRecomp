@@ -124,6 +124,8 @@
  "Choose the kind you have, or try each. It changes the game's colours, not this menu's, and costs next to nothing."},
 {"Adaptive vsync (a late frame at once, may tear)",
  "Smoother when the computer can't quite keep up: a late frame doesn't wait for the screen's next turn. Not every graphics card can."},
+{"Full screen at a multiple of 60 Hz",
+ "For 30 and 60 frames a second with vsync: on a 144 Hz screen, full screen runs at 120 Hz, and every frame shows for the same time."},
 {"Frame rate limit",
  "Never more frames a second than this. A lower limit makes less heat and noise, and a battery lasts longer. A little below the screen's own rate, it also shortens the delay with G-Sync or FreeSync."},
 {"Limit in the background",

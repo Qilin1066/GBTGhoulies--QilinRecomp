@@ -89,6 +89,10 @@ bool on_network(const std::filesystem::path& path);
 // Whether two folders that are there are on the same drive.
 bool same_drive(const std::filesystem::path& a, const std::filesystem::path& b);
 
+// Why no program can be started from `folder` (or the nearest one above it that is there): its
+// drive is mounted with that turned off (noexec). "" where it can; Linux and macOS only.
+std::string programs_off_note(const std::filesystem::path& folder);
+
 // Milliseconds the computer was awake: a build that slept half the night in
 // the middle took no longer for it (Windows' and macOS's steady_clock count the sleep).
 std::int64_t awake_ms();
@@ -157,6 +161,33 @@ std::expected<void, std::string> pack_staged(const std::filesystem::path& archiv
 // how many compilers can run at once without running out (a Raspberry Pi
 // with 2 GB has room for one).
 std::uint64_t available_memory();
+// How many processors this launcher's programs may run on at once (at least
+// 1): the CPUs it is allowed (Linux: its affinity mask and its cgroup's CPU
+// quota, as a container or a systemd slice sets them; Windows: every
+// processor group, or the affinity it was started with), not only how many
+// the computer has.
+unsigned usable_processors();
+// The system and its version for a problem report ("Windows 10.0.26100 x64",
+// "Linux 6.8.0 x86_64", "macOS 15.1 arm64").
+std::string system_description();
+
+// A lock on the file `path` (made if it isn't there) held by this object for its life, and by one
+// process at a time: another's try_hold fails while it is held (flock on Linux and macOS; on
+// Windows the file is opened unshared, which also keeps it, and so its folder, from being removed).
+// Empty if it is held elsewhere or can't be made.
+class FileLock {
+public:
+    static std::optional<FileLock> try_hold(const std::filesystem::path& path);
+    FileLock(FileLock&& other) noexcept : handle_(other.handle_) { other.handle_ = -1; }
+    FileLock& operator=(FileLock&& other) noexcept;
+    FileLock(const FileLock&) = delete;
+    FileLock& operator=(const FileLock&) = delete;
+    ~FileLock();
+
+private:
+    explicit FileLock(std::intptr_t handle) : handle_(handle) {}
+    std::intptr_t handle_ = -1;  // a file descriptor, or a Windows HANDLE
+};
 
 // Opens a file or folder with what the system opens it with; or why it
 // can't (no such file, nothing to open it with), for the window to say.

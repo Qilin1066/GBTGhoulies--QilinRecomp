@@ -40,6 +40,7 @@
 
 #include "card_choice.hpp"
 #include "device_lost.hpp"
+#include "device_rules.hpp"
 #include "effects/scene_effects.hpp"
 #include "fsr/fsr_constants.hpp"
 #include "fsr3/fsr3_inputs.hpp"
@@ -53,12 +54,14 @@
 #include "file_store.hpp"
 #include "path.hpp"
 #include "pipeline_recipe.hpp"
+#include "sealed.hpp"
 #include "short_queue.hpp"
 #include "show_watch.hpp"
 #include "spirv.hpp"
 #include "state_guard.hpp"
 #include "texture.hpp"
 #include "vsh.hpp"
+#include "vulkan_layers.hpp"
 #include "volk.h"
 
 // Vulkan structures are zero-initialised by naming only their sType
@@ -109,7 +112,9 @@ constexpr uint64_t kShownWaitNs = 100'000'000;
 // How long the frame before may keep the GPU before this one's end no longer waits for it (keep_short).
 constexpr uint64_t kFrameBeforeWaitNs = 100'000'000;
 // How long the GPU may take over a submission before the log says it's waited for.
-constexpr uint64_t kGpuSilentNs = 5'000'000'000;
+constexpr int kGpuSilent = 5;  // seconds
+// And before the run ends, with the reason.
+constexpr int kGpuGone = 30;
 
 // Where red is in a 4-byte texel of an 8-bit colour format: byte 0 (RGBA
 // order: R8G8B8A8 and the packed A8B8G8R8, whose low byte is red), byte 2
@@ -755,7 +760,7 @@ private:
     VkCommandBuffer frame_cmd_ = VK_NULL_HANDLE;  // the frame's, ended, while cmd_ is the window's
     void show(Target& frame);                        // to the window: scaled into the swapchain, then presented
     bool make_swapchain(uint32_t width, uint32_t height);
-    void recreate_surface();                         // after VK_ERROR_SURFACE_LOST_KHR
+    bool recreate_surface();                         // after VK_ERROR_SURFACE_LOST_KHR
     void queue_present(uint32_t index);              // swapchain image `index` to the display, its answer to presented()
     void presented(VkResult shown);                  // what vkQueuePresentKHR's answer asks for
     // With vsync and low latency on a swapchain of more than two images (the
@@ -869,6 +874,7 @@ private:
     // waits for the device to idle, a stall every frame on a compositor
     // that always says so.
     bool surface_lost_ = false;
+    std::chrono::steady_clock::time_point surface_gone_since_, surface_asked_;  // recreate_surface, while the window has none
     VkResult lost_as_ = VK_ERROR_SURFACE_LOST_KHR;  // what said so (make_swapchain)
     uint32_t surface_losses_ = 0;        // in a row
     std::chrono::steady_clock::time_point losing_since_{};  // the first of them
@@ -1561,6 +1567,7 @@ private:
     uint32_t slot_ = 0;
     void use_slot(uint32_t i);
     void retire(uint32_t i);  // waits for the slot's submission and frees what it used
+    VkResult wait_a_while(VkFence fence, int seconds) const;
     void wait_idle();         // every submission done (before reading results back)
 
     // Presenting: the frame through the gamma ramp into the window's image,
@@ -1713,6 +1720,14 @@ void save_at_exit() {
 }
 
 bool VulkanRenderer::create_instance(std::string* error) {
+    // QILIN_VULKAN_LAYERS=off: without other programs' overlays (start_up.cpp does the same after a start that showed no picture).
+    static const bool left_out = [] {
+        const char* const asked = std::getenv("QILIN_VULKAN_LAYERS");
+        const bool off = asked && std::string_view(asked) == "off";
+        if (off) leave_out_overlays();
+        return off;
+    }();
+    (void)left_out;
     const VkResult loaded = config_.surface.loader
                                 ? (volkInitializeCustom(reinterpret_cast<PFN_vkGetInstanceProcAddr>(config_.surface.loader)), VK_SUCCESS)
                                 : volkInitialize();
@@ -1733,6 +1748,13 @@ bool VulkanRenderer::create_instance(std::string* error) {
     std::vector<VkLayerProperties> layers(n);
     vkEnumerateInstanceLayerProperties(&n, layers.data());
     layers.resize(n);
+    // Another program's layer comes into the game unasked, and one that misbehaves can keep the window black with nothing said.
+    static std::atomic<bool> layers_said{false};
+    if (std::string found; !layers_said.exchange(true)) {
+        for (const VkLayerProperties& l : layers)
+            if (overlay_layer(l.layerName)) found += (found.empty() ? "" : ", ") + std::string(l.layerName);
+        if (!found.empty()) std::fprintf(stderr, "qilin: Vulkan: other programs' overlays or recorders are in the game: %s (QILIN_VULKAN_LAYERS=off leaves them out)\n", found.c_str());
+    }
 
     std::vector<const char*> extensions, enabled_layers;
     VkInstanceCreateFlags flags = 0;
@@ -3044,7 +3066,13 @@ void VulkanRenderer::load_pipeline_cache() {
     if (!config_.pipeline_cache.empty()) {
         // (In one go: a character at a time, its megabytes took 40 ms and more of every start.)
         cache_file_ = config_.pipeline_cache;
-        (void)platform::read_file(qilin::native_path(cache_file_), data);
+        const auto read_whole = [&] {
+            if (!platform::read_file(qilin::native_path(cache_file_), data)) return data.clear();
+            const auto bytes = unsealed(data);
+            if (!bytes) std::fprintf(stderr, "qilin: the pipeline cache is damaged on the disk: made anew (some stutter at first)\n");
+            data.erase(0, bytes ? data.size() - bytes->size() : data.size());
+        };
+        read_whole();
         VkPhysicalDeviceProperties props{};
         vkGetPhysicalDeviceProperties(gpu_, &props);
         uint32_t header[4] = {};
@@ -3060,8 +3088,8 @@ void VulkanRenderer::load_pipeline_cache() {
             std::snprintf(card, sizeof card, "-%04x-%04x", props.vendorID, props.deviceID);
             const size_t dot = cache_file_.find_last_of("./\\");
             cache_file_.insert(dot != std::string::npos && cache_file_[dot] == '.' ? dot : cache_file_.size(), card);
-            data.clear();
-            (void)platform::read_file(qilin::native_path(cache_file_), data);
+            read_whole();
+            std::memset(header, 0, sizeof header);
             read_header();
         }
         const bool ours = data.size() >= 32 && header[0] >= 32 && header[0] <= data.size() && header[1] == VK_PIPELINE_CACHE_HEADER_VERSION_ONE &&
@@ -3108,7 +3136,7 @@ bool VulkanRenderer::write_pipeline_cache() {
     if (cache_written_ == now && std::filesystem::exists(to, ec)) return true;
     ec.clear();
     std::filesystem::create_directories(to.parent_path(), ec);
-    if (ec || !platform::atomic_write(to, {data.data(), size})) return false;
+    if (ec || !platform::atomic_write(to, sealed({data.data(), size}))) return false;
     cache_written_ = now;
     return true;
 }
@@ -3146,7 +3174,7 @@ void VulkanRenderer::stop_saver() {
 }
 
 void VulkanRenderer::present_again() {
-    if (!surface_) return;
+    if (!surface_ && !surface_lost_) return;
     end_pass(EndWhy::Show);
     fg_pair_ = false;
     show(color_[front_]);
@@ -3239,20 +3267,27 @@ void VulkanRenderer::suboptimal() {
 // are made again from the window (make_swapchain follows). An image taken
 // early is given up first; its acquire succeeded, so its semaphore is still
 // signalled and waited on.
-void VulkanRenderer::recreate_surface() {
-    const auto now = std::chrono::steady_clock::now();
-    // Seconds since the last try: the window was minimized or the computer
-    // slept in between, and that time isn't of trying (a computer put to
-    // sleep as its display went stopped the run at the first loss after).
-    if (now - surface_made_ > std::chrono::seconds(5)) surface_losses_ = 0;
-    if (!surface_losses_++) losing_since_ = now;
-    if (surface_losses_ > 5) {
-        if (now - losing_since_ > kSurfaceGoneFor) fatal("the window's surface (lost again and again for half a minute)", lost_as_);
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));  // (not at once again: the display needs its time)
+// False while the window has none to give: on Android the app going to the
+// background takes it away, often before this side has heard of it (SDL
+// waits for that with OpenGL only), and gives another on the way back. The
+// frames meanwhile aren't shown, and each asks again; ten seconds of asking
+// ends the run.
+bool VulkanRenderer::recreate_surface() {
+    if (surface_) {
+        const auto now = std::chrono::steady_clock::now();
+        // Seconds since the last try: the window was minimized or the computer
+        // slept in between, and that time isn't of trying (a computer put to
+        // sleep as its display went stopped the run at the first loss after).
+        if (now - surface_made_ > std::chrono::seconds(5)) surface_losses_ = 0;
+        if (!surface_losses_++) losing_since_ = now;
+        if (surface_losses_ > 5) {
+            if (now - losing_since_ > kSurfaceGoneFor) fatal("the window's surface (lost again and again for half a minute)", lost_as_);
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));  // (not at once again: the display needs its time)
+        }
+        if (surface_losses_ <= 5)
+            std::fprintf(stderr, "qilin: Vulkan: the window's surface was lost (%s); making it again\n", vk_result_text(lost_as_).c_str());
+        if (surface_losses_ == 6) std::fprintf(stderr, "qilin: Vulkan: the window's surface keeps being lost: trying for half a minute\n");
     }
-    if (surface_losses_ <= 5)
-        std::fprintf(stderr, "qilin: Vulkan: the window's surface was lost (%s); making it again\n", vk_result_text(lost_as_).c_str());
-    if (surface_losses_ == 6) std::fprintf(stderr, "qilin: Vulkan: the window's surface keeps being lost: trying for half a minute\n");
     lost_as_ = VK_ERROR_SURFACE_LOST_KHR;
     drop_early_image();
     check(vkDeviceWaitIdle(device_), "vkDeviceWaitIdle");
@@ -3263,9 +3298,15 @@ void VulkanRenderer::recreate_surface() {
     swapchain_ = VK_NULL_HANDLE;
     swap_extent_ = swap_asked_ = {};
     formats_asked_ = false;  // (the new surface may be another display's)
-    vkDestroySurfaceKHR(instance_, surface_, nullptr);
+    if (surface_) vkDestroySurfaceKHR(instance_, surface_, nullptr);
     std::string error;
     surface_ = VkSurfaceKHR(config_.surface.create(instance_, &error));
+    // (Asked again after a second's break, the time starts anew: the game
+    // stood still in the background.)
+    const auto asked = std::chrono::steady_clock::now();
+    if (asked - surface_asked_ > std::chrono::seconds(1)) surface_gone_since_ = asked;
+    surface_asked_ = asked;
+    if (!surface_ && asked - surface_gone_since_ < std::chrono::seconds(10)) return false;
     VkBool32 presents = VK_FALSE;
     if (surface_) vkGetPhysicalDeviceSurfaceSupportKHR(gpu_, queue_family_, surface_, &presents);
     if (!surface_ || !presents) {
@@ -3274,6 +3315,7 @@ void VulkanRenderer::recreate_surface() {
     surface_lost_ = false;
     swap_stale_ = true;
     surface_made_ = std::chrono::steady_clock::now();
+    return true;
 }
 
 VkSemaphore VulkanRenderer::take_acquire_semaphore() {
@@ -3340,7 +3382,7 @@ void VulkanRenderer::flip(bool seen) {
     fg_pair_ = false;
     if (std::exchange(fg_due_, false) && surface_ && seen) make_frame_between();
     else fg_missed_ = true;  // (turned off for a while too: its last frame is of then)
-    if (surface_ && seen) show(color_[back_]);
+    if ((surface_ || surface_lost_) && seen) show(color_[back_]);  // (show makes a lost one again)
     else submit();
     keep_short(seen);
     front_ = back_;
@@ -3393,7 +3435,7 @@ void VulkanRenderer::choose_format(const std::vector<VkSurfaceFormatKHR>& format
 // MAILBOX where there is one, FIFO (always there) otherwise. The game paces
 // itself, as on the console (Swap waits for its vblank), so either works.
 bool VulkanRenderer::make_swapchain(uint32_t width, uint32_t height) {
-    if (surface_lost_) recreate_surface();
+    if (surface_lost_ && !recreate_surface()) return false;
     VkSurfaceCapabilitiesKHR caps{};
     if (const VkResult asked = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(gpu_, surface_, &caps); asked == VK_ERROR_SURFACE_LOST_KHR) {
         surface_lost_ = true;  // made again at the next frame; this one isn't shown
@@ -4655,7 +4697,7 @@ void VulkanRenderer::start_scene() {
         dev.gpu = gpu_, dev.device = device_, dev.cache = pipeline_cache_;
         dev.storage_without_format = storage_without_format_;
         fsr3_upscale_init(dev);
-        if (!fsr3_upscale_available()) why = "no FSR 3 upscaler (its formats or features)";
+        if (!fsr3_upscale_available(&why) && why.empty()) why = "no FSR 3 upscaler (its formats or features)";
         fsr3_ready_ = why.empty() && fsr3_.init(gpu_, device_, pipeline_cache_, kSlots, &why) ? 1 : 0;
         if (!fsr3_ready_) {
             std::fprintf(stderr, "qilin: FSR 3 is off: this device has %s\n", why.c_str());
@@ -6443,15 +6485,27 @@ void VulkanRenderer::release_texture_sets() {
     last_set_ = VK_NULL_HANDLE;
 }
 
+// In one-second waits, counted: a computer asleep part way through isn't the GPU's time.
+VkResult VulkanRenderer::wait_a_while(VkFence fence, int seconds) const {
+    VkResult done = VK_TIMEOUT;
+    for (int k = 0; k < seconds && done == VK_TIMEOUT; ++k) done = vkWaitForFences(device_, 1, &fence, VK_TRUE, 1'000'000'000);
+    return done;
+}
+
 void VulkanRenderer::retire(uint32_t i) {
     Slot& sl = slots_[i];
     if (sl.pending) {
         const auto t0 = std::chrono::steady_clock::now();
-        VkResult done = vkWaitForFences(device_, 1, &sl.fence, VK_TRUE, kGpuSilentNs);
+        VkResult done = wait_a_while(sl.fence, kGpuSilent);
         if (done == VK_TIMEOUT) {  // the window stands still meanwhile: the log says why
             std::fprintf(stderr, "qilin: %s hasn't finished a frame's work in %d seconds (its driver hangs, or the GPU is very slow or busy "
-                                 "elsewhere); still waiting%s\n", device_name_.c_str(), int(kGpuSilentNs / 1'000'000'000), state_text(VK_TIMEOUT).c_str());
-            done = vkWaitForFences(device_, 1, &sl.fence, VK_TRUE, UINT64_MAX);
+                                 "elsewhere); still waiting%s\n", device_name_.c_str(), kGpuSilent, state_text(VK_TIMEOUT).c_str());
+            done = wait_a_while(sl.fence, kGpuGone - kGpuSilent);
+            // For ever, as it was, the window never changed again and only the task manager ended it.
+            if (done == VK_TIMEOUT)
+                stop_run("Vulkan: " + device_name_ + " hasn't finished a frame's work in " + std::to_string(kGpuGone) + " seconds: its driver has hung, or another program's "
+                         "overlay or recorder (Steam's, OBS's, RivaTuner's...) holds the graphics card. Start the game again; if it happens again, close those programs or "
+                         "start the game with QILIN_VULKAN_LAYERS=off, and update the graphics driver");
             if (done == VK_SUCCESS) std::fprintf(stderr, "qilin: %s answered again\n", device_name_.c_str());
         }
         if (!going_ || done != VK_ERROR_DEVICE_LOST) check(done, "vkWaitForFences");  // (on a lost device nothing runs any more)

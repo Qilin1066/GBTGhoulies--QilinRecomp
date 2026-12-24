@@ -64,6 +64,12 @@ int child(std::string_view way, const fs::path& file) {
     if (way == "freeze, closing" || way == "closing") qilin::host::begin_leaving(0, false);
     if (way == "exception") std::thread([] { throw std::runtime_error("the test's"); }).join();
     if (way == "abort") std::abort();
+#if defined(_MSC_VER)
+    if (way == "bad argument") {
+        FILE* volatile none = nullptr;
+        (void)std::fclose(none);
+    }
+#endif
     if (way == "crash" || way == "closing" || way == "unwatched" || way == "freeze, crash") {
         void (*volatile nowhere)() = nullptr;
         nowhere();
@@ -81,6 +87,9 @@ int main(int argc, char** argv) {
     int failures = 0;
     const struct { const char* way; const char* left; } ends[] = {
         {"by force", nullptr}, {"crash", "qilin: crashed: "}, {"exception", "nobody caught: the test's"}, {"abort", "gave up (abort)"},
+#if defined(_MSC_VER)
+        {"bad argument", "invalid argument to the C library"},
+#endif
         {"freeze", "frozen\n"}, {"freeze, crash", "qilin: crashed: "}, {"freeze, drawing again", nullptr}, {"freeze, closing", nullptr},
         {"closing", nullptr}, {"unwatched", nullptr}, {"stop", nullptr}};
     {  // iPadOS: no file of its own, the hook's

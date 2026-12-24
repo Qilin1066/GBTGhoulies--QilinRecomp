@@ -51,8 +51,10 @@ int apple_clang_major(std::string_view version_text) {
     const std::size_t at = version_text.find(kApple);
     if (at == std::string_view::npos) return 0;
     int major = 0;
-    for (std::size_t i = at + kApple.size(); i < version_text.size() && version_text[i] >= '0' && version_text[i] <= '9'; ++i)
+    for (std::size_t i = at + kApple.size(); i < version_text.size() && version_text[i] >= '0' && version_text[i] <= '9'; ++i) {
         major = major * 10 + (version_text[i] - '0');
+        if (major > 9999) return 0;  // no real version: not read (an overflowing int), so not judged too old either
+    }
     return major;
 }
 

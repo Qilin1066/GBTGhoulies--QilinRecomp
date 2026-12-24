@@ -19,9 +19,11 @@
 #include <cstdio>
 #include <cstring>
 #include <span>
+#include <string>
 #include <string_view>
 #include <vector>
 
+#include "../device_rules.hpp"
 #include "../fsr/fsr_constants.hpp"
 #include "fsr3_spirv_types.hpp"
 
@@ -736,7 +738,7 @@ void fsr3_upscale_init(const Fsr3UpscaleDevice& device) {
     vkGetPhysicalDeviceMemoryProperties(device.gpu, &g.memory);
 }
 
-bool fsr3_upscale_available() {
+bool fsr3_upscale_available(std::string* why) {
     if (g.available >= 0) return g.available == 1;
     bool ok = g.dev.device && g.dev.storage_without_format;
     for (uint32_t i = 0; ok && i < kResCount; ++i) {
@@ -746,6 +748,17 @@ bool fsr3_upscale_available() {
         if (kRes[i].size != Size::Lut) need |= VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
         if (kRes[i].format == VK_FORMAT_R32_UINT) need |= VK_FORMAT_FEATURE_STORAGE_IMAGE_ATOMIC_BIT;
         ok = (fp.optimalTilingFeatures & need) == need;
+    }
+    if (ok) {
+        const ComputeLimits has = compute_limits(g.dev.gpu);
+        for (const auto& passes : kPasses)
+            for (const PassCode& p : passes) {
+                const auto images = std::ranges::count(p.bindings, uint8_t(fsr3::FSR3_STORAGE_IMAGE), &Fsr3Binding::kind);
+                const std::string lacks = ok ? compute_lacks(p.code, uint32_t(images), has.limits, has.subgroup) : std::string{};
+                if (lacks.empty()) continue;
+                ok = false;
+                if (why) *why = lacks;
+            }
     }
     g.available = ok ? 1 : 0;
     return ok;

@@ -25,7 +25,7 @@ jobs:
           # macOS: the runtime is built for 10.15 (CMakeLists.txt's default), the tools for 13.3, on Apple Silicon and Intel.
           - { name: macos-arm64,       os: avrea-macos-latest-8-vcpu }
           - { name: macos-x64,         os: macos-15-intel }
-          - { name: windows-x64,       os: windows-2022 }
+          - { name: windows-x64,       os: avrea-windows-2025-8-vcpu }
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90   # a hung download or test, not six hours of a runner
@@ -88,9 +88,9 @@ jobs:
         shell: bash
         run: |
           if [ "$RUNNER_OS" = Linux ]; then
-            xvfb-run -a env QILIN_REQUIRE_VULKAN=1 ctest --test-dir build -C Release --output-on-failure
+            xvfb-run -a env QILIN_REQUIRE_VULKAN=1 ctest --test-dir build -C Release --timeout 900 --output-on-failure
           else
-            ctest --test-dir build -C Release --output-on-failure
+            ctest --test-dir build -C Release --timeout 900 --output-on-failure
           fi
       # Which tests, and the checks that failed in them, on the run's own page.
       - name: What failed
@@ -105,11 +105,24 @@ jobs:
               echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           fi
 
+  # Nothing made from the game may be published: disc images, its program and files, lifted code,
+  # or a binary nobody listed. The history is checked too, as a file deleted by a later commit is
+  # still published.
+  no-game-data:
+    runs-on: avrea-ubuntu-24.04-2-vcpu
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - run: python3 .github/scripts/test_check_no_game_data.py
+      - run: python3 .github/scripts/check_no_game_data.py
+
   # The Android app's C++ (the runtime's archive and qilin, with the NDK), as
   # tools/player-kit/build-android-apk.sh builds them, on every push: what is
   # inside `#ifdef __ANDROID__` is compiled nowhere else before a release.
   android-runtime:
-    runs-on: ubuntu-24.04
+    runs-on: avrea-ubuntu-24.04-2-vcpu
     timeout-minutes: 45
     env:
       NDK_VERSION: 29.0.14206865   # android-apk.yml's
@@ -144,7 +157,7 @@ jobs:
   # is built on a release tag only (android-apk.yml), too late to learn that
   # it doesn't compile.
   android-app:
-    runs-on: ubuntu-24.04
+    runs-on: avrea-ubuntu-24.04-2-vcpu
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5

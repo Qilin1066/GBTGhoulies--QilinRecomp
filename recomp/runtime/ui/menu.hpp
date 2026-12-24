@@ -207,7 +207,8 @@ public:
     PlayedWith played_with() const;
 
 private:
-    qilin::MenuShortcut menu_shortcut_;
+    qilin::MenuShortcut menu_shortcut_;  // (without an Input: shortcut)
+    qilin::MenuShortcut& shortcut() { return input_ ? input_->chord() : menu_shortcut_; }
     qilin::MenuPreviewInput preview_input_;
     void toggle();
     void close();

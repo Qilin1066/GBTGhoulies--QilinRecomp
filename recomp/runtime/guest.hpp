@@ -19,24 +19,54 @@
 #pragma once
 
 // Every lifted file includes this one, so what is included here is compiled
-// some forty times on the player's computer: <algorithm> alone was a tenth of
-// the smaller files' time.
+// some 60 to 150 times on the player's own computer or phone, where the
+// system's headers were a quarter to a half of a file's compile time. So a
+// lifted file has next to none of them:
+//  - `qilin lift` defines QILIN_LIFTED_SCALAR in a file that uses neither MMX
+//    (mmx) nor packed SSE (addps and the like), which is nearly every one;
+//    both are left out there.
+//  - QILIN_SLIM: in such a file Clang, the compiler of every download, needs
+//    neither the vector intrinsics nor <cmath> and <limits>. What is used of
+//    them it has as builtins (hm in x87_math.hpp, host_sqrt, cvt_sd_i32 ...).
+//  - <atomic> only where the compiler hasn't the operations built in (Relaxed).
+// Measure before including anything more.
+#if defined(QILIN_LIFTED_SCALAR) && defined(__clang__) && !defined(_MSC_VER)
+#if __has_builtin(__builtin_elementwise_sqrt)
+#if defined(__aarch64__)
+#define QILIN_SLIM 1
+#elif defined(__x86_64__)
+#if __has_builtin(__builtin_ia32_cvtss2si) && __has_builtin(__builtin_ia32_cvttss2si) && __has_builtin(__builtin_ia32_cvtsd2si) && \
+    __has_builtin(__builtin_ia32_cvttsd2si) && __has_builtin(__builtin_ia32_cvtsd2si64) && __has_builtin(__builtin_ia32_cvttsd2si64) && \
+    __has_builtin(__builtin_ia32_minss) && __has_builtin(__builtin_ia32_maxss)
+#define QILIN_SLIM 1
+#endif
+#endif
+#endif
+#endif
 #include <bit>
-#include <cmath>
 #include <cstddef>
-#include <atomic>
-#include <type_traits>
 #include <cstdint>
-#include <limits>
 #include <cstring>
+#if !defined(QILIN_SLIM)
+#include <cmath>
+#include <limits>
+#include <type_traits>
+#endif
+#if !defined(__GNUC__)
+#include <atomic>
+#endif
 
 // The host's vector instructions for MMX's operations (mmx, below).
 #if defined(__x86_64__) || defined(_M_X64)
 #define QILIN_MMX_SSE2 1
+#if !defined(QILIN_SLIM)
 #include <emmintrin.h>
+#endif
 #elif defined(__aarch64__) || defined(_M_ARM64)
 #define QILIN_MMX_NEON 1
+#if !defined(QILIN_SLIM)
 #include <arm_neon.h>
+#endif
 #endif
 
 #include "x87_math.hpp"
@@ -141,6 +171,30 @@ QILIN_HOT void check_return(uint32_t back, uint32_t expect, uint32_t at) {
 // Defined in dispatch.cpp.
 void call(Context& c, uint32_t target);
 
+// One word (a flag, a pointer) that threads read and write whole, in no order
+// against anything else: std::atomic's relaxed operations, without <atomic>
+// where the compiler has them built in.
+template <typename T>
+class Relaxed {
+public:
+    constexpr Relaxed(T v = T()) : v_(v) {}
+    Relaxed(const Relaxed&) = delete;
+    Relaxed& operator=(const Relaxed&) = delete;
+#if defined(__GNUC__)
+    QILIN_HOT T load() const { return __atomic_load_n(&v_, __ATOMIC_RELAXED); }
+    QILIN_HOT void store(T v) { __atomic_store_n(&v_, v, __ATOMIC_RELAXED); }
+
+private:
+    T v_;
+#else
+    QILIN_HOT T load() const { return v_.load(std::memory_order_relaxed); }
+    QILIN_HOT void store(T v) { v_.store(v, std::memory_order_relaxed); }
+
+private:
+    std::atomic<T> v_;
+#endif
+};
+
 // Code with no lifted body: library code that is replaced by native
 // implementations (HLE), or game code that doesn't lift yet. Entered like
 // the guest function: the return address is on the guest stack, and it must
@@ -153,7 +207,7 @@ void call_unlifted(Context& c, uint32_t target);
 // looks nothing up. What it points at is the runtime's own affair.
 struct UnliftedSite {
     uint32_t target;
-    std::atomic<const void*> known{nullptr};
+    Relaxed<const void*> known{nullptr};
 };
 void call_unlifted(Context& c, UnliftedSite& site);
 // Whether target has a lifted body in the generated table.
@@ -177,6 +231,7 @@ uint64_t rdtsc(uint32_t at);
 // register; NEON's 64-bit vectors), which give the same bits: the tests
 // check each against the definition. The game's video decoder (Bink)
 // converts every frame's colours with these, a few million a frame.
+#if !defined(QILIN_LIFTED_SCALAR)
 namespace mmx {
 namespace scalar {
 template <typename L, typename F>
@@ -558,6 +613,7 @@ inline uint64_t unpack(uint64_t a, uint64_t b, bool high) {
 using namespace scalar;
 #endif
 }  // namespace mmx
+#endif  // !QILIN_LIFTED_SCALAR
 
 #if defined(QILIN_TRACE_WRITES)
 void trace_write(uint32_t addr, uint32_t size);
@@ -565,11 +621,11 @@ void trace_write(uint32_t addr, uint32_t size);
 
 // Preemption (host/sched.cpp): set when another guest thread should run or
 // a DPC is queued; lifted code checks it at its backward branches.
-inline std::atomic<bool> g_preempt{false};
+inline Relaxed<bool> g_preempt{false};
 void preempt();
 #define QILIN_PREEMPT_POINT()                                                   \
     do {                                                                        \
-        if (::qilin::rt::g_preempt.load(std::memory_order_relaxed)) [[unlikely]] \
+        if (::qilin::rt::g_preempt.load()) [[unlikely]]                         \
             ::qilin::rt::preempt();                                             \
     } while (0)
 
@@ -957,9 +1013,9 @@ QILIN_HOT void idiv32(uint32_t& eax, uint32_t& edx, uint32_t dv, uint32_t at) {
     }
     const int64_t n = int64_t((uint64_t(edx) << 32) | eax);
     const int64_t sd = int32_t(dv);
-    if (n == std::numeric_limits<int64_t>::min() && sd == -1) [[unlikely]] trap(at, "divide overflow (#DE)");
+    if (n == INT64_MIN && sd == -1) [[unlikely]] trap(at, "divide overflow (#DE)");
     const int64_t q = n / sd;
-    if (q > std::numeric_limits<int32_t>::max() || q < std::numeric_limits<int32_t>::min()) [[unlikely]]
+    if (q > INT32_MAX || q < INT32_MIN) [[unlikely]]
         trap(at, "divide overflow (#DE)");
     eax = uint32_t(q);
     edx = uint32_t(n % sd);
@@ -968,6 +1024,26 @@ QILIN_HOT void idiv32(uint32_t& eax, uint32_t& edx, uint32_t dv, uint32_t at) {
 // ---------------------------------------------------------------- floats
 QILIN_HOT float f32(uint32_t u) { return std::bit_cast<float>(u); }
 QILIN_HOT uint32_t u32(float f) { return std::bit_cast<uint32_t>(f); }
+
+// The host's conversions to an integer, as the instructions do them: to
+// nearest (cvt) and towards zero (cvtt).
+#if defined(QILIN_MMX_SSE2) && defined(QILIN_SLIM)
+using HostPs = float __attribute__((vector_size(16)));  // __m128 and __m128d
+using HostPd = double __attribute__((vector_size(16)));
+QILIN_HOT int32_t cvt_ss_i32(float f) { return __builtin_ia32_cvtss2si(HostPs{f, 0, 0, 0}); }
+QILIN_HOT int32_t cvtt_ss_i32(float f) { return __builtin_ia32_cvttss2si(HostPs{f, 0, 0, 0}); }
+QILIN_HOT int32_t cvt_sd_i32(double d) { return __builtin_ia32_cvtsd2si(HostPd{d, 0}); }
+QILIN_HOT int32_t cvtt_sd_i32(double d) { return __builtin_ia32_cvttsd2si(HostPd{d, 0}); }
+QILIN_HOT int64_t cvt_sd_i64(double d) { return __builtin_ia32_cvtsd2si64(HostPd{d, 0}); }
+QILIN_HOT int64_t cvtt_sd_i64(double d) { return __builtin_ia32_cvttsd2si64(HostPd{d, 0}); }
+#elif defined(QILIN_MMX_SSE2)
+QILIN_HOT int32_t cvt_ss_i32(float f) { return _mm_cvtss_si32(_mm_set_ss(f)); }
+QILIN_HOT int32_t cvtt_ss_i32(float f) { return _mm_cvttss_si32(_mm_set_ss(f)); }
+QILIN_HOT int32_t cvt_sd_i32(double d) { return _mm_cvtsd_si32(_mm_set_sd(d)); }
+QILIN_HOT int32_t cvtt_sd_i32(double d) { return _mm_cvttsd_si32(_mm_set_sd(d)); }
+QILIN_HOT int64_t cvt_sd_i64(double d) { return _mm_cvtsd_si64(_mm_set_sd(d)); }
+QILIN_HOT int64_t cvtt_sd_i64(double d) { return _mm_cvttsd_si64(_mm_set_sd(d)); }
+#endif
 
 // cvttss2si: truncate; NaN or out of range gives the "integer indefinite" 0x80000000.
 // (On x86-64 the host's own instruction, which has the same rule; elsewhere
@@ -981,9 +1057,9 @@ QILIN_HOT uint32_t cvtt_f32_i32(float f) {
     return r;
 }
 #else
-QILIN_HOT uint32_t cvtt_f32_i32(float f) { return uint32_t(_mm_cvttss_si32(_mm_set_ss(f))); }
+QILIN_HOT uint32_t cvtt_f32_i32(float f) { return uint32_t(cvtt_ss_i32(f)); }
 #endif
-QILIN_HOT uint32_t cvt_f32_i32(float f) { return uint32_t(_mm_cvtss_si32(_mm_set_ss(f))); }  // the host's mode is nearest
+QILIN_HOT uint32_t cvt_f32_i32(float f) { return uint32_t(cvt_ss_i32(f)); }  // the host's mode is nearest
 #else
 inline uint32_t cvtt_f32_i32(float f) {
     if (!(f > -2147483904.0f && f < 2147483648.0f)) return 0x80000000u;
@@ -992,20 +1068,23 @@ inline uint32_t cvtt_f32_i32(float f) {
 // cvtss2si: round to nearest even (MXCSR default), same overflow rule.
 inline uint32_t cvt_f32_i32(float f) {
     if (!(f >= -2147483648.0f && f < 2147483648.0f)) return 0x80000000u;
-    return uint32_t(int32_t(std::nearbyint(f)));
+    return uint32_t(int32_t(hm::nearbyint(f)));
 }
 #endif
 // The host's square root instruction: std::sqrt, where the C library sets
 // errno, also tests its operand and calls the library for a negative one.
-#if defined(QILIN_MMX_SSE2)
+#if defined(QILIN_SLIM)
+QILIN_HOT float host_sqrt(float f) { return __builtin_elementwise_sqrt(f); }
+QILIN_HOT double host_sqrt(double d) { return __builtin_elementwise_sqrt(d); }
+#elif defined(QILIN_MMX_SSE2)
 QILIN_HOT float host_sqrt(float f) { return _mm_cvtss_f32(_mm_sqrt_ss(_mm_set_ss(f))); }
 QILIN_HOT double host_sqrt(double d) { const __m128d v = _mm_set_sd(d); return _mm_cvtsd_f64(_mm_sqrt_sd(v, v)); }
 #elif defined(QILIN_MMX_NEON)
 QILIN_HOT float host_sqrt(float f) { return vget_lane_f32(vsqrt_f32(vdup_n_f32(f)), 0); }
 QILIN_HOT double host_sqrt(double d) { return vget_lane_f64(vsqrt_f64(vdup_n_f64(d)), 0); }
 #else
-inline float host_sqrt(float f) { return std::sqrt(f); }
-inline double host_sqrt(double d) { return std::sqrt(d); }
+inline float host_sqrt(float f) { return hm::sqrt(f); }
+inline double host_sqrt(double d) { return hm::sqrt(d); }
 #endif
 // Scalar SSE arithmetic with x86's NaN results, whatever the host CPU or the
 // compiler's operand order: a NaN operand propagates, quietened (the first
@@ -1068,6 +1147,9 @@ QILIN_HOT uint64_t dbits(double d) { return std::bit_cast<uint64_t>(d); }
 QILIN_HOT double dfrom(uint64_t b) { return std::bit_cast<double>(b); }
 inline bool is_nan64(uint64_t b) { return (b & 0x7FFFFFFFFFFFFFFFull) > 0x7FF0000000000000ull; }
 inline bool is_snan64(uint64_t b) { return is_nan64(b) && !(b & (1ull << 51)); }
+// std::numeric_limits<double>'s, without <limits>.
+inline constexpr double kInfinity = std::bit_cast<double>(uint64_t(0x7FF0000000000000));
+inline constexpr double kNaN = std::bit_cast<double>(uint64_t(0x7FF8000000000000));
 constexpr uint64_t kX87Indefinite = 0xFFF8000000000000ull;  // the "real indefinite" QNaN
 inline double quiet64(double a) { return dfrom(dbits(a) | (1ull << 51)); }
 
@@ -1135,9 +1217,9 @@ QILIN_COLD inline uint32_t fst32_directed(uint32_t cw, double d) {
     const float rounded = f32(bits);
     const unsigned mode = (cw >> 10) & 3u;
     if ((mode == 1u || (mode == 3u && d > 0)) && double(rounded) > d)
-        return u32(std::nextafter(rounded, -std::numeric_limits<float>::infinity()));
+        return u32(hm::nextafter(rounded, -float(kInfinity)));
     if ((mode == 2u || (mode == 3u && d < 0)) && double(rounded) < d)
-        return u32(std::nextafter(rounded, std::numeric_limits<float>::infinity()));
+        return u32(hm::nextafter(rounded, float(kInfinity)));
     return bits;
 }
 QILIN_HOT uint32_t fst32(uint32_t cw, double d) { return (cw & 0x0C00u) == 0u ? fst32(d) : fst32_directed(cw, d); }
@@ -1171,7 +1253,7 @@ QILIN_HOT bool finite64(double x) { return (dbits(x) & 0x7FF0000000000000ull) !=
 // r was rounded to nearest from r + e (e exact): make it round-to-odd.
 inline double to_odd(double r, double e) {
     if (e == 0.0 || (dbits(r) & 1u)) return r;
-    return std::nextafter(r, e > 0.0 ? INFINITY : -INFINITY);
+    return hm::nextafter(r, e > 0.0 ? kInfinity : -kInfinity);
 }
 QILIN_HOT unsigned x87_pc(uint32_t cw) { return (cw >> 8) & 3u; }  // 0: 24 bits, 2: 53, 3: 64
 
@@ -1206,13 +1288,15 @@ QILIN_COLD inline double fsub_all(uint32_t cw, double a, double b, double r) {
     return x87_arith(cw, a, b, r, [](double x, double y, double s) { const double bb = s - x; return (x - (s - bb)) + (-y - bb); });
 }
 QILIN_COLD inline double fmul_all(uint32_t cw, double a, double b, double r) {
-    return x87_arith(cw, a, b, r, [](double x, double y, double s) { return std::fma(x, y, -s); });
+    return x87_arith(cw, a, b, r, [](double x, double y, double s) { return hm::fma(x, y, -s); });
 }
 QILIN_COLD inline double fdiv_all(uint32_t cw, double a, double b, double r) {
     return x87_arith(cw, a, b, r, [](double x, double y, double q) {
         if (!finite64(y)) return 0.0;  // x / infinity: q is the exact zero, and q*y no number
-        const double rem = std::fma(-q, y, x);  // x - q*y, exact
-        if (rem == 0.0) return 0.0;  // exact
+        const double rem = hm::fma(-q, y, x);  // x - q*y, exact
+        // Exact; or the divisor is an infinity (0 times it is a NaN), whose
+        // quotient is an exact zero: nudged off it, the zero lost its sign.
+        if (!(rem < 0.0) && !(rem > 0.0)) return 0.0;
         return (rem < 0.0) != (y < 0.0) ? -1.0 : 1.0;  // sign of x/y - q
     });
 }
@@ -1328,7 +1412,7 @@ QILIN_COLD inline double fsqrt_all(uint32_t cw, double a, double r) {
     if (r != r) [[unlikely]] return x87_nan1(a);
     if (x87_pc(cw) != 0u || !finite64(r)) return r;
     if (narrow24(a)) return round24(r);
-    const double rem = std::fma(-r, r, a);  // a - r*r, exact
+    const double rem = hm::fma(-r, r, a);  // a - r*r, exact
     return round24(to_odd(r, rem));
 }
 template <unsigned N = 0>
@@ -1370,10 +1454,10 @@ inline double fpatan(double y, double x) {  // atan2(y, x)
     if (y != y || x != x) return x87_nan(y, x);
     constexpr double pi = 0x1.921fb54442d18p+1, pi_2 = 0x1.921fb54442d18p+0, pi_4 = 0x1.921fb54442d18p-1,
                      pi3_4 = 0x1.2d97c7f3321d2p+1;
-    if (y == 0) return x > 0 || (x == 0 && !std::signbit(x)) ? y : std::copysign(pi, y);
-    if (std::isinf(y)) return std::copysign(std::isinf(x) ? (x > 0 ? pi_4 : pi3_4) : pi_2, y);
-    if (x == 0) return std::copysign(pi_2, y);
-    if (std::isinf(x)) return std::copysign(x > 0 ? 0.0 : pi, y);
+    if (y == 0) return x > 0 || (x == 0 && !hm::signbit(x)) ? y : hm::copysign(pi, y);
+    if (hm::isinf(y)) return hm::copysign(hm::isinf(x) ? (x > 0 ? pi_4 : pi3_4) : pi_2, y);
+    if (x == 0) return hm::copysign(pi_2, y);
+    if (hm::isinf(x)) return hm::copysign(x > 0 ? 0.0 : pi, y);
     return xm::atan2(y, x);
 }
 inline double fyl2x(double y, double x) {  // y * log2(x)
@@ -1390,17 +1474,17 @@ inline double fyl2x(double y, double x) {  // y * log2(x)
 // more unchanged (C2 = 1). A NaN or an infinity is in range: an invalid
 // operation, whose NaN results are written (and pushed) like any others.
 QILIN_HOT bool x87_trig_in_range(double a) {
-    const double m = std::fabs(a);
-    return !(m >= 0x1p63) || m == std::numeric_limits<double>::infinity();
+    const double m = hm::fabs(a);
+    return !(m >= 0x1p63) || m == kInfinity;
 }
 
 // Round to an integer by the control word's rounding mode (fist, frndint).
 inline double x87_round(uint32_t cw, double a) {
     switch ((cw >> 10) & 3u) {
-        case 0: return std::nearbyint(a);  // the host's mode is nearest
-        case 1: return std::floor(a);
-        case 2: return std::ceil(a);
-        default: return std::trunc(a);
+        case 0: return hm::nearbyint(a);  // the host's mode is nearest
+        case 1: return hm::floor(a);
+        case 2: return hm::ceil(a);
+        default: return hm::trunc(a);
     }
 }
 // fist/fistp: round by the control word's rounding mode; out of range (or
@@ -1431,18 +1515,18 @@ QILIN_HOT uint64_t cvtt_f64_i64(double a) {
     return r;
 }
 #else
-QILIN_HOT uint32_t cvtt_f64_i32(double a) { return uint32_t(_mm_cvttsd_si32(_mm_set_sd(a))); }
-QILIN_HOT uint64_t cvtt_f64_i64(double a) { return uint64_t(_mm_cvttsd_si64(_mm_set_sd(a))); }
+QILIN_HOT uint32_t cvtt_f64_i32(double a) { return uint32_t(cvtt_sd_i32(a)); }
+QILIN_HOT uint64_t cvtt_f64_i64(double a) { return uint64_t(cvtt_sd_i64(a)); }
 #endif
-QILIN_HOT uint32_t cvt_f64_i32(double a) { return uint32_t(_mm_cvtsd_si32(_mm_set_sd(a))); }
-QILIN_HOT uint64_t cvt_f64_i64(double a) { return uint64_t(_mm_cvtsd_si64(_mm_set_sd(a))); }
+QILIN_HOT uint32_t cvt_f64_i32(double a) { return uint32_t(cvt_sd_i32(a)); }
+QILIN_HOT uint64_t cvt_f64_i64(double a) { return uint64_t(cvt_sd_i64(a)); }
 #else
 QILIN_HOT uint32_t cvtt_f64_i32(double a) { return a > -2147483649.0 && a < 2147483648.0 ? uint32_t(int32_t(a)) : 0x80000000u; }
-QILIN_HOT uint32_t cvt_f64_i32(double a) { return cvtt_f64_i32(std::nearbyint(a)); }  // the host's mode is nearest
+QILIN_HOT uint32_t cvt_f64_i32(double a) { return cvtt_f64_i32(hm::nearbyint(a)); }  // the host's mode is nearest
 QILIN_HOT uint64_t cvtt_f64_i64(double a) {
     return a >= -9223372036854775808.0 && a < 9223372036854775808.0 ? uint64_t(int64_t(a)) : 0x8000000000000000ull;
 }
-QILIN_HOT uint64_t cvt_f64_i64(double a) { return cvtt_f64_i64(std::nearbyint(a)); }
+QILIN_HOT uint64_t cvt_f64_i64(double a) { return cvtt_f64_i64(hm::nearbyint(a)); }
 #endif
 QILIN_HOT uint32_t fist32(uint32_t cw, double a) {
     const uint32_t mode = cw & 0x0C00u;
@@ -1467,19 +1551,19 @@ inline double frndint(uint32_t cw, double a) {
 inline double f2xm1(double a) {
     if (a != a) return x87_nan1(a);
     if (a == 0) return a;
-    if (std::isinf(a)) return a > 0 ? a : -1.0;
+    if (hm::isinf(a)) return a > 0 ? a : -1.0;
     return xm::exp2m1(a);
 }
 // fscale: ST0 * 2^trunc(ST1). Exact unless it leaves double's range.
 inline double fscale(double a, double b) {
     if (a != a || b != b) return x87_nan(a, b);
-    if (std::isinf(b)) {
-        if ((b > 0 && a == 0) || (b < 0 && std::isinf(a))) return dfrom(kX87Indefinite);  // 0 * 2^inf, inf * 2^-inf
-        return b > 0 ? (a == 0 ? a : std::copysign(dfrom(0x7FF0000000000000ull), a)) : std::copysign(0.0, a);
+    if (hm::isinf(b)) {
+        if ((b > 0 && a == 0) || (b < 0 && hm::isinf(a))) return dfrom(kX87Indefinite);  // 0 * 2^inf, inf * 2^-inf
+        return b > 0 ? (a == 0 ? a : hm::copysign(dfrom(0x7FF0000000000000ull), a)) : hm::copysign(0.0, a);
     }
-    const double t = std::trunc(b);
+    const double t = hm::trunc(b);
     const int n = t > 100000.0 ? 100000 : t < -100000.0 ? -100000 : int(t);
-    return std::ldexp(a, n);
+    return hm::ldexp(a, n);
 }
 // fxam: C3 C2 C0 classify ST0 (or an empty register), C1 is its sign.
 inline uint32_t fxam_codes(uint32_t sw, bool empty, double a) {
@@ -1488,10 +1572,11 @@ inline uint32_t fxam_codes(uint32_t sw, bool empty, double a) {
     if (b >> 63) sw |= 0x0200u;  // C1
     if (empty) return sw | 0x4100u;                                        // C3 C0: empty
     if (a != a) return sw | 0x0100u;                                       // C0: NaN
-    if (std::isinf(a)) return sw | 0x0500u;                                // C2 C0: infinity
+    if (hm::isinf(a)) return sw | 0x0500u;                                // C2 C0: infinity
     if (a == 0) return sw | 0x4000u;                                       // C3: zero
-    if (((b >> 52) & 0x7FF) == 0) return sw | 0x4400u;                    // C3 C2: denormal
-    return sw | 0x0400u;                                                   // C2: normal
+    // C2: normal, a double's subnormals too: loaded into a register, whose
+    // exponent has 15 bits, each is an ordinary number (never C3 C2, denormal).
+    return sw | 0x0400u;
 }
 // fld m80: the nearest double (64-bit significands are rounded, like the x87's own constants).
 inline double fld80(uint64_t mant, uint16_t se) {
@@ -1506,7 +1591,7 @@ inline double fld80(uint64_t mant, uint16_t se) {
     if (mant == 0) return dfrom(sign);
     if (e != 0 && mant < (1ull << 63)) {
         const double hi = double(mant >> 11) * 2048.0, lo = double(mant & 0x7FF);
-        const double value = std::ldexp(hi + lo, e - 16383 - 63);
+        const double value = hm::ldexp(hi + lo, e - 16383 - 63);
         return neg ? -value : value;
     }
     if (e > bias_delta + 2046) return dfrom(sign | 0x7FF0000000000000ull);
@@ -1625,11 +1710,13 @@ QILIN_HOT uint32_t fcom_codes(uint32_t sw, double a, double b) {
 // with C2 clear leaves the same value and the same quotient bits.
 inline double fprem(double a, double b, uint32_t& sw) {
     sw &= ~0x4700u;
-    const double r = std::fmod(a, b);
-    if (r != r) return r;  // a NaN, an infinite dividend or a zero divisor
+    const double r = hm::fmod(a, b);
+    // A NaN, an infinite dividend or a zero divisor: the x87's NaN, whatever
+    // sign and payload the host's fmod gives its own.
+    if (r != r) return x87_nan(a, b);
     // |a| mod 8|b| less |a| mod |b| is 0 to 7 times |b| (8|b| may overflow to infinity: then |a| < 8|b| itself).
-    const double r8 = std::fabs(std::fmod(a, 8.0 * b));
-    const uint32_t q = uint32_t(std::llround((r8 - std::fabs(r)) / std::fabs(b))) & 7u;
+    const double r8 = hm::fabs(hm::fmod(a, 8.0 * b));
+    const uint32_t q = uint32_t(hm::llround((r8 - hm::fabs(r)) / hm::fabs(b))) & 7u;
     return sw |= ((q & 4u) ? 0x0100u : 0u) | ((q & 2u) ? 0x4000u : 0u) | ((q & 1u) ? 0x0200u : 0u), r;
 }
 
@@ -1664,7 +1751,10 @@ inline uint32_t movmskps(Xmm x) {
 // its bits as they are. (Chosen as a float, GCC and Apple's Clang quieten a
 // signalling NaN on the way; and GCC takes _mm_min_ss's operands for
 // exchangeable, which NaNs and the zeros aren't.)
-#if defined(QILIN_MMX_SSE2) && (defined(__clang__) || !defined(__GNUC__))
+#if defined(QILIN_MMX_SSE2) && defined(QILIN_SLIM)
+QILIN_HOT uint32_t minss(uint32_t a, uint32_t b) { return u32(__builtin_ia32_minss(HostPs{f32(a), 0, 0, 0}, HostPs{f32(b), 0, 0, 0})[0]); }
+QILIN_HOT uint32_t maxss(uint32_t a, uint32_t b) { return u32(__builtin_ia32_maxss(HostPs{f32(a), 0, 0, 0}, HostPs{f32(b), 0, 0, 0})[0]); }
+#elif defined(QILIN_MMX_SSE2) && (defined(__clang__) || !defined(__GNUC__))
 QILIN_HOT uint32_t minss(uint32_t a, uint32_t b) { return u32(_mm_cvtss_f32(_mm_min_ss(_mm_set_ss(f32(a)), _mm_set_ss(f32(b))))); }
 QILIN_HOT uint32_t maxss(uint32_t a, uint32_t b) { return u32(_mm_cvtss_f32(_mm_max_ss(_mm_set_ss(f32(a)), _mm_set_ss(f32(b))))); }
 #else
@@ -1672,6 +1762,7 @@ QILIN_HOT uint32_t minss(uint32_t a, uint32_t b) { return f32(a) < f32(b) ? a : 
 QILIN_HOT uint32_t maxss(uint32_t a, uint32_t b) { return f32(a) > f32(b) ? a : b; }
 #endif
 
+#if !defined(QILIN_LIFTED_SCALAR)
 // ---- packed SSE (addps, subps, mulps, divps, minps, maxps): each lane as
 // the scalar operation above. On x86-64 and ARM64 the host's own instruction
 // does the four lanes at once, its result taken unless a lane of it is a
@@ -1764,6 +1855,7 @@ QILIN_HOT Xmm shufps(const Xmm& a, const Xmm& b) {
     return Xmm{{a.u[I & 3u], a.u[(I >> 2) & 3u], b.u[(I >> 4) & 3u], b.u[I >> 6]}};
 #endif
 }
+#endif  // !QILIN_LIFTED_SCALAR
 
 }  // namespace qilin::rt
 
@@ -1784,10 +1876,10 @@ const Entry* lookup(uint32_t addr);
 // otherwise dispatch_miss (table.cpp) looks the target up and remembers it.
 // An entry is in a constant table and the pointer is one word, so a site
 // run by two threads at once reads one entry or the other.
-using DispatchCache = std::atomic<const Entry*>;
+using DispatchCache = qilin::rt::Relaxed<const Entry*>;
 void dispatch_miss(qilin::rt::Context& c, uint32_t target, DispatchCache& cache);
 QILIN_HOT void dispatch(qilin::rt::Context& c, uint32_t target, DispatchCache& cache) {
-    const Entry* e = cache.load(std::memory_order_relaxed);
+    const Entry* e = cache.load();
     if (e && e->addr == target) [[likely]] e->fn(c);
     else dispatch_miss(c, target, cache);
 }

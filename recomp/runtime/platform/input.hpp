@@ -30,6 +30,7 @@
 
 #include "settings.hpp"
 #include "steady_hands.hpp"
+#include "../ui/menu_shortcut.hpp"
 
 union SDL_Event;
 struct SDL_Gamepad;
@@ -123,6 +124,13 @@ public:
     // open, Windows only): its own inputs, for the settings menu, which
     // otherwise sees only SDL's controllers. False for a port without one.
     bool direct_pad(uint32_t port, PadInputs* out) const;
+    static constexpr uint32_t direct_id(uint32_t port) { return 0xFFFFFFF0u + port; }  // one's id for chord(): apart from SDL's joystick ids (counted up from 1)
+    // Back and Start as the settings menu's shortcut: the menu says what is
+    // pressed, and what is on its way there is kept from the game.
+    MenuShortcut& chord() {
+        chord_used_.store(true, std::memory_order_relaxed);
+        return chord_;
+    }
     // What's in the port, by the controller's own name ("" with none, or
     // only the keyboard; one read through Windows' XInput has no name).
     std::string pad_name(uint32_t port) const;
@@ -269,8 +277,14 @@ private:
 #endif
     void attach(uint32_t id);
     void detach(uint32_t id);
-    // The controller's inputs as the devices have them (without the triggers' settings), or false.
-    bool own_inputs(uint32_t port, PadInputs& in) const;
+    // The controller's inputs as the devices have them (without the triggers'
+    // settings), or false. `game`: Back and Start as the game may see them,
+    // without those on their way to the settings menu (chord).
+    bool own_inputs(uint32_t port, PadInputs& in, bool game = false) const;
+    mutable MenuShortcut chord_;
+    std::atomic<bool> chord_used_{false};
+    bool waits_for_chord(uint32_t port, Control button) const;  // it is Back's or Start's alone, so it can reach the game a moment late
+    void through_chord(uint32_t port, uint32_t id, PadInputs& in) const;
     PadState respond(uint32_t port, PadInputs in, uint16_t held, bool shifts = true) const;  // those as the settings and its layout make them; `shifts`: stick_shift does
     PadMap layout(uint32_t port) const;                    // its kind's own, or everyone's; in photo mode with the right stick's ways its own
     PadState pad_state(uint32_t port, bool glance) const;  // the port's controller alone (not connected: none)

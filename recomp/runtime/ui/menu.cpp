@@ -401,7 +401,9 @@ Menu::Menu(platform::Window& window, gfx::Renderer& renderer, platform::Settings
     if (!start_drawing(o)) return;
     ok_ = true;
     // (Longer with only the keyboard, whose keys are still wanted when the title comes.)
-    hint_until_ = SDL_GetTicks() + reading_ms(input_ && !input_->first_pad() ? 20000 : 10000);
+    // Only at the first start, and as long as a controller is there that can't be used.
+    if (std::exchange(s_.first_start, false) || !unknown_pad().empty())
+        hint_until_ = SDL_GetTicks() + reading_ms(input_ && !input_->first_pad() ? 20000 : 10000);
     // (A phone has no F2: its screen reader can't look into the game, so
     // someone who plays with it is told where reading aloud is switched on.)
 #if defined(QILIN_IOS) || defined(__ANDROID__)
@@ -553,7 +555,7 @@ bool Menu::handle(const SDL_Event& e) {
     if (e.type == SDL_EVENT_JOYSTICK_ADDED && !SDL_IsGamepad(e.jdevice.which) && SDL_GetTicks() >= hint_until_)
         if (const std::string name = unknown_pad(); !name.empty()) banner(fill(T(kUnknownPad), {name}));
     if (lost_focus) {
-        menu_shortcut_.clear();
+        shortcut().clear();
         preview_input_.clear();
     }
     const bool sync_backend = e.type == SDL_EVENT_MOUSE_BUTTON_UP || e.type == SDL_EVENT_WINDOW_MOUSE_ENTER ||
@@ -563,7 +565,7 @@ bool Menu::handle(const SDL_Event& e) {
     if (e.type == SDL_EVENT_WILL_ENTER_BACKGROUND || e.type == SDL_EVENT_DID_ENTER_BACKGROUND)
         ImGui::GetIO().AddFocusEvent(false);
     if (e.type == SDL_EVENT_GAMEPAD_REMOVED || e.type == SDL_EVENT_GAMEPAD_REMAPPED)
-        menu_shortcut_.remove(e.gdevice.which);
+        shortcut().remove(e.gdevice.which);
     if (e.type == SDL_EVENT_WINDOW_FOCUS_GAINED) take_edited_file();
     if (e.type == SDL_EVENT_WINDOW_FOCUS_LOST && s_.pause_unfocused) pause_for(T("Paused: another window took the focus."));
     // (Input has let go of it already, as every event is its first.)
@@ -573,9 +575,9 @@ bool Menu::handle(const SDL_Event& e) {
     const bool here = !input_ || input_->focused();  // (a controller's buttons come while another program is played with it too)
     if ((e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || e.type == SDL_EVENT_GAMEPAD_BUTTON_UP) &&
         (e.gbutton.button == SDL_GAMEPAD_BUTTON_BACK || e.gbutton.button == SDL_GAMEPAD_BUTTON_START)) {
-        pad_shortcut = menu_shortcut_.button(e.gbutton.which, e.gbutton.button == SDL_GAMEPAD_BUTTON_START,
+        pad_shortcut = shortcut().button(e.gbutton.which, e.gbutton.button == SDL_GAMEPAD_BUTTON_START,
                                              e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN, open_,
-                                             here && !peek_ && !preview_input_.waiting() && capture_ < 0 && capture_pad_ < 0);
+                                             here && !peek_ && !preview_input_.waiting() && capture_ < 0 && capture_pad_ < 0, SDL_GetTicks());
     }
     if ((capture_ >= 0 || capture_pad_ >= 0) && lost_focus) {
         capture_ = capture_pad_ = -1;
@@ -692,14 +694,13 @@ bool Menu::handle(const SDL_Event& e) {
             }
             if (!e.key.repeat && e.key.key == SDLK_F3) {  // the frame rate counter, kept in the settings
                 s_.performance_overlay = !s_.performance_overlay;
-                if (!platform::save_settings(folder_, s_))
-                    settings_not_saved();
+                platform::save_settings_later(folder_, s_);
                 return true;
             }
             // F11 and Alt+Enter are the window's (full screen), the menu open
             // or not: taken as the menu's keys while it was up, they did
             // nothing there, though its Full screen box names them.
-            if (!e.key.repeat && (e.key.key == SDLK_F11 || (e.key.key == SDLK_RETURN && (e.key.mod & SDL_KMOD_ALT)))) return false;
+            if (!e.key.repeat && (e.key.key == SDLK_F11 || ((e.key.key == SDLK_RETURN || e.key.key == SDLK_KP_ENTER) && (e.key.mod & SDL_KMOD_ALT)))) return false;
             break;
         case SDL_EVENT_GAMEPAD_BUTTON_DOWN: {
             // Back and Start together (alone they're the game's); with the
@@ -909,15 +910,15 @@ void Menu::direct_pads() {
             pause_for(T("Paused: a controller was disconnected."));
         if (!direct_there_[port] || !focused) now = PadInputs{};  // (without the focus, as let go)
         const PadInputs was = std::exchange(direct_[port], now);
-        const uint32_t id = 0xFFFFFFF0u + port;  // apart from SDL's joystick ids (counted up from 1)
+        const uint32_t id = Input::direct_id(port);
         if (!direct_there_[port]) {
-            menu_shortcut_.remove(id);
+            shortcut().remove(id);
             continue;
         }
         const bool allowed = !peek_ && !preview_input_.waiting() && capture_ < 0 && capture_pad_ < 0;
         for (const Control c : {kCtlBack, kCtlStart}) {  // Back first: both in one look are the pair
             const bool down = now[c] >= kDown;
-            if (down != (was[c] >= kDown) && menu_shortcut_.button(id, c == kCtlStart, down, open_, allowed)) toggle_wanted = true;
+            if (down != (was[c] >= kDown) && shortcut().button(id, c == kCtlStart, down, open_, allowed, SDL_GetTicks())) toggle_wanted = true;
         }
         bool pressed = false;
         for (uint32_t k = 0; k < kControlCount && !pressed; ++k) pressed = now[k] >= kFar && was[k] < kFar;
@@ -1048,8 +1049,7 @@ void Menu::close() {
     // (Saved from the window as it was, a one-off --fullscreen became
     // fullscreen = on for every start after.)
     if (const bool full = window_.fullscreen(); full != window_full_) window_full_ = full, s_.fullscreen = full;
-    if (!platform::save_settings(folder_, s_))
-        settings_not_saved();
+    platform::save_settings_later(folder_, s_);
     if (open_) ImGui::SetWindowFocus(nullptr);
     window_.let_sleep(false);
     if (open_) platform::tell_phone(platform::PhoneMessage::Menu, 0);
@@ -1067,13 +1067,13 @@ void Menu::keep() {
 }
 
 void Menu::tick() {
+    if (platform::settings_save_failed()) settings_not_saved();
     if (!std::exchange(started_told_, true)) platform::tell_phone(platform::PhoneMessage::Started);
     // Full screen as last left with F11 or Alt+Enter, kept for the next
     // start (it was saved only when this menu was closed afterwards).
     if (bool full = false; window_.take_fullscreen_switch(&full) && full != s_.fullscreen) {
         s_.fullscreen = full;
-        if (!open_ && !platform::save_settings(folder_, s_))
-            settings_not_saved();
+        if (!open_) platform::save_settings_later(folder_, s_);
     }
     window_.keep_pointer(open_ && !peek_);
     window_.hold_mouse((s_.mouse_stick || mouse_turns_camera(s_) || mouse_works_menus(s_)) && !open_ && ok_ && (SDL_GetWindowFlags(window_.sdl()) & SDL_WINDOW_INPUT_FOCUS));
@@ -1087,7 +1087,7 @@ void Menu::tick() {
     if ((capture_ >= 0 || capture_pad_ >= 0) && now >= capture_until_)
         capture_ = capture_pad_ = -1, note_ = T("Nothing was pressed: unchanged.");
     direct_pads();
-    if (s_.menu_hold && !open_ && menu_shortcut_.back_held(now, 1000)) toggle();
+    if (s_.menu_hold && !open_ && shortcut().back_held(now, 1000)) toggle();
     if (pad_settling_ && capture_pad_ < 0 && !pad_held()) pad_settling_ = false;
     // A capture takes what's pressed after everything held as it began is
     // let go (as Barbie's): a stick still pushed from moving to the button
@@ -1913,7 +1913,7 @@ void Menu::speak(const std::string& text, bool now) {
 void Menu::switch_reading() {
     const bool on = !s_.read_menu;
     s_.read_menu = s_.read_messages = on;
-    if (!open_ && !platform::save_settings(folder_, s_)) settings_not_saved();
+    if (!open_) platform::save_settings_later(folder_, s_);
     const std::string said = T(on ? "Reading aloud is on: this menu and the game's messages. F1 opens the menu; F2 turns it off." : "Reading aloud is off.");
     said_page_ = -1, said_words_.clear();
     if (open_) note_ = said;
@@ -2320,6 +2320,10 @@ void Menu::frame_rate_settings() {
     if (ImGui::Checkbox("Vsync (off: the lowest latency, may tear)", &s_.vsync)) changed();
     if (ImGui::offered(s_.vsync, "Adaptive vsync (a late frame at once, may tear)", "Vsync (off: the lowest latency, may tear)") &&
         ImGui::Checkbox("Adaptive vsync (a late frame at once, may tear)", &s_.adaptive_vsync)) changed();
+#if !defined(QILIN_IOS) && !defined(__ANDROID__)
+    if (ImGui::offered(s_.vsync && s_.frame_rate <= Rate::Sixty, "Full screen at a multiple of 60 Hz", "Frame rate") &&
+        ImGui::Checkbox("Full screen at a multiple of 60 Hz", &s_.match_refresh)) changed();
+#endif
     if (ImGui::Checkbox("Low latency (with vsync: at most one frame waiting)", &s_.low_latency)) changed();
     if (ImGui::offered(s_.frame_rate != Rate::Original, "Shortest delay (sooner on the screen, may stutter more)", "Frame rate") &&
         ImGui::Checkbox("Shortest delay (sooner on the screen, may stutter more)", &s_.shortest_delay)) changed();

@@ -56,6 +56,7 @@
 #include "disc_image.hpp"
 #include "file_io.hpp"
 #include "file_store.hpp"
+#include "file_worker.hpp"
 #include "game_words.hpp"
 #include "kept_files.hpp"
 #include "mods.hpp"
@@ -794,7 +795,12 @@ bool sync_file(const fs::path& path) {
     const auto sync = [](const fs::path& p) {
         const int fd = ::open(p.c_str(), O_RDONLY | O_CLOEXEC);
         if (fd < 0) return errno == ENOENT;
+#if defined(__APPLE__)
+        // (fsync alone leaves the bytes in the drive's own cache there.)
+        const bool ok = ::fcntl(fd, F_FULLFSYNC) == 0 || ::fsync(fd) == 0;
+#else
         const bool ok = ::fsync(fd) == 0;
+#endif
         ::close(fd);
         return ok;
     };
@@ -1813,6 +1819,12 @@ void nt_close(rt::Context& c) {
     ret(c, status, 4);
 }
 
+// A call that itself returns an error (severity 3) has no completion: NT
+// queues the APC only for a request that succeeded, warned or went pending.
+// ReadFileEx then returns FALSE and its routine never runs; run as well, the
+// caller counted the one request twice.
+bool failed_at_once(uint32_t status) { return (status >> 30) == 3; }
+
 // ---------------------------------------------------------------- read and write
 // Raw sector access to a device handle. Partition0's configuration area is a
 // host file, sparse: what was never written reads as zero. The other
@@ -2484,7 +2496,7 @@ void transfer(rt::Context& c, bool write, const char* fn) {
         raw_transfer(c, *h, write, fn);
         if (event_object) sched::set_event(event_object, 1);  // the disc's and the hard disk's increment
         // raw_transfer has already popped the syscall arguments.
-        if (apc) sched::queue_apc_self(apc, apc_context, iosb, 0);
+        if (apc && !failed_at_once(c.eax)) sched::queue_apc_self(apc, apc_context, iosb, 0);
         return;
     }
     if (!h || h->kind != Handle::Kind::File) {
@@ -2650,7 +2662,7 @@ void transfer(rt::Context& c, bool write, const char* fn) {
     if (status == kSuccess) h->position = off + done;
     io_status(c, iosb, status, done);
     if (event_object) sched::set_event(event_object, 1);  // the disc's and the hard disk's increment
-    if (apc) sched::queue_apc_self(apc, arg(c, 3), iosb, 0);
+    if (apc && !failed_at_once(status)) sched::queue_apc_self(apc, arg(c, 3), iosb, 0);
     ret(c, status, 32);
 }
 void nt_read_file(rt::Context& c) { transfer(c, false, "NtReadFile"); }
@@ -3051,7 +3063,7 @@ void complete_io(rt::Context& c, uint32_t event_object, uint32_t status, uint32_
     const uint32_t iosb = arg(c, 4);
     io_status(c, iosb, status, information);
     if (event_object) sched::set_event(event_object, 1);
-    if (const uint32_t apc = arg(c, 2)) sched::queue_apc_self(apc, arg(c, 3), iosb, 0);
+    if (const uint32_t apc = arg(c, 2); apc && !failed_at_once(status)) sched::queue_apc_self(apc, arg(c, 3), iosb, 0);
     ret(c, status, 40);
 }
 
@@ -3488,7 +3500,7 @@ const char* last_disc_file() { return g_last_disc_file; }
 void settle_file_work() {
     // (A save that waits for the disk was lost here though the disk would take it by now: its next try can be five seconds off.)
     LateSaves::hurry(true);
-    for (int k = 0; k < 400 && (LateSaves::waiting() || g_file_work.load() > 0); ++k) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    for (int k = 0; k < 400 && (LateSaves::waiting() || g_file_work.load() > 0 || !platform::file_writes().looks_idle()); ++k) std::this_thread::sleep_for(std::chrono::milliseconds(5));
     LateSaves::hurry(false);
 }
 

@@ -46,6 +46,7 @@
     <string name="no_room">Il faut %1$d Mo d\'espace libre sur « %3$s », et %2$d Mo y sont libres. Libérez de l\'espace, puis réessayez.</string>
     <string name="step_failed">%1$s : échec (%2$d). Le journal de dépannage en dit plus.</string>
     <string name="folder_unreadable">Android ne peut pas lire ce dossier. Choisissez-le de nouveau ou copiez-le d\'abord dans le stockage de l\'appareil.</string>
+    <string name="folder_loading">L\'application qui contient ce dossier charge encore la liste de ses fichiers. Vérifiez la connexion ou copiez d\'abord le dossier dans le stockage de l\'appareil.</string>
     <string name="no_disc_in_folder">Il n\'y a pas de default.xbe ici. Choisissez l\'image de votre disque Xbox ou le dossier où vous l\'avez extrait : il contient default.xbe et les dossiers bundles, demand et xwavebank.</string>
     <string name="folder_has_image">Ce dossier contient l\'image disque %1$s, pas le disque extrait. Revenez et utilisez « Choisir l\'image du disque ».</string>
     <string name="several_discs">Ce dossier contient plusieurs disques extraits. Choisissez celui de ce jeu.</string>

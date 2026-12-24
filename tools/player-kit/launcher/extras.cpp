@@ -35,11 +35,13 @@ fs::path settings_file(const Kit& kit) { return kit.shared_user() / "launcher-se
     return s;
 }
 
+}  // namespace
+
 // Whether `path` is `folder` or in it: by their text (Windows and macOS: any
 // case), else by what is there. One folder has several names (a short 8.3
 // one, a junction or a link to it, a drive letter made for it, another case
 // of a letter outside ASCII), and a disc in use must never look unused.
-bool within(const fs::path& path, const fs::path& folder) {
+bool same_or_inside(const fs::path& path, const fs::path& folder) {
     std::error_code ec;
     const auto text = [&](const fs::path& p) {
         const fs::path whole = fs::absolute(p, ec).lexically_normal();
@@ -54,14 +56,24 @@ bool within(const fs::path& path, const fs::path& folder) {
     const std::string inner = text(path), outer = text(folder);
     if (outer.empty()) return false;
     if (inner.starts_with(outer) && (inner.size() == outer.size() || inner[outer.size()] == '/')) return true;
-    fs::path at = fs::absolute(path, ec).lexically_normal();
+    const fs::path named = fs::absolute(path, ec).lexically_normal();
     if (ec || !fs::exists(long_path(folder), ec)) return false;
-    for (;; at = at.parent_path()) {
-        std::error_code same;
-        if (fs::equivalent(long_path(at), long_path(folder), same) && !same) return true;
-        if (!at.has_relative_path() || at == at.parent_path()) return false;
-    }
+    const auto below = [&](fs::path at) {
+        for (;; at = at.parent_path()) {
+            std::error_code same;
+            if (fs::equivalent(long_path(at), long_path(folder), same) && !same) return true;
+            if (!at.has_relative_path() || at == at.parent_path()) return false;
+        }
+    };
+    if (below(named)) return true;
+    // A link on the way that leads into the folder from outside it: by where it really is.
+    const fs::path real = fs::weakly_canonical(long_path(named), ec);
+    return !ec && below(plain_path(real));
 }
+
+namespace {
+
+bool within(const fs::path& path, const fs::path& folder) { return same_or_inside(path, folder); }
 
 void remove_all_of(const fs::path& path, std::string& problem) {
     std::error_code ec;
@@ -134,7 +146,6 @@ std::vector<fs::path> unused_discs(const std::vector<Kit>& kits) { return unpack
 
 fs::path build_time_file(const Kit& kit) { return kit.user / "launcher-build-time.txt"; }
 
-// An unpacked disc's folder and the notes beside it.
 void remove_disc(const fs::path& disc, std::string& problem) {
     // Out of its place first, in one rename (as disc_image.cpp's forget_folder): half removed under
     // its own name and without its notes it would be taken for a whole disc when the image is chosen
@@ -170,6 +181,8 @@ fs::path unpacked_beside(const fs::path& disc) {
 }
 
 }  // namespace
+
+void remove_unpacked_disc(const fs::path& disc, std::string& problem) { remove_disc(disc, problem); }
 
 LauncherSettings load_settings(const Kit& kit) {
     LauncherSettings s;
@@ -421,6 +434,11 @@ std::string remove_build(const Kit& kit, const std::vector<Kit>& kits) {
             return "your " + kit.input_noun + " " + show(discs->front()) + " is inside " + show(p) + ", which would be deleted: move it somewhere else first";
     }
     const fs::path beside = disc ? unpacked_beside(*disc) : fs::path{};
+    const auto tidy_big_files = [&] {  // the player's folder for them: only what is empty (the choice itself stays, as a setting does)
+        if (kit.files.empty()) return;
+        std::error_code ec;
+        for (const fs::path& p : {kit.discs(), kit.files}) fs::remove(long_path(p), ec);
+    };
     if (has_desktop_shortcut(kit)) remove_desktop_shortcut(kit);
     for (const fs::path& p : {kit.work, kit.cache(), kit.ios_cache()}) remove_all_of(p, problem);
     for (const char* name : {"launcher-disc.txt", "launcher-disc-nearby.txt", "launcher-build-time.txt", "file-hashes.txt", "input-hashes.txt"}) remove_all_of(kit.user / name, problem);
@@ -436,6 +454,7 @@ std::string remove_build(const Kit& kit, const std::vector<Kit>& kits) {
         fs::remove(long_path(beside.parent_path()), ec);  // (only if nothing else is in it)
     }
     const std::string discs = remove_unused_discs(kits);
+    tidy_big_files();
     return problem.empty() ? discs : problem;
 }
 
@@ -535,7 +554,7 @@ std::expected<void, std::string> remember_disc(const Kit& kit, const fs::path& d
     const fs::path nearby = kit.user / "launcher-disc-nearby.txt";
     const fs::path relative = fs::absolute(disc, ec).lexically_normal().lexically_relative(fs::absolute(kit.top, ec).lexically_normal());
     // (Nothing for another drive, or a disc unpacked in the data folder, which doesn't move with the download.)
-    if (relative.empty() || relative.is_absolute() || within(disc, kit.user)) fs::remove(nearby, ec);
+    if (relative.empty() || relative.is_absolute() || within(disc, kit.user) || within(disc, kit.discs())) fs::remove(nearby, ec);
     else (void)write_file(nearby, show(relative));
     return {};
 }

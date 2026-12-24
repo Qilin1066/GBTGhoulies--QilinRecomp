@@ -229,7 +229,7 @@ void note_due(Clock::time_point t) {
     }
 }
 void request_preempt() {
-    rt::g_preempt.store(true, std::memory_order_relaxed);
+    rt::g_preempt.store(true);
     g_switch.store(true, std::memory_order_relaxed);
 }
 
@@ -557,6 +557,11 @@ void process_time(std::unique_lock<std::mutex>& lk, Clock::time_point now) {
         s().next_ms = now;
         game_clock_look(now);
         write_tick_count(now);
+        // A thread that gave way to one below it (NtYieldExecution) has the
+        // processor back within this millisecond, as under virtual time,
+        // where every tick looks for a higher thread. It waited for the
+        // lower one's quantum to end: up to 20 ms, a frame missed.
+        if (const Thread* r = best_ready(); r && s().current && !clock::is_virtual() && r->priority > s().current->priority) request_preempt();
     }
     // Waits whose time is up.
     for (auto it = s().waiting.begin(); it != s().waiting.end();) {
@@ -1946,7 +1951,7 @@ void preempt() {
         process_time(lk, host::clock::now());
         update_due();
     } else {
-        g_preempt.store(false, std::memory_order_relaxed);
+        g_preempt.store(false);
     }
     if (S.soon) std::exchange(S.soon, nullptr)();
     if (!S.dpcs.empty() && !S.dpc_running) {

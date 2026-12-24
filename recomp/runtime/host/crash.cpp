@@ -94,13 +94,12 @@ std::atomic<bool> g_told{false};  // the report is out: std::abort after it adds
 
 // An abort nobody has reported: a library's own check (the C library's of its
 // memory, a driver's), or one of ours after its line. (From a signal handler.)
-void gave_up() {
+void gave_up(std::string_view line = "qilin: crashed: the program or a library in it gave up (abort)\n") {
     if (g_leaving.load() >= 0 || g_told.exchange(true)) return;
     begin_report();
-    constexpr std::string_view kLine = "qilin: crashed: the program or a library in it gave up (abort)\n";
-    say(kLine);
+    say(line);
     say(trouble_report());
-    qilin::keep_stop(kLine.data() + 7, kLine.size() - 8);
+    qilin::keep_stop(line.data() + 7, line.size() - 8);
     settle_file_work();  // a save the game was writing keeps its history's copy
 }
 
@@ -328,6 +327,27 @@ void aborted(int) {
         end_process(leaving);
     }
 }
+
+// What Microsoft's runtime calls for a bad argument to one of its functions
+// (a file closed already, a size past a buffer) and for a pure virtual call.
+// Unhandled, the first ended the program with nothing said (a fast fail, which
+// no exception filter sees); the second said only that something had aborted.
+[[noreturn]] void library_stop(std::string_view line) {
+    qilin::finish_log();
+    gave_up(line);
+    const int leaving = g_leaving.load();
+    if (leaving >= 0) {
+        std::fputs(kClosing, stderr);
+        std::fflush(stderr);
+    }
+    end_process(leaving >= 0 ? leaving : 3);
+}
+void bad_argument(const wchar_t*, const wchar_t*, const wchar_t*, unsigned, uintptr_t) {
+    library_stop("qilin: crashed: an invalid argument to the C library (a closed or null file, or a size past a buffer)\n");
+}
+#if defined(_MSC_VER)
+void pure_call() { library_stop("qilin: crashed: a pure virtual function was called (an object used while it was being made or destroyed)\n"); }
+#endif
 #endif
 
 // The renderer's stops (fatal.hpp).
@@ -394,6 +414,10 @@ void report_crashes() {
 #if defined(_WIN32)
     const LPTOP_LEVEL_EXCEPTION_FILTER before = SetUnhandledExceptionFilter(crashed);
     if (before != crashed) g_runtime_filter = before;
+    _set_invalid_parameter_handler(bad_argument);
+#if defined(_MSC_VER)
+    _set_purecall_handler(pure_call);
+#endif
 #else
     struct sigaction action {};
     action.sa_sigaction = crashed;
@@ -402,7 +426,7 @@ void report_crashes() {
     action.sa_flags = SA_SIGINFO | SA_RESETHAND | SA_ONSTACK;
     sigemptyset(&action.sa_mask);
     for (const int sig : {SIGSEGV, SIGBUS, SIGILL, SIGFPE}) sigaction(sig, &action, nullptr);
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(__aarch64__)
     sigaction(SIGTRAP, &action, nullptr);  // (how Apple's libraries and an ARM processor stop at a failed check)
 #endif
     // Whoever read the output gone (a terminal's `| tee`): the line is lost, not the

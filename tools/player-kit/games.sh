@@ -77,8 +77,21 @@ write_game_txt() {
         if [ -n "${4:-}" ]; then printf 'compiler_args=%s\n' "$4"; fi
     } | if [ "${GAME_TXT_CRLF:-0}" = 1 ]; then sed 's/$/\r/'; else cat; fi > "$1"
 }
+
+# CMake's configure step, which fetches SDL: twice more where the download, not
+# the project, was at fault.
+#   configure <cmake's arguments>   ($stage: a folder of this run's own)
+configure() {
+    for try in 1 2 3; do
+        if cmake "$@" > "$stage/configure.log" 2>&1; then cat "$stage/configure.log"; return 0; fi
+        cat "$stage/configure.log" >&2
+        [ "$try" != 3 ] && grep -qiE 'download.*failed|status_code|timed? ?out|could not resolve' "$stage/configure.log" || return 1
+        sleep 30
+    done
+}
+
 # Copies the licences every download shares into <LICENSES folder>, by
-# component: this project's (GPL-3.0); SDL3 (fetched by CMake into <build>);
+# component: this project's; SDL3 (fetched by CMake into <build>);
 # and the vendored third_party/ code the kit's library and the launcher are
 # built from (third_party/README.md): Dear ImGui, Vulkan-Headers, volk,
 # Zydis with Zycore (qilin), FidelityFX FSR 1, FidelityFX FSR 3 and SMAA

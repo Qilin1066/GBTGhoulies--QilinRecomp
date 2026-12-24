@@ -9,12 +9,14 @@
 #include <chrono>
 #include <charconv>
 #include <cstdint>
+#include <cstdio>
 #include <fstream>
 #include <future>
 #include <map>
 #include <system_error>
 #include <thread>
 
+#include "files_folder.hpp"
 #include "hash.hpp"
 #include "input.hpp"
 #include "kit_text.hpp"
@@ -33,6 +35,8 @@ std::string lower(std::string s) {
     return s;
 }
 
+// In the long form on Windows: a disc image or Dolphin deeper than 260 characters was taken
+// for missing, though the kit's tools read it.
 bool is_file(const fs::path& p) {
     std::error_code ec;
     return fs::is_regular_file(long_path(p), ec);
@@ -86,7 +90,10 @@ std::optional<DolphinTool> flatpak_dolphin() {
     for (auto it = fs::directory_iterator(long_path(base), fs::directory_options::skip_permission_denied, ec);
          !ec && it != fs::directory_iterator() && looked < 512; it.increment(ec), ++looked) {
         const fs::path name = it->path().filename();
-        if (lower(show(name)).starts_with("dolphin") && it->is_directory(ec)) found.push_back(base / name);
+        // Its own error code: one unreadable entry ended the whole search (the loop's ec), and the
+        // Dolphin folders after it weren't found.
+        std::error_code entry_ec;
+        if (lower(show(name)).starts_with("dolphin") && it->is_directory(entry_ec)) found.push_back(base / name);
     }
     std::sort(found.begin(), found.end(), [](const fs::path& a, const fs::path& b) { return show(a.filename()) > show(b.filename()); });
     for (const fs::path& folder : found) {
@@ -207,9 +214,14 @@ bool stopped(const std::atomic<bool>* cancel) { return cancel && cancel->load();
 
 std::unexpected<std::string> stopped_message() { return std::unexpected(std::string(kPreparationStopped)); }
 
-std::expected<std::string, std::string> extraction_input(const ImageInfo& info, const std::atomic<bool>* cancel,
+// The image's identity through the remembered digests (input-hashes.txt, as the build's): each
+// choice of an image, and each RecompLauncher prepare, read the whole image (gigabytes) to find the
+// folder it was already unpacked into. A changed image has a new stamp, so it is read again.
+std::expected<std::string, std::string> extraction_input(const Kit& kit, const ImageInfo& info, const std::atomic<bool>* cancel,
                                                         std::atomic<std::uint64_t>* read = nullptr) {
-    auto identity = build_input_identity(info.path, cancel, nullptr, read);
+    FileDigests digests(kit.user / "input-hashes.txt");
+    auto identity = build_input_identity(info.path, cancel, &digests, read);
+    if (identity) digests.save();
     if (stopped(cancel)) return stopped_message();
     if (!identity) return std::unexpected(image_unreadable(info.path, identity.error()));
     // (A split image's other parts: another second half is another disc.)
@@ -232,7 +244,7 @@ void begin_step(PrepareProgress* progress, PrepareProgress::Step step, std::uint
     progress->step = step;
 }
 
-bool same_input(const ImageInfo& info, std::string_view expected, const std::atomic<bool>* cancel, PrepareProgress* progress = nullptr) {
+bool same_input(const Kit& kit, const ImageInfo& info, std::string_view expected, const std::atomic<bool>* cancel, PrepareProgress* progress = nullptr) {
     // The stamp taken before the image was first read still holds: it is the
     // same, without reading gigabytes again. (On a drive that keeps no change
     // time, its size and write time: an image copied over it within these
@@ -248,7 +260,7 @@ bool same_input(const ImageInfo& info, std::string_view expected, const std::ato
     };
     if (same(info) && std::ranges::all_of(info.more, same)) return true;
     begin_step(progress, PrepareProgress::Step::Checking, info.whole_size());
-    const auto current = extraction_input(info, cancel, progress ? &progress->done : nullptr);
+    const auto current = extraction_input(kit, info, cancel, progress ? &progress->done : nullptr);
     return current && *current == expected;
 }
 
@@ -343,6 +355,36 @@ std::uint64_t space_needed(std::uint64_t size, bool compressed) {
     const std::uint64_t copies = compressed ? 2 : 1;
     if (size > (UINT64_MAX - reserve) / copies) return UINT64_MAX;
     return size * copies + reserve;
+}
+
+// The size of the disc a compressed image holds, from its header (GCZ: little-endian at 16; WIA
+// and RVZ: big-endian at 0x24), if it gives a plausible one: what an unpacked folder holds at most.
+std::optional<std::uint64_t> disc_size_of(const fs::path& image) {
+    std::ifstream in(long_path(image), std::ios::binary);
+    std::array<unsigned char, 0x2C> h{};
+    if (!in.read(reinterpret_cast<char*>(h.data()), static_cast<std::streamsize>(h.size()))) return std::nullopt;
+    std::uint64_t size = 0;
+    if (h[0] == 0x01 && h[1] == 0xC0 && h[2] == 0x0B && h[3] == 0xB1) {  // GCZ: 0xB10BC001, little-endian
+        for (int i = 7; i >= 0; --i) size = size << 8 | h[16 + static_cast<std::size_t>(i)];
+    } else if ((h[0] == 'W' && h[1] == 'I' && h[2] == 'A' && h[3] == 1) || (h[0] == 'R' && h[1] == 'V' && h[2] == 'Z' && h[3] == 1)) {
+        size = std::uint64_t{big_endian(h.data() + 0x24)} << 32 | big_endian(h.data() + 0x28);
+    } else {
+        return std::nullopt;
+    }
+    constexpr std::uint64_t kLargestDisc = 8'600'000'000;  // a dual-layer Wii disc, and some
+    if (size == 0 || size > kLargestDisc) return std::nullopt;
+    return size;
+}
+
+// What unpacking the image `info` names needs free: for a compressed one, its disc's size when
+// its header gives it. Twice the image's size, which was all that was asked before, is too little
+// for an RVZ or GCZ of a disc that is mostly padding (a fifth of the disc's size, or less): the
+// drive was taken as having room, and filled up halfway through the unpacking, where the other
+// place (beside the image) had room.
+std::uint64_t space_for(const ImageInfo& info, bool compressed) {
+    if (compressed)
+        if (const auto disc = disc_size_of(info.path)) return space_needed(std::max(*disc, info.size), false);
+    return space_needed(info.size, compressed);
 }
 
 // "1.4 GB"
@@ -578,6 +620,7 @@ std::expected<fs::path, std::string> publish_disc(const fs::path& data, RemoveSt
     if (!settling.failed.empty()) return std::unexpected(unwritten);
     std::error_code ec;
     move_into_place(data, folder, cancel, ec);
+    bool placed = !ec;  // the folder is this stage's, not another prepare's that got there first
     if (ec && stopped(cancel)) return stopped_message();
     // Already there: the same contents (the key says so), whole, from
     // another launcher or prepare that got there first and may not have
@@ -588,6 +631,7 @@ std::expected<fs::path, std::string> publish_disc(const fs::path& data, RemoveSt
         // (a file in it changed or went): taken away in one rename (to go
         // with this stage), and this one put in its place.
         fs::rename(long_path(data), long_path(folder), ec);
+        placed = !ec;
         if (ec && is_whole(folder)) ec.clear();  // another one got there in between
     }
     if (ec) {
@@ -599,10 +643,31 @@ std::expected<fs::path, std::string> publish_disc(const fs::path& data, RemoveSt
         if (ec && stopped(cancel)) return stopped_message();
         if (std::error_code gone; ec && !fs::exists(long_path(data), gone)) return std::unexpected(unwritten);
         if (ec) return std::unexpected("Can't move the extracted disc to " + show(folder) + ": " + ec.message() + ".");
+        placed = true;
     }
-    write_files_note(folder);
-    (void)write_file(marker, source);  // Without metadata, this cache entry will not be reused.
-    note_image(folder, image);
+    // Without its notes the folder is never reused nor forgotten: each retry (a full drive) left
+    // another unpacked disc of gigabytes behind. It goes, and the reason is said.
+    // A note another prepare of the same contents wrote meanwhile is as good as this one's.
+    const auto note = [](const fs::path& at, std::string_view text) {
+        auto written = write_file(at, text);
+        if (!written) {
+            if (const auto there = read_file(at, 64 * 1024); there && *there == text) written = std::expected<void, std::string>{};
+        }
+        return written;
+    };
+    write_files_note(folder);  // (the sizes first: the other two say that it is whole)
+    const auto noted = note(marker, source);
+    const auto named = noted ? note(discs / (show(folder.filename()) + ".image.txt"), image) : noted;
+    if (!noted || !named) {
+        // Only a folder this stage put there goes: one another prepare published is theirs, in use.
+        if (placed) {
+            remove_quietly(folder);
+            std::error_code removed;
+            fs::remove(long_path(marker), removed);
+        }
+        return std::unexpected("Can't note the unpacked disc in " + show(discs) + " (" + (!noted ? noted.error() : named.error()) +
+                               "). Is the drive full?");
+    }
     forget_replaced(places, folder, image);
     return folder;
 }
@@ -614,7 +679,7 @@ std::optional<std::uint64_t> files_size(const Kit& kit, const fs::path& image, c
     fs::create_directories(long_path(kit.user), ec);
     const auto tick = std::chrono::steady_clock::now().time_since_epoch().count();
     const fs::path answer = kit.user / ("image-size-" + std::to_string(tick) + ".tmp");
-    const auto code = run(tool(kit.qilin(), {"extract", show(path_for_tools(image)), "--size"}, kit.user, answer), cancel);
+    const auto code = run(for_build(tool(kit.qilin(), {"extract", show(path_for_tools(image)), "--size"}, kit.user, answer)), cancel);
     const auto text = read_file(answer, 4096);
     fs::remove(long_path(answer), ec);
     if (!code || *code != 0 || !text) return std::nullopt;
@@ -633,7 +698,7 @@ std::expected<fs::path, std::string> extract_disc_image(const Kit& kit, const fs
     const auto info = image_info(image);
     if (!info) return std::unexpected(info.error());
     begin_step(progress, PrepareProgress::Step::Reading, info->whole_size());
-    const auto input_identity = extraction_input(*info, cancel, progress ? &progress->done : nullptr);
+    const auto input_identity = extraction_input(kit, *info, cancel, progress ? &progress->done : nullptr);
     if (!input_identity) return std::unexpected(input_identity.error());
     const std::string name = show(info->path.filename());
     const auto extractor = sha256_file(kit.qilin(), cancel);
@@ -654,14 +719,19 @@ std::expected<fs::path, std::string> extract_disc_image(const Kit& kit, const fs
     // An image is mostly larger than the files in it: what they need, where the recompiler can say.
     const auto exact = files_size(kit, info->path, cancel);
     if (stopped(cancel)) return stopped_message();
-    const std::uint64_t need = space_needed(std::min(info->whole_size(), exact.value_or(UINT64_MAX)), false);
+    // (A compressed image unpacks to up to twice its size, as for the other two ways: its own size says nothing
+    // of what comes out, and an RVZ, WIA, GCZ or CHD extraction could start on a drive it then filled.)
+    const std::string kind = lower(show(image.extension()));
+    const bool compressed = kind == ".rvz" || kind == ".wia" || kind == ".gcz" || kind == ".chd";
+    const std::uint64_t need = compressed ? (exact ? space_needed(*exact, false) : space_needed(info->whole_size(), true))
+                                          : space_needed(std::min(info->whole_size(), exact.value_or(UINT64_MAX)), false);
     const auto discs = place_with_room(places, need, "Extracting " + name, build, kit.work);
     if (!discs) return std::unexpected(discs.error());
     const auto stage = extraction_stage(*discs);
     if (!stage) return std::unexpected(stage.error());
     RemoveStage cleanup{*stage};
     const fs::path staging = *stage / "output";
-    Command command = tool(kit.qilin(), {"extract", show(path_for_tools(info->path)), "--out", show(path_for_tools(staging, kDeepest))}, *discs, *stage / "extract.log");
+    Command command = for_build(tool(kit.qilin(), {"extract", show(path_for_tools(info->path)), "--out", show(path_for_tools(staging, kDeepest))}, *discs, *stage / "extract.log"));
     command.err = *stage / "extract-errors.log";
     std::expected<unsigned long, std::string> code;
     {
@@ -694,7 +764,7 @@ std::expected<fs::path, std::string> extract_disc_image(const Kit& kit, const fs
                                (said.empty() ? "" : " " + said) + " See " +
                                show(*discs / command.out.filename()) + ".");
     }
-    if (!same_input(*info, *input_identity, cancel, progress)) {
+    if (!same_input(kit, *info, *input_identity, cancel, progress)) {
         if (stopped(cancel)) return stopped_message();
         return std::unexpected("The disc image changed while it was being extracted. Choose it again.");
     }
@@ -710,7 +780,7 @@ std::expected<fs::path, std::string> extract_natively(const Kit& kit, const fs::
     declined = false;
     const auto info = image_info(image);
     if (!info) return std::unexpected(info.error());
-    const auto input_identity = extraction_input(*info, cancel);
+    const auto input_identity = extraction_input(kit, *info, cancel);
     if (!input_identity) return std::unexpected(input_identity.error());
     const std::string name = show(info->path.filename());
     const auto extractor = sha256_file(kit.qilin(), cancel);
@@ -724,13 +794,13 @@ std::expected<fs::path, std::string> extract_natively(const Kit& kit, const fs::
         note_image(*cached, image_record);
         return *cached;
     }
-    const auto discs = place_with_room(places, space_needed(info->size, true), "Unpacking " + name);
+    const auto discs = place_with_room(places, space_for(*info, true), "Unpacking " + name);
     if (!discs) return std::unexpected(discs.error());
     const auto stage = extraction_stage(*discs);
     if (!stage) return std::unexpected(stage.error());
     RemoveStage cleanup{*stage};
     const fs::path staging = *stage / "output";
-    Command command = tool(kit.qilin(), {"extract", show(path_for_tools(info->path)), "--out", show(path_for_tools(staging, kDeepest))}, *discs, *stage / "extract.log");
+    Command command = for_build(tool(kit.qilin(), {"extract", show(path_for_tools(info->path)), "--out", show(path_for_tools(staging, kDeepest))}, *discs, *stage / "extract.log"));
     command.err = *stage / "extract-errors.log";
     const auto code = run(command, cancel);
     if (stopped(cancel)) return stopped_message();
@@ -750,7 +820,7 @@ std::expected<fs::path, std::string> extract_natively(const Kit& kit, const fs::
     }
     if (const auto whole = check_unpacked(staging); !whole)
         return std::unexpected("Reading " + name + " came out incomplete (" + whole.error() + "). Make sure the drive has room and choose it again.");
-    if (!same_input(*info, *input_identity, cancel)) {
+    if (!same_input(kit, *info, *input_identity, cancel)) {
         if (stopped(cancel)) return stopped_message();
         return std::unexpected("The disc image changed while it was being read. Choose it again.");
     }
@@ -865,7 +935,11 @@ std::optional<DolphinTool> find_dolphin_tool(const Kit& kit) {
     const std::string path = environment("PATH");
     for (std::string_view rest = path; !rest.empty();) {
         const std::size_t end = rest.find(kSeparator);
-        const std::string_view dir = trim(rest.substr(0, end));
+        std::string_view dir = trim(rest.substr(0, end));
+#if defined(_WIN32)
+        // Windows takes a PATH entry in quotes ("C:\Program Files\Dolphin"), as installers write it.
+        if (dir.size() >= 2 && dir.front() == '"' && dir.back() == '"') dir = trim(dir.substr(1, dir.size() - 2));
+#endif
         rest = end == std::string_view::npos ? std::string_view() : rest.substr(end + 1);
         if (!dir.empty())
             if (auto t = tool_in(from_utf8(dir))) return t;
@@ -922,6 +996,11 @@ std::expected<void, std::string> check_unpacked(const fs::path& folder) {
                 if (ec) break;
                 continue;
             }
+            // The file managers' own files (Finder's .DS_Store and ._ copies, Explorer's
+            // Thumbs.db and desktop.ini), left in it by opening the folder, are no disc's
+            // files: they made a whole unpacked disc count as damaged, unpacked again.
+            const std::string name = lower(show(it->path().filename()));
+            if (name == ".ds_store" || name.starts_with("._") || name == "thumbs.db" || name == "desktop.ini") continue;
             const auto size = it->file_size(ec);
             if (ec) break;
             ++files;
@@ -946,7 +1025,7 @@ std::expected<fs::path, std::string> unpack_disc_image(const Kit& kit, const std
                                                        const fs::path& image, bool frontend, const std::atomic<bool>* cancel) {
     const auto info = image_info(image);
     if (!info) return std::unexpected(info.error());
-    const auto input_identity = extraction_input(*info, cancel);
+    const auto input_identity = extraction_input(kit, *info, cancel);
     if (!input_identity) return std::unexpected(input_identity.error());
     const std::string name = show(info->path.filename());
     const std::vector<fs::path> places = disc_places(kit, image);
@@ -976,7 +1055,7 @@ std::expected<fs::path, std::string> unpack_disc_image(const Kit& kit, const std
     // Where there is room: DolphinTool says nothing when a write fails (a
     // full drive leaves files empty and it still "finishes successfully").
     const std::string ext = lower(show(image.extension()));
-    const std::uint64_t need = space_needed(info->size, ext == ".rvz" || ext == ".wia" || ext == ".gcz");
+    const std::uint64_t need = space_for(*info, ext == ".rvz" || ext == ".wia" || ext == ".gcz");
     const auto room = place_with_room(places, need, "Unpacking " + name);
     if (!room) return std::unexpected(room.error());
     const fs::path discs = *room;
@@ -991,8 +1070,9 @@ std::expected<fs::path, std::string> unpack_disc_image(const Kit& kit, const std
     args.emplace_back("-o");
     args.push_back(show(staging));
     for (const char* a : {"-p", "DATA", "-q"}) args.emplace_back(a);
+    // A build tool (the default): it goes with the launcher, so a closed or
+    // killed launcher doesn't leave it writing a whole disc into the stage.
     Command command = tool(dolphin->exe, std::move(args), discs, *stage / "unpack.log");
-    command.build_tool = false;
     const auto said = [&] {
         const std::string last = std::string(trim(tail(command.out, 3)));
         return last.empty() ? std::string() : " Dolphin said: " + last;
@@ -1024,7 +1104,7 @@ std::expected<fs::path, std::string> unpack_disc_image(const Kit& kit, const std
                                    "Properties, Filesystem tab, right-click the disc, Extract Entire Disc) and choose that folder with "
                                    "\"Choose an extracted disc's folder\".");
     }
-    if (!same_input(*info, *input_identity, cancel)) {
+    if (!same_input(kit, *info, *input_identity, cancel)) {
         if (stopped(cancel)) return stopped_message();
         return std::unexpected("The disc image changed while it was being unpacked. Choose it again.");
     }
@@ -1103,6 +1183,115 @@ FolderHolds inside_folder(const Kit& kit, const fs::path& chosen) {
 
 }  // namespace
 
+fs::path split_image_whole(const fs::path& path) {
+    if (path.extension() != ".001" || !path.has_stem()) return {};
+    return path.parent_path() / path.stem();
+}
+
+bool is_split_image(const Kit& kit, const fs::path& path) {
+    if (kit.input == InputKind::Folder) return false;
+    const fs::path whole = split_image_whole(path);
+    if (whole.empty() || !whole.has_extension() || !is_file(path)) return false;
+    return (!kit.input_extensions.empty() && input_name_ok(kit, whole)) || has_extension(kit.disc_images, whole);
+}
+
+namespace {
+
+constexpr unsigned kMaxSplitParts = 999;
+
+// The parts .001, .002 ... of `whole` (the first as chosen), joined into
+// discs/joined-<key>/<whole's name> in the first of the disc places with room;
+// a join of the same parts (paths, sizes, times) already there is reused.
+std::expected<fs::path, std::string> join_split_image(const Kit& kit, const fs::path& first, const fs::path& whole,
+                                                      const std::atomic<bool>* cancel, PrepareProgress* progress) {
+    std::vector<ImageInfo> parts;
+    std::uint64_t total = 0;
+    std::string from = "qilin-join\n";
+    const auto part_path = [&](unsigned n) {
+        char suffix[8];
+        std::snprintf(suffix, sizeof suffix, ".%03u", n);
+        fs::path part = whole;
+        part += suffix;
+        return part;
+    };
+    for (unsigned n = 1; n <= kMaxSplitParts; ++n) {
+        const fs::path part = n == 1 ? first : part_path(n);
+        if (n > 1 && !is_file(part)) {
+            // A gap (.003 there, .002 not) is a set missing a part, not a shorter one.
+            if (n < kMaxSplitParts && is_file(part_path(n + 1)))
+                return std::unexpected(show(part.filename()) + " is missing from the split image: put every part beside " + show(first.filename()) +
+                                       " and choose it again.");
+            break;
+        }
+        const auto info = image_info(part);
+        if (!info) return std::unexpected(info.error());
+        if (info->size > UINT64_MAX - total) return std::unexpected("The parts of " + show(whole.filename()) + " are too large to join.");
+        total += info->size;
+        from += show(info->path) + "\n" + std::to_string(info->size) + "\n" + std::to_string(static_cast<long long>(info->time.time_since_epoch().count())) + "\n";
+        parts.push_back(*info);
+    }
+    begin_step(progress, PrepareProgress::Step::Joining, total);
+    const std::string name = show(whole.filename());
+    const std::string folder = "joined-" + sha256_hex(from).substr(0, 16);
+    const std::vector<fs::path> places = disc_places(kit, first);
+    for (const fs::path& place : places) {
+        const fs::path done = place / folder / whole.filename();
+        std::error_code ec;
+        const auto record = read_file(place / (folder + ".source.txt"), 1 << 20);
+        if (record && *record == from && fs::is_regular_file(long_path(done), ec) && fs::file_size(long_path(done), ec) == total && !ec)
+            return done;
+    }
+    const auto discs = place_with_room(places, space_needed(total, false), "Joining " + name);
+    if (!discs) return std::unexpected(discs.error());
+    const auto stage = extraction_stage(*discs);
+    if (!stage) return std::unexpected(stage.error());
+    RemoveStage cleanup{*stage};
+    const fs::path data = *stage / folder;
+    std::error_code ec;
+    fs::create_directory(long_path(data), ec);
+    if (ec) return std::unexpected("Can't make the folder " + show(data) + ": " + ec.message() + ".");
+    {
+        const fs::path staged = data / whole.filename();
+        std::ofstream out(long_path(staged), std::ios::binary);
+        if (!out) return std::unexpected("Can't write " + show(staged) + ".");
+        std::vector<char> buffer(std::size_t{4} << 20);
+        for (const ImageInfo& part : parts) {
+            std::ifstream in(long_path(part.path), std::ios::binary);
+            if (!in) return std::unexpected("Can't read " + show(part.path.filename()) + ".");
+            for (std::uint64_t left = part.size; left != 0;) {
+                if (stopped(cancel)) return stopped_message();
+                const auto n = static_cast<std::streamsize>(std::min<std::uint64_t>(left, buffer.size()));
+                if (!in.read(buffer.data(), n))
+                    return std::unexpected("Couldn't read all of " + show(part.path.filename()) + ": it ended early or a read failed.");
+                if (!out.write(buffer.data(), n)) return std::unexpected("Couldn't write " + name + " in " + show(*discs) + ": is the drive full?");
+                left -= static_cast<std::uint64_t>(n);
+                if (progress) progress->done += static_cast<std::uint64_t>(n);
+            }
+        }
+        out.close();
+        if (!out) return std::unexpected("Couldn't finish writing " + name + " in " + show(*discs) + ": is the drive full?");
+    }
+    for (const ImageInfo& part : parts)
+        if (!unchanged(part)) return std::unexpected(show(part.path.filename()) + " changed while the parts were being joined. Choose it again.");
+    if (progress) begin_step(progress, PrepareProgress::Step::Settling, total);
+    Settling settling = settle_on_disk(data, 0, cancel, progress ? &progress->done : nullptr);
+    cleanup.writing = std::move(settling.writing);
+    if (stopped(cancel)) return stopped_message();
+    if (!settling.failed.empty()) return std::unexpected("Couldn't finish writing " + name + " in " + show(*discs) + ": is the drive full?");
+    // Its note beside it, as an unpacked disc has: More finds it there, to move it or free its room.
+    const fs::path target = *discs / folder, marker = *discs / (folder + ".source.txt");
+    fs::remove(long_path(marker), ec);  // (a damaged one's)
+    remove_tree(target, ec);
+    move_into_place(data, target, cancel, ec);
+    if (ec && stopped(cancel)) return stopped_message();
+    if (ec) return std::unexpected("Can't move the joined " + name + " into " + show(target) + ": " + ec.message() + ".");
+    if (const auto written = write_file(marker, from); !written)
+        return std::unexpected("Can't record the joined image: " + written.error() + ".");
+    return target / whole.filename();
+}
+
+}  // namespace
+
 Prepared prepare_input(const Kit& kit, const fs::path& chosen, const std::optional<DolphinTool>& dolphin, bool frontend,
                        const std::atomic<bool>* cancel, PrepareProgress* progress) {
     const StayAwake awake;  // (an image takes minutes to read and unpack)
@@ -1128,6 +1317,19 @@ Prepared prepare_input(const Kit& kit, const fs::path& chosen, const std::option
         p.input = *folder;
         return p;
     }
+    // A split image's first part: its parts joined, then the whole taken as if chosen.
+    if (is_split_image(kit, chosen)) {
+        const auto joined = join_split_image(kit, chosen, split_image_whole(chosen), cancel, progress);
+        if (!joined) {
+            p.input.clear();
+            p.ok = false;
+            p.message = joined.error();
+            return p;
+        }
+        Prepared whole = prepare_input(kit, *joined, dolphin, frontend, cancel, progress);
+        whole.unpacked = true;
+        return whole;
+    }
     if (kit.extract_disc_images) {
         fs::path image = first_part(chosen);
         // (identify_images: identify has read it by now, so what is in the file counts, not its name.)
@@ -1146,6 +1348,7 @@ Prepared prepare_input(const Kit& kit, const fs::path& chosen, const std::option
             if (holds.game || holds.images.empty()) return p;
             image = holds.images.front();
         }
+        if (const std::string note = files_folder_note(kit); !note.empty()) return refuse(note);
         p.input.clear();
         const auto folder = extract_disc_image(kit, image, cancel, progress);
         if (!folder) {
@@ -1176,6 +1379,7 @@ Prepared prepare_input(const Kit& kit, const fs::path& chosen, const std::option
         }
         return p;
     }
+    if (const std::string note = files_folder_note(kit); !note.empty()) return refuse(note);
     p.input.clear();
     if (has_extension(kit.native_images, chosen)) {
         bool declined = false;

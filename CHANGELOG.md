@@ -31,6 +31,7 @@ New options that change how the game looks or plays are off, or neutral, until y
 - Plainly wrong words in the disc's German, French, Spanish and Italian texts (and a few English ones) are mended as they are read, but for `frame_rate = original`; the settings menu uses the game's own words.
 - The game's pause menu runs at 60 frames a second at most, whatever the frame rate in play: about 44% less work for the processor there than at 144.
 - A game started for the first time, with no settings yet, takes the computer's language.
+- The line that names the keys to begin with shows at the first start only, and while a controller is there that the game doesn't know.
 
 ### Added
 
@@ -51,6 +52,7 @@ New options that change how the game looks or plays are off, or neutral, until y
 - Display page: "Graphics card" chooses which one draws, where the computer has more than one (`graphics_card`; the best one unless you choose).
 - Controllers: the light can show Cooper's health, the triggers can rumble (Xbox One and later) or resist (DualSense), the D-pad can walk, worn sticks can be measured, and five more buttons can be assigned.
 - For developers: `--virtual-time`, `--dump-scene`, `--log-sounds`, `--dump-heard`, and `--play SECONDS`, with which visited scenes play themselves.
+- Display page: "Full screen at a multiple of 60 Hz" (`match_refresh`, off unless turned on) shows every picture for the same time at 30 and 60 frames a second, on a 144 Hz screen by switching it to 120 Hz.
 
 ### Fixed
 
@@ -60,6 +62,8 @@ New options that change how the game looks or plays are off, or neutral, until y
 - An older copy of a save that couldn't be put into the history at once is kept for the next time. A backup you renamed or copied is never deleted to make room, and one dated ahead of the clock no longer makes a new copy at every start, which pushed older backups out.
 - The settings file: edited by hand with the menu open it is taken up, notes behind values are read everywhere, and a folder for the save backups on a network drive or pasted with quotes works. On Windows, a file held open by another program for a moment as the game starts no longer means a whole run with the defaults.
 - "Save as profile" asks again after another page before it replaces one.
+- Changing a setting or moving the window no longer stops the picture for a moment on a slow disk.
+- Mac: saves and settings are on the drive itself, not still in its memory, when a power cut comes.
 
 #### Picture
 
@@ -71,6 +75,8 @@ New options that change how the game looks or plays are off, or neutral, until y
 - The storybook skipped while a message is up no longer turns over a black page, and with "Keep the health on the screen" the heart no longer flashes over a message as it opens.
 - Names of sound devices, screens and folders in letters other than Latin ones are drawn in the settings menu.
 - The limit the menu offers for G-Sync and FreeSync is right with frame generation on (it was twice too high), and the help says that such a limit shortens the delay.
+- FSR 1 sharpens the outermost row of the picture like the rest.
+- A pipeline cache damaged on the disk is made anew, where the graphics driver could crash over it at every start.
 
 #### Sound
 
@@ -91,6 +97,8 @@ New options that change how the game looks or plays are off, or neutral, until y
 - Pressing Start twice to skip a cutscene no longer opens the pause menu.
 - The right stick let go gently with a gun in hand is a blow, not a shot, above 30 frames a second too.
 - A key given to walking no longer does its function key's work too.
+- Opening the settings menu with Back and Start together no longer presses either of them in the game first. Pressed alone, they reach the game about a seventh of a second later.
+- The number pad's Enter works with Alt for full screen too.
 
 #### The game itself
 
@@ -113,6 +121,12 @@ New options that change how the game looks or plays are off, or neutral, until y
 - A disc image that is cut short is told as that.
 - Linux and macOS: crash reports and copies of the saves no longer carry your account's name, and closing the terminal's reader no longer ends the game. On Linux a speech server that doesn't answer no longer holds up closing.
 - With too little graphics or computer memory the game goes on where it ended before: large textures, vertices and pictures take slower ways, and effects, the render resolution and textures come back by themselves once there is room, also beside a large texture pack.
+- A graphics driver that hangs ends the game after half a minute, with the reason, where the window stood still for ever.
+- After a start that showed no picture, the next one leaves other programs' overlays and recorders out (Steam's, OBS's, RivaTuner's and others can keep the window black). `QILIN_VULKAN_LAYERS=off` does so at every start, `on` never; the log names those it finds.
+- FSR 3 and frame generation stay off, with the reason, on a graphics card whose limits are too small for them.
+- Android: a window that comes back a moment late after another app no longer ends the game.
+- Windows: closing the console window, or Ctrl+C in it, ends the game as its own close button does; and a crash inside the C library is told instead of ending the game without a word.
+- Windows: the game opens its files in folders deeper than 260 characters too, where Windows' long paths are switched on.
 
 #### Launcher
 
@@ -142,6 +156,7 @@ New options that change how the game looks or plays are off, or neutral, until y
 - Android: "Back up" keeps the goals, best times, settings profiles and your own keys too, and a backup that fails no longer costs the older one it was to replace.
 - Android: a game waiting in the background is no longer lost by the app's "Play" shortcut or its "ready to play" note, a copy or build that failed while you were away says why when you come back, a double tap on "Build game" no longer stops the build, and full storage, a drive pulled out or a file that is only online are said in your language.
 - Android: the game stays in landscape on a phone held upright, and leaving the app can't stop the game with "the window's surface was lost". A question on the screen is asked again after the device is turned or its theme changes, and "Stopping..." no longer waits for a cloud app that doesn't answer.
+- Android: a disc folder in a cloud app is waited for until its list of files is whole, where some files could be left out of the copy.
 
 #### Texture packs
 
@@ -161,6 +176,7 @@ New options that change how the game looks or plays are off, or neutral, until y
 - Windows: the wait for a frame's time takes about half the processor's work at 60 frames a second, for less heat and a longer battery life.
 - With frame generation, vsync and low latency on, one finished frame waits for the display instead of two where none was generated (many Linux and Android drivers).
 - Each graphics card keeps its own compiled pipelines, and the log names single missed pictures at 60 frames a second (it began at 42 ms).
+- Building the game takes less time: its files no longer read system headers they don't use.
 
 ### Known
 

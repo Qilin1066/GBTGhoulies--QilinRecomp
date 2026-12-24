@@ -1292,19 +1292,22 @@ void Cfg::run() {
     }
     imm_round();
     library_table_round();
-    {
-        // Declared entries nothing above found (no call, no pointer in a
-        // data section, no padding before them: a function right after
-        // another's ret, reached only through a table in a code section).
-        // Seeded last, so that one which is really a label of a function
-        // already found can't cut that function short: it is owned, and
-        // left for the caller to report.
+    // Declared entries nothing above found (no call, no pointer in a data
+    // section, no padding before them: a function right after another's ret,
+    // reached only through a table in a code section). Seeded last, so that
+    // one which is really a label of a function already found can't cut that
+    // function short: it is owned, and left for the caller to report.
+    // Returns whether any function was added.
+    auto seed_declared = [&] {
         std::vector<uint32_t> q;
         for (uint32_t e : declared_ | std::views::reverse)
             if (!funcs_.contains(e) && !owned_.contains(e) && xbe_.code_section_at(e)) q.push_back(e);
+        if (q.empty()) return false;
         known_.insert(q.begin(), q.end());
         run_queue(std::move(q), Origin::Reachable);
-    }
+        return true;
+    };
+    seed_declared();
 
     for (uint32_t s : strong_) evidence_.insert(s);
     evidence_.insert(declared_.begin(), declared_.end());
@@ -1375,6 +1378,13 @@ void Cfg::run() {
         // Fixpoint: candidates left behind by dropped seeds still cut real
         // functions short. Rebuild the boundaries from the surviving functions,
         // re-explore, absorb, validate; repeat until nothing changes.
+        //
+        // Or until a round ends in the state the one before it ended in: an
+        // immediate that points at data decoding as code is accepted by
+        // imm_round and dropped by validate again every round, so the steps
+        // report a change each time while the functions stay the same. Every
+        // round after that would repeat it, so the result is the same.
+        std::vector<uint32_t> last;
         for (int round = 0; round < 8; ++round) {
             const bool i = imm_round();
             const bool a = absorb_fragments();
@@ -1382,6 +1392,9 @@ void Cfg::run() {
             const bool l = drop_labels();
             const bool r = reexplore_all();
             if (!i && !a && !l && !r) break;
+            std::vector<uint32_t> state = settle_state();
+            if (state == last) break;
+            last = std::move(state);
         }
     };
     seed_gaps();
@@ -1390,6 +1403,10 @@ void Cfg::run() {
     // its gap (its bytes counted as owned while the gaps were seeded): seed
     // the gaps again over what survived, until that finds nothing.
     for (int pass = 0; pass < 4 && seed_gaps(); ++pass) settle();
+    // Or a declared entry: a weak seed at the jump table before one decoded
+    // on into it, and owned it until dropped as data (Hit & Run's USA
+    // release: the table at 0x229008, the entry at 0x229070).
+    for (int pass = 0; pass < 4 && seed_declared(); ++pass) settle();
     compute_gaps();
     if (!cfg_.library_tables.empty())
         for (auto& s : xbe_.sections) {
@@ -1404,6 +1421,30 @@ void Cfg::run() {
     for (uint32_t entry : cfg_.secondary_entries)
         if (owned_.contains(entry) && !funcs_.contains(entry) && !eh_roots_.contains(entry))
             table_labels_.insert(entry);
+}
+
+// Everything the next settling round decides from, flattened: each
+// function's entry, origin, round, instructions, calls and tails (the rest
+// of it follows from those), then the sets that seed or bound exploration.
+// Each part is preceded by its size, so different states never flatten
+// alike.
+std::vector<uint32_t> Cfg::settle_state() const {
+    std::vector<uint32_t> v;
+    v.reserve(owned_.size() + 8 * funcs_.size() + known_.size() + cand_.size() + evidence_.size() + imm_seeds_.size());
+    const auto put = [&](const auto& part) {
+        v.push_back(uint32_t(std::ranges::size(part)));
+        v.insert(v.end(), std::ranges::begin(part), std::ranges::end(part));
+    };
+    v.push_back(uint32_t(funcs_.size()));
+    for (const auto& [start, fn] : funcs_) {
+        v.push_back(start);
+        v.push_back(uint32_t(fn.origin) << 8 | fn.round);
+        put(fn.insns);
+        put(fn.calls);
+        put(fn.tails);
+    }
+    for (const auto* s : {&known_, &cand_, &evidence_, &imm_seeds_, &evicted_for_, &dptr_, &unprovable_}) put(*s);
+    return v;
 }
 
 // Re-explore every function with boundaries taken only from the functions

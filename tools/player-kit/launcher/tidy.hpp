@@ -13,7 +13,9 @@
 // Nothing else is touched: no file outside these, none through a link.
 #pragma once
 
+#include <chrono>
 #include <filesystem>
+#include <string_view>
 #include <string>
 #include <vector>
 
@@ -27,6 +29,14 @@ struct Tidied {
 };
 
 Tidied tidy_folder(const Kit& kit);
+// A scratch folder an earlier launcher left (killed, or the power gone, before it removed it):
+// removed with everything in it if nothing in it was written for `idle` (so another launcher's,
+// still at work, is left alone) and nothing in it is a link or a junction (never followed out of
+// it). True if it went.
+bool remove_stale_folder(const std::filesystem::path& folder, std::chrono::seconds idle);
+// Every entry of `parent` whose name starts with `prefix` that remove_stale_folder takes (folders) or,
+// for files, that is a regular file not written for `idle`: how many went.
+size_t sweep_stale(const std::filesystem::path& parent, std::string_view prefix, std::chrono::seconds idle, bool files);
 // A download with several games: its folder once, then each game's leftovers.
 Tidied tidy_folder(const std::vector<Kit>& kits);
 

@@ -87,16 +87,49 @@ jobs:
           name: ${{ env.PACKAGE }}-${{ env.VERSION }}-windows-x64
           path: ${{ env.PACKAGE }}-${{ env.VERSION }}-windows-x64.zip
           retention-days: 14
+
+  # The unpacked download on Windows itself: the recompiler starts, and the
+  # bundled compiler builds and links a stand-in for the game that starts.
+  check:
+    needs: package
+    runs-on: avrea-windows-2025-8-vcpu
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ${{ env.PACKAGE }}-*-windows-x64
+          merge-multiple: true
+      - name: Smoke test (the unpacked download)
+        shell: bash
+        run: |
+          set -- "$PACKAGE"-*-windows-x64.zip
+          [ $# = 1 ] && [ -f "$1" ] || { echo "expected one $PACKAGE zip, found: $*" >&2; exit 1; }
+          tools/player-kit/smoke-windows.sh "$1"
+
+  # On a version tag: attached to its release, after the check.
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [package, check]
+    runs-on: avrea-ubuntu-24.04-2-vcpu
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ${{ env.PACKAGE }}-*-windows-x64
+          merge-multiple: true
       # The release may already be there (the Linux or macOS download's
       # workflow made it), or be made by one of them at the same moment:
       # upload if it exists, else create it, and once more after a pause if
       # that lost the race.
       - name: Attach to the release
-        if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
+          VERSION="${GITHUB_REF_NAME#v}"
           zip="$PACKAGE-$VERSION-windows-x64.zip"
+          test -f "$zip" || exit 1
           attach() {
             if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
               gh release upload "$GITHUB_REF_NAME" "$zip" --clobber

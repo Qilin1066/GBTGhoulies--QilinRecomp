@@ -925,7 +925,7 @@ void kf_lower_irql(rt::Context& c) {
     if (to > irql(c)) rt::trap(0, "KfLowerIrql: raising the IRQL (a bug check on the Xbox)");
     set_irql(c, to);
     ret(c, c.eax, 0);
-    if (to < kDispatchLevel && rt::g_preempt.load(std::memory_order_relaxed)) rt::preempt();
+    if (to < kDispatchLevel && rt::g_preempt.load()) rt::preempt();
 }
 // KIRQL KeRaiseIrqlToDpcLevel(VOID) (129)
 void ke_raise_irql_to_dpc_level(rt::Context& c) {

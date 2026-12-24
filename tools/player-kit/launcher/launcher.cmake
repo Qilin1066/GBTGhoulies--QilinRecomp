@@ -59,6 +59,9 @@ qilin_launcher_target(qilin_launcher_test)
 foreach(part IN ITEMS json version kit ios words)
     add_test(NAME qilin_launcher_${part}_test COMMAND qilin_launcher_test ${part})
 endforeach()
+# The track sheet cases every reader of a .cue or .gdi is held to (disc_sheet.hpp; the Android
+# app's test reads the same file).
+add_test(NAME qilin_launcher_sheet_test COMMAND qilin_launcher_test sheet ${QILIN_LAUNCHER_DIR}/disc_sheet_vectors.txt)
 
 # The build engine, process handling, input check and updates, on every
 # desktop system: what the system provides is platform_win.cpp,
@@ -71,14 +74,16 @@ else()
 endif()
 add_library(qilin_launcher_core STATIC ${QILIN_LAUNCHER_DIR}/kit.cpp ${QILIN_LAUNCHER_DIR}/input.cpp ${QILIN_LAUNCHER_DIR}/build.cpp
                                        ${QILIN_LAUNCHER_DIR}/disc_image.cpp ${QILIN_LAUNCHER_DIR}/dolphin_fetch.cpp
-                                       ${QILIN_LAUNCHER_DIR}/crash_report.cpp ${QILIN_LAUNCHER_DIR}/extras.cpp
+                                       ${QILIN_LAUNCHER_DIR}/crash_report.cpp ${QILIN_LAUNCHER_DIR}/extras.cpp ${QILIN_LAUNCHER_DIR}/files_folder.cpp
                                        ${QILIN_LAUNCHER_DIR}/update.cpp ${QILIN_LAUNCHER_DIR}/tidy.cpp
                                        ${QILIN_LAUNCHER_DIR}/own_crash.cpp
                                        ${QILIN_LAUNCHER_DIR}/platform_${qilin_launcher_system}.cpp
                                        ${QILIN_LAUNCHER_DIR}/process_${qilin_launcher_system}.cpp
                                        ${QILIN_LAUNCHER_DIR}/shortcut_${qilin_launcher_system}.cpp)
 target_include_directories(qilin_launcher_core PUBLIC ${QILIN_LAUNCHER_DIR})
-target_compile_definitions(qilin_launcher_core PRIVATE QILIN_LAUNCHER_VERSION="${QILIN_LAUNCHER_VERSION}")
+# PUBLIC: every target built on the core (the program, its tests) has the same number,
+# and the build test checks build.log and the crash report carry it (not "unknown").
+target_compile_definitions(qilin_launcher_core PUBLIC QILIN_LAUNCHER_VERSION="${QILIN_LAUNCHER_VERSION}")
 if(WIN32)
     target_link_libraries(qilin_launcher_core PUBLIC winhttp ole32 uuid shell32)
     # The 7z decoder of the LZMA SDK (public domain: the C folder of 7-Zip

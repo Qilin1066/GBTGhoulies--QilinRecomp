@@ -75,6 +75,7 @@ std::wstring quote_argument(std::wstring_view arg) {
 }
 
 Command for_system(Command command) { return command; }
+Command for_build(Command command) { return command; }
 
 std::string describe_command(const Command& command) {
     std::string text = narrow(quote_argument(command.exe.filename().wstring()));
@@ -86,7 +87,28 @@ std::string describe_exit(unsigned long code) {
     if (code <= 0xFFFF) return "exit code " + std::to_string(code);
     char text[32];
     std::snprintf(text, sizeof text, "exit code 0x%08lX", code);
-    return text;
+    // What Windows ended it for, in words: the bare NTSTATUS told the player nothing.
+    const char* why = nullptr;
+    switch (code) {
+        case 0xC0000005ul: why = "it read or wrote memory it doesn't own (an access violation)"; break;
+        case 0xC000001Dul: why = "an instruction this processor doesn't have (an illegal instruction)"; break;
+        case 0xC0000096ul: why = "a privileged instruction"; break;
+        case 0xC00000FDul: why = "its stack overflowed"; break;
+        case 0xC0000374ul: why = "its memory heap was corrupted"; break;
+        case 0xC0000409ul: why = "it stopped itself on a failed check (a stack buffer overrun or fail-fast)"; break;
+        case 0xC0000135ul: why = "a DLL it needs is missing"; break;
+        case 0xC0000139ul: why = "a DLL it needs is a different version"; break;
+        case 0xC0000142ul: why = "a DLL it needs failed to start"; break;
+        case 0xC000013Aul: why = "it was closed with Ctrl+C or Ctrl+Break"; break;
+        case 0xC0000017ul:
+        case 0xC000012Dul: why = "the computer ran out of memory"; break;
+        case 0xC0000094ul: why = "an integer division by zero"; break;
+        case 0x40010004ul: why = "it was ended because Windows was shutting down or the user signed out"; break;
+        case 0xC000007Bul: why = "it or a DLL it needs is for another processor, or damaged"; break;
+        case 0xC0000006ul: why = "its files couldn't be read from the drive"; break;
+        default: break;
+    }
+    return why ? std::string(text) + ": " + why : std::string(text);
 }
 
 namespace {
@@ -112,7 +134,11 @@ std::expected<HANDLE, std::string> make_build_job() {
     Handle job(CreateJobObjectW(nullptr, nullptr));
     if (!job.h) return std::unexpected("can't make the build's job object: " + system_message(GetLastError()));
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
-    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    // DIE_ON_UNHANDLED_EXCEPTION: a tool that crashes (a compiler out of memory, a damaged
+    // download's recompiler) ends with its exception code at once. Without it, Windows Error
+    // Reporting could hold the crashed process open behind a "stopped working" dialog that
+    // nobody sees (the tools have no window), and the build waited on it for good.
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
     if (!SetInformationJobObject(job.h, JobObjectExtendedLimitInformation, &limits, sizeof limits))
         return std::unexpected("can't configure the build's job object: " + system_message(GetLastError()));
     return job.release();
@@ -244,7 +270,9 @@ std::expected<Process, std::string> Process::start(const Command& command) {
     PROCESS_INFORMATION pi{};
     const auto exe = command.exe.native().size() >= MAX_PATH ? long_path(command.exe) : command.exe;
     auto cwd = command.cwd.native();
-    if (cwd.size() >= MAX_PATH) {
+    // A working directory holds MAX_PATH - 2 characters (Windows adds its own backslash): one of
+    // 259 passed here, then failed with only "The directory name is invalid".
+    if (cwd.size() >= MAX_PATH - 1) {
         // The process's working directory must fit the legacy limit. Use the
         // filesystem's existing short spelling where one is available.
         wchar_t buffer[MAX_PATH + 8];
@@ -254,11 +282,11 @@ std::expected<Process, std::string> Process::start(const Command& command) {
             if (short_cwd.starts_with(L"\\\\?\\UNC\\")) short_cwd.replace(0, 8, L"\\\\");
             else if (short_cwd.starts_with(L"\\\\?\\") && short_cwd.size() >= 7 && short_cwd[5] == L':')
                 short_cwd.erase(0, 4);
-            if (short_cwd.size() < MAX_PATH) cwd = std::move(short_cwd);
+            if (short_cwd.size() < MAX_PATH - 1) cwd = std::move(short_cwd);
         }
         // No short spelling (8.3 names are off on many drives): Windows would say only
         // "The directory name is invalid".
-        if (cwd.size() >= MAX_PATH)
+        if (cwd.size() >= MAX_PATH - 1)
             return std::unexpected("can't start " + narrow(command.exe.filename().wstring()) + ": its folder's path is longer than Windows allows (" +
                                    std::to_string(cwd.size()) + " characters): move the download to a folder with a shorter path, such as C:\\Games");
     }
@@ -322,6 +350,10 @@ void Process::close() {
         CloseHandle(std::exchange(job_, nullptr));
     }
     if (handle_) CloseHandle(std::exchange(handle_, nullptr));
+}
+
+void Process::wait_a_little() {
+    if (handle_) WaitForSingleObject(handle_, 50);
 }
 
 bool Process::running() { return handle_ && WaitForSingleObject(handle_, 0) == WAIT_TIMEOUT; }

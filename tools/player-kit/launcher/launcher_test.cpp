@@ -3,6 +3,7 @@
 // Apple's tools (ios_text.hpp). No network, no game data.
 //
 //   qilin_launcher_test json | version | kit | ios | words
+//   qilin_launcher_test sheet <disc_sheet_vectors.txt>   the shared track sheet cases
 #include <cmath>
 #include <clocale>
 #include <cstdio>
@@ -15,9 +16,11 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "desktop_text.hpp"
 #include "download_tries.hpp"
+#include "disc_sheet.hpp"
 #include "hash.hpp"
 #include "ios_text.hpp"
 #include "json.hpp"
@@ -38,6 +41,11 @@ void check(bool ok, const char* what, int line) {
     ++failures;
 }
 #define CHECK(x) check((x), #x, __LINE__)
+
+// A .cue's FILE line made a whole sheet: one data track in that file.
+std::string one_track(std::string_view file_line) {
+    return std::string(file_line) + "  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n";
+}
 
 #include "cross_repo_regressions.inc"
 
@@ -394,6 +402,10 @@ void test_kit() {
     CHECK(translocated_app("/private/var/folders/x/T/AppTranslocation/1-2/d/Toy.app") && !translocated_app("/Applications/Toy.app"));
     CHECK(app_on_disk_image("/Volumes/Toy/Toy.app") && !app_on_disk_image("/Applications/Toy.app"));
     CHECK(steam_libraries("/home/p/.local/share/Steam/ubuntu12_32/steam-runtime/lib:/usr/lib") && !steam_libraries("/nix/store/x/lib") && !steam_libraries(""));
+    CHECK(loader_variable("LD_LIBRARY_PATH=/app/lib") && loader_variable("LD_PRELOAD=") && !loader_variable("LD_LIBRARY_PATHS=x") &&
+          !loader_variable("SYSTEM_LD_LIBRARY_PATH=/x") && !loader_variable("PATH=/usr/bin:LD_PRELOAD=x"));
+    CHECK(zig_cache_folder("/told", "/xdg", "/home/p") == "/told" && zig_cache_folder("", "/xdg", "/home/p") == "/xdg/zig" &&
+          zig_cache_folder("", "", "/home/p") == "/home/p/.cache/zig" && zig_cache_folder("", "", "").empty());
     // game.txt's repo (update.cpp): owner/name only, nothing that changes the address.
     CHECK(github_repo("Qilin1066/ToyCommander--QilinRecomp"));
     CHECK(github_repo("a/b.c_d-e"));
@@ -735,12 +747,14 @@ void test_ios() {
     const char* cue =
         "FILE \"Toy Commander (USA) (Track 01).bin\" BINARY\r\n  TRACK 01 MODE1/2352\r\n    INDEX 01 00:00:00\r\n"
         "FILE \"Toy Commander (USA) (Track 02).bin\" BINARY\r\n  TRACK 02 AUDIO\r\n    INDEX 00 00:00:00\r\n    INDEX 01 00:02:00\r\n"
-        "REM HIGH-DENSITY AREA\r\nFILE \"Toy Commander (USA) (Track 03).bin\" BINARY\r\n  TRACK 03 MODE1/2352\r\n";
+        "REM HIGH-DENSITY AREA\r\nFILE \"Toy Commander (USA) (Track 03).bin\" BINARY\r\n  TRACK 03 MODE1/2352\r\n    INDEX 01 00:00:00\r\n";
     const auto cue_files = disc_files("Toy Commander (USA).cue", cue);
     CHECK(cue_files && cue_files->size() == 4);
     CHECK(cue_files && cue_files->size() == 4 && (*cue_files)[0] == "Toy Commander (USA).cue" &&
           (*cue_files)[1] == "Toy Commander (USA) (Track 01).bin" && (*cue_files)[3] == "Toy Commander (USA) (Track 03).bin");
-    const auto plain = disc_files("/discs/game.CUE", "file track 01.bin BINARY\nFILE track02.bin BINARY\nFILE track02.bin BINARY\n");
+    const auto plain = disc_files("/discs/game.CUE", "file track 01.bin BINARY\ntrack 01 mode1/2352\nindex 01 00:00:00\n"
+                                                     "FILE track02.bin BINARY\nTRACK 02 AUDIO\nINDEX 01 00:00:00\n"
+                                                     "FILE track02.bin BINARY\nTRACK 03 AUDIO\nINDEX 01 00:01:00\n");
     CHECK(plain && plain->size() == 3 && (*plain)[0] == "game.CUE" && (*plain)[1] == "track 01.bin" && (*plain)[2] == "track02.bin");
     const char* gdi = "3\r\n1 0 4 2352 track01.bin 0\r\n2 756 0 2352 \"track 02.raw\" 0\r\n3 45000 4 2352 track 03.bin 0\r\n";
     const auto gdi_files = disc_files("disc.gdi", gdi);
@@ -757,6 +771,14 @@ void test_ios() {
     CHECK(!disc_files("disc.cue", "FILE track.bin BINARY\nREM malformed" + std::string(1, '\0')));
     CHECK(disc_files("disc.gdi", "1\n1\t0 4 2048 \"track one.bin\" 4294967296\n").has_value());
     CHECK(!disc_files("disc.cue", "REM nothing\n").has_value());
+    // Lines ended by a CR alone (a classic Mac sheet), as by LF or CRLF.
+    {
+        const auto mac_cue = disc_files("disc.cue", "FILE \"a.bin\" BINARY\r  TRACK 01 MODE1/2352\r    INDEX 01 00:00:00\r"
+                                                    "FILE \"b.bin\" BINARY\r  TRACK 02 AUDIO\r    INDEX 01 00:00:00\r");
+        CHECK(mac_cue && mac_cue->size() == 3 && (*mac_cue)[1] == "a.bin" && (*mac_cue)[2] == "b.bin");
+        const auto mac_gdi = disc_files("disc.gdi", "2\r1 0 4 2352 a.bin 0\r2 600 0 2352 b.bin 0\r");
+        CHECK(mac_gdi && mac_gdi->size() == 3 && (*mac_gdi)[2] == "b.bin");
+    }
     // A track name that isn't UTF-8 (a legacy code page's byte): an error, not an exception.
     {
         bool threw = false;
@@ -769,11 +791,14 @@ void test_ios() {
         CHECK(!threw && !legacy.has_value());
     }
     CHECK(!disc_files("disc.cue", "FILE \"track.bin\"BINARY\n").has_value());
-    const auto windows_path = disc_files("disc.cue", "FILE Tracks\\Track One.bin BINARY\n");
+    const auto windows_path = disc_files("disc.cue", one_track("FILE Tracks\\Track One.bin BINARY\n"));
     CHECK(windows_path && *windows_path == (std::vector<std::string>{"disc.cue", "Tracks/Track One.bin"}));
-    CHECK(!disc_files("disc.cue", "FILE \"../elsewhere.bin\" BINARY\n").has_value());
-    CHECK(!disc_files("disc.cue", "FILE \"/etc/passwd\" BINARY\n").has_value());
-    CHECK(!disc_files("disc.cue", "FILE \"C:\\\\x.bin\" BINARY\n").has_value());
+    CHECK(!disc_files("disc.cue", one_track("FILE \"../elsewhere.bin\" BINARY\n")).has_value());
+    CHECK(!disc_files("disc.cue", one_track("FILE \"/etc/passwd\" BINARY\n")).has_value());
+    CHECK(!disc_files("disc.cue", one_track("FILE \"C:\\\\x.bin\" BINARY\n")).has_value());
+    // The same sheet read the local way keeps the folder above (the disc reader finds it there).
+    const auto above = disc_files("disc.cue", one_track("FILE \"../elsewhere.bin\" BINARY\n"), DiscFileMode::local_paths);
+    CHECK(above && above->size() == 2 && (*above)[1] == "../elsewhere.bin");
     const auto chd = disc_files("Toy Racer.chd", "");
     CHECK(chd && chd->size() == 1 && (*chd)[0] == "Toy Racer.chd");
 
@@ -997,7 +1022,7 @@ void test_words() {
     // a text's letters in runs: one by one, MSVC's regex ran out of stack.)
     static const std::regex shown("(?:\\b(?:Button|SmallButton|big_button|same_line_if_fits|Checkbox|SeparatorText|SetTooltip|wrapped|quiet)\\(|"
                                   "\\bcoloured\\(k[A-Za-z]+, |\\bTextColored\\(g_quiet, |\\b(?:state|notice|failure|crash_message|more_notice_|update_message_|scan_notice_) = |[?:] )"
-                                  "\"([^\"\\\\]*(?:\\\\.[^\"\\\\]*)*)\"[),; ]");
+                                  "\"([^\"\\\\\n]*(?:\\\\.[^\"\\\\\n]*)*)\"[),; ]");  // (on one line: a quote taken for an opening one ran on for pages, and out of stack)
     std::size_t texts = 0;
     for (std::sregex_iterator it(window.begin(), window.end(), shown), end; it != end; ++it) {
         const std::string text = (*it)[1].str();
@@ -1143,6 +1168,96 @@ void test_read_aloud() {
     CHECK(said.size() == 1 && !said[0].now && said[0].text.starts_with("20%"));
 }
 
+// ---- The shared track sheet cases (disc_sheet_vectors.txt; the Android app's test reads them too) ----
+
+// A case's field as bytes: \n \r \t \\ and \xHH.
+std::string unescape(std::string_view text) {
+    std::string out;
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        if (text[i] != '\\' || i + 1 == text.size()) {
+            out += text[i];
+            continue;
+        }
+        const char e = text[++i];
+        if (e == 'n') out += '\n';
+        else if (e == 'r') out += '\r';
+        else if (e == 't') out += '\t';
+        else if (e == 'x' && i + 2 < text.size()) {
+            const auto hex = [](char c) { return c <= '9' ? c - '0' : (c | 0x20) - 'a' + 10; };
+            out += static_cast<char>(hex(text[i + 1]) * 16 + hex(text[i + 2]));
+            i += 2;
+        } else {
+            out += e;
+        }
+    }
+    return out;
+}
+
+std::vector<std::string> split(std::string_view text, char separator) {
+    std::vector<std::string> out;
+    for (std::size_t start = 0;;) {
+        const std::size_t end = text.find(separator, start);
+        out.emplace_back(text.substr(start, end == std::string_view::npos ? std::string_view::npos : end - start));
+        if (end == std::string_view::npos) return out;
+        start = end + 1;
+    }
+}
+
+// "!" for a refusal, else the files (and before them "<tracks>:" for the parse), joined by '|'.
+std::string shown(const std::vector<std::string>& files) {
+    std::string out;
+    for (const std::string& f : files) out += (out.empty() ? "" : "|") + f;
+    return out;
+}
+
+std::string expected_files(std::string_view field) {
+    std::vector<std::string> files;
+    for (const std::string& f : split(field, '|')) files.push_back(unescape(f));
+    return shown(files);
+}
+
+void test_sheet(const char* vectors) {
+    std::ifstream in(vectors ? vectors : "", std::ios::binary);
+    CHECK(in.good());
+    std::string line;
+    int cases = 0;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty() || line[0] == '#') continue;
+        const auto fields = split(line, '\t');
+        if (fields.size() != 5 || (fields[0] != "cue" && fields[0] != "gdi")) {
+            std::printf("FAILED: a malformed case: %s\n", line.c_str());
+            ++failures;
+            continue;
+        }
+        ++cases;
+        const bool gdi = fields[0] == "gdi";
+        const std::string sheet = unescape(fields[3]);
+        const auto parsed = qilin::disc_sheet::parse(sheet, gdi ? qilin::disc_sheet::Kind::gdi : qilin::disc_sheet::Kind::cue);
+        const std::string got_parse = parsed ? std::to_string(parsed->tracks.size()) + ":" + shown(parsed->files) : "!";
+        std::string want_parse = fields[1];
+        if (want_parse != "!") {
+            const auto colon = want_parse.find(':');
+            want_parse = want_parse.substr(0, colon + 1) + expected_files(std::string_view(want_parse).substr(colon + 1));
+        }
+        if (got_parse != want_parse) {
+            std::printf("FAILED: %s (%s): read as %s%s%s\n", fields[4].c_str(), fields[0].c_str(), got_parse.c_str(),
+                        parsed ? "" : ", ", parsed ? "" : parsed.error().c_str());
+            ++failures;
+        }
+        const auto copied = disc_files(gdi ? "disc.gdi" : "disc.cue", sheet);
+        std::string got_copy = "!";
+        if (copied) got_copy = shown(std::vector<std::string>(copied->begin() + 1, copied->end()));
+        const std::string want_copy = fields[2] == "!" ? "!" : fields[2] == "=" && parsed ? shown(parsed->files) : expected_files(fields[2]);
+        if (got_copy != want_copy) {
+            std::printf("FAILED: %s (%s): copied as %s%s%s\n", fields[4].c_str(), fields[0].c_str(), got_copy.c_str(),
+                        copied ? "" : ", ", copied ? "" : copied.error().c_str());
+            ++failures;
+        }
+    }
+    CHECK(cases >= 50);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1152,6 +1267,7 @@ int main(int argc, char** argv) {
     if (which.empty() || which == "kit") test_kit();
     if (which.empty() || which == "ios") test_ios();
     if (which.empty() || which == "words") test_words(), test_read_aloud();
+    if (which == "sheet") test_sheet(argc > 2 ? argv[2] : nullptr);
     if (failures) {
         std::printf("%d failed\n", failures);
         return 1;

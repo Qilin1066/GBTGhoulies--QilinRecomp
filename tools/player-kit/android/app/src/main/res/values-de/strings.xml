@@ -46,6 +46,7 @@
     <string name="no_room">Dafür werden %1$d MB freier Platz auf „%3$s“ gebraucht, frei sind dort %2$d MB. Schaffe Platz und versuche es noch einmal.</string>
     <string name="step_failed">%1$s ist fehlgeschlagen (%2$d). Mehr steht im Fehlerprotokoll.</string>
     <string name="folder_unreadable">Android kann diesen Ordner nicht lesen. Wähle ihn noch einmal oder kopiere ihn erst in den Gerätespeicher.</string>
+    <string name="folder_loading">Die App, in der dieser Ordner liegt, lädt die Liste seiner Dateien noch. Prüfe die Verbindung oder kopiere den Ordner erst in den Gerätespeicher.</string>
     <string name="no_disc_in_folder">Hier gibt es keine default.xbe. Wähle dein Xbox-Disc-Image oder den Ordner, in den du die Disc entpackt hast: Er enthält default.xbe und die Ordner bundles, demand und xwavebank.</string>
     <string name="folder_has_image">Dieser Ordner enthält das Disc-Image %1$s, nicht die entpackte Disc. Geh zurück und nutze „Disc-Image wählen“.</string>
     <string name="several_discs">In diesem Ordner liegt mehr als eine entpackte Disc. Wähle den Ordner mit diesem Spiel.</string>

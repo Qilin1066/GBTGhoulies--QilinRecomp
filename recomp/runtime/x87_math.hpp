@@ -17,7 +17,9 @@
 #pragma once
 
 #include <bit>
+#if !defined(QILIN_SLIM)  // (guest.hpp)
 #include <cmath>
+#endif
 #include <cstdint>
 #include <initializer_list>
 
@@ -39,6 +41,36 @@
 #ifndef QILIN_XM_FALLBACK
 #define QILIN_XM_FALLBACK(fn)
 #endif
+
+// The C library's maths, by the names it has there. GCC and Clang know them as
+// builtins, which are the same functions, or the instruction where there is
+// one, without <cmath> (a good part of a small lifted file's compile time).
+namespace qilin::rt::hm {
+#if defined(__GNUC__)
+#define QILIN_HM [[gnu::always_inline]] inline
+QILIN_HM double fabs(double x) { return __builtin_fabs(x); }
+QILIN_HM double fma(double x, double y, double z) { return __builtin_fma(x, y, z); }
+QILIN_HM double sqrt(double x) { return __builtin_sqrt(x); }
+QILIN_HM float sqrt(float x) { return __builtin_sqrtf(x); }
+QILIN_HM double floor(double x) { return __builtin_floor(x); }
+QILIN_HM double ceil(double x) { return __builtin_ceil(x); }
+QILIN_HM double trunc(double x) { return __builtin_trunc(x); }
+QILIN_HM double nearbyint(double x) { return __builtin_nearbyint(x); }
+QILIN_HM float nearbyint(float x) { return __builtin_nearbyintf(x); }
+QILIN_HM double nextafter(double x, double to) { return __builtin_nextafter(x, to); }
+QILIN_HM float nextafter(float x, float to) { return __builtin_nextafterf(x, to); }
+QILIN_HM double ldexp(double x, int n) { return __builtin_ldexp(x, n); }
+QILIN_HM double fmod(double x, double y) { return __builtin_fmod(x, y); }
+QILIN_HM long long llround(double x) { return __builtin_llround(x); }
+QILIN_HM double copysign(double x, double y) { return __builtin_copysign(x, y); }
+QILIN_HM bool signbit(double x) { return __builtin_signbit(x) != 0; }
+QILIN_HM bool isinf(double x) { return __builtin_isinf(x) != 0; }
+#undef QILIN_HM
+#else
+using std::fabs, std::fma, std::sqrt, std::floor, std::ceil, std::trunc, std::nearbyint, std::nextafter, std::ldexp, std::fmod, std::llround,
+    std::copysign, std::signbit, std::isinf;
+#endif
+}  // namespace qilin::rt::hm
 
 namespace qilin::rt::xm {
 
@@ -66,7 +98,7 @@ inline void split(double a, double& h, double& l) {  // Veltkamp: a = h + l, 26 
 inline dd two_prod(double a, double b) {
     const double p = a * b;
 #if defined(__FMA__) || defined(__ARM_FEATURE_FMA)
-    return {p, std::fma(a, b, -p)};
+    return {p, hm::fma(a, b, -p)};
 #else
     double ah, al, bh, bl;
     split(a, ah, al);
@@ -106,7 +138,7 @@ inline dd div(dd a, dd b) {
 }
 inline dd div(dd a, double b) { return div(a, dd{b, 0.0}); }
 inline dd sqrt(dd a) {  // a > 0: one Newton step from the IEEE square root, which is correctly rounded everywhere
-    const double s = std::sqrt(a.hi);
+    const double s = hm::sqrt(a.hi);
     const dd r = sub(a, two_prod(s, s));
     return fast_two_sum(s, r.hi / (2.0 * s));
 }
@@ -616,7 +648,7 @@ inline dd expm1_fast_kernel(dd s) {
 // When n == 1024 the value is halved (and then rounded and doubled by the caller).
 template <dd (*Kernel)(dd)>
 inline dd exp2m1_dd(double x, bool& halved) {
-    const double k = std::nearbyint(x * 32.0);  // x * 32 is exact
+    const double k = hm::nearbyint(x * 32.0);  // x * 32 is exact
     const double r = x - k * 0x1p-5;           // exact (Sterbenz, or k == 0)
     const int ki = int(k);
     const int n = ki >> 5, j = ki & 31;        // floor division: n = floor(k / 32)

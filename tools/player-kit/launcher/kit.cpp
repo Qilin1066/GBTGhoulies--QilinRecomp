@@ -21,6 +21,7 @@
 #include <io.h>
 #include <process.h>
 #else
+#include <fcntl.h>
 #include <unistd.h>
 #endif
 #include <system_error>
@@ -169,6 +170,14 @@ std::expected<Kit, std::string> make_kit(const fs::path& launcher, const Layout&
         return it == k.about.end() ? std::string(fallback) : it->second;
     };
     k.game = get("game");
+    // save_env: the game's own variable for its data folder, which it reads before QILIN_SAVE_DIR
+    // (Beat the Beat's BEATTHEBEAT_SAVE_DIR). Set, it is the launcher's folder too: before, the
+    // launcher kept its disc choice and build in the default folder while the game played (and
+    // saved) in the other, so a build was never found ready.
+    k.save_env = trim(get("save_env"));
+    if (!k.save_env.empty() &&
+        (!k.save_env.ends_with("_SAVE_DIR") || k.save_env.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") != std::string::npos))
+        return bad("says save_env = " + k.save_env + " (an environment variable's name ending in _SAVE_DIR)");
     k.title = get("title");
     k.exe = get("exe");
     k.boot = get("boot");
@@ -211,8 +220,17 @@ std::expected<Kit, std::string> make_kit(const fs::path& launcher, const Layout&
                                               {"crash_report", false, &k.crash_report},
                                               {"identify_images", false, &k.identify_images},
                                               {"saves_commands", false, &k.saves_commands},
+                                              {"restarts", false, &k.restarts},
                                               {"ios", true, &k.ios}})
         if (!flag(key, fallback, *into)) return bad("says " + std::string(key) + " = " + get(key) + " (0 or 1)");
+    k.companion = portable_relative_path(get("companion"));
+    k.companion_label = get("companion_label");
+    if (k.companion.empty() != k.companion_label.empty()) return bad("has one of companion and companion_label (both or neither)");
+    if (!k.companion.empty() && (!inside_relative(k.companion) || !k.companion.ends_with(".ps1")))
+        return bad("says companion = " + k.companion + " (a .ps1 file inside kit/)");
+    k.texture_packs = portable_relative_path(get("texture_packs"));
+    if (!k.texture_packs.empty() && !inside_relative(k.texture_packs))
+        return bad("says texture_packs = " + k.texture_packs + " (a folder inside the game's data folder)");
     k.crash_captures = portable_relative_path(get("crash_captures"));
     if (!k.crash_captures.empty() && !inside_relative(k.crash_captures))
         return bad("says crash_captures = " + k.crash_captures + " (a folder inside the game's data folder)");
@@ -293,6 +311,9 @@ std::expected<Kit, std::string> make_kit(const fs::path& launcher, const Layout&
     // input_inside (input = folder or either): what the game folder holds, so a choice of something
     // inside it (the disc's sys folder, its sys/main.dol) is taken for the folder (input_folder_for).
     k.input_inside = list("input_inside");
+    k.input_parent = get("input_parent");
+    if (!k.input_parent.empty() && (k.input != InputKind::Folder || !portable_plain_name(k.input_parent)))
+        return bad("says input_parent = " + k.input_parent + " (one folder's name, with input = folder)");
     if (!trim(get("input_inside")).empty()) {
         if (k.input == InputKind::File) return bad("has input_inside, which needs input = folder or either");
         if (k.input_inside.empty()) return bad("says input_inside = " + get("input_inside") + " (paths inside the game folder, such as sys/main.dol)");
@@ -313,6 +334,9 @@ std::expected<Kit, std::string> make_kit(const fs::path& launcher, const Layout&
 
     if (!user.empty()) {
         k.user = definition.empty() ? user : user / from_utf8(k.game);
+    } else if (const std::string own = k.save_env.empty() ? std::string() : environment(k.save_env.c_str()); !own.empty()) {
+        k.user = from_utf8(own);  // as the game takes it: the folder itself, for this game alone
+        if (k.user.is_relative()) k.user = k.top / k.user;  // (the game starts in top: game_command)
     } else if (const std::string save = environment("QILIN_SAVE_DIR"); !save.empty()) {
         k.user = from_utf8(save);  // as the game has it
         if (!definition.empty()) k.user /= from_utf8(k.game);
@@ -326,6 +350,9 @@ std::expected<Kit, std::string> make_kit(const fs::path& launcher, const Layout&
             k.user = base / "qilin" / from_utf8(k.game);
         }
     }
+    // Where the big files are, if the player chose a folder for them (files_folder.hpp).
+    if (const auto chosen = read_file(k.user / "launcher-files-folder.txt", 64 * 1024))
+        if (const fs::path base = from_utf8(trim(*chosen)); base.is_absolute()) k.keep_files_in(base);
     if (layout.app_bundle) k.work = k.user / "work";
     else k.work = definition.empty() ? k.top / "work" : k.top / "work" / from_utf8(k.game);
 
@@ -373,6 +400,20 @@ std::string game_key(std::string name) {
 }
 
 }  // namespace
+
+void Kit::keep_files_in(const fs::path& base) {
+    files_base = base;
+    files = base.empty() ? fs::path() : base / from_utf8(kFilesFolderName) / from_utf8(game);
+}
+
+std::expected<void, std::string> remember_files_folder(const Kit& kit, const fs::path& base) {
+    const fs::path record = kit.user / "launcher-files-folder.txt";
+    if (!base.empty()) return write_file(record, show(base));
+    std::error_code ec;
+    fs::remove(long_path(record), ec);
+    if (ec) return std::unexpected("can't remove " + show(record) + ": " + ec.message());
+    return {};
+}
 
 std::expected<std::vector<Kit>, std::string> load_kits(const fs::path& launcher) { return load_kits(launcher, {}); }
 
@@ -438,6 +479,24 @@ std::expected<Kit, std::string> load_kit(const fs::path& launcher, const fs::pat
     auto kits = load_kits(launcher, user);
     if (!kits) return std::unexpected(kits.error());
     return std::move(kits->front());
+}
+
+fs::path input_parent_folder(std::string_view name, const fs::path& input) {
+    if (name.empty()) return {};
+    std::error_code ec;
+    fs::path chosen = fs::absolute(input, ec).lexically_normal();
+    if (ec) return {};
+    if (!chosen.has_filename()) chosen = chosen.parent_path();
+    const fs::path directory = chosen.parent_path();
+    const auto lower = [](std::string text) {
+        for (char& c : text)
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        return text;
+    };
+    if (lower(show(directory.filename())) == lower(std::string(name)) && fs::is_directory(long_path(directory), ec)) return directory;
+    const fs::path parent = directory / from_utf8(name);
+    if (!fs::is_directory(long_path(parent), ec) || fs::equivalent(long_path(chosen), long_path(parent), ec) || ec) return {};
+    return parent;
 }
 
 std::expected<std::string, std::string> read_file(const fs::path& path) {
@@ -584,6 +643,8 @@ std::expected<void, std::string> write_file(const fs::path& path, std::string_vi
     if (written && std::fflush(file) == 0) {
 #if defined(_WIN32)
         (void)_commit(_fileno(file));  // (where a drive can't, it is as good as it was)
+#elif defined(__APPLE__) && defined(F_FULLFSYNC)
+        if (fcntl(fileno(file), F_FULLFSYNC) != 0) (void)fsync(fileno(file));
 #else
         (void)fsync(fileno(file));
 #endif
@@ -602,6 +663,14 @@ std::expected<void, std::string> write_file(const fs::path& path, std::string_vi
         fs::remove(temporary, ec);
         return std::unexpected("can't write " + show(path) + ": " + moved.error());
     }
+#if !defined(_WIN32)
+    // The new name is an entry in its folder: on the disk once the folder is.
+    const fs::path folder = path.has_parent_path() ? path.parent_path() : fs::path(".");
+    if (const int fd = open(folder.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC); fd >= 0) {
+        (void)fsync(fd);
+        close(fd);
+    }
+#endif
     return {};
 }
 

@@ -139,6 +139,13 @@ Saves and settings are kept in ~/.local/share/qilin/@GAME@ (or
 $XDG_DATA_HOME/qilin/@GAME@; the settings in ghoulies.ini), with the disc
 folder you chose and the build's cache of compiled files (build-cache).
 
+The big files can go to another folder or drive: More, Room on the disk,
+"Keep them in another folder..." (another drive's, say).
+That moves the unpacked disc and build-cache, now and from then on, into a
+"QilinRecomp files" folder there, copied and checked before the old ones go.
+Your saves and settings stay where they are. The game itself is built in
+this folder (work), so unpack the download on the drive you want it on.
+
 
 What's in here
 --------------

@@ -189,7 +189,7 @@ PadState keyboard(const std::array<std::vector<int>, kControlCount>& keys, const
     // It stays that until Enter is let go: Alt let go first, with Enter still
     // down for a moment, was a press of Start all the same.
     const bool alt = key && key_count > SDL_SCANCODE_RALT && (key[SDL_SCANCODE_LALT] || key[SDL_SCANCODE_RALT]);
-    const bool enter = key && key_count > SDL_SCANCODE_RETURN && key[SDL_SCANCODE_RETURN];
+    const bool enter = key && key_count > SDL_SCANCODE_KP_ENTER && (key[SDL_SCANCODE_RETURN] || key[SDL_SCANCODE_KP_ENTER]);
     if (!enter) alt_enter.store(false, std::memory_order_relaxed);
     else if (alt) alt_enter.store(true, std::memory_order_relaxed);
     const bool not_start = alt_enter.load(std::memory_order_relaxed);
@@ -197,7 +197,7 @@ PadState keyboard(const std::array<std::vector<int>, kControlCount>& keys, const
         return std::ranges::any_of(list, [&](int s) {
             if (s > SDL_SCANCODE_COUNT && s < SDL_SCANCODE_COUNT + 32) return focused && (mouse >> (s - SDL_SCANCODE_COUNT) & 1) != 0;
             if (s <= SDL_SCANCODE_UNKNOWN || s >= SDL_SCANCODE_COUNT) return false;
-            if (not_start && s == SDL_SCANCODE_RETURN && !g_held[static_cast<size_t>(s)]) return false;
+            if (not_start && (s == SDL_SCANCODE_RETURN || s == SDL_SCANCODE_KP_ENTER) && !g_held[static_cast<size_t>(s)]) return false;
             return (key && s < key_count && (key[s] || quick[static_cast<size_t>(s)])) || g_held[static_cast<size_t>(s)];
         });
     };
@@ -492,7 +492,7 @@ void Input::on_event(const SDL_Event& e) {
         if (steps != 0) wheel_[steps < 0].add(SDL_GetTicks(), uint32_t(std::abs(steps)));
     }
     // (Enter with Alt is the window's.)
-    if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && !(e.key.scancode == SDL_SCANCODE_RETURN && (e.key.mod & SDL_KMOD_ALT))) {
+    if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && !((e.key.scancode == SDL_SCANCODE_RETURN || e.key.scancode == SDL_SCANCODE_KP_ENTER) && (e.key.mod & SDL_KMOD_ALT))) {
         const std::lock_guard lock(mouse_mutex_);
         quick_keys_.press(size_t(e.key.scancode));
     }
@@ -880,6 +880,8 @@ void Input::quick_press(uint32_t id, const SDL_Event& e) {
         for (const auto& [c, b] : kSdlExtras)
             if (b == button && !only_touched(port == 0 && id == touch_id_ ? touch_ : ports_[port].pad, b)) input = c;
     }
+    // (A tap of Back or Start that waits for the other is chord_'s to give the game.)
+    if ((input == kCtlBack || input == kCtlStart) && chord_used_.load(std::memory_order_relaxed) && waits_for_chord(port, Control(input))) return;
     const std::lock_guard lock(hands_mutex_);
     quick_pads_[port].press(input);
 }
@@ -931,10 +933,29 @@ bool gamepad_inputs(SDL_Gamepad* g, PadInputs& in) {
 }
 }  // namespace
 
-bool Input::own_inputs(uint32_t port, PadInputs& in) const {
+bool Input::waits_for_chord(uint32_t port, Control button) const {
+    if (button == stick_shift_ || button == gyro_button_ || button == stick_keep_ || button == fight_button_) return false;
+    const PadMap pad = layout(port);
+    for (uint32_t c = 0; c < kControlCount; ++c)
+        if (pad[c] == button && c != kCtlBack && c != kCtlStart) return false;
+    return true;
+}
+
+// Back and Start of the controller `id`, as the game may see them.
+void Input::through_chord(uint32_t port, uint32_t id, PadInputs& in) const {
+    if (!chord_used_.load(std::memory_order_relaxed)) return;
+    const auto bits = [&](auto&& yes) { return (yes(kCtlBack) ? MenuShortcut::kBack : 0u) | (yes(kCtlStart) ? MenuShortcut::kStart : 0u); };
+    const unsigned shown = chord_.game_buttons(id, bits([&](Control c) { return in[c] >= 16384; }), SDL_GetTicks(),
+                                               bits([&](Control c) { return waits_for_chord(port, c); }));
+    in[kCtlBack] = shown & MenuShortcut::kBack ? 32767 : 0, in[kCtlStart] = shown & MenuShortcut::kStart ? 32767 : 0;
+}
+
+bool Input::own_inputs(uint32_t port, PadInputs& in, bool game) const {
     if (port >= kPorts) return false;
     const bool there = gamepad_inputs(ports_[port].pad, in);
+    if (there && game) through_chord(port, ports_[port].id, in);
     if (PadInputs touched{}; port == 0 && gamepad_inputs(touch_, touched)) {  // the on-screen controls beside it: the stronger of the two
+        if (game) through_chord(port, touch_id_, touched);
         for (size_t i = 0; i < in.size(); ++i) in[i] = there ? std::max(in[i], touched[i]) : touched[i];
         return true;
     }
@@ -948,7 +969,10 @@ bool Input::own_inputs(uint32_t port, PadInputs& in) const {
     if (there) return true;
 #ifdef _WIN32
     // No controller through SDL: Windows' XInput slot of the same number (or the one that plays).
-    if (!any_sdl_pad() && xinput_inputs(slot_of(port), in)) return true;
+    if (!any_sdl_pad() && xinput_inputs(slot_of(port), in)) {
+        if (game) through_chord(port, direct_id(port), in);
+        return true;
+    }
 #endif
     return false;
 }
@@ -1130,7 +1154,7 @@ bool Input::is_itself(uint32_t port, Control button, uint8_t job, const PadInput
 
 PadState Input::pad_state(uint32_t port, bool glance) const {
     PadState s;
-    if (PadInputs in{}; own_inputs(port, in)) {
+    if (PadInputs in{}; own_inputs(port, in, true)) {
         pad_there_[port].store(true, std::memory_order_relaxed);
         const std::lock_guard lock(hands_mutex_);
         SteadyHands& hands = hands_[port];

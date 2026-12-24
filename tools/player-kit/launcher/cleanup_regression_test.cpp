@@ -18,10 +18,13 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <unistd.h>
 #endif
 #include "build.hpp"
 #include "disc_image.hpp"
 #include "extras.hpp"
+#include "files_folder.hpp"
 #include "folder_list.hpp"
 #include "kit.hpp"
 #include "own_crash.hpp"
@@ -261,6 +264,14 @@ int main(int argc, char** argv) {
         write(kept / "KEPT.txt", "the only copy");
         const fs::path other = root / "other download.qilin-update-3-0";
         fs::create_directories(other);
+        // Another launcher's download under way (its in-use lock held: here, by this test) stays.
+        const fs::path busy = staging(".qilin-update-4-0");
+        auto busy_lock = FileLock::try_hold(busy / "in-use.lock");
+        check(busy_lock.has_value(), "an in-use lock couldn't be taken");
+        // A player's own folder (and on Windows a file that isn't a program) named like an update's leftovers stay.
+        const fs::path own = staging(".qilin-update-my copy");
+        const fs::path notes = kit.top / (executable_suffix().empty() ? "Play notes.old.txt" : "Play notes.old");
+        write(notes, "mine");
         fs::create_directories(kit.top / "kit.old" / "lib");
         fs::create_directories(kit.top / "LICENSES.old");
         const fs::path staged_launcher = kit.top / from_utf8(show(kit.launcher.filename()) + ".qilin-new");
@@ -274,8 +285,181 @@ int main(int argc, char** argv) {
         check(gone(), "an update's leftovers were not removed at start-up");
         check(fs::exists(kept / "previous-kit" / "game.txt") && fs::exists(other) && fs::exists(kit.launcher) && fs::exists(kit.kit),
               "start-up cleanup removed a kept download, another download's folder or the live files");
+        check(fs::exists(own / "previous-kit" / "game.txt") && fs::exists(notes),
+              "start-up cleanup removed a player's own folder or file named like an update's");
+        check(fs::exists(busy / "previous-kit" / "game.txt"), "start-up cleanup removed another launcher's download in progress");
+        busy_lock.reset();
+        fs::remove_all(busy, ec);
         fs::remove_all(kept, ec);
         fs::remove_all(other, ec);
+        fs::remove_all(own, ec);
+        fs::remove(notes, ec);
+    }
+    {
+        // A folder reached through a link (Bazzite's /home is one to /var/home), and one a link leads into.
+        const fs::path real = root / "var home" / "player";
+        std::error_code link_error;
+        fs::create_directories(real / "discs" / "game" / "disc");
+        fs::create_directory_symlink(root / "var home", root / "home", link_error);
+        if (!link_error) fs::create_directory_symlink(real / "discs" / "game", root / "a disc", link_error);
+        if (link_error) std::cout << "(no links can be made here: not checked)\n";
+        else
+            check(same_or_inside(root / "home" / "player" / "discs" / "game", real) && same_or_inside(real / "discs", root / "home" / "player") &&
+                      same_or_inside(root / "a disc" / "disc", real / "discs") && !same_or_inside(root / "home", real) &&
+                      !same_or_inside(root / "a disc", real / "disc"),
+                  "a folder under another name isn't recognised");
+        fs::remove(root / "home", link_error), fs::remove(root / "a disc", link_error);
+    }
+
+    // The player's own folder for the big files: unpacked discs and the object cache move, saves never do.
+    {
+        const auto put = [&](const fs::path& p, const std::string& text) {
+            fs::create_directories(p.parent_path());
+            std::ofstream(p, std::ios::binary) << text;
+        };
+        const auto disc = [&](const Kit& k, const char* name, const char* contents = "xbe") {
+            const fs::path folder = k.discs() / name;
+            put(folder / "disc" / "default.xbe", contents);
+            put(folder / fs::path(u8"sp\u00e4t \u4fdd") / "a.bin", "12345");
+            put(k.discs() / (std::string(name) + ".source.txt"), std::string("source of ") + name);
+            put(k.discs() / (std::string(name) + ".files.txt"), "3\tdisc/default.xbe\n");
+            return folder;
+        };
+        const auto names = [](const fs::path& folder) {
+            std::error_code none;
+            std::vector<std::string> out;
+            for (fs::directory_iterator it(folder, none), end; !none && it != end; it.increment(none)) out.push_back(show(it->path().filename()));
+            std::ranges::sort(out);
+            return out;
+        };
+        Kit game = kit;
+        game.game = "one";
+        game.top = root / "big download", game.kit = game.top / "kit", game.work = game.top / "work";
+        game.user = root / "big data" / "one";
+        const fs::path base = root / fs::path(u8"gro\u00dfe Platte \u30b2\u30fc\u30e0");  // (letters no code page has together)
+        const fs::path files = base / "QilinRecomp files";
+        fs::create_directories(base), fs::create_directories(game.kit), fs::create_directories(game.work);
+        // Not used: every path as it always was, and nothing to say.
+        check(game.cache() == game.user / "build-cache" && game.discs() == game.user / "discs" && game.ios_cache() == game.user / "build-cache-ios" &&
+                  files_folder_note(game).empty() && files_folder(game) == game.user,
+              "without a chosen folder the big files aren't where they were");
+        const fs::path used = disc(game, "used"), unused = disc(game, "unused");
+        put(game.cache() / "a.o", "object");
+        fs::last_write_time(game.cache() / "a.o", fs::file_time_type::clock::now() - std::chrono::hours(50));
+        const auto dated = fs::last_write_time(game.cache() / "a.o");
+        put(game.user / "nand" / "save.bin", "saved");
+        put(game.user / "game.ini", "mine");
+        put(game.discs() / "my own" / "file.txt", "mine");  // (not the launcher's: no .source.txt)
+        check(remember_disc(game, used / "disc").has_value(), "the disc isn't remembered");
+
+        std::vector<Kit> kits{game};
+        const auto refused = [&](const fs::path& to, std::string_view why) {
+            const auto moved = choose_files_folder(kits, to);
+            return !moved && moved.error().find(why) != std::string::npos && kits.front().files.empty() && fs::exists(used / "disc" / "default.xbe") &&
+                   fs::exists(game.cache() / "a.o") && find_remembered_disc(game) == used / "disc" && !fs::exists(game.user / "launcher-files-folder.txt");
+        };
+        check(refused(root / "not there", "There is no folder"), "a folder that isn't there was taken");
+        check(refused(game.user / "game.ini", "There is no folder"), "a file was taken for a folder");
+        check(refused(used, "uses itself") && refused(game.user, "uses itself") && refused(game.kit, "uses itself") && refused(game.work, "uses itself"),
+              "a folder the launcher empties was taken");
+        {
+            const std::atomic<bool> stop{true};
+            const auto moved = choose_files_folder(kits, base, nullptr, &stop);
+            check(!moved && moved.error() == kFilesMoveStopped && !fs::exists(files) && kits.front().files.empty() && fs::exists(used / "disc" / "default.xbe"),
+                  "a stopped move left something behind");
+        }
+        {   // Something else under a disc's name there: nothing of the move stays, and it stays.
+            put(files / "one" / "discs" / "used" / "mine.txt", "mine");
+            check(refused(base, "isn't the same disc") && fs::exists(files / "one" / "discs" / "used" / "mine.txt") && !fs::exists(files / "one" / "build-cache") &&
+                      names(files / "one" / "discs") == std::vector<std::string>{"used"},
+                  "a move onto something else's folder wasn't undone");
+            fs::remove_all(files);
+        }
+#if !defined(_WIN32)
+        if (geteuid() != 0) {
+            fs::permissions(base, fs::perms::owner_read | fs::perms::owner_exec);
+            check(refused(base, "can't be written to"), "a read-only folder was taken");
+            fs::permissions(base, fs::perms::owner_all);
+        }
+#endif
+        FilesProgress progress;
+        const auto moved = choose_files_folder(kits, base, &progress);
+        if (!moved) std::cerr << moved.error() << '\n';
+        const Kit there = kits.front();
+        check(moved && moved->find("Your saves and settings stay in " + show(game.user)) != std::string::npos && progress.total > 0 && progress.done == progress.total,
+              "the big files weren't moved");
+        check(there.discs() == files / "one" / "discs" && there.cache() == files / "one" / "build-cache" && there.user == game.user && there.work == game.work,
+              "the wrong folders moved");
+        check(read_file(there.cache() / "a.o") == std::string("object") && fs::last_write_time(there.cache() / "a.o") == dated &&
+                  fs::exists(there.discs() / "used" / fs::path(u8"sp\u00e4t \u4fdd") / "a.bin") && fs::exists(there.discs() / "unused.source.txt") &&
+                  find_remembered_disc(there) == there.discs() / "used" / "disc" && disc_damage(there.discs() / "used").empty(),
+              "the big files aren't all in the new folder");
+        check(!fs::exists(used) && !fs::exists(unused) && !fs::exists(game.cache()) && read_file(game.user / "nand" / "save.bin") == std::string("saved") &&
+                  read_file(game.user / "game.ini") == std::string("mine") && fs::exists(game.discs() / "my own" / "file.txt") &&
+                  names(game.discs()) == std::vector<std::string>{"my own"},
+              "the old place isn't as it should be");
+        check(read_file(game.user / "launcher-files-folder.txt") == show(base) && files_folder_note(there).empty(), "the folder isn't remembered");
+        check(choose_files_folder(kits, files).has_value() && kits.front().files == there.files, "choosing the same folder again moved something");
+        const Storage measured = measure_storage({there});
+        check(measured.cache == 6 && measured.unused_discs == 8 && measured.used_discs == 8, "the disk use isn't the new folder's");
+        const auto saves = back_up_saves(there, root);
+        check(saves.has_value(), "the saves can't be copied");
+
+        // Its drive taken out: said, before an image is unpacked into another drive's folder of that name.
+        fs::rename(files, base / "taken out");
+        check(files_folder_note(there).find("isn't there") != std::string::npos && !fs::exists(files), "a missing folder isn't noticed");
+        {
+            Kit images = there;
+            images.input = InputKind::Either;
+            images.input_extensions = {"iso"};
+            images.extract_disc_images = true;
+            put(root / "big.iso", "image");
+            const auto prepared = prepare_input(images, root / "big.iso");
+            check(!prepared.ok && prepared.message.find("isn't there") != std::string::npos && !fs::exists(files), "an image is unpacked though the chosen folder isn't there");
+        }
+        {   // Given up meanwhile: what is on it is neither copied nor lost.
+            std::vector<Kit> without = kits;
+            const auto back = choose_files_folder(without, {});
+            check(back && back->find("still there") != std::string::npos && without.front().files.empty() && !fs::exists(game.user / "launcher-files-folder.txt"),
+                  "a folder whose drive is out can't be given up");
+            fs::rename(base / "taken out", files);
+            check(find_remembered_disc(game) == there.discs() / "used" / "disc", "the disc on the drive isn't remembered any more");
+            check(choose_files_folder(without, base).has_value() && fs::exists(there.cache() / "a.o"), "the folder can't be chosen again");
+        }
+        const auto back = choose_files_folder(kits, {});
+        check(back && kits.front().files.empty() && !fs::exists(files) && find_remembered_disc(game) == used / "disc" && fs::exists(unused / "disc" / "default.xbe") &&
+                  read_file(game.cache() / "a.o") == std::string("object") && !fs::exists(game.user / "launcher-files-folder.txt"),
+              "the big files didn't come back");
+
+        // Several games in one download, beside another download's: one folder of discs, a cache each, and the other's disc stays its own.
+        Kit a = game, b = game, other = game;
+        a.game = "aa", b.game = "bb", other.game = "cc";
+        for (Kit* k : {&a, &b, &other}) {
+            k->definition = k->kit / (k->game + ".txt");
+            k->user = root / "shared data" / k->game;
+            put(k->cache() / (k->game + ".o"), k->game);
+            put(k->user / "save.bin", k->game);
+        }
+        const fs::path one = disc(a, "one"), both = disc(a, "both"), theirs = disc(a, "theirs");
+        check(one.parent_path() == root / "shared data" / "discs", "the games' discs aren't shared");
+        check(remember_disc(a, one / "disc").has_value() && remember_disc(b, both / "disc").has_value() && remember_disc(other, theirs / "disc").has_value(), "remembering");
+        std::vector<Kit> pair{a, b};
+        const auto several = choose_files_folder(pair, base);
+        if (!several) std::cerr << several.error() << '\n';
+        check(several && pair[0].cache() == files / "aa" / "build-cache" && pair[1].cache() == files / "bb" / "build-cache" && pair[0].discs() == files / "discs" &&
+                  pair[1].discs() == files / "discs" && fs::exists(pair[1].cache() / "bb.o"),
+              "the games' folders are wrong");
+        check(find_remembered_disc(a) == files / "discs" / "one" / "disc" && find_remembered_disc(b) == files / "discs" / "both" / "disc" && !fs::exists(one) && !fs::exists(both),
+              "the games' discs didn't move");
+        check(fs::exists(theirs / "disc" / "default.xbe") && find_remembered_disc(other) == theirs / "disc" && fs::exists(other.cache() / "cc.o") &&
+                  !fs::exists(files / "discs" / "theirs") && !fs::exists(other.user / "launcher-files-folder.txt"),
+              "another download's files moved too");
+        for (const Kit& k : {a, b, other}) check(read_file(k.user / "save.bin") == k.game, "a game's saves moved");
+        // Removing a game takes its files there; nothing of the player's.
+        put(base / "holiday.jpg", "mine");
+        check(remove_build(pair[0], pair).empty() && !fs::exists(files / "aa") && !fs::exists(files / "discs" / "one") && fs::exists(files / "discs" / "both") &&
+                  fs::exists(base / "holiday.jpg") && fs::exists(a.user / "save.bin"),
+              "removing a game took the wrong files from the chosen folder");
     }
     // Freeing room and removing a game take the build and unpacked discs no
     // game uses, never saves, settings or a folder the launcher didn't make.
@@ -665,6 +849,37 @@ int main(int argc, char** argv) {
 
         write(kit.kit / "files.txt", "kit/files.txt\nkit/gone.dll\nLICENSES/x.txt\n");
         check(missing_files(kit) == std::vector<std::string>{"kit/gone.dll"}, "a missing file of the download isn't noticed");
+    }
+    {
+        // Scratch a killed launcher left: shader preparation's, and write_file's temporaries, go
+        // once nothing has written to them for an hour; fresh ones (another launcher's) stay.
+        const auto age = [&](const fs::path& p) {
+            std::error_code e;
+            fs::last_write_time(p, fs::file_time_type::clock::now() - std::chrono::hours(2), e);
+        };
+        const fs::path old_prep = kit.work / "shader-prep-111-0", new_prep = kit.work / "shader-prep-222-0";
+        fs::create_directories(old_prep / "disk");
+        fs::create_directories(new_prep / "disk");
+        { std::ofstream(old_prep / "prepare.log") << "old"; }
+        { std::ofstream(new_prep / "prepare.log") << "new"; }
+        age(old_prep / "prepare.log"), age(old_prep / "disk"), age(old_prep);
+        const fs::path old_tmp = kit.user / "launcher-disc.txt.tmp.4242.7", new_tmp = kit.user / "launcher-disc.txt.tmp.4243.0",
+                       other = kit.user / "notes.tmp.txt";
+        fs::create_directories(kit.user);
+        { std::ofstream(old_tmp) << "x"; }
+        { std::ofstream(new_tmp) << "x"; }
+        { std::ofstream(other) << "x"; }
+        age(old_tmp), age(other);
+        (void)tidy_folder(kit);
+        check(!fs::exists(old_prep) && fs::exists(new_prep) && !fs::exists(old_tmp) && fs::exists(new_tmp) && fs::exists(other),
+              "stale scratch wasn't swept, or fresh scratch or another file was");
+        const fs::path busy = kit.work / "shader-prep-333-0";
+        fs::create_directories(busy);
+        { std::ofstream(busy / "prepare.log") << "still writing"; }
+        age(busy);
+        check(!remove_stale_folder(busy, std::chrono::hours(1)) && fs::exists(busy / "prepare.log"),
+              "a scratch folder with a file written lately was removed");
+        fs::remove_all(new_prep, ec), fs::remove_all(busy, ec), fs::remove(new_tmp, ec), fs::remove(other, ec);
     }
 #if defined(_WIN32)
     // A launcher started by a \\?\ path works with plain paths (RidgeRacer7 #13).

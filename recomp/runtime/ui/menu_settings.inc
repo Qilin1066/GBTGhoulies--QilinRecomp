@@ -19,6 +19,7 @@
 {"At most 30 frames a second while the device is hot", "display.cool_when_hot"},
 {"Vsync (off: the lowest latency, may tear)", "display.vsync"},
 {"Adaptive vsync (a late frame at once, may tear)", "display.adaptive_vsync"},
+{"Full screen at a multiple of 60 Hz", "display.match_refresh"},
 {"Low latency (with vsync: at most one frame waiting)", "display.low_latency"},
 {"Draw the way round the screen is built", "display.own_rotation"},
 {"Frame times (F3)", "display.performance_overlay"},

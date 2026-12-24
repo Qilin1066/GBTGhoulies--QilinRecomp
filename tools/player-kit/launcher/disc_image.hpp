@@ -49,6 +49,14 @@ struct DolphinTool {
 // Whether `path` is a file with one of the kit's dolphin_images extensions
 // (with extract_disc_images: one of its input_extensions).
 bool is_disc_image(const Kit& kit, const std::filesystem::path& path);
+// A split image's first part, "game.iso.001" (7-Zip's, HJSplit's and most file
+// splitters' parts .001, .002 ...): the whole it is part of, "game.iso"; empty for
+// any other name. is_split_image: such a first part, a file, whose whole the kit
+// takes (its input_extensions, or its dolphin_images). prepare_input joins the
+// parts into the data folder's discs (checked, reused while the parts are
+// unchanged) and goes on with the whole as if it had been chosen.
+std::filesystem::path split_image_whole(const std::filesystem::path& path);
+bool is_split_image(const Kit& kit, const std::filesystem::path& path);
 // Whether it is one of those the kit's own recompiler reads (native_images).
 bool is_native_image(const Kit& kit, const std::filesystem::path& path);
 
@@ -136,7 +144,7 @@ std::string dolphin_missing(const Kit& kit, bool frontend, std::string_view exte
 struct PrepareProgress {
     // Settling: what was unpacked goes onto the drive itself (settle_on_disk). Checking: the image read
     // once more, where nothing else says whether it changed (written just before, or its details changed meanwhile).
-    enum class Step { None, Reading, Extracting, Checking, Settling };
+    enum class Step { None, Joining, Reading, Extracting, Checking, Settling };
     std::atomic<Step> step{Step::None};
     std::atomic<std::uint64_t> done{0};   // in bytes
     std::atomic<std::uint64_t> total{0};  // 0: not known (Extracting, from a recompiler that can't say)

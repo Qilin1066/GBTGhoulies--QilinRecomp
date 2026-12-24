@@ -2174,6 +2174,9 @@ void apply_settings(Device& d, const platform::Settings& s) {
     // Not with the console's 30, which has a refresh to spare, nor in virtual time.
     p.shortest = s.shortest_delay && d.frame_rate != platform::Settings::FrameRate::Original && !host::clock::is_virtual();
     p.low_latency |= p.shortest;
+    // (At the display's own rate and above, each refresh has its frame.)
+    if (d.config.window)
+        d.config.window->set_even_refresh(s.match_refresh && s.vsync && d.frame_rate <= platform::Settings::FrameRate::Sixty && !host::clock::is_virtual());
     p.aspect = d.aspect ? d.aspect : 16.0f / 9.0f;  // a new shape comes with the game's next frame (update_aspect)
     d.renderer->set_picture(p);
     d.renderer->set_anisotropy(s.anisotropy);
@@ -8047,6 +8050,7 @@ void shutdown_d3d() {
     // programs its draws point to are here (the device's members go first).
     if (owned && owned->renderer) owned->renderer->flush();
     gfx::finish_png_writes();  // dumped and captured frames still queued
+    platform::finish_settings_writes();
     if (g_capture.log) {
         std::fclose(g_capture.log);
         g_capture.log = nullptr;

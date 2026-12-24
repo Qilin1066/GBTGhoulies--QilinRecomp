@@ -89,6 +89,8 @@ public:
     bool size_to_picture(uint32_t multiples, float aspect);
     bool fullscreen() const;
     bool set_fullscreen(bool on);  // false if the system refused (logged)
+    // Full screen at a refresh that is a whole multiple of 60 Hz, where the desktop's isn't and the screen has one at its size.
+    void set_even_refresh(bool on);
     // F11 or Alt+Enter switched full screen since the last call: true once,
     // with *on what was asked for (the window may still be on its way), so
     // the setting can follow it.
@@ -135,6 +137,7 @@ private:
     bool sleep_allowed_ = false;
     uint32_t screens_changed_ = 0;
     uint64_t pointer_until_ = 0;  // SDL's milliseconds: the pointer shows until then
+    bool even_refresh_ = false;  // set_even_refresh
     bool fullscreen_switched_ = false, fullscreen_asked_ = false;  // (take_fullscreen_switch)
     std::function<void(bool)> on_held_;
     bool held_ = false;
@@ -148,7 +151,6 @@ private:
     bool place_kept_ = false;
     uint64_t seen_at_ = 0;
     uint32_t place_display_ = 0;  // SDL's display id, maximised or full screen
-    bool place_failed_ = false;
     // The window and its screen, for the log, each time they change.
     void say_window();
     std::string window_said_;

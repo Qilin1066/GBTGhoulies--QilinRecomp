@@ -136,6 +136,8 @@ int main() {
         const std::array<PlaceRect, 1> one{main};
         const std::array<PlaceRect, 1> small{PlaceRect{0, 0, 1280, 680}};
         CHECK((fit_place({-1800, 90, 1200, 700}, both) == PlaceRect{-1800, 90, 1200, 700}));
+        for (const double hz : {60.0, 59.94, 120.0, 119.88, 240.0, 359.99}) CHECK(even_refresh(hz));
+        for (const double hz : {0.0, 50.0, 75.0, 100.0, 144.0, 165.0}) CHECK(!even_refresh(hz));
         CHECK((fit_place({-600, 90, 1200, 700}, both) == PlaceRect{-600, 90, 1200, 700}));   // across two
         CHECK((fit_place({-1800, 90, 1200, 700}, one) == PlaceRect{360, 170, 1200, 700}));    // its screen gone: the main one's middle
         CHECK((fit_place({100, 1000, 800, 600}, one) == PlaceRect{100, 1000, 800, 600}));     // hanging off, its title bar in reach

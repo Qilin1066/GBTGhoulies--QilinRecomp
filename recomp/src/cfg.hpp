@@ -237,6 +237,7 @@ private:
     void library_table_round();
     std::set<uint32_t> table_labels_;
     bool reexplore_all();
+    std::vector<uint32_t> settle_state() const;  // run()'s settling: has a round changed anything?
     void scan_eh_tables();
     void scan_seh_tables();
     Function make_function(uint32_t f, Origin origin, uint8_t round, struct Explored& r);

@@ -21,8 +21,10 @@
 // (data/<game> beside the launcher with data_folder = beside),
 // ~/Library/Application Support/qilin/<game> on macOS,
 // ~/.local/share/qilin/<game> on Linux (or QILIN_SAVE_DIR). The launcher
-// keeps the chosen disc or folder there (launcher-disc.txt) and the
-// compiled objects' cache (build-cache/). Updates leave data/ alone.
+// keeps the chosen disc or folder there (launcher-disc.txt), the compiled
+// objects' cache (build-cache/) and unpacked discs (discs/); the last two are
+// in a folder of the player's instead if one was chosen (files_folder.hpp).
+// Updates leave data/ alone.
 //
 // Everything about the game is kit/game.txt's (ADOPTING.md lists its keys):
 // nothing in the launcher's code names a game.
@@ -59,8 +61,12 @@ struct Kit {
     std::filesystem::path work;      // top/work (macOS: in the data folder)
     std::filesystem::path launcher;  // this program
     std::filesystem::path user;      // the game's data folder (Windows, data_folder = beside: top/data/<game>)
+    // The folder the player chose for the big files (files_folder.hpp), and this
+    // game's in it; both empty: they are in the data folder.
+    std::filesystem::path files_base, files;
     // From kit/game.txt.
     std::string game;          // toycommander: the data folder's and the tags' name
+    std::string save_env;      // BEATTHEBEAT_SAVE_DIR: the game's own name for its data folder's variable (optional)
     std::string title;         // Toy Commander
     std::string exe;           // ToyCommander.exe (ToyCommander on Linux and macOS)
     std::string boot;          // 1GUTH.BIN: what the recompiler reads, for the progress line (may be empty)
@@ -85,6 +91,10 @@ struct Kit {
     // input_inside (input = folder or either): paths the game folder holds, "sys/main.dol": a file
     // or folder chosen inside it (sys, sys/main.dol) stands for the folder (input_folder_for).
     std::vector<std::string> input_inside;
+    // input_parent (input = folder): the folder of files several of the game's sets share ("apb" for an
+    // arcade board's clones), beside the chosen folder or around it: its own files (not its folders')
+    // count as the input's too, so a changed one is asked about and built again.
+    std::string input_parent;
     // build_time: how long the first build takes, as the README says it ("about 10 minutes on a fast
     // 8-core PC, half an hour or more on a slower one"), shown while it builds.
     std::string build_time;
@@ -108,6 +118,13 @@ struct Kit {
     // identify_images = 1 (with extract_disc_images): identify reads a disc image too, so a wrong
     // one, or a file that is none, is said before it is hashed and unpacked (refused_image).
     bool identify_images = false;
+    // restarts = 1: exit status 5 is the game asking to be started again, and QILIN_LAUNCHED=1 in its
+    // environment says that the launcher will.
+    bool restarts = false;
+    // companion (Windows): a PowerShell script in the kit, opened in a console of its own by the button
+    // companion_label names (another program's game that comes with the download).
+    std::string companion, companion_label;
+    std::string texture_packs;    // where the game reads the player's texture packs, relative to its data folder
     bool saves_commands = false;   // saves_commands = 1: the game has --list-saves, --export-saves, --import-saves and --restore-saves
     std::string run_options;       // run_options: the More page's switches for the game's options (parse_run_options)
     std::string run_once;          // run_once: the same, each a button that starts the game with it once
@@ -149,12 +166,15 @@ struct Kit {
     std::filesystem::path kit_tool(std::string_view name) const;
     std::filesystem::path build_log() const { return work / "build.log"; }
     std::filesystem::path disc_file() const { return user / "launcher-disc.txt"; }
-    std::filesystem::path cache() const { return user / "build-cache"; }
-    std::filesystem::path ios_cache() const { return user / "build-cache-ios"; }  // "Play on iPad"'s own
+    // Files that take gigabytes and can be made again: in the data folder, or where the player chose.
+    std::filesystem::path big_files() const { return files.empty() ? user : files; }
+    void keep_files_in(const std::filesystem::path& base);  // (empty: the data folder)
+    std::filesystem::path cache() const { return big_files() / "build-cache"; }
+    std::filesystem::path ios_cache() const { return big_files() / "build-cache-ios"; }  // "Play on iPad"'s own
     // The data folder the download's games share (a game's own, for a
-    // download of one game), and the unpacked disc images in it.
+    // download of one game), and the unpacked disc images (there, or where the player chose).
     std::filesystem::path shared_user() const { return one_of_several() ? user.parent_path() : user; }
-    std::filesystem::path discs() const { return shared_user() / "discs"; }
+    std::filesystem::path discs() const { return (one_of_several() ? big_files().parent_path() : big_files()) / "discs"; }
     // "Toy Commander (USA), MK-57020 version 1.022"
     std::string wanted() const;
     // "the disc" / "the game folder"
@@ -180,8 +200,20 @@ std::expected<Kit, std::string> load_kit(const std::filesystem::path& launcher, 
 // One launcher per folder at a time: false if another already has it.
 bool claim_folder(const Kit& kit);
 
+// input_parent's folder for the chosen one: around it by that name, or beside it. Empty: none.
+std::filesystem::path input_parent_folder(std::string_view name, const std::filesystem::path& input);
+
+// game.txt's companion: whether this download has it (Windows only), and its console opened, or why not.
+bool has_companion(const Kit& kit);
+std::expected<void, std::string> open_companion(const Kit& kit);
+
 // The launcher's own path.
 std::filesystem::path own_path();
+
+// The folder made in the one the player chose for the big files, and what
+// remembers that one (empty: forgets it): the data folder's launcher-files-folder.txt.
+inline constexpr std::string_view kFilesFolderName = "QilinRecomp files";
+std::expected<void, std::string> remember_files_folder(const Kit& kit, const std::filesystem::path& base);
 
 // Small file helpers. Paths in messages are shown as the player knows them.
 std::string show(const std::filesystem::path& path);

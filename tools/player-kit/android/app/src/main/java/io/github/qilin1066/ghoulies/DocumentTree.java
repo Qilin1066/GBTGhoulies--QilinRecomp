@@ -4,10 +4,13 @@ import android.content.ContentResolver;
 import android.content.Context;
 import android.database.Cursor;
 import android.net.Uri;
+import android.os.Bundle;
+import android.os.SystemClock;
 import android.provider.DocumentsContract;
 import android.provider.DocumentsContract.Document;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InterruptedIOException;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -17,6 +20,7 @@ import java.util.Set;
 // The extracted disc in a folder the player chose with Android's picker.
 final class DocumentTree implements DiscSource {
     static final String BOOT = "default.xbe";
+    private static final long LISTING = 60_000;  // how long a folder may take to be listed, in milliseconds
     private static final int LOOK_INSIDE = 3;  // folders deep, for a disc's folder inside the chosen one
 
     private static final class Child {
@@ -43,24 +47,47 @@ final class DocumentTree implements DiscSource {
     }
 
     private List<Child> children(String parent) throws IOException {
-        List<Child> entries = new ArrayList<>();
-        Set<String> names = new HashSet<>();
         Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, parent);
         String[] columns = { Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME, Document.COLUMN_MIME_TYPE,
             Document.COLUMN_SIZE };
-        try (Cursor cursor = resolver.query(children, columns, null, null, null)) {
-            if (cursor == null) throw new IOException(context.getString(R.string.folder_unreadable));
-            while (cursor.moveToNext()) {
-                String id = cursor.getString(0), name = cursor.getString(1), mime = cursor.getString(2);
-                if (name != null && name.startsWith(".") && !name.equals(".") && !name.equals("..")) continue;
-                if (id == null || id.isEmpty() || mime == null || mime.isEmpty() || name == null || name.isEmpty() ||
-                    name.equals(".") || name.equals("..") || name.contains("/") || name.contains("\\"))
-                    throw new IOException("The chosen folder contains an invalid file or directory entry.");
-                if (!names.add(name)) throw new IOException("The chosen folder contains duplicate entries named " + name + ".");
-                entries.add(new Child(id, name, Document.MIME_TYPE_DIR.equals(mime), cursor.isNull(3) ? -1 : cursor.getLong(3)));
+        // A folder kept online may be given in part, with a mark that the rest is still being fetched: taken as it was,
+        // the disc was copied without those files, or had no default.xbe.
+        for (long end = SystemClock.elapsedRealtime() + LISTING;;) {
+            try (Cursor cursor = resolver.query(children, columns, null, null, null)) {
+                if (cursor == null) throw new IOException(context.getString(R.string.folder_unreadable));
+                Bundle about = cursor.getExtras();
+                String error = about == null ? null : about.getString(DocumentsContract.EXTRA_ERROR);
+                if (error != null) throw new IOException(context.getString(R.string.folder_unreadable) + " (" + error + ")");
+                if (about == null || !about.getBoolean(DocumentsContract.EXTRA_LOADING)) return children(cursor);
+            } catch (SecurityException | IllegalArgumentException | UnsupportedOperationException e) {
+                throw new IOException(context.getString(R.string.folder_unreadable), e);
             }
-        } catch (SecurityException | IllegalArgumentException | UnsupportedOperationException e) {
-            throw new IOException(context.getString(R.string.folder_unreadable), e);
+            if (SystemClock.elapsedRealtime() > end) throw new IOException(context.getString(R.string.folder_loading));
+            try {
+                Thread.sleep(500);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new InterruptedIOException("stopped");
+            }
+        }
+    }
+
+    // By the columns' names: some apps give their own columns in their own order, whatever is asked for.
+    private List<Child> children(Cursor cursor) throws IOException {
+        List<Child> entries = new ArrayList<>();
+        Set<String> names = new HashSet<>();
+        int idAt = cursor.getColumnIndex(Document.COLUMN_DOCUMENT_ID), nameAt = cursor.getColumnIndex(Document.COLUMN_DISPLAY_NAME),
+            mimeAt = cursor.getColumnIndex(Document.COLUMN_MIME_TYPE), sizeAt = cursor.getColumnIndex(Document.COLUMN_SIZE);
+        if (idAt < 0 || nameAt < 0 || mimeAt < 0) throw new IOException(context.getString(R.string.folder_unreadable));
+        while (cursor.moveToNext()) {
+            String id = cursor.getString(idAt), name = cursor.getString(nameAt), mime = cursor.getString(mimeAt);
+            if (name != null && name.startsWith(".") && !name.equals(".") && !name.equals("..")) continue;
+            if (id == null || id.isEmpty() || mime == null || mime.isEmpty() || name == null || name.isEmpty() ||
+                name.equals(".") || name.equals("..") || name.contains("/") || name.contains("\\"))
+                throw new IOException("The chosen folder contains an invalid file or directory entry.");
+            // (This device's storage doesn't tell capitals apart.)
+            if (!names.add(name.toLowerCase(Locale.ROOT))) throw new IOException("The chosen folder contains duplicate entries named " + name + ".");
+            entries.add(new Child(id, name, Document.MIME_TYPE_DIR.equals(mime), sizeAt < 0 || cursor.isNull(sizeAt) ? -1 : cursor.getLong(sizeAt)));
         }
         return entries;
     }

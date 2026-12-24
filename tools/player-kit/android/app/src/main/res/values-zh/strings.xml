@@ -46,6 +46,7 @@
     <string name="no_room">“%3$s”上需要 %1$d MB 可用空间，目前只有 %2$d MB。请腾出空间后重试。</string>
     <string name="step_failed">%1$s 失败（%2$d）。详情见故障排查日志。</string>
     <string name="folder_unreadable">Android 无法读取此文件夹。请重新选择，或先将其复制到设备存储中。</string>
+    <string name="folder_loading">此文件夹所在的应用仍在获取文件列表。请检查网络连接，或先将文件夹复制到设备存储中。</string>
     <string name="no_disc_in_folder">这里没有 default.xbe。请选择你的 Xbox 光盘镜像，或光盘解压后的文件夹（其中有 default.xbe 以及 bundles、demand、xwavebank 文件夹）。</string>
     <string name="folder_has_image">此文件夹中是光盘镜像 %1$s，而不是已解压的光盘。请返回并使用“选择光盘镜像”。</string>
     <string name="several_discs">此文件夹中有多个已解压的光盘。请选择本游戏所在的那个。</string>

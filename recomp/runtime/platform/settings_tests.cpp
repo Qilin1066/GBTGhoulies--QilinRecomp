@@ -4,6 +4,7 @@
 // replacement, the HUD's placement, the dead zone and the rumble's strength.)
 // From BarbieWildHorseRescue-QilinRecomp's settings_tests.
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cmath>
@@ -14,9 +15,11 @@
 #include <initializer_list>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <regex>
 #include <set>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -30,6 +33,7 @@
 
 #include "../../tests/temp_folder.hpp"
 #include "file_store.hpp"
+#include "file_worker.hpp"
 #include "gfx/card_choice.hpp"
 #include "ios_texts.hpp"
 #include "path.hpp"
@@ -59,9 +63,213 @@ int failures = 0;
 
 bool has(const std::string& text, const char* what) { return text.find(what) != std::string::npos; }
 
+// A named check: these two run a story each.
+void named(bool ok, const char* what) {
+    if (ok) return;
+    std::fprintf(stderr, "settings_tests: failed: %s\n", what);
+    ++failures;
+}
+// The menu's Back+Start (menu_shortcut.hpp): neither button reaches the game
+// on the way to the menu, a lone press still does (a little late), and a tap
+// shorter than the wait isn't lost.
+void shortcut_checks() {
+    using qilin::MenuShortcut;
+    const auto shortcut = named;
+    constexpr unsigned back = MenuShortcut::kBack, start = MenuShortcut::kStart;
+    {
+        MenuShortcut m;
+        shortcut(!m.button(1, true, true, false, true, 1000), "Start alone doesn't open the menu");
+        shortcut(m.game_buttons(1, start, 1000) == 0, "the chord's first button is kept from the game");
+        shortcut(m.game_buttons(1, start, 1100) == 0, "... while the other may still come");
+        shortcut(m.button(1, false, true, false, true, 1120), "Back then opens the menu");
+        shortcut(m.game_buttons(1, start | back, 1130) == 0, "neither button reaches the game");
+        shortcut(m.game_buttons(1, start | back, 5000) == 0, "... however long they're held");
+        m.button(1, true, false, true, true, 5100);
+        shortcut(m.game_buttons(1, back, 5110) == 0, "Back still held after Start is let go: still hidden");
+        m.button(1, false, false, true, true, 5200);
+        shortcut(m.game_buttons(1, 0, 5210) == 0, "both let go");
+        shortcut(m.game_buttons(1, start, 6000) == start, "a later press is the game's again (no state left)");
+    }
+    {
+        MenuShortcut m;
+        m.button(2, true, true, false, true, 0);
+        shortcut(m.game_buttons(2, start, 10) == 0, "Start pressed at time 0 is held back");
+        shortcut(m.game_buttons(2, start, MenuShortcut::kChordMs) == start, "a lone Start reaches the game after the wait");
+        m.button(2, true, false, false, true, 400);
+        shortcut(m.game_buttons(2, 0, 410) == 0, "and is let go as usual");
+    }
+    {
+        MenuShortcut m;
+        m.button(3, true, true, false, true, 2000);
+        shortcut(m.game_buttons(3, start, 2010) == 0, "a quick tap: held back");
+        m.button(3, true, false, false, true, 2040);
+        shortcut(m.game_buttons(3, 0, 2050) == start, "the tap is still delivered after it's let go");
+        shortcut(m.game_buttons(3, 0, 2040 + MenuShortcut::kTapMs) == 0, "for a moment only");
+    }
+    {
+        MenuShortcut m;
+        shortcut(m.button(4, false, true, false, true, 0) == false && m.button(4, true, true, false, true, 30), "Back then Start opens");
+        shortcut(m.game_buttons(4, back | start, 40) == 0, "Back first is not seen by the game either");
+    }
+    {
+        MenuShortcut m;
+        shortcut(m.button(5, true, true, true, true, 0), "with the menu open, Start alone closes it");
+        shortcut(m.game_buttons(5, start, 10) == 0 && m.game_buttons(5, start, 1000) == 0,
+              "the Start that closed the menu doesn't press Start in the game");
+        m.button(5, true, false, false, true, 1100);
+        shortcut(m.game_buttons(5, 0, 1110) == 0, "let go");
+    }
+    {
+        MenuShortcut m;
+        m.button(6, true, true, false, false, 0);  // not allowed (another window has the focus, a binding is being set)
+        shortcut(m.game_buttons(6, start, 10) == start, "when the shortcut can't fire, nothing is held back");
+    }
+    {
+        MenuShortcut m;
+        m.button(7, true, true, false, true);  // a caller without times
+        shortcut(m.button(7, false, true, false, true), "without times: the chord still opens the menu");
+        shortcut(m.game_buttons(8, start, 0) == start, "another controller is untouched");
+    }
+    {
+        MenuShortcut m;
+        shortcut(m.game_buttons(9, start, 90) == start, "the game saw Start before the menu heard of it");
+        m.button(9, true, true, false, true, 100);
+        shortcut(m.game_buttons(9, start, 101) == start, "it isn't let go and pressed again for the wait");
+    }
+    {
+        MenuShortcut m;
+        m.button(1, false, true, false, true, 0);
+        shortcut(m.game_buttons(1, back, 10, start) == back, "a button with another control on it isn't held back");
+    }
+}
+// The file thread (file_worker.hpp): jobs in order and off the caller's
+// thread, the newest of a slot in place of an older one waiting, notes handed
+// back, and wait() and the destructor doing what is left.
+void file_worker_checks() {
+    const auto files = named;
+    using namespace std::chrono_literals;
+    {  // order, off-thread, notes
+        FileWorker worker;
+        std::mutex lock;
+        std::vector<int> ran;
+        std::atomic<bool> elsewhere{true};
+        const auto caller = std::this_thread::get_id();
+        for (int i = 0; i < 5; ++i)
+            worker.post([&, i]() -> std::string {
+                if (std::this_thread::get_id() == caller) elsewhere = false;
+                const std::lock_guard hold(lock);
+                ran.push_back(i);
+                return i == 3 ? "three" : "";
+            });
+        files(worker.wait(5s), "wait returns once the jobs have run");
+        files(worker.idle(), "idle after wait");
+        files(ran == std::vector<int>({0, 1, 2, 3, 4}), "jobs run in the order posted");
+        files(elsewhere, "jobs run off the caller's thread");
+        const auto notes = worker.take_notes();
+        files(notes.size() == 1 && notes[0] == "three", "a job's note is handed back");
+        files(worker.take_notes().empty(), "notes are taken once");
+    }
+    {  // a slot: the newest waiting replaces the older one; other jobs are kept
+        FileWorker worker;
+        std::atomic<bool> release{false};
+        std::mutex lock;
+        std::vector<std::string> written;
+        worker.post([&]() -> std::string {
+            while (!release) std::this_thread::sleep_for(1ms);
+            return {};
+        });
+        const auto write = [&](std::string what) {
+            return [&, what]() -> std::string {
+                const std::lock_guard hold(lock);
+                written.push_back(what);
+                return {};
+            };
+        };
+        worker.post(write("settings 1"), kSettingsFileSlot);
+        worker.post(write("capture"));
+        worker.post(write("settings 2"), kSettingsFileSlot);
+        worker.post(write("settings 3"), kSettingsFileSlot);
+        files(!worker.wait(20ms), "wait gives up at its limit while a job runs");
+        release = true;
+        files(worker.wait(5s), "wait after the release");
+        files(written == std::vector<std::string>({"settings 3", "capture"}), "only the newest settings are written, once");
+    }
+    {  // a throwing job is reported, the next still runs
+        FileWorker worker;
+        std::atomic<bool> after{false};
+        worker.post([]() -> std::string { throw std::runtime_error("disk gone"); });
+        worker.post([&]() -> std::string {
+            after = true;
+            return {};
+        });
+        files(worker.wait(5s), "wait after a throwing job");
+        files(after, "the job after a throwing one runs");
+        const auto notes = worker.take_notes();
+        files(notes.size() == 1 && notes[0].find("disk gone") != std::string::npos, "a throwing job's failure is said");
+    }
+    {  // wait() from a job returns at once instead of waiting for itself
+        FileWorker worker;
+        std::atomic<int> from_job{-1};
+        worker.post([&]() -> std::string {
+            from_job = worker.wait(5s) ? 1 : 0;
+            return {};
+        });
+        files(worker.wait(5s), "the outer wait");
+        files(from_job == 0, "wait from a job doesn't wait for itself");
+    }
+    {  // the destructor runs what is left
+        std::atomic<int> count{0};
+        {
+            FileWorker worker;
+            for (int i = 0; i < 20; ++i)
+                worker.post([&]() -> std::string {
+                    std::this_thread::sleep_for(1ms);
+                    ++count;
+                    return {};
+                });
+        }
+        files(count == 20, "the destructor drains the queue");
+    }
+    {  // notes nobody takes are capped
+        FileWorker worker;
+        for (int i = 0; i < 40; ++i) worker.post([i]() -> std::string { return std::to_string(i); });
+        files(worker.wait(5s), "wait for the notes");
+        const auto notes = worker.take_notes();
+        files(notes.size() == FileWorker::kNotesKept && notes.back() == "39", "the newest notes are kept, up to the cap");
+    }
+    files(&file_writes() == &file_writes(), "one program-wide worker");
+}
+// Settings saved from the file thread: the newest is what the file holds, a
+// save at once and the next look at the file come after it, and a failure is told once.
+void later_saves(const std::filesystem::path& folder) {
+    Settings s = load_settings(folder);
+    CHECK(s.first_start && !load_settings(folder).first_start);
+    for (const uint32_t v : {10u, 20u, 30u}) s.brightness = 100 + v, save_settings_later(folder, s);
+    finish_settings_writes();
+    CHECK(load_settings(folder).brightness == 130 && !settings_save_failed());
+    s.brightness = 140, save_settings_later(folder, s);
+    s.brightness = 150;
+    CHECK(save_settings(folder, s) && load_settings(folder).brightness == 150);
+    s.brightness = 160, save_settings_later(folder, s);
+    CHECK(!take_edited_settings(folder, s));  // (ours, not another program's)
+    const std::filesystem::path file = folder / "a file";
+    std::ofstream(file) << "x";
+    save_settings_later(file, s);  // (no folder: nothing can be kept in it)
+    finish_settings_writes();
+    CHECK(settings_save_failed() && !settings_save_failed());
+}
 }  // namespace
 
 int main() {
+    shortcut_checks();
+    file_worker_checks();
+    {
+        const std::filesystem::path folder = std::filesystem::temp_directory_path() / ("qilin_later_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        std::filesystem::create_directories(folder);
+        later_saves(folder);
+        std::error_code ec;
+        std::filesystem::remove_all(folder, ec);
+    }
     {
         std::vector<std::string> warnings;
         Settings s = parse_settings("[ sound ]\nvolume = +20\nvolume = -4294967276\n[display]\naspect = 16 : 9\n", warnings);
@@ -121,7 +329,7 @@ int main() {
         for (const char* key : {"name_sounds =", "rumble_sounds =", "read_menu =", "read_messages =", "reading_speed =", "stick_shift_stays =", "stick_keep =",
                                 "shortest_press =", "ignore_repeats =", "steady_sticks =", "menu_hold =", "fullscreen =", "scaling =", "smooth =", "fsr =", "sharpness =", "antialiasing =", "fsr3_mode =", "fsr3_frame_generation =", "performance_overlay =", "look =",
                                 "scanlines =", "mask =", "vsync =", "frame_rate =", "low_latency =", "shortest_delay =", "anisotropy =", "texture_packs =", "sharp_textures =", "texture_pack_size =",
-                                "frame_limit =", "unfocused_limit =", "battery_limit =", "brightness =", "contrast =", "gamma =", "saturation =", "colour_aid =", "adaptive_vsync =", "own_rotation =", "exclusive_fullscreen =", "hud_size =", "view_width =", "ambient_occlusion =", "glow =", "beside =", "own_buttons =", "show_way =", "show_book =", "fight_auto =", "play_as_amber =", "other_ghouls =", "mansion =", "room_rules =", "ghoul_health =", "defeat_help =", "smooth_hud =",
+                                "frame_limit =", "unfocused_limit =", "battery_limit =", "brightness =", "contrast =", "gamma =", "saturation =", "colour_aid =", "adaptive_vsync =", "match_refresh =", "own_rotation =", "exclusive_fullscreen =", "hud_size =", "view_width =", "ambient_occlusion =", "glow =", "beside =", "own_buttons =", "show_way =", "show_book =", "fight_auto =", "play_as_amber =", "other_ghouls =", "mansion =", "room_rules =", "ghoul_health =", "defeat_help =", "smooth_hud =",
                                 "shadow_resolution =", "shadow_softness =", "shadow_strength =", "shadow_distance =", "shadow_fade =",
                                 "shadow_limit =", "shadow_waver =",
                                 "dump_textures =", "aspect =", "resolution =", "hud =", "hud_placement =", "hud_inset_x =", "hud_inset_y =",
@@ -342,6 +550,7 @@ int main() {
         s.ambient_occlusion = 60, s.glow = 35, s.beside = 45, s.own_buttons = true, s.smooth_hud = true, s.sharp_textures = 70;
         s.vsync = false;
         s.adaptive_vsync = true;
+        s.match_refresh = true;
         s.own_rotation = true;
         s.exclusive_fullscreen = false;
         s.frame_rate = Settings::FrameRate::Unlimited;
@@ -380,7 +589,7 @@ int main() {
         CHECK(b.fullscreen && b.scaling == Settings::Scaling::Integer && b.smooth && b.fsr && b.sharpness == 35 && b.smaa);
         CHECK(b.look == Settings::Look::Crt && b.scanlines == 10 && b.mask == 90 && !b.vsync);
         CHECK(b.brightness == 120 && b.contrast == 85 && b.gamma == 140 && b.saturation == 0 && b.colour_aid == Settings::ColourAid::Tritanopia);
-        CHECK(b.adaptive_vsync && b.own_rotation && !b.exclusive_fullscreen && Settings{}.exclusive_fullscreen);
+        CHECK(b.match_refresh && !Settings{}.match_refresh && b.adaptive_vsync && b.own_rotation && !b.exclusive_fullscreen && Settings{}.exclusive_fullscreen);
         CHECK(b.fsr3 == Settings::Fsr3::Off);
         CHECK(b.ambient_occlusion == 60 && b.glow == 35 && b.beside == 45 && b.own_buttons && b.smooth_hud && b.sharp_textures == 70);
         {  // The effects aren't the console's: off as the game starts and while Original shows its picture, the player's again after.

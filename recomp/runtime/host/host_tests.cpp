@@ -2950,6 +2950,15 @@ int main() {
         CHECK(g.call("NtQueryDirectoryFile", {directory, completion_event, 0, 0, iosb, buffer, 128, 1, 0, 0}) == 0x80000006);
         CHECK(g.u32(iosb) == 0x80000006 && g.u32(iosb + 4) == 0);
         CHECK(g.call("NtWaitForSingleObject", {completion_event, 0, immediate}) == 0);
+        // A routine runs for a call that warns (no more files), not for one that returns an error (no such file).
+        g_io_completion.clear();
+        CHECK(g.call("NtQueryDirectoryFile", {directory, 0, 0x12345, 1, iosb, buffer, 128, 1, 0, 0}) == 0x80000006);
+        CHECK(g.call("KeDelayExecutionThread", {1, 1, immediate}) == 0xC0 && g_io_completion.size() == 4);
+        g_io_completion.clear();
+        const uint32_t nowhere = g.alloc(8);
+        g.put32(nowhere, 4 | 5u << 16), g.put32(nowhere + 4, g.bytes("none", 5));
+        CHECK(g.call("NtQueryDirectoryFile", {directory, 0, 0x12345, 1, iosb, buffer, 128, 1, nowhere, 1}) == 0xC000000F);
+        CHECK(g.call("KeDelayExecutionThread", {1, 1, immediate}) == 0 && g_io_completion.empty());
         CHECK(g.call("NtClose", {directory}) == 0);
         CHECK(g.call("NtOpenFile", {file_handle, 0x80100000, g.attributes("\\Device\\Harddisk0\\Partition3"), iosb, 0, 0x18}) == 0);
         const uint32_t device = g.u32(file_handle);

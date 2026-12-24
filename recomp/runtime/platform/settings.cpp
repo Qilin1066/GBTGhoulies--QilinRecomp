@@ -1,8 +1,10 @@
 #include "../path.hpp"
 #include "settings.hpp"
 #include "file_store.hpp"
+#include "file_worker.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <charconv>
 #include <chrono>
@@ -899,6 +901,9 @@ static std::string text_of(const Settings& s, bool for_older) {
          "# on: with vsync, a frame that comes late is shown at once (it may tear)\n"
          "# instead of at the next refresh, where the display can.\n"
          "adaptive_vsync = " << on(s.adaptive_vsync) << "\n"
+         "# on: with vsync and frame_rate original or 60, full screen at a refresh\n"
+         "# rate that is a multiple of 60 Hz (120 on a 144 Hz screen), for even frames.\n"
+         "match_refresh = " << on(s.match_refresh) << "\n"
          "# on: on a phone or tablet held sideways, each frame is drawn the way round\n"
          "# the screen is built instead of being turned by the system after (less work\n"
          "# for the device). off if the picture is ever the wrong way up.\n"
@@ -1427,6 +1432,7 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
         };
         if (section == "display") {
             if (key == "fullscreen") ok = flag(&s.fullscreen);
+            else if (key == "match_refresh") ok = flag(&s.match_refresh);
             else if (key == "exclusive_fullscreen") ok = flag(&s.exclusive_fullscreen);
             else if (key == "graphics_card") {
                 ok = read_string(v, s.graphics_card);
@@ -1794,7 +1800,7 @@ std::filesystem::path settings_file(const std::filesystem::path& folder) { retur
 // The text of each settings file as last read or written here: what is found
 // there instead later was written by someone else (save_settings).
 static std::map<std::filesystem::path, std::string>& last_seen() {
-    static std::map<std::filesystem::path, std::string> texts;
+    static std::map<std::filesystem::path, std::string>& texts = *new std::map<std::filesystem::path, std::string>;  // (the file thread may use it as the process ends)
     return texts;
 }
 
@@ -1826,7 +1832,7 @@ Settings load_settings(const std::filesystem::path& folder) {
     const std::filesystem::path path = settings_file(folder);
     std::string text;
     if (!read_when_free(path, text)) {
-        const Settings defaults = default_settings();
+        Settings defaults = default_settings();
         std::error_code ec;
         // Check the entry itself, including dangling links.
         const auto status = std::filesystem::symlink_status(path, ec);
@@ -1834,6 +1840,7 @@ Settings load_settings(const std::filesystem::path& folder) {
             std::filesystem::create_directories(folder, ec);
             if (text = settings_text(defaults); !ec && atomic_create(path, text)) {
                 last_seen()[path] = text;
+                defaults.first_start = true;
                 return defaults;
             }
         }
@@ -1885,7 +1892,7 @@ Settings load_settings(const std::filesystem::path& folder) {
     return s;
 }
 
-bool save_settings(const std::filesystem::path& folder, const Settings& s) {
+static bool write_settings(const std::filesystem::path& folder, const Settings& s) {
     // The defaults in place of a file that couldn't be read: written, they
     // replaced the player's settings (the menu saves as it closes, F3 and
     // F11 at once).
@@ -1922,7 +1929,24 @@ bool save_settings(const std::filesystem::path& folder, const Settings& s) {
     return true;
 }
 
+static std::atomic<bool> g_save_failed{false};
+void finish_settings_writes() { file_writes().wait(std::chrono::seconds(10)); }
+bool save_settings(const std::filesystem::path& folder, const Settings& s) {
+    finish_settings_writes();  // (an older one never lands after this)
+    return write_settings(folder, s);
+}
+void save_settings_later(const std::filesystem::path& folder, const Settings& s) {
+    static const int at_exit = std::atexit(finish_settings_writes);
+    (void)at_exit;
+    file_writes().post([folder, s]() -> std::string {
+        if (!write_settings(folder, s)) g_save_failed = true;
+        return {};
+    }, kSettingsFileSlot);
+}
+bool settings_save_failed() { return g_save_failed.exchange(false); }
+
 std::optional<Settings> take_edited_settings(const std::filesystem::path& folder, const Settings& now) {
+    finish_settings_writes();
     const std::filesystem::path path = settings_file(folder);
     const auto seen = last_seen().find(path);
     std::string text;

@@ -26,6 +26,7 @@
 #include <string_view>
 #include <system_error>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "bring_forward.hpp"
@@ -253,8 +254,9 @@ std::expected<void, std::string> swap_in(const fs::path& target, const fs::path&
     // ReplaceFileW can fail halfway: ERROR_UNABLE_TO_MOVE_REPLACEMENT_2, the old file already
     // moved to the backup and the new one left where it was (an antivirus holding it). Put the
     // old one back, so a failure leaves `target` as it was.
-    if (had && error == ERROR_UNABLE_TO_MOVE_REPLACEMENT_2 && !fs::exists(destination, ec))
-        MoveFileExW(backup.c_str(), destination.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+    if (had && error == ERROR_UNABLE_TO_MOVE_REPLACEMENT_2 && !fs::exists(destination, ec) &&
+        !MoveFileExW(backup.c_str(), destination.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+        return std::unexpected(system_message(error) + "; the previous version couldn't be put back and is at " + show(previous));
     return std::unexpected(system_message(error));
 }
 
@@ -285,6 +287,8 @@ bool on_network(const fs::path& path) {
     return !ec && GetDriveTypeW(plain_path(root).c_str()) == DRIVE_REMOTE;
 }
 
+std::string programs_off_note(const fs::path&) { return {}; }
+
 bool same_drive(const fs::path& a, const fs::path& b) {
     // (Not by the letter: a folder can be another drive's mount point.)
     const auto volume = [](const fs::path& path) {
@@ -309,6 +313,26 @@ StayAwake::~StayAwake() { SetThreadExecutionState(before_ ? static_cast<EXECUTIO
 
 bool bring_window_forward(const fs::path& exe) { return bring_forward(exe); }
 
+std::optional<FileLock> FileLock::try_hold(const fs::path& path) {
+    // Unshared: a second opening fails (ERROR_SHARING_VIOLATION) while this one is open, and so
+    // does deleting the file, which keeps its folder too.
+    const HANDLE file = CreateFileW(long_path(path).c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return std::nullopt;
+    return FileLock(reinterpret_cast<std::intptr_t>(file));
+}
+
+FileLock& FileLock::operator=(FileLock&& other) noexcept {
+    if (this != &other) {
+        if (handle_ != -1) CloseHandle(reinterpret_cast<HANDLE>(handle_));
+        handle_ = std::exchange(other.handle_, -1);
+    }
+    return *this;
+}
+
+FileLock::~FileLock() {
+    if (handle_ != -1) CloseHandle(reinterpret_cast<HANDLE>(handle_));
+}
+
 std::string cpu_identity() { return environment("PROCESSOR_IDENTIFIER"); }
 
 std::uint64_t available_memory() {
@@ -317,13 +341,58 @@ std::uint64_t available_memory() {
     return GlobalMemoryStatusEx(&m) ? m.ullAvailPhys : 0;
 }
 
+unsigned usable_processors() {
+    // Every processor group's (a computer with more than 64 logical processors has several,
+    // and the compilers, each a process of its own, are spread over them), where the C++
+    // library may count only the group this process started in.
+    unsigned count = static_cast<unsigned>(GetActiveProcessorCount(ALL_PROCESSOR_GROUPS));
+    if (count == 0) count = std::max(1u, std::thread::hardware_concurrency());
+    // Started with fewer (start /affinity, a tool that limits it): the compilers inherit that.
+    DWORD_PTR process = 0, system = 0;
+    if (GetActiveProcessorGroupCount() == 1 && GetProcessAffinityMask(GetCurrentProcess(), &process, &system) && process != 0) {
+        unsigned allowed = 0;
+        for (DWORD_PTR bits = process; bits; bits &= bits - 1) ++allowed;
+        count = std::min(count, allowed);
+    }
+    return std::max(1u, count);
+}
+
+std::string system_description() {
+    // RtlGetVersion: GetVersionEx says 6.2 to a program whose manifest doesn't list Windows 10.
+    using GetVersion = LONG(WINAPI*)(OSVERSIONINFOW*);
+    OSVERSIONINFOW info{};
+    info.dwOSVersionInfoSize = sizeof info;
+    std::string out = "Windows";
+    if (const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll"))
+        if (const auto get = reinterpret_cast<GetVersion>(reinterpret_cast<void*>(GetProcAddress(ntdll, "RtlGetVersion"))); get && get(&info) == 0)
+            out += " " + std::to_string(info.dwMajorVersion) + "." + std::to_string(info.dwMinorVersion) + "." + std::to_string(info.dwBuildNumber);
+    // The processor Windows runs on: an x64 launcher on an ARM PC runs emulated.
+    USHORT process_machine = 0, native_machine = 0;
+    using IsWow64Process2 = BOOL(WINAPI*)(HANDLE, USHORT*, USHORT*);
+    const HMODULE kernel = GetModuleHandleW(L"kernel32.dll");
+    const auto wow = kernel ? reinterpret_cast<IsWow64Process2>(reinterpret_cast<void*>(GetProcAddress(kernel, "IsWow64Process2"))) : nullptr;
+    if (wow && wow(GetCurrentProcess(), &process_machine, &native_machine) && native_machine == IMAGE_FILE_MACHINE_ARM64) out += " ARM64 (x64 emulated)";
+    else out += " x64";
+    return out;
+}
+
 std::expected<void, std::string> open_with_system(const fs::path& path) {
     std::error_code ec;
     if (!fs::exists(path, ec)) return std::unexpected("there is no " + show(path) + " yet");
-    // ShellExecute's own result: above 32 is success, anything else an error code.
+    // ShellExecute's own result: above 32 is success, anything else an error code of its own,
+    // most of which mean something else as a Windows code.
     const auto result = reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL));
     if (result > 32) return {};
-    return std::unexpected("Windows can't open " + show(path) + ": " + system_message(result == SE_ERR_NOASSOC ? ERROR_NO_ASSOCIATION : static_cast<unsigned long>(result)));
+    unsigned long code = static_cast<unsigned long>(result);
+    switch (result) {
+        case SE_ERR_NOASSOC: case SE_ERR_ASSOCINCOMPLETE: code = ERROR_NO_ASSOCIATION; break;
+        case SE_ERR_SHARE: code = ERROR_SHARING_VIOLATION; break;
+        case SE_ERR_DDETIMEOUT: case SE_ERR_DDEFAIL: case SE_ERR_DDEBUSY: code = ERROR_DDE_FAIL; break;
+        case SE_ERR_DLLNOTFOUND: code = ERROR_DLL_NOT_FOUND; break;
+        case SE_ERR_OOM: case 0: code = ERROR_NOT_ENOUGH_MEMORY; break;
+        default: break;  // 2, 3, 5, 8, 11: the same as the Windows codes
+    }
+    return std::unexpected("Windows can't open " + show(path) + ": " + system_message(code));
 }
 
 namespace {
@@ -486,10 +555,40 @@ std::expected<void, Failure> http_get_until(const std::atomic<bool>* cancel, con
 fs::path system_tool(const wchar_t* name) {
     wchar_t dir[MAX_PATH] = {};
     const UINT n = GetSystemDirectoryW(dir, MAX_PATH);
-    return fs::path(std::wstring(dir, n < MAX_PATH ? n : 0)) / name;
+    // (No system folder: nothing, rather than a bare name the current folder could answer for.)
+    if (n == 0 || n >= MAX_PATH) return {};
+    return fs::path(std::wstring(dir, n)) / name;
 }
 
 }  // namespace
+
+bool has_companion(const Kit& kit) {
+    std::error_code ec;
+    return !kit.companion.empty() && fs::is_regular_file(long_path(kit.kit / from_utf8(kit.companion)), ec);
+}
+
+std::expected<void, std::string> open_companion(const Kit& kit) {
+    if (!has_companion(kit)) return std::unexpected("its files are missing. Extract the full download and try again");
+    const fs::path powershell = system_tool(L"WindowsPowerShell\\v1.0\\powershell.exe");
+    std::error_code ec;
+    if (!fs::is_regular_file(powershell, ec)) return std::unexpected("Windows PowerShell wasn't found");
+    // A console of its own for its menu. PowerShell directly, so a percent sign in the
+    // download's path is never expanded by cmd.exe. -PauseOnError: the console stays until
+    // the player has read why it stopped.
+    const std::wstring args = L"-NoProfile -ExecutionPolicy Bypass -File " +
+                              quote_argument((kit.kit / from_utf8(kit.companion)).make_preferred().wstring()) + L" -PauseOnError";
+    // ShellExecuteEx, for the Win32 error itself (ShellExecute's SE_ERR_ codes read as other errors).
+    SHELLEXECUTEINFOW info{};
+    info.cbSize = sizeof info;
+    info.fMask = SEE_MASK_FLAG_NO_UI;
+    info.lpVerb = L"open";
+    info.lpFile = powershell.c_str();
+    info.lpParameters = args.c_str();
+    info.lpDirectory = kit.top.c_str();
+    info.nShow = SW_SHOWNORMAL;
+    if (ShellExecuteExW(&info)) return {};
+    return std::unexpected(system_message(GetLastError()));
+}
 
 std::expected<std::string, std::string> fetch_text(const std::string& url, const std::vector<std::string>& headers, const std::atomic<bool>* cancel) {
     std::string body;
@@ -500,6 +599,7 @@ std::expected<std::string, std::string> fetch_text(const std::string& url, const
         body.append(p, n);
         return true;
     });
+    if (cancel && cancel->load()) return std::unexpected(std::string("stopped"));
     if (oversized) return std::unexpected("the server's response exceeds the size limit");
     if (!got) return std::unexpected(got.error().why);
     return body;

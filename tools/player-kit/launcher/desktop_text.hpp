@@ -115,6 +115,22 @@ inline bool steam_libraries(std::string_view library_path) {
     return library_path.find("steam-runtime") != std::string_view::npos || library_path.find("/ubuntu12_") != std::string_view::npos;
 }
 
+// Whether an environment variable (`NAME=value`, or its name) puts libraries of somebody else's
+// choice into every program started: a Flatpak's, an AppImage's or Steam's own are for itself.
+inline bool loader_variable(std::string_view entry) {
+    const std::string_view name = entry.substr(0, entry.find('='));
+    return name == "LD_LIBRARY_PATH" || name == "LD_PRELOAD" || name == "LD_AUDIT" || name == "DYLD_LIBRARY_PATH" ||
+           name == "DYLD_FRAMEWORK_PATH" || name == "DYLD_INSERT_LIBRARIES";
+}
+
+// Where zig keeps its own cache (its C++ library, compiled for this computer): the folder it
+// is told, else in $XDG_CACHE_HOME, else in the home folder. "": nowhere, and it stops.
+inline std::string zig_cache_folder(std::string_view told, std::string_view xdg_cache, std::string_view home) {
+    if (!told.empty()) return std::string(told);
+    if (!xdg_cache.empty()) return std::string(xdg_cache) + "/zig";
+    return home.empty() ? std::string() : std::string(home) + "/.cache/zig";
+}
+
 // Steam's game mode: gamescope shows one window at a time, over the whole
 // screen, and no file chooser of the system's ever comes up.
 inline bool game_mode(std::string_view current_desktop, std::string_view gamescope_display) {

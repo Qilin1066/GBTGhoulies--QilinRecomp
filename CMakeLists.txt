@@ -484,6 +484,8 @@ if(WIN32)
     # (the player kit's icon.o; QILIN_WINDOWS_RESOURCES is launcher.cmake's).
     if(QILIN_WINDOWS_RESOURCES)
         add_library(qilin_game_icon OBJECT tools/player-kit/game_icon.rc)
+        set_source_files_properties(tools/player-kit/game_icon.rc PROPERTIES OBJECT_DEPENDS
+                                    "${CMAKE_CURRENT_SOURCE_DIR}/tools/player-kit/game.manifest")
     elseif(QILIN_PLAYER_KIT)
         message(FATAL_ERROR "the player kit needs QILIN_WINDOWS_RESOURCES=ON (the game's icon)")
     endif()

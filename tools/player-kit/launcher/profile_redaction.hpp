@@ -19,6 +19,11 @@
 
 namespace qilin {
 
+// The player's own folder (Windows' USERPROFILE, elsewhere HOME) taken out of
+// text that leaves the computer (crash reports, F9 captures): it holds their
+// account name. Windows paths compare without case or separator kind; Linux
+// and macOS paths exactly, and only where a path can start (not "/data/home/x"
+// for a HOME of /home/x).
 class ProfileRedaction {
 public:
     ProfileRedaction() {
@@ -37,10 +42,12 @@ public:
         while (profile_.ends_with('/')) profile_.pop_back();
         if (profile_.size() <= 2) profile_.clear();
 #else
-        const char* const home = std::getenv("HOME");
-        if (!home || *home != '/') return;
-        profile_ = home;
+        const char* home = std::getenv("HOME");
+        if (!home || home[0] != '/') return;
+        profile_ = std::filesystem::path(home).lexically_normal().string();
         while (profile_.ends_with('/')) profile_.pop_back();
+        // A home of "/" (or one letter) would match nearly every path.
+        if (profile_.size() < 3) profile_.clear();
 #endif
     }
 
@@ -55,13 +62,13 @@ public:
 #ifdef _WIN32
         constexpr std::string_view marker = "%USERPROFILE%";
 #else
-        constexpr std::string_view marker = "$HOME";
+        constexpr std::string_view marker = "~";
 #endif
         std::string redacted;
         std::size_t copied = 0;
         for (std::size_t at = 0; at + profile_.size() <= text.size();) {
             const std::size_t end = at + profile_.size();
-            if (normalized(text[at]) == profile_.front() &&
+            if (normalized(text[at]) == profile_.front() && starts_path(text, at) &&
                 (end == text.size() || std::string_view("/\\\"' \t\r\n:;,)]}>").contains(text[end])) &&
                 std::ranges::equal(std::string_view(text).substr(at, profile_.size()), profile_, {}, normalized)) {
                 const std::size_t start = at - copied >= 4 && text.compare(at - 4, 4, "\\\\?\\") == 0 ? at - 4 : at;
@@ -86,6 +93,17 @@ private:
         if (c >= 'A' && c <= 'Z') return static_cast<char>(c + ('a' - 'A'));
 #endif
         return c;
+    }
+
+    // Whether a path can begin at `at` (Windows: a drive letter anywhere, as before).
+    static bool starts_path(const std::string& text, std::size_t at) {
+#ifdef _WIN32
+        (void)text;
+        (void)at;
+        return true;
+#else
+        return at == 0 || std::string_view("/\"' \t\r\n=:;,([{<").contains(text[at - 1]);
+#endif
     }
 
     std::string profile_;

@@ -451,7 +451,7 @@ void call_unlifted(Context& c, uint32_t target) {
 }
 
 void call_unlifted(Context& c, UnliftedSite& site) {
-    if (const auto* hle = static_cast<const host::Hle*>(site.known.load(std::memory_order_relaxed))) [[likely]] {
+    if (const auto* hle = static_cast<const host::Hle*>(site.known.load())) [[likely]] {
         host::g_last_call.store(hle->name, std::memory_order_relaxed);
         hle->fn(c);
         return;
@@ -460,7 +460,7 @@ void call_unlifted(Context& c, UnliftedSite& site) {
     // whose lines the call by address writes.
     if (!trace_hle())
         if (const auto it = host::registry().find(site.target); it != host::registry().end())
-            site.known.store(&it->second, std::memory_order_relaxed);
+            site.known.store(&it->second);
     call_unlifted(c, site.target);
 }
 

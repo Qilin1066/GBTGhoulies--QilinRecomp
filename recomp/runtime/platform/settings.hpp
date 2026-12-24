@@ -100,6 +100,7 @@ struct Settings {
     enum class ColourAid : uint8_t { Off, Protanopia, Deuteranopia, Tritanopia } colour_aid = ColourAid::Off;
     bool vsync = true;                 // at the display's refresh, no tearing; off: the lowest latency
     bool adaptive_vsync = false;       // with vsync, a late frame shown at once (it may tear), not a refresh later
+    bool match_refresh = false;        // full screen at a multiple of 60 Hz where the desktop's isn't, for 30 and 60 frames a second
     bool exclusive_fullscreen = true;  // Windows: the driver may give a full-screen game the whole screen, past the desktop
     bool own_rotation = false;         // on a phone or tablet, frames drawn the way round its screen is built
     // Frames per second: the console's 30, 60, the display's refresh rate
@@ -326,6 +327,7 @@ struct Settings {
     // held by another program, no permission): these are the defaults, and
     // save_settings won't write them over the player's own.
     bool unread = false;
+    bool first_start = false;  // this run made the file (or put the defaults in its place): not a setting
     bool restored = false;  // it was damaged: these are the last good start's, for the menu to say
     uint32_t lines_refused = 0;  // lines load_settings couldn't read a value from (kept in ghoulies.ini.bak), for the menu to say
 };
@@ -443,6 +445,14 @@ Settings load_settings(const std::filesystem::path& folder);
 // is written when the file already says the same; a file changed by hand
 // since it was last read or written here is kept as ghoulies.ini.edited first.
 bool save_settings(const std::filesystem::path& folder, const Settings& s);
+// The same on the file thread (file_worker.hpp), for the thread that draws the
+// picture: a disk's sync takes 10 to 150 ms. Of several asked for in a row only
+// the newest is written. What came of it: settings_save_failed, once for each
+// failure. save_settings, take_edited_settings and finish_settings_writes wait
+// for those still under way.
+void save_settings_later(const std::filesystem::path& folder, const Settings& s);
+bool settings_save_failed();
+void finish_settings_writes();
 // XC_LANGUAGE's number for a language as systems name it ("de", "de_AT"); 0 for one the game has on no disc.
 constexpr uint32_t console_language(std::string_view code) {
     constexpr std::string_view kCodes[] = {"en", "ja", "de", "fr", "es", "it", "ko", "zh"};

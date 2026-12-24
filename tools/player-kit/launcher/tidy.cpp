@@ -192,6 +192,61 @@ std::string disc_in_kit(const Kit& kit) {
     return "Your " + kit.input_noun + " " + show(discs->front()) + " is inside " + show(kit.kit) + ", which an update replaces: move it somewhere else first.";
 }
 
+bool remove_stale_folder(const fs::path& folder, std::chrono::seconds idle) {
+    std::error_code ec;
+    const auto native = long_path(folder);
+    const auto plain = [](const fs::path& p, const fs::file_status& st) {
+        if (fs::is_symlink(st)) return false;
+#if defined(_WIN32)
+        const DWORD attributes = GetFileAttributesW(p.c_str());
+        if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_REPARSE_POINT)) return false;
+#else
+        (void)p;
+#endif
+        return true;
+    };
+    const fs::file_status top = fs::symlink_status(native, ec);
+    if (ec || !fs::is_directory(top) || !plain(native, top)) return false;
+    const auto now = fs::file_time_type::clock::now();
+    const auto recent = [&](const fs::path& p) {
+        std::error_code e;
+        const auto when = fs::last_write_time(p, e);
+        return e || now - when < idle;  // (unreadable: taken as in use)
+    };
+    if (recent(native)) return false;
+    for (fs::recursive_directory_iterator it(native, ec), end; !ec && it != end; it.increment(ec)) {
+        std::error_code e;
+        const fs::file_status st = it->symlink_status(e);
+        if (e || !plain(it->path(), st) || recent(it->path())) return false;  // a link in it, or written lately: left
+    }
+    if (ec) return false;
+    fs::remove_all(native, ec);
+    return !ec;
+}
+
+size_t sweep_stale(const fs::path& parent, std::string_view prefix, std::chrono::seconds idle, bool files) {
+    size_t gone = 0;
+    std::error_code ec;
+    std::vector<fs::path> found;
+    for (fs::directory_iterator it(long_path(parent), ec), end; !ec && it != end; it.increment(ec))
+        if (show(it->path().filename()).starts_with(prefix)) found.push_back(parent / it->path().filename());
+    const auto now = fs::file_time_type::clock::now();
+    for (const fs::path& p : found) {
+        std::error_code e;
+        const fs::file_status st = fs::symlink_status(long_path(p), e);
+        if (e) continue;
+        if (!files) {
+            if (fs::is_directory(st) && remove_stale_folder(p, idle)) ++gone;
+            continue;
+        }
+        if (!fs::is_regular_file(st)) continue;
+        const auto when = fs::last_write_time(long_path(p), e);
+        if (e || now - when < idle) continue;
+        if (fs::remove(long_path(p), e)) ++gone;
+    }
+    return gone;
+}
+
 Tidied tidy_folder(const Kit& kit) { return tidy_folder(std::vector<Kit>{kit}); }
 
 Tidied tidy_folder(const std::vector<Kit>& kits) {
@@ -259,6 +314,42 @@ void tidy_game(const Kit& kit, const std::set<std::string>& listed, Tidied& out)
     for (const std::string& rel : kit.old_files) {
         const auto old = kit.top / from_utf8(rel);
         remove_legacy(old);
+    }
+
+    // Scratch an earlier launcher made and never removed (it was killed, or the power went): shader
+    // preparation's scratch disks in work, and write_file's temporaries (<name>.tmp.<pid>.<n>) in
+    // work and the data folder. Only what nothing has written for an hour: another launcher's,
+    // still at work, is left alone.
+    constexpr auto kIdle = std::chrono::hours(1);
+    const size_t scratch = sweep_stale(kit.work, "shader-prep-", kIdle, false);
+    if (scratch) out.removed.push_back(kit.work / ("shader-prep-* (" + std::to_string(scratch) + ")"));
+    const auto temporary = [](const std::string& name) {
+        // <name>.tmp.<digits>.<digits>
+        const size_t last = name.rfind('.');
+        if (last == std::string::npos || last + 1 == name.size()) return false;
+        const size_t middle = name.rfind('.', last - 1);
+        if (middle == std::string::npos || middle + 1 == last || middle < 4 || name.compare(middle - 4, 4, ".tmp") != 0) return false;
+        const auto digits = [&](size_t from, size_t to) {
+            for (size_t i = from; i < to; ++i)
+                if (!std::isdigit(static_cast<unsigned char>(name[i]))) return false;
+            return true;
+        };
+        return digits(middle + 1, last) && digits(last + 1, name.size());
+    };
+    for (const fs::path& folder : {kit.work, kit.user}) {
+        std::error_code e;
+        std::vector<fs::path> stale;
+        const auto now = fs::file_time_type::clock::now();
+        for (fs::directory_iterator it(long_path(folder), e), end; !e && it != end; it.increment(e)) {
+            std::error_code f;
+            if (!temporary(show(it->path().filename())) || !fs::is_regular_file(it->symlink_status(f)) || f) continue;
+            const auto when = it->last_write_time(f);
+            if (!f && now - when >= kIdle) stale.push_back(folder / it->path().filename());
+        }
+        for (const fs::path& p : stale) {
+            std::error_code f;
+            if (fs::remove(long_path(p), f)) out.removed.push_back(p);
+        }
     }
 }
 

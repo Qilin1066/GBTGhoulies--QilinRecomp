@@ -48,6 +48,7 @@
     <string name="no_room">This needs %1$d MB of free space on “%3$s”, and %2$d MB is free there. Free some space, then try again.</string>
     <string name="step_failed">%1$s failed (%2$d). The troubleshooting log says more.</string>
     <string name="folder_unreadable">Android can\'t read this folder. Choose it again, or copy it to the device\'s own storage first.</string>
+    <string name="folder_loading">The app this folder is in is still fetching its list of files. Check your connection, or copy the folder to the device\'s own storage first.</string>
     <string name="no_disc_in_folder">There is no default.xbe here. Choose your Xbox disc image, or the folder you extracted the disc into: it holds default.xbe and the bundles, demand and xwavebank folders.</string>
     <string name="folder_has_image">This folder holds the disc image %1$s, not the extracted disc. Go back and use “Choose disc image”.</string>
     <string name="several_discs">This folder has more than one extracted disc in it. Choose the one that holds this game.</string>

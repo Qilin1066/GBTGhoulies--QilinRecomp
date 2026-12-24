@@ -10,7 +10,9 @@
 #include <sys/utsname.h>
 #include <unistd.h>
 #if defined(__linux__)
+#include <sched.h>
 #include <sys/syscall.h>
+#include <sys/statvfs.h>
 #include <sys/vfs.h>
 #endif
 #if defined(__APPLE__)
@@ -31,8 +33,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <optional>
 #include <span>
+#include <string>
 #include <thread>
+#include <utility>
+#include <vector>
 
 #include "bring_forward.hpp"
 #include "desktop_text.hpp"
@@ -146,6 +152,8 @@ std::expected<void, std::string> swap_in(const fs::path& target, const fs::path&
         // it in a single rename. SD cards may not support hard links.
         fs::path backup = previous;
         backup += ".tmp." + std::to_string(getpid());
+        // (One left by an earlier run whose pid this one has again: it failed every swap after.)
+        fs::remove(backup, ec);
         fs::create_hard_link(target, backup, ec);
         if (ec) {
             if (ec == std::errc::file_exists) return std::unexpected(ec.message());
@@ -226,6 +234,22 @@ bool on_network(const fs::path& path) {
 #endif
 }
 
+std::string programs_off_note(const fs::path& folder) {
+    std::error_code ec;
+    fs::path at = fs::absolute(folder, ec);
+    while (!fs::exists(at, ec) && at.has_relative_path()) at = at.parent_path();
+#if defined(__APPLE__)
+    struct statfs s{};
+    const bool off = ::statfs(at.c_str(), &s) == 0 && (s.f_flags & MNT_NOEXEC);
+#else
+    struct statvfs s{};
+    const bool off = ::statvfs(at.c_str(), &s) == 0 && (s.f_flag & ST_NOEXEC);
+#endif
+    if (!off) return {};
+    return "No program can be started from the folder " + show(folder) +
+           ": its drive is mounted with that turned off (noexec). Move it to another drive, your home folder for example, or mount the drive without noexec, then try again.";
+}
+
 bool same_drive(const fs::path& a, const fs::path& b) {
     struct stat first{}, second{};
     return ::stat(a.c_str(), &first) == 0 && ::stat(b.c_str(), &second) == 0 && first.st_dev == second.st_dev;
@@ -263,6 +287,28 @@ StayAwake::~StayAwake() = default;
 #endif
 
 bool bring_window_forward(const fs::path& exe) { return bring_forward(exe); }
+
+std::optional<FileLock> FileLock::try_hold(const fs::path& path) {
+    const int fd = open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    if (fd < 0) return std::nullopt;
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        close(fd);
+        return std::nullopt;
+    }
+    return FileLock(fd);
+}
+
+FileLock& FileLock::operator=(FileLock&& other) noexcept {
+    if (this != &other) {
+        if (handle_ >= 0) close(static_cast<int>(handle_));
+        handle_ = std::exchange(other.handle_, -1);
+    }
+    return *this;
+}
+
+FileLock::~FileLock() {
+    if (handle_ >= 0) close(static_cast<int>(handle_));  // (the lock goes with it)
+}
 
 std::string cpu_identity() {
     // The model and the instruction set extensions: -march=native follows them.
@@ -313,12 +359,16 @@ fs::path find_program(std::string_view name) {
         const size_t end = std::min(rest.find(':'), rest.size());
         const std::string_view dir = rest.substr(0, end);
         rest.remove_prefix(std::min(end + 1, rest.size()));
-        if (dir.empty()) continue;
+        // Only absolute folders: an empty or relative entry ("." among them) means the current
+        // folder, whatever it is, where a "curl" or "tar" isn't the system's. And only a file: a
+        // folder named "tar" passes access(X_OK) too, and then can't be started.
+        if (dir.empty() || dir.front() != '/') continue;
         // A snap's curl can't write into the shared temporary folder or a hidden one: it ends well, and the
         // download isn't there. Its wget and tar are shut in the same way.
         if (dir.starts_with("/snap/") || dir.starts_with("/var/lib/snapd/")) continue;
         const fs::path p = fs::path(std::string(dir)) / std::string(name);
-        if (access(p.c_str(), X_OK) == 0) return p;
+        struct stat st{};
+        if (::stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode) && access(p.c_str(), X_OK) == 0) return p;
     }
     return {};
 }
@@ -429,7 +479,11 @@ std::expected<void, std::string> transfer(const std::string& url, const std::vec
                     return (a >= 'A' && a <= 'Z' ? char(a - 'A' + 'a') : a) == b;
                 })) {
                 const std::string_view where = trim(header.substr(9));
-                if (!where.starts_with("https://") && !where.starts_with("/")) insecure = true;
+                // Insecure only for another scheme: a relative Location ("download/x", "../x")
+                // stays on the https site it came from, and was refused.
+                const size_t colon = where.find(':'), slash = where.find('/');
+                const bool has_scheme = colon != std::string_view::npos && (slash == std::string_view::npos || colon < slash);
+                if (has_scheme && !where.starts_with("https://")) insecure = true;
             }
         }
         said = std::string(trim(kept));
@@ -462,6 +516,18 @@ std::expected<void, std::string> transfer(const std::string& url, const std::vec
         if (!by_wget && code == 33) fs::remove(to, ec);  // (a server that can't go on in the middle: from its start)
     }
     if (code == (by_wget ? 3ul : 23ul)) return std::unexpected(std::string("can't write the download (is the drive full?)"));
+    // The number itself, for the answers Windows words too (no such file, a server failing).
+    int answered = 0;
+    for (const std::string_view lead : {std::string_view("error: "), std::string_view("ERROR ")}) {
+        for (std::size_t at = said.find(lead); at != std::string::npos && !answered; at = said.find(lead, at + 1)) {
+            const std::size_t digits = at + lead.size();
+            if (digits + 3 > said.size() || (digits + 3 < said.size() && said[digits + 3] >= '0' && said[digits + 3] <= '9')) continue;
+            int number = 0;
+            for (std::size_t k = digits; k < digits + 3 && number >= 0; ++k)
+                number = said[k] >= '0' && said[k] <= '9' ? number * 10 + (said[k] - '0') : -1;
+            if (number >= 100) answered = number;
+        }
+    }
     if (status("403") || status("429")) {
         // GitHub's limit for addresses that ask too often; another server (Dolphin's) refusing is its own.
         const std::string_view host = std::string_view(url).substr(8, std::string_view(url).find_first_of("/:?#", 8) - 8);
@@ -469,6 +535,8 @@ std::expected<void, std::string> transfer(const std::string& url, const std::vec
             return std::unexpected(std::string("GitHub is turning away too many requests just now: try again in an hour"));
         return std::unexpected(std::string("the server turned the request away (") + (status("403") ? "403" : "429") + "): try again later");
     }
+    if (answered == 404) return std::unexpected(std::string("the server has no such page or file (404)"));
+    if (answered >= 500 && answered < 600) return std::unexpected("the server is having trouble (" + std::to_string(answered) + "): try again later");
     std::string lower_said = said;
     for (char& ch : lower_said)
         if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
@@ -492,6 +560,9 @@ std::expected<void, std::string> start_and_leave(const Command& c) {
 }
 
 }  // namespace
+
+bool has_companion(const Kit&) { return false; }
+std::expected<void, std::string> open_companion(const Kit&) { return std::unexpected(std::string("it is for Windows only")); }
 
 std::expected<std::string, std::string> fetch_text(const std::string& url, const std::vector<std::string>& headers, const std::atomic<bool>* cancel) {
     const fs::path file = scratch_file("answer.txt");
@@ -528,6 +599,8 @@ std::expected<void, std::string> unpack(const fs::path& archive, const fs::path&
     const std::string name = archive.filename().string();
     std::error_code ec;
     fs::create_directories(into, ec);
+    // Said as it is: before, tar's -C then failed and the player read only "exited with 2".
+    if (ec) return std::unexpected("can't make the folder " + show(into) + " to unpack into (" + ec.message() + ")");
     if (name.ends_with(".dmg")) {
 #if defined(__APPLE__)
         // Mounted read-only and out of sight, its contents copied, unmounted. Its
@@ -577,7 +650,13 @@ std::expected<void, std::string> unpack(const fs::path& archive, const fs::path&
     }
     const fs::path tar = find_program("tar");
     if (tar.empty()) return std::unexpected(std::string("this system has no tar to unpack it"));
-    const auto code = run(for_system(tool(tar, {name.ends_with(".tar") ? "-xf" : "-xzf", archive.string(), "-C", into.string()}, into, log)), cancel);
+    std::vector<std::string> args{name.ends_with(".tar") ? "-xf" : "-xzf", archive.string(), "-C", into.string()};
+    // Run as root (sudo, a container, a kiosk set-up), tar gives every file the owner and group
+    // the archive records (the packaging machine's account, or the player's for a capture): an
+    // account that isn't the one running the launcher. The unpacking account owns them, as for
+    // everyone else (GNU tar and bsdtar both take this).
+    if (::geteuid() == 0) args.insert(args.begin(), "--no-same-owner");
+    const auto code = run(for_system(tool(tar, args, into, log)), cancel);
     if (!code) return std::unexpected(code.error());
     if (*code != 0) return std::unexpected(describe_exit(*code));
     return {};
@@ -594,6 +673,115 @@ std::expected<void, std::string> pack_staged(const fs::path& archive, const fs::
     return {};
 }
 
+#if defined(__linux__)
+namespace {
+
+// The first line of a cgroup file, trimmed ("" where there is none: no limit kept there).
+std::string cgroup_value(const fs::path& file) {
+    std::ifstream in(file);
+    std::string line;
+    std::getline(in, line);
+    return std::string(trim(line));
+}
+
+// A number from a cgroup file's text; nothing for "max", "-1" or anything that isn't one.
+std::optional<std::uint64_t> cgroup_number(std::string_view text) {
+    if (text.empty() || text.find_first_not_of("0123456789") != std::string_view::npos) return std::nullopt;
+    errno = 0;
+    const unsigned long long value = std::strtoull(std::string(text).c_str(), nullptr, 10);
+    if (errno == ERANGE) return std::nullopt;
+    return static_cast<std::uint64_t>(value);
+}
+
+// The value of `key` in a cgroup's memory.stat ("inactive_file 123").
+std::uint64_t cgroup_stat(const fs::path& file, std::string_view key) {
+    std::ifstream in(file);
+    for (std::string line; std::getline(in, line);)
+        if (line.size() > key.size() && line.starts_with(key) && line[key.size()] == ' ')
+            return cgroup_number(trim(std::string_view(line).substr(key.size() + 1))).value_or(0);
+    return 0;
+}
+
+// The folders of the cgroup this process is in and of every cgroup above it, its own first:
+// each one's limit holds (a container's, a systemd slice's, a Flatpak's). cgroup v1's for
+// `controller` ("memory", "cpu") where that controller is mounted apart (a hybrid system
+// keeps it there), else v2's unified one. `v2` says which.
+std::vector<fs::path> cgroup_folders(std::string_view controller, bool& v2) {
+    std::ifstream in("/proc/self/cgroup");
+    std::string unified, own;
+    for (std::string line; std::getline(in, line);) {
+        const std::size_t first = line.find(':');
+        const std::size_t second = first == std::string::npos ? std::string::npos : line.find(':', first + 1);
+        if (second == std::string::npos) continue;
+        const std::string_view controllers = std::string_view(line).substr(first + 1, second - first - 1);
+        if (line.compare(0, first, "0") == 0 && controllers.empty()) {
+            unified = line.substr(second + 1);
+            continue;
+        }
+        for (std::string_view rest = controllers; !rest.empty();) {
+            const std::size_t comma = std::min(rest.find(','), rest.size());
+            if (rest.substr(0, comma) == controller) own = line.substr(second + 1);
+            rest.remove_prefix(std::min(comma + 1, rest.size()));
+        }
+    }
+    v2 = own.empty();
+    const std::string& relative = v2 ? unified : own;
+    if (relative.empty() || relative.front() != '/') return {};
+    const fs::path root = v2 ? fs::path("/sys/fs/cgroup") : fs::path("/sys/fs/cgroup") / std::string(controller);
+    std::vector<fs::path> out;
+    const fs::path below = fs::path(relative).relative_path();
+    for (fs::path at = below.empty() ? root : (root / below).lexically_normal();; at = at.parent_path()) {
+        if (at.native().size() < root.native().size()) break;
+        out.push_back(at);
+        if (at == root || !at.has_relative_path()) break;
+    }
+    return out;
+}
+
+// What the cgroups' memory limits leave for new programs (UINT64_MAX: no limit). The page
+// cache they count (inactive_file) is given back when a program needs it, so it isn't in use.
+std::uint64_t cgroup_memory_room() {
+    bool v2 = true;
+    std::uint64_t room = UINT64_MAX;
+    for (const fs::path& folder : cgroup_folders("memory", v2)) {
+        const auto limit = cgroup_number(cgroup_value(folder / (v2 ? "memory.max" : "memory.limit_in_bytes")));
+        const auto used = cgroup_number(cgroup_value(folder / (v2 ? "memory.current" : "memory.usage_in_bytes")));
+        // (cgroup v1 writes "no limit" as a number near 2^63.)
+        if (!limit || !used || *limit >= (std::uint64_t{1} << 62)) continue;
+        const std::uint64_t cache = cgroup_stat(folder / "memory.stat", v2 ? "inactive_file" : "total_inactive_file");
+        const std::uint64_t working = *used > cache ? *used - cache : 0;
+        room = std::min(room, *limit > working ? *limit - working : 0);
+    }
+    return room;
+}
+
+// The processors the cgroups' CPU quota allows (0: no quota).
+unsigned cgroup_processors() {
+    bool v2 = true;
+    unsigned most = 0;
+    for (const fs::path& folder : cgroup_folders("cpu", v2)) {
+        std::optional<std::uint64_t> quota, period;
+        if (v2) {
+            const std::string text = cgroup_value(folder / "cpu.max");  // "200000 100000", or "max 100000"
+            const std::size_t space = text.find(' ');
+            if (space == std::string::npos) continue;
+            quota = cgroup_number(std::string_view(text).substr(0, space));
+            period = cgroup_number(trim(std::string_view(text).substr(space + 1)));
+        } else {
+            quota = cgroup_number(cgroup_value(folder / "cpu.cfs_quota_us"));  // -1: none
+            period = cgroup_number(cgroup_value(folder / "cpu.cfs_period_us"));
+        }
+        if (!quota || !period || *quota == 0 || *period == 0) continue;
+        const std::uint64_t count = std::max<std::uint64_t>(1, (*quota + *period - 1) / *period);
+        const unsigned here = static_cast<unsigned>(std::min<std::uint64_t>(count, UINT_MAX));
+        most = most == 0 ? here : std::min(most, here);
+    }
+    return most;
+}
+
+}  // namespace
+#endif
+
 std::uint64_t available_memory() {
 #if defined(__APPLE__)
     // macOS keeps free memory low on purpose (its cache gives it back): half
@@ -602,10 +790,58 @@ std::uint64_t available_memory() {
     size_t size = sizeof total;
     return sysctlbyname("hw.memsize", &total, &size, nullptr, 0) == 0 ? total / 2 : 0;
 #else
+    std::uint64_t available = 0;
     std::ifstream info("/proc/meminfo");
     for (std::string line; std::getline(info, line);)
-        if (line.starts_with("MemAvailable:")) return std::strtoull(line.c_str() + 13, nullptr, 10) * 1024;  // kB
-    return 0;
+        if (line.starts_with("MemAvailable:")) {
+            available = std::strtoull(line.c_str() + 13, nullptr, 10) * 1024;  // kB
+            break;
+        }
+    // In a container or a systemd slice the computer's free memory isn't what this process may
+    // use: past its cgroup's limit the kernel ends a compiler, and the build fails as a crash.
+    const std::uint64_t room = cgroup_memory_room();
+    if (room == UINT64_MAX) return available;
+    if (available == 0) return std::max<std::uint64_t>(room, 1);
+    return std::max<std::uint64_t>(std::min(available, room), 1);
+#endif
+}
+
+unsigned usable_processors() {
+    unsigned count = std::max(1u, std::thread::hardware_concurrency());
+#if defined(__linux__)
+    // The CPUs this process may run on (taskset, a container's cpuset) and its cgroup's quota
+    // (docker --cpus): past them, more compilers at once only take turns, each holding its memory.
+    cpu_set_t allowed;
+    CPU_ZERO(&allowed);
+    if (sched_getaffinity(0, sizeof allowed, &allowed) == 0)
+        if (const int n = CPU_COUNT(&allowed); n > 0) count = std::min(count, static_cast<unsigned>(n));
+    if (const unsigned quota = cgroup_processors(); quota > 0) count = std::min(count, quota);
+#endif
+    return std::max(1u, count);
+}
+
+std::string system_description() {
+    struct utsname u{};
+    const bool named = uname(&u) == 0;
+#if defined(__APPLE__)
+    char version[64] = {};
+    size_t size = sizeof version - 1;
+    std::string out = "macOS";
+    if (sysctlbyname("kern.osproductversion", version, &size, nullptr, 0) == 0 && version[0]) out += std::string(" ") + version;
+    else if (named) out += std::string(" (Darwin ") + u.release + ")";
+    return out + " " + host_architecture();
+#else
+    std::string out = named ? std::string(u.sysname) + " " + u.release + " " + u.machine : std::string("Linux");
+    // The distribution, as it names itself.
+    std::ifstream release("/etc/os-release");
+    for (std::string line; std::getline(release, line);) {
+        if (!line.starts_with("PRETTY_NAME=")) continue;
+        std::string name(trim(std::string_view(line).substr(12)));
+        if (name.size() >= 2 && (name.front() == '"' || name.front() == '\'') && name.back() == name.front()) name = name.substr(1, name.size() - 2);
+        if (!name.empty()) out += " (" + name + ")";
+        break;
+    }
+    return out;
 #endif
 }
 

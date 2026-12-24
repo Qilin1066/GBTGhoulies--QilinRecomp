@@ -33,6 +33,7 @@
 #include "disc_image.hpp"
 #include "fatal.hpp"
 #include "file_store.hpp"
+#include "gfx/vulkan_layers.hpp"
 #include "host.hpp"
 #include "kept_report.hpp"
 #include "menu_text.hpp"
@@ -365,8 +366,25 @@ bool bring_running_game_forward() {
 #endif
 }
 
+#if defined(_WIN32)
+// Ctrl+C, the console window closed: the game ends as with its own window's
+// close button, the settings and saves written and the controller's motors at
+// rest. Both ended the process where it stood.
+static BOOL WINAPI on_console_event(DWORD event) {
+    SDL_Event quit{};
+    quit.type = SDL_EVENT_QUIT;
+    SDL_PushEvent(&quit);
+    // As this returns Windows ends the process, but for the two keys: the game has the 5 s the system gives.
+    if (event != CTRL_C_EVENT && event != CTRL_BREAK_EVENT) Sleep(4800);
+    return TRUE;
+}
+#endif
+
 void come_forward_when_asked() {
     close_with_the_terminal();
+#if defined(_WIN32)
+    SetConsoleCtrlHandler(on_console_event, TRUE);
+#endif
     raise_when_asked([] {
         // (On the main thread, as it next looks at its events.)
         SDL_RunOnMainThread([](void*) {
@@ -596,6 +614,11 @@ bool note_start(const fs::path& data, bool ask) {
     if (platform::read_file(start_mark(), text)) {
         std::from_chars(text.data(), text.data() + text.size(), failed);
         ++failed;
+        // Another program's overlay or recorder can keep a window black with nothing said: this start goes without them.
+        if (const char* const asked = std::getenv("QILIN_VULKAN_LAYERS"); !asked) {
+            gfx::leave_out_overlays();
+            std::printf("qilin_run: the last start showed no picture: this one leaves other programs' Vulkan overlays out (QILIN_VULKAN_LAYERS=on keeps them)\n");
+        }
     }
     bool reset = false;
     if (failed >= 2 && ask) {

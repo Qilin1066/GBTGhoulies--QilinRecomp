@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "kit.hpp"
+#include "platform.hpp"
 #include "process.hpp"
 
 namespace qilin::launcher {
@@ -48,7 +49,15 @@ struct BuildProgress {
     // Seconds until everything is compiled, once that can be told.
     std::optional<double> time_left() const;
     std::atomic<ShaderPreparation> shaders{ShaderPreparation::NotRequested};
+    std::string cause;  // once it has failed: what the tool that failed printed (error_lines), "" where none did. Not to be read before
 };
+
+// What a failed tool printed that says why: from its first line with an error on, at most
+// `most` lines, or its last ones where none says "error".
+std::string error_lines(std::string_view printed, std::size_t most = 12);
+// A failed build for a frontend or a terminal, which have no log to show: what the tool
+// printed, then in one line `error`, the first of those lines and where the log is.
+std::string failure_report(const Kit& kit, const std::string& error, const BuildProgress& progress);
 
 struct BuildOptions {
     bool check_input = true;                      // run game.txt's identify first
@@ -95,11 +104,13 @@ private:
 
 // The selected input and its contents, including tracks named by a disc
 // descriptor. `digests`: remembered digests used where they still hold.
+// `parent_set`: game.txt's input_parent.
 // `read`: counts the bytes read (and those of files whose digest is remembered).
 std::expected<std::string, std::string> build_input_identity(const std::filesystem::path& input,
                                                              const std::atomic<bool>* cancel = nullptr,
                                                              FileDigests* digests = nullptr,
-                                                             std::atomic<std::uint64_t>* read = nullptr);
+                                                             std::atomic<std::uint64_t>* read = nullptr,
+                                                             std::string_view parent_set = {});
 // LAUNCHER_VERSION's number.
 std::string_view launcher_version();
 // What the last build recorded (work\built-with.txt), if any.
@@ -107,6 +118,10 @@ std::optional<std::string> built_with(const Kit& kit);
 // Whether the recorded executable still matches the kit and, when supplied, the input.
 // `cancel` stops the reading (false then): on a drive without change times (FAT) that is the whole disc.
 bool up_to_date(const Kit& kit, const std::string& identity, const std::filesystem::path& input = {}, const std::atomic<bool>* cancel = nullptr);
+// Whether the game in work/ is the one built-with.txt records and was built from `input`,
+// whatever kit built it: the previous build, which can still be played from that input after a
+// rebuild failed (not from another disc chosen since, another region's or revision's).
+bool built_from(const Kit& kit, const std::filesystem::path& input);
 
 // Builds; the error is a plain message for the player (pointing to
 // build.log where there's more). `cancel` stops it between steps and during input hashing.
@@ -127,7 +142,9 @@ std::uintmax_t folder_size(const std::filesystem::path& root);
 // sent with reports). Safe from several threads.
 class BuildLog {
 public:
-    explicit BuildLog(const std::filesystem::path& path) : file_(path, std::ios::binary | std::ios::trunc) {}
+    // (Through long_path: a data folder deep enough put build.log past 260 characters, and every
+    // build refused with "Is the drive full or read-only?".)
+    explicit BuildLog(const std::filesystem::path& path) : file_(long_path(path), std::ios::binary | std::ios::trunc) {}
     // Whether the log could be made (a full or read-only drive: no).
     bool ok() const { return file_.is_open() && file_.good(); }
     void line(std::string_view text);

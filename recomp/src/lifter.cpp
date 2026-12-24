@@ -1589,6 +1589,7 @@ void FnEmitter::emit(const Insn& i, uint8_t live_out, uint8_t check_out) {
             line(std::format("c.mm[{}] = {};", r, e));
             return;
         }
+        case ZYDIS_MNEMONIC_MOVNTQ:  // a non-temporal store: as movq to memory, the cache hint aside
         case ZYDIS_MNEMONIC_MOVQ: case ZYDIS_MNEMONIC_PUNPCKLWD: case ZYDIS_MNEMONIC_PUNPCKHWD: {
             const bool dm = d.kind == Operand::Kind::Reg && mm_index(d.reg) >= 0;
             const bool sm = s.kind == Operand::Kind::Reg && mm_index(s.reg) >= 0;
@@ -1603,7 +1604,7 @@ void FnEmitter::emit(const Insn& i, uint8_t live_out, uint8_t check_out) {
                 if (s.kind == Operand::Kind::Mem) return std::format("rt::ld64(m, {}, 0x{:X}u)", maddr(i, s), i.addr);
                 unsupported(i, "MMX source operand");
             };
-            if (M == ZYDIS_MNEMONIC_MOVQ) {
+            if (M == ZYDIS_MNEMONIC_MOVQ || M == ZYDIS_MNEMONIC_MOVNTQ) {
                 if (dm) line(std::format("c.mm[{}] = {};", mm_index(d.reg), src64()));
                 else if (d.kind == Operand::Kind::Mem) line(std::format("rt::st64(m, {}, c.mm[{}], 0x{:X}u);", maddr(i, d), mm_index(s.reg), i.addr));
                 else unsupported(i, "movq destination");

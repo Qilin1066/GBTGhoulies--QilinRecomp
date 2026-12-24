@@ -1,6 +1,7 @@
 #include "window.hpp"
 
 #include "file_store.hpp"
+#include "file_worker.hpp"
 #include "input.hpp"
 
 #include <algorithm>
@@ -324,6 +325,7 @@ std::unique_ptr<Window> Window::create(const std::string& title, uint32_t width,
 }
 
 Window::~Window() {
+    file_writes().wait(std::chrono::seconds(10));  // (its place, and the settings)
 #if defined(QILIN_IOS)
     if (metal_view_) {
         SDL_RemoveEventWatch(on_app_event, nullptr);
@@ -402,6 +404,7 @@ void Window::set_parked(bool parked) { g_parked.store(parked); }
 void Window::set_park_pause(void (*pause)()) { g_park_pause.store(pause); }
 bool Window::fullscreen() const { return true; }  // always, on iPadOS
 bool Window::set_fullscreen(bool) { return true; }
+void Window::set_even_refresh(bool) {}
 #else
 bool Window::minimized() const {
 #if defined(__ANDROID__)
@@ -412,8 +415,35 @@ bool Window::minimized() const {
     return (SDL_GetWindowFlags(window_) & SDL_WINDOW_MINIMIZED) != 0;
 }
 bool Window::fullscreen() const { return (SDL_GetWindowFlags(window_) & SDL_WINDOW_FULLSCREEN) != 0; }
+// The mode full screen has: null, the desktop's own (borderless), but where
+// that was asked for and the desktop's refresh isn't even for 60 frames a
+// second, the fastest at the same size that is. (144 Hz shows them for two
+// and three refreshes by turns, 120 Hz each for two.)
+static const SDL_DisplayMode* full_mode(SDL_Window* window, bool even) {
+    const SDL_DisplayID on = SDL_GetDisplayForWindow(window);
+    const SDL_DisplayMode* const desktop = even ? SDL_GetDesktopDisplayMode(on) : nullptr;
+    // (A refresh the system doesn't say isn't known to be uneven.)
+    if (!desktop || !(desktop->refresh_rate > 0) || even_refresh(double(desktop->refresh_rate))) return nullptr;
+    int n = 0;
+    SDL_DisplayMode** const modes = SDL_GetFullscreenDisplayModes(on, &n);
+    static SDL_DisplayMode chosen;
+    bool found = false;
+    for (int i = 0; modes && i < n; ++i)
+        if (const SDL_DisplayMode& m = *modes[i]; m.w == desktop->w && m.h == desktop->h && m.pixel_density == desktop->pixel_density &&
+                                                  even_refresh(double(m.refresh_rate)) && (!found || m.refresh_rate > chosen.refresh_rate))
+            chosen = m, found = true;
+    SDL_free(modes);
+    if (found) std::printf("qilin_run: full screen at %.2f Hz: the desktop's %.2f Hz isn't a multiple of 60\n", double(chosen.refresh_rate), double(desktop->refresh_rate));
+    else std::printf("qilin_run: the screen has no refresh rate at its size that is a multiple of 60 Hz: full screen stays at %.2f Hz\n", double(desktop->refresh_rate));
+    return found ? &chosen : nullptr;
+}
+void Window::set_even_refresh(bool on) {
+    if (std::exchange(even_refresh_, on) == on || !fullscreen()) return;
+    if (!SDL_SetWindowFullscreenMode(window_, full_mode(window_, on))) std::printf("qilin_run: can't change the screen's refresh rate (SDL: %s)\n", SDL_GetError());
+}
 bool Window::set_fullscreen(bool on) {
     if (on == fullscreen()) return true;
+    if (on) SDL_SetWindowFullscreenMode(window_, full_mode(window_, even_refresh_));  // (refused: borderless, as without)
     if (SDL_SetWindowFullscreen(window_, on)) return true;
     std::printf("qilin_run: can't switch full screen %s (SDL: %s)\n", on ? "on" : "off", SDL_GetError());
     std::fflush(stdout);
@@ -571,11 +601,14 @@ void Window::note_place() {
     place_ = now;
     // The first look with nothing kept is where the window opened by itself.
     const bool opened = !std::exchange(place_kept_, true) && !(flags & (SDL_WINDOW_FULLSCREEN | SDL_WINDOW_MAXIMIZED));
-    if (!opened && !atomic_write(place_file_, place_text(now)) && !place_failed_) {
-        place_failed_ = true;
+    if (opened) return;
+    file_writes().post([file = place_file_, text = place_text(now)]() -> std::string {  // (on the file thread: a disk's sync stopped the picture)
+        static bool said = false;
+        if (atomic_write(file, text) || std::exchange(said, true)) return {};
         std::printf("qilin_run: the window's place can't be kept in the data folder: the next start opens it as before\n");
         std::fflush(stdout);
-    }
+        return {};
+    }, kWindowPlaceSlot);
 }
 #endif
 
@@ -645,7 +678,7 @@ void Window::mind_screen() {
             cover_tries_ = 0;
         } else if (++cover_tries_ <= 3) {
             std::printf("qilin_run: full screen, but the window is %dx%d on a screen of %dx%d: made to cover it again\n", w, h, r.w, r.h);
-            SDL_SetWindowFullscreenMode(window_, nullptr);  // (borderless, as before: only applied anew)
+            SDL_SetWindowFullscreenMode(window_, full_mode(window_, even_refresh_));  // (as before: only applied anew)
             mind_at_ = SDL_GetTicks() + 1000;
         }
     }
@@ -738,7 +771,7 @@ void Window::pump(Input* input, const std::function<bool(const SDL_Event&)>& hoo
             break;
 #if !defined(QILIN_IOS) && !defined(__ANDROID__)  // (there: always the whole screen; iPadOS's background is on_app_event's)
         case SDL_EVENT_KEY_DOWN:
-            if (!e.key.repeat && (e.key.key == SDLK_F11 || (e.key.key == SDLK_RETURN && (e.key.mod & SDL_KMOD_ALT)))) {
+            if (!e.key.repeat && (e.key.key == SDLK_F11 || ((e.key.key == SDLK_RETURN || e.key.key == SDLK_KP_ENTER) && (e.key.mod & SDL_KMOD_ALT)))) {
                 const bool requested = !fullscreen();
                 if (set_fullscreen(requested)) {  // (refused: said in the log)
                     fullscreen_asked_ = requested;

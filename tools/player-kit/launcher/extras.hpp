@@ -69,6 +69,11 @@ struct Storage {
     std::uintmax_t used_discs = 0;    // unpacked disc images the games play from
 };
 Storage measure_storage(const std::vector<Kit>& kits);
+// An unpacked disc's folder and the notes beside it, out of its place in one
+// rename; `problem`: the first thing that couldn't go.
+void remove_unpacked_disc(const std::filesystem::path& disc, std::string& problem);
+// Whether `path` is `folder` or in it, whatever names lead there.
+bool same_or_inside(const std::filesystem::path& path, const std::filesystem::path& folder);
 // Each says what couldn't be removed ("" if all went).
 std::string clear_cache(const std::vector<Kit>& kits);
 std::string remove_unused_discs(const std::vector<Kit>& kits);

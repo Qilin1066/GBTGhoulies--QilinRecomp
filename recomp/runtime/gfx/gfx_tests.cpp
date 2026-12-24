@@ -26,6 +26,9 @@
 #endif
 
 #include "device_lost.hpp"
+#include "device_rules.hpp"
+#include "sealed.hpp"
+#include "vulkan_layers.hpp"
 #include "flash_watch.hpp"
 #include "fsr3/fsr3_upscale.hpp"
 #include "gfx.hpp"
@@ -1559,7 +1562,46 @@ void short_queue_checks() {
     }
 }
 
+// What needs no device: a compute pass against its limits, other programs' layers, and the seal of the pipeline cache.
+void device_rule_checks() {
+    // A compute pass against a device's limits: at Vulkan 1.3's least, one of
+    // FSR 3's shape has too many storage images or too large a workgroup.
+    {
+        const auto pass = [](uint32_t x, uint32_t y, uint32_t z, uint32_t capability) {
+            return std::vector<uint32_t>{0x07230203, 0x10300, 0, 9, 0, 2u << 16 | 17, 1, 2u << 16 | 17, capability, 6u << 16 | 16, 1, 17, x, y, z};
+        };
+        VkPhysicalDeviceLimits least{};
+        least.maxPerStageDescriptorStorageImages = 4, least.maxComputeWorkGroupInvocations = 128;
+        least.maxComputeWorkGroupSize[0] = least.maxComputeWorkGroupSize[1] = 128, least.maxComputeWorkGroupSize[2] = 64;
+        CHECK(gfx::compute_lacks(pass(8, 8, 1, 1), 4, least, 0).empty());
+        CHECK(!gfx::compute_lacks(pass(8, 8, 1, 1), 5, least, 0).empty());
+        CHECK(!gfx::compute_lacks(pass(256, 1, 1, 1), 1, least, 0).empty());
+        CHECK(!gfx::compute_lacks(pass(16, 16, 1, 1), 1, least, 0).empty());  // 256 in all
+        CHECK(!gfx::compute_lacks(pass(8, 8, 1, 63), 1, least, VK_SUBGROUP_FEATURE_BASIC_BIT).empty());
+        CHECK(gfx::compute_lacks(pass(8, 8, 1, 63), 1, least, VK_SUBGROUP_FEATURE_ARITHMETIC_BIT).empty());
+        least.maxPerStageDescriptorStorageImages = 12, least.maxComputeWorkGroupInvocations = least.maxComputeWorkGroupSize[0] = 256;
+        CHECK(gfx::compute_lacks(pass(256, 1, 1, 1), 12, least, 0).empty());
+    }
+    CHECK(gfx::overlay_layer("VK_LAYER_VALVE_steam_overlay_64") && gfx::overlay_layer("VK_LAYER_RTSS") && gfx::overlay_layer("vk_layer_obs_hook"));
+    CHECK(!gfx::overlay_layer("VK_LAYER_KHRONOS_validation") && !gfx::overlay_layer("VK_LAYER_NV_optimus") && !gfx::overlay_layer(""));
+    CHECK(gfx::without_overlays("").starts_with("VK_LAYER_VALVE_steam_overlay*,") && gfx::without_overlays("~x~").starts_with("~x~,VK_LAYER_"));
+    for (const size_t size : {size_t(0), size_t(1), size_t(8), size_t(1003)}) {
+        std::string bytes(size, 'a');
+        for (size_t i = 0; i < size; ++i) bytes[i] = char(i * 7);
+        const std::string file = gfx::sealed(bytes);
+        CHECK(file.size() == size + gfx::kSealBytes && gfx::unsealed(file) == bytes);
+        for (size_t i = gfx::kSeal.size(); i < file.size(); i += 5) {
+            if (i >= 24 && i < gfx::kSealBytes) continue;  // (the zeros)
+            std::string damaged = file;
+            damaged[i] = char(damaged[i] ^ 1);
+            CHECK(!gfx::unsealed(damaged));
+        }
+        CHECK(!gfx::unsealed(file + "x") && !gfx::unsealed(std::string_view(file).substr(0, file.size() - 1)));
+    }
+    CHECK(gfx::unsealed("an earlier version's") == "an earlier version's" && gfx::unsealed("") == "");
+}
 void format_checks(const std::string& fixture_id) {
+    device_rule_checks();
     flash_checks();
     state_guard_checks();
     spare_batches_checks();
@@ -2848,6 +2890,22 @@ int main(int argc, char** argv) {
             for (int k = 0; k < 2; ++k) r->present();
         }
         CHECK(with[0].width == cfg.width * 2 && !with[0].rgba.empty() && with[0].rgba == with[1].rgba);
+        // Stripes down the whole picture are sharpened as much in its top and
+        // bottom rows as in the middle: nothing is read from beyond its edge.
+        gfx::Image stripes{cfg.width, cfg.height, {}};
+        for (uint32_t y = 0; y < cfg.height; ++y)
+            for (uint32_t x = 0; x < cfg.width; ++x)
+                for (const uint8_t v : {uint8_t(x % 8 < 4 ? 77 : 128), uint8_t(x % 8 < 4 ? 77 : 128), uint8_t(x % 8 < 4 ? 77 : 128), uint8_t(255)}) stripes.rgba.push_back(v);
+        r->write_frame_buffer(r->front_index(), stripes);
+        gfx::Picture sharpened;
+        sharpened.fsr = true, sharpened.sharpness = 1.0f, sharpened.aspect = float(cfg.width) / float(cfg.height);
+        r->set_picture(sharpened);
+        const gfx::Image striped = r->read_shown(cfg.width * 2, cfg.height * 2);
+        const auto row = [&](uint32_t y) {
+            const auto at = striped.rgba.begin() + std::ptrdiff_t(size_t(y) * striped.width * 4);
+            return std::vector<uint8_t>(at, at + std::ptrdiff_t(size_t(striped.width) * 4));
+        };
+        CHECK(striped.height == cfg.height * 2 && row(0) == row(striped.height / 2) && row(striped.height - 1) == row(striped.height / 2));
         r->set_picture({});
         std::puts("present pass drawn without a window: blocks at twice the size, bars, the CRT look and smooth scaling");
         CHECK(r->validation_errors() == 0);

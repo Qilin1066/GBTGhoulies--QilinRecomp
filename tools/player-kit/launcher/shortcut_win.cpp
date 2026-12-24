@@ -77,7 +77,8 @@ Target target_of(const fs::path& link) {
 
 // A game of several is started by name (the launcher's --game); a download
 // of one game needs none.
-std::wstring arguments_for(const Kit& kit) { return kit.one_of_several() ? widen("--game " + kit.game) : std::wstring(); }
+// Quoted: a game id may hold a space, and unquoted the launcher was started as `--game` its first word.
+std::wstring arguments_for(const Kit& kit) { return kit.one_of_several() ? L"--game " + quote_argument(widen(kit.game)) : std::wstring(); }
 
 }  // namespace
 

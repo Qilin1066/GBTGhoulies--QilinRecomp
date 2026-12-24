@@ -59,6 +59,10 @@ namespace {
 
 #if !defined(_WIN32)
 bool sync_descriptor(int fd) {
+#if defined(__APPLE__)
+    // (fsync alone leaves the bytes in the drive's own cache there; a file system without this call still has fsync.)
+    if (fcntl(fd, F_FULLFSYNC) == 0) return true;
+#endif
     int result;
     do {
         result = fsync(fd);
