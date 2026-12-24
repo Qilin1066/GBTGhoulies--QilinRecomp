@@ -59,7 +59,10 @@ void write_frames(const std::string& report, const std::vector<Frame>& frames) {
 }
 
 // The frames' times: the average, the lows, the percentiles and how even
-// they were. Returns the frames not set aside, the slowest first.
+// they were. Returns the frames not set aside, the slowest first; those alike
+// to half a millisecond by the game's part. (At a steady rate every frame
+// takes the same, and the ones listed were any: the one that had needed 15 ms
+// of its 16.7 wasn't among them.)
 std::vector<uint32_t> write_summary(std::FILE* f, const std::vector<Frame>& frames) {
     const size_t all = frames.size();
     // The lows as the overlay counts them: the mean of the slowest 1% (0.1%),
@@ -111,6 +114,17 @@ std::vector<uint32_t> write_summary(std::FILE* f, const std::vector<Frame>& fram
             std::fprintf(f, "%s: over 0.5 ms %zu, over 1 ms %zu, over 1.5 ms %zu; at most %.2f ms\n",
                          w ? "frame waits ending late" : "the scheduler giving the game thread back late", late[w][0], late[w][1],
                          late[w][2], most[w]);
+        std::vector<float> game;
+        for (const uint32_t i : order) game.push_back(frames[i].game_ms);
+        std::sort(game.begin(), game.end());
+        const auto part = [&](double p) { return double(game[std::min(n - 1, size_t(p * double(n)))]); };
+        std::fprintf(f, "the game's part of a frame: 50%% %.2f, 90%% %.2f, 99%% %.2f, 99.9%% %.2f, at most %.2f ms\n", part(0.5), part(0.9), part(0.99),
+                     part(0.999), double(game[n - 1]));
+        const auto halves = [&](uint32_t i) { return std::floor(frames[i].total_ms * 2); };
+        std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
+            const float x = halves(a), y = halves(b);
+            return x != y ? x > y : frames[a].game_ms > frames[b].game_ms;
+        });
     }
     return order;
 }

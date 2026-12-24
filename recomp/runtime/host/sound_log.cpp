@@ -17,7 +17,7 @@ SoundLog::SoundLog(const std::string& path) {
     file_ = qilin::open_file(qilin::native_path(path), "wb");
     if (file_)
         std::fputs("what\tfrom\tto\tvoice\tkind\tname\tcategory\tchannels\trate\twave\tbytes\tlooping\tvolume\tpitch\taway\tazimuth\tbins\t"
-                   "loudest\tplayed\twaited\twaits\tpaused\tended\tend level\n", file_);
+                   "loudest\tplayed\twaited\twaits\tpaused\tended\tend level\tstands\n", file_);
 }
 SoundLog::~SoundLog() {
     if (file_) std::fclose(file_);
@@ -41,6 +41,13 @@ void SoundLog::block(uint32_t voice, uint32_t frames, const State& now) {
     const auto it = sounds_.find(voice);
     if (it == sounds_.end()) return;
     Sound& x = it->second;
+    // The moments it falls silent and is heard again, which are steps in the mix unless they are softened.
+    const bool stands = now.paused || now.waiting, stood = x.now.paused || x.now.waiting;
+    if (stands != stood || (stands && !x.stood_times)) {
+        const std::string at = strf("%.4f", seconds(x.from + x.played + x.waited + x.stood));
+        if (stands && ++x.stood_times <= 8) x.stands += (x.stands.empty() ? "" : ",") + at + "-";
+        else if (!stands && x.stood_times <= 8) x.stands += at;
+    }
     if (now.paused) x.stood += frames;
     else if (now.waiting) x.waited += frames, x.waits += !x.now.waiting;
     else x.played += frames;
@@ -59,12 +66,12 @@ void SoundLog::end(uint64_t at, uint32_t voice, const char* why) {
     if (file_) {
         const auto range = [](const int32_t (&r)[2]) { return r[0] == r[1] ? strf("%d", r[0]) : strf("%d..%d", r[0], r[1]); };
         const bool placed = x.first.placed || x.now.placed;
-        std::fprintf(file_, "sound\t%.4f\t%.4f\t%08X\t%s\t%s\t%d\t%u\t%u\t%08X\t%u\t%d\t%s\t%s\t%s\t%s\t%s\t%.1f\t%.4f\t%.4f\t%u\t%.4f\t%s\t%.1f\n",
+        std::fprintf(file_, "sound\t%.4f\t%.4f\t%08X\t%s\t%s\t%d\t%u\t%u\t%08X\t%u\t%d\t%s\t%s\t%s\t%s\t%s\t%.1f\t%.4f\t%.4f\t%u\t%.4f\t%s\t%.1f\t%s\n",
                      seconds(x.from), seconds(at), voice, x.s.kind.c_str(), x.s.name.empty() ? "?" : x.s.name.c_str(), x.s.category,
                      unsigned(x.s.channels), unsigned(x.s.rate), x.s.wave, unsigned(x.s.bytes), int(x.now.looping || x.first.looping),
                      range(x.volume).c_str(), range(x.pitch).c_str(), placed ? range(x.away).c_str() : "-",
                      placed ? strf("%.0f..%.0f", double(x.first.azimuth), double(x.now.azimuth)).c_str() : "-", x.s.bins.c_str(),
-                     decibels(x.loudest), seconds(x.played), seconds(x.waited), unsigned(x.waits), seconds(x.stood), why, decibels(std::fabs(x.now.last)));
+                     decibels(x.loudest), seconds(x.played), seconds(x.waited), unsigned(x.waits), seconds(x.stood), why, decibels(std::fabs(x.now.last)), x.stands.empty() ? "-" : x.stands.c_str());
     }
     sounds_.erase(it);
 }

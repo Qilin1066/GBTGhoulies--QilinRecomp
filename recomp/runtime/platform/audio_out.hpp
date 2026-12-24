@@ -18,6 +18,24 @@ struct SDL_AudioStream;
 
 namespace qilin::platform {
 
+// Where frames were left out (the device fell behind and its queue is full),
+// the wave would go on from another height: the difference is taken back over
+// the next 5 ms instead.
+class Splice {
+public:
+    void cut() { cut_ = true; }
+    void forget() { cut_ = false, left_ = 0; }
+    bool working() const { return cut_ || left_; }
+    // In place; `last` is the last frame that went out before these (empty: silence).
+    void apply(float* frames, uint32_t count, uint32_t channels, const std::vector<float>& last);
+
+private:
+    static constexpr uint32_t kFrames = 240;
+    bool cut_ = false;
+    uint32_t left_ = 0;
+    std::vector<float> off_;  // how far the wave was off, each channel
+};
+
 class AudioOut {
 public:
     AudioOut();
@@ -90,6 +108,8 @@ public:
     // output was unavailable, its queue was full, or a catch-up was stale.
     uint64_t pushed() const { return pushed_; }
     uint64_t dropped() const { return dropped_; }
+    // The device before this one still plays what was queued in it.
+    bool leaving() const { return leaving_ != nullptr; }
     // Times the device ran out of sound in the middle of it.
     uint64_t ran_dry() const { return dry_; }
     static constexpr uint32_t kNormalCushionMs = 60;  // two of the game's 30 Hz frames, with room
@@ -105,6 +125,8 @@ private:
     void note_device();
     void follow_device();
     void close_device();
+    void leave_device();
+    void let_leaving_go();
     void failed();
     void note_dry(uint64_t now);
     uint64_t retry_at_ = 0, full_since_ = 0;
@@ -116,6 +138,8 @@ private:
     bool retrying_quietly_ = false;  // a retry has failed: the next ones aren't logged until one succeeds
     std::string device_;
     ::SDL_AudioStream* stream_ = nullptr;
+    ::SDL_AudioStream* leaving_ = nullptr;  // the one before it, playing what it still has (leave_device)
+    uint64_t leaving_until_ = 0;
     uint32_t rate_ = 0, channels_ = 0;
     std::string device_name_;
     uint32_t device_rate_ = 0, device_channels_ = 0;
@@ -132,6 +156,7 @@ private:
     uint32_t fade_in_ = 0;          // frames still to come in from silence
     std::vector<float> last_;       // the last frame queued
     std::vector<float> faded_;      // push's working copy
+    Splice splice_;
     uint64_t dry_ = 0, dry_since_ = 0;
     uint32_t dry_lately_ = 0;
 };

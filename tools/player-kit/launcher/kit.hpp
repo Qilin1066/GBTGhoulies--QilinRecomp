@@ -149,6 +149,7 @@ struct Kit {
     std::filesystem::path build_log() const { return work / "build.log"; }
     std::filesystem::path disc_file() const { return user / "launcher-disc.txt"; }
     std::filesystem::path cache() const { return user / "build-cache"; }
+    std::filesystem::path ios_cache() const { return user / "build-cache-ios"; }  // "Play on iPad"'s own
     // The data folder the download's games share (a game's own, for a
     // download of one game), and the unpacked disc images in it.
     std::filesystem::path shared_user() const { return one_of_several() ? user.parent_path() : user; }
@@ -189,6 +190,11 @@ std::expected<std::string, std::string> read_file(const std::filesystem::path& p
 std::optional<std::filesystem::path> read_remembered_disc(const Kit& kit);
 // Written to a temporary file beside it, then renamed over it.
 std::expected<void, std::string> write_file(const std::filesystem::path& path, std::string_view text);
+// A file, or a folder's files of at least `smallest` bytes, onto the drive itself
+// before a note that calls them whole is written: a power cut soon after can leave
+// the note, and files of the right length with nothing in them. Best effort (a
+// drive that can't, a file another program holds); ends early when `cancel` is set.
+void settle_on_disk(const std::filesystem::path& path, std::uintmax_t smallest = 0, const std::atomic<bool>* cancel = nullptr);
 // `read`: counts the bytes as they are read, for a bar.
 std::expected<std::string, std::string> sha256_file(const std::filesystem::path& path, const std::atomic<bool>* cancel = nullptr,
                                                     std::atomic<std::uint64_t>* read = nullptr);

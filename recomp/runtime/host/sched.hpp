@@ -27,6 +27,7 @@ void init_main(rt::Context& c, uint32_t kthread, GuestCall call);
 // call init_main was given, so the kernel needs no lifted code to link.
 void call_guest(rt::Context& c, uint32_t fn, std::initializer_list<uint32_t> args);
 bool started();
+void run_ends();        // the run is ending on purpose: no frames any more isn't a hang (--play's watch)
 bool on_main_thread();  // the host thread the runtime started on (SDL's events go there)
 
 // The calling guest thread gives up the processor until `t` (Swap's vblank
@@ -36,6 +37,9 @@ void sleep_until(Clock::time_point t);
 // ready to run (and no DPC waits): giving way to the others without idling
 // the processor once they're done (frame_pacing's late frames).
 void yield_until(Clock::time_point t);
+// The clock moved on to `t` (clock::leap), with what is due by then: the
+// waits that are over, the timers, KeTickCount. Not in virtual time.
+void leap_to(Clock::time_point t);
 // sleep_until for a frame's wait (frame_pacing): at `t` the thread takes the
 // processor from one of its own priority at once rather than at that one's
 // next wait or quantum's end (up to 20 ms), which left frames late with the

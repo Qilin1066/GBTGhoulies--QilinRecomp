@@ -484,8 +484,14 @@ std::expected<XisoExtraction, std::string> extract_xiso(const Xiso& disc, const 
     fs::create_directories(root, ec);
     if (ec) return std::unexpected(path_error("cannot create", root, ec));
     if (const auto status = extraction_status(root); !status) return std::unexpected(status.error());
-    const fs::path output_root = fs::canonical(root, ec);
+    fs::path output_root = fs::canonical(root, ec);
     if (ec) return std::unexpected(path_error("cannot open", root, ec));
+#if defined(_WIN32)
+    // Given as \\?\C:\..., for the files past 260 characters: canonical takes that off.
+    if (root.native().starts_with(L"\\\\?\\") && !output_root.native().starts_with(L"\\\\?\\"))
+        output_root = output_root.native().starts_with(L"\\\\") ? fs::path(L"\\\\?\\UNC\\" + output_root.native().substr(2))
+                                                              : fs::path(L"\\\\?\\" + output_root.native());
+#endif
     // A disc is several gigabytes: said before the copy, not when the disk is
     // full. Files already there give their space back as they are replaced.
     uint64_t needed = 0;

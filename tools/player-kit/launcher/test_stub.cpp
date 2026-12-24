@@ -294,6 +294,12 @@ int main(int argc, char** argv) {
     }
     if (n == 9 && args[1] == "extract" && args[2] == "-i" && args[4] == "-o" && args[6] == "-p" && args[7] == "DATA" && args[8] == "-q")
         return extract(native(args[3]), native(args[5]));
+    if (n == 4 && args[1] == "extract" && args[3] == "--size") {
+        const std::string text = read_all(native(args[2]));
+        if (!text.starts_with("xboximage sized")) return 1;  // (a recompiler that can't say)
+        std::printf("18\n");
+        return 0;
+    }
     if (n == 5 && args[1] == "extract" && args[3] == "--out") return kit_extract(native(args[2]), native(args[4]));
     if (n == 4 && args[1] == "library" && args[3] == "--json") return library(native(args[2]));
     if (n >= 4 && args[1] == "identify" && args[3] == "--json") return identify(native(args[2]), n >= 6 && args[4] == "--build" ? args[5] : "");

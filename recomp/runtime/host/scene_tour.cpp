@@ -34,6 +34,8 @@ constexpr uint32_t kScriptName = 0x510ED9;     // the script last asked for, aft
 constexpr uint32_t kLoaderState = 0x510F5C;    // 1: a script runs; 3 to 5: one is asked for, loaded and started
 constexpr uint32_t kCutscene = 0x4E1C34, kMessage = 0x4EE1EC, kHeld = 0x50E768, kSceneMode = 0x51248C, kModeInPlay = 0x30F144;  // (comfort.cpp)
 constexpr uint32_t kStory = 0x511B64;          // (play_tools.cpp)
+constexpr uint32_t kReadsLeft = 0x506624, kSceneReading = 0x4DEDAC, kScreen = 0x54632C;  // (loading.cpp)
+constexpr uint32_t kPageText = 0x546328 + 0x3044;  // a chapter's page's text on that screen: its state first, 2 while it waits for A
 constexpr std::string_view kPrefix = "aid_script_";
 constexpr uint32_t kFrames = 300, kGiveUp = 1200;  // frames in a scene; frames until one asked for has to run
 // Frames here are the console's, thirtieths of a second on the runtime's
@@ -174,6 +176,7 @@ bool set_scene_tour(std::string_view list, const std::filesystem::path& disc, st
     return (scripted_ports() & 1u) || set_input_script("scene:4000000000:back", why);
 }
 
+uint32_t scene_tour_number() { return uint32_t(g.next) + 1; }
 uint64_t scene_tour_frame_number() { return g.running ? g.since : UINT64_MAX; }
 
 // Now and then: A between two scenes, which a chapter's first page waits for,
@@ -204,7 +207,7 @@ bool scene_tour_frame(rt::Context& c) {
     }
     // (The bonus pictures' page is up before its script runs, and A leaves it.)
     const bool pictures = g.asked && !g.left && g.visits[g.next].name.ends_with("unlockableart");
-    g.press_a = (!g.running || g.left || message) && !pictures;
+    g.press_a = (!g.running || g.left || (message && !device_script_on())) && !pictures;  // (--devices answers a message itself)
     g.press_start = g.running && cutscene && !message && d3d_config().settings && d3d_config().settings->skip_cutscenes;
     const std::string now = state == 1 ? script_name(m) : std::string();
     if (g.running) {
@@ -249,12 +252,19 @@ bool scene_tour_frame(rt::Context& c) {
             return true;
         }
         if (g.since < kGiveUp) return true;
-        say("%s didn't start in %u frames (the loader's state is %u)", v.name.c_str(), kGiveUp, state);
+        const uint32_t text = rt::ld32(m, layout_address(kPageText), 0);
+        const char* const why = rt::ld32(m, layout_address(kSceneReading), 0) || rt::ld32(m, layout_address(kReadsLeft), 0) ? "its files are still being read"
+                                : rt::ld32(m, layout_address(kScreen), 0) == 1 && text && rt::ld32(m, text, 0) == 2         ? "a chapter's page waits for A"
+                                                                                                                            : "its files are read";
+        say("%s didn't start in %u frames (the loader's state is %u: %s)", v.name.c_str(), kGiveUp, state, why);
     } else if (state != 1) {
         g.from = tick, g.since = 0;
         return true;  // the game's own first scene isn't there yet
     }
     if (state != 1 && g.since < (g.left ? g.visits[g.next].frames : 0) + kGiveUp) return true;  // (not while the game loads another by itself)
+    // Under a message the screen between scenes isn't drawn, and keeps black
+    // for the room's last picture (story_skip.cpp): A (press_a) ends it first.
+    if (g.left && message && state == 1 && g.since < g.visits[g.next].frames + kGiveUp / 4) return true;
     if (g.asked) ++g.next;
     if (self_playing() && g.next && g.next == g.visits.size()) {  // the story's next
         const Visit last = g.visits.back();

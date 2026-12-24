@@ -57,6 +57,7 @@ void run(uint32_t fn, const std::function<void()>& original) {
 void speed() {
     clear();
     rt::st8(mem(), 0x30F144, 1, 0);  // mode 0: in play; mode 1: not
+    set(0x5493E0, 1), set(0x4E1C34, ~0u);  // a room, no cutscene
     const auto frame = [] { CHECK(!host::comfort_begin(g_c, 0x33C80)); return get(0x4312C4); };
     CHECK(frame() == 1.0f);
     g_s.game_speed = 50;
@@ -69,6 +70,20 @@ void speed() {
     CHECK(frame() == 1.0f);
     set(0x50E768, 0);
     CHECK(frame() == 0.5f);
+    set(0x510CE8, 1);  // the pause menu: its book opens and closes at its own speed
+    CHECK(frame() == 1.0f);
+    set(0x510CE8, 0);
+    CHECK(frame() == 0.5f);
+    set(0x5493E0, 0);  // the screen between two rooms, which has mode 0 too
+    CHECK(frame() == 1.0f);
+    set(0x5493E0, 1), set(0x4DE9AC, 1);  // the game's error dialog
+    CHECK(frame() == 1.0f);
+    set(0x4DE9AC, 0);
+    rt::st8(mem(), 0x30F146, 1, 0), set(0x51248C, 2), set(0x4E1C34, 0);  // the walk into a room: a cutscene that holds nobody, in a mode of play
+    CHECK(frame() == 1.0f);
+    set(0x4E1C34, ~0u);
+    CHECK(frame() == 0.5f);
+    set(0x51248C, 0);
     g_s.game_speed = 100;
     CHECK(frame() == 1.0f);
 }
@@ -134,6 +149,12 @@ void by_mouse() {
     const auto [x, z] = look();  // two degrees to the right: the camera, behind him, goes to the left
     CHECK(near(x, 10 - 60 * std::sin(turn)) && near(z, 20 + 60 * std::cos(turn)) && get(copy) == x && get(copy + 8) == z && get(copy + 4) == 5);
     CHECK(!word(mind + 0xAC) && word(mind + 0xB0) == 1 && swing() == 0);
+    host::comfort_by_keys(false);  // a controller in hand, which has no mouse: round by itself, as far as is set
+    CHECK(swing() == -0.4f);
+    g_s.camera_follow = 25;
+    CHECK(near(swing(), -0.1f));
+    g_s.camera_follow = 100, host::comfort_by_keys(true);
+    CHECK(swing() == 0);
     set(0x5122D8, 1);
     CHECK(look().first > 10);
     set(0x5122D8, 0), set(0x4EE1EC, 2);
@@ -142,6 +163,21 @@ void by_mouse() {
     CHECK(!moved() && !host::game_menu_up(mem()));
     set(0x4E1C34, ~0u);
     CHECK(moved() && !host::game_menu_up(mem()));
+    set(0x4E17C8, 6);  // a challenge's end, whose menu is no message: the mouse's click has to be A
+    CHECK(host::game_menu_up(mem()));
+    set(0x4E17C8, 1);
+    CHECK(!host::game_menu_up(mem()));
+    // The game's menus are scenes too, known by their script's name.
+    const auto scene = [](std::string_view name) {
+        for (uint32_t k = 0; k <= name.size(); ++k) rt::st8(mem(), 0x510E58 + k, k < name.size() ? uint8_t(name[k]) : uint8_t(0), 0);
+        return host::game_menu_up(mem());
+    };
+    set(0x510F5C, 1);
+    CHECK(scene("aid_script_ghoulies_gameselect_gameselect") && scene("aid_script_ghoulies_gameselect_unlockableart") && scene("aid_script_ghoulies_finalscore_finalscore"));
+    set(0x4E1C34, 3);
+    CHECK(!host::game_menu_up(mem()));
+    set(0x4E1C34, ~0u);
+    CHECK(!scene("aid_script_ghoulies_chapter1_scene3_1playcam") && !scene("aid_script_ghoulies_challenges_dirtylaundry") && !scene("aid_script_ghoulies_chapter1_scene1_1book"));
     set(0x5493E0, 0);
     CHECK(host::game_menu_up(mem()));
     CHECK(host::set_input_script("", &why));
@@ -200,7 +236,7 @@ void ghouls() {
     set(first + 0x88, 0);
     g_s.show_hud = false;  // the marks are their own setting
     CHECK(marks().size() == 3);
-    for (const uint32_t off : {0x4EE1ECu, 0x4DE9ACu, 0x4E1C34u, 0x51248Cu, 0x50E768u}) {  // a message, a page, a cutscene, the opening shot, held
+    for (const uint32_t off : {0x4EE1ECu, 0x4DE9ACu, 0x4E1C34u, 0x51248Cu, 0x50E768u, 0x510CE8u}) {  // a message, the error dialog, a cutscene, the opening shot, held, paused
         const uint32_t was = word(off);
         set(off, 0 + (off != 0x4E1C34));
         CHECK(marks().empty());
@@ -311,6 +347,16 @@ void health() {
     g_s.show_health = true;
     run(0x130710, [] {});
     CHECK(get(0x433C14) == 2.0f);
+    // The heart waiting for the next frame isn't drawn over a message that opens; what a message's next page has is left.
+    const auto waiting_after = [](uint32_t from, uint32_t to) {
+        set(0x511A10, 4), set(0x4EE1EC, from), set(g_c.esp + 4, to);
+        run(0x584D0, [&] { set(0x4EE1EC, to); });
+        set(0x4EE1EC, 0);
+        return word(0x511A10);
+    };
+    CHECK(waiting_after(0, 1) == 0 && waiting_after(4, 1) == 4 && waiting_after(1, 2) == 4);
+    g_s.show_health = false;
+    CHECK(waiting_after(0, 1) == 4);
 }
 
 void waiting() {
@@ -548,6 +594,14 @@ void words() {
         std::vector<SoundHeard> many;
         for (uint32_t k = 0; k < 7; ++k) many.push_back({k + 1, 50.0f + 37.0f * float(k), 0.5f, k % 2 ? imp : door});
         CHECK(shown.next(many, 0, false, 40000).size() == SoundsShown::kMost);
+        // A sound that grows faint: its mark in 0.4 s as good as at 60 frames a second at 15, and at 60 as it was.
+        const auto after = [&](uint64_t apart, uint32_t frames) {
+            SoundsShown marks;
+            float strength = 0;
+            for (uint32_t k = 0; k <= frames; ++k) strength = marks.next({{1, 90, k ? 0.05f : 1.0f, imp}}, 0, true, 50000 + k * apart).at(0).strength;
+            return strength;
+        };
+        CHECK(near(after(16, 25), std::pow(0.97f, 25.0f)) && std::fabs(after(67, 6) - std::pow(0.97f, 24.0f)) < 0.01f);
     }
     SoundPulses p;
     CHECK(!p.next(0.0f, 90, 10000).left && !p.next(1.0f, 20, 10000).right);  // nothing, or in view
@@ -585,6 +639,21 @@ void pages() {
     CHECK(host::message_shown(mem()) == "One line");
     set(0x4EE1EC, 0);
     CHECK(host::message_shown(mem()).empty());
+    // Its page is there with its frame, by its own camera or over a room wiped away; not over a room that shows.
+    CHECK(!host::message_page_up(mem()));
+    set(0x4EE22C, 0x700000), set(0x4E16A0, 0x4EE230);
+    CHECK(!host::message_page_up(mem()));
+    for (const uint32_t state : {1u, 2u, 3u, 4u}) {
+        set(0x4EE1EC, state);
+        CHECK(host::message_page_up(mem()));
+    }
+    set(0x4E16A0, 0x600000);
+    CHECK(!host::message_page_up(mem()));
+    set(0x4EE1E0, 2), rt::st8(mem(), 0x4E71D0 + 2 * 0x1002, 1, 0);
+    CHECK(host::message_page_up(mem()));
+    set(0x4EE22C, 0);
+    CHECK(!host::message_page_up(mem()));
+    rt::st8(mem(), 0x4E71D0 + 2 * 0x1002, 0, 0), set(0x4EE1E0, 0), set(0x4E16A0, 0), set(0x4EE1EC, 0);
     for (char16_t k = u'a'; k < u'a' + 20; ++k) page(std::u16string(1, k));
     CHECK(host::last_messages().size() == 12 && host::last_messages()[0] == "t");
 }

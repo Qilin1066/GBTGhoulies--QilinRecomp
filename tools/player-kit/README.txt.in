@@ -14,7 +14,8 @@ Changes: CHANGELOG.md on the project's page.
 
 Playing
 -------
-1. Unzip the download anywhere. Building the game needs about 2 GB free.
+1. Unzip the download anywhere. Building the game needs about 2 GB free,
+   and a disc image as much again as its own size (it is unpacked).
 2. Open the folder and double-click "Play @TITLE@.exe".
 3. Click "Choose your disc" and pick your Xbox disc image (.iso or .xiso)
    or the folder you extracted the disc into (the one holding default.xbe),
@@ -44,6 +45,13 @@ If Windows says "Windows protected your PC": More info, then Run anyway.
 (The download isn't signed.) Or before unpacking, right-click the zip,
 Properties, tick Unblock, OK.
 
+If Windows 11's Smart App Control blocks the launcher or the game: it
+refuses programs nobody has signed, this download and the game it builds
+among them, and has no exception for a single one. It can only be turned
+off as a whole (Windows Security, App & browser control). It protects the
+whole computer, and some versions of Windows can't turn it on again without
+being reset: that is for you to decide.
+
 Needs: Windows 10 (version 1803 or later) or 11, 64-bit, 2 GB of memory or
 more, and a graphics driver with Vulkan 1.3 (any recent NVIDIA, AMD or
 Intel driver).
@@ -72,17 +80,19 @@ wide screens and where its corners sit, the render resolution, SMAA, AMD FSR
 1, AMD FSR 3 and its frame generation, a CRT look, brightness, contrast,
 gamma, saturation and an aid for colour blindness, vsync, the frame rate and
 limits on it, frame times on F3, the characters' shadows, texture filtering,
-texture packs and saving the game's textures, the graphics card in use; the
-menu's text size and high contrast, pausing when another window takes the
-focus; "Original" shows the console's picture for comparison), the controls
+texture packs and saving the game's textures, the graphics card in use,
+pausing when another window takes the focus; "Original" shows the console's
+picture for comparison), the controls
 (rumble and its strength, the sticks' dead zone, pausing when a controller
 is disconnected, the mouse, the keyboard's keys and the controller's
 buttons, each set by pressing it), the game (the volumes, night mode, mono
 and balance, muting while another window is in front, stereo or 5.1, the
-sound device, the language, copies of the saves, three profiles), comfort (a
+sound device, the language, the menu's text size and high contrast, copies
+of the saves, three profiles), comfort (a
 slower game, softer hits, more time for the scary scenes' buttons, steadier
-lights and camera, cutscenes skipped) and Find, which looks for a setting by
-a word. A controller's shoulder buttons turn the menu's pages.
+lights and camera, the book's story pages skipped), extras (the scene again,
+photo mode, goals, clocks), how to play, and Find, which looks for a setting
+by a word. A controller's shoulder buttons turn the menu's pages.
 Back and Start are View and Menu on newer Xbox controllers, Create (or
 Share) and Options on PlayStation's, - and + on Nintendo's.
 A controller the menu lists as not known: put a gamecontrollerdb.txt with
@@ -153,7 +163,7 @@ anything fails on the way, the old version is left as it was. You can also
 unzip a new download anywhere, even over this folder: it finds your disc
 folder and the cache by itself, and at its first start it removes files the
 new kit no longer has (anything in kit\ or LICENSES\ that kit\files.txt
-doesn't name), and what the downloads before the launcher left (Play
+doesn't name, but a disc you keep there), and what the downloads before the launcher left (Play
 Ghoulies.bat, the old Ghoulies.exe and its logs), keeping the disc folder
 they remembered. Your saves and settings are never in this folder, so
 nothing of yours is touched.

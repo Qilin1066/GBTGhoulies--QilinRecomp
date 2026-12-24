@@ -13,6 +13,7 @@
 #include <fstream>
 #include <initializer_list>
 #include <limits>
+#include <map>
 #include <regex>
 #include <set>
 #include <sstream>
@@ -23,6 +24,10 @@
 
 #include <thread>
 
+#if defined(_WIN32)
+#include <share.h>
+#endif
+
 #include "../../tests/temp_folder.hpp"
 #include "file_store.hpp"
 #include "ios_texts.hpp"
@@ -30,6 +35,7 @@
 #include "settings.hpp"
 #include "speech.hpp"
 #include "steady_hands.hpp"
+#include "ui/goals.hpp"
 #include "ui/menu_shortcut.hpp"
 #include "ui/named_controls.hpp"
 #include "ui/menu_scale.hpp"
@@ -112,12 +118,12 @@ int main() {
         for (const char* section : {"[display]", "[controls]", "[sound]", "[console]"}) CHECK(has(text, section));
         for (const char* key : {"name_sounds =", "rumble_sounds =", "read_menu =", "read_messages =", "reading_speed =", "stick_shift_stays =", "stick_keep =",
                                 "shortest_press =", "ignore_repeats =", "steady_sticks =", "menu_hold =", "fullscreen =", "scaling =", "smooth =", "fsr =", "sharpness =", "antialiasing =", "fsr3_mode =", "fsr3_frame_generation =", "performance_overlay =", "look =",
-                                "scanlines =", "mask =", "vsync =", "frame_rate =", "low_latency =", "anisotropy =", "texture_packs =", "texture_pack_size =",
-                                "frame_limit =", "unfocused_limit =", "battery_limit =", "brightness =", "contrast =", "gamma =", "saturation =", "colour_aid =", "adaptive_vsync =", "own_rotation =", "exclusive_fullscreen =", "hud_size =", "ambient_occlusion =", "glow =", "beside =", "own_buttons =", "show_way =", "show_book =", "fight_auto =", "smooth_hud =",
+                                "scanlines =", "mask =", "vsync =", "frame_rate =", "low_latency =", "anisotropy =", "texture_packs =", "sharp_textures =", "texture_pack_size =",
+                                "frame_limit =", "unfocused_limit =", "battery_limit =", "brightness =", "contrast =", "gamma =", "saturation =", "colour_aid =", "adaptive_vsync =", "own_rotation =", "exclusive_fullscreen =", "hud_size =", "view_width =", "ambient_occlusion =", "glow =", "beside =", "own_buttons =", "show_way =", "show_book =", "fight_auto =", "play_as_amber =", "smooth_hud =",
                                 "shadow_resolution =", "shadow_softness =", "shadow_strength =", "shadow_distance =", "shadow_fade =",
                                 "shadow_limit =", "shadow_waver =",
                                 "dump_textures =", "aspect =", "resolution =", "hud =", "hud_placement =", "hud_inset_x =", "hud_inset_y =",
-                                "rumble =", "rumble_strength =", "stick_deadzone =", "volume =", "music_volume =", "effects_volume =", "speech_volume =", "movie_volume =", "balance =", "mono =", "night_mode =",
+                                "any_controller =", "dpad_walks =", "light_bar =", "trigger_rumble =", "trigger_resistance =", "rumble =", "rumble_strength =", "stick_deadzone =", "volume =", "music_volume =", "effects_volume =", "speech_volume =", "movie_volume =", "balance =", "mono =", "night_mode =",
                                 "headphones =", "show_sounds =", "delay =", "mute_unfocused =", "channels =", "device =",
                                 "language ="})
             CHECK(has(text, key));
@@ -142,6 +148,20 @@ int main() {
         default_comfort(b);  // (reading the menu aloud stays, as its text size does)
         CHECK(b.read_menu && b.reading_speed == 170 && !b.read_messages && !b.name_sounds);
         CHECK(b.fight_button == kControlCount && b.stick_deadzone == 31);
+        // With the mouse or the right stick turning the camera, the fighting stays where the Controls page put it.
+        b = default_settings();
+        play_with_mouse(b), default_comfort(b);
+        CHECK(plays_with_mouse(b) && b.fight_ahead);
+        b = default_settings();
+        turn_with_stick(b.own_pads["045e:0b13"] = default_pad_map(), b.fight_button), default_comfort(b);
+        CHECK(b.fight_button == kCtlRightTrigger && !b.fight_ahead);
+        // The Controls page's defaults take that back, and leave the Comfort page's own choice.
+        default_controls(b);
+        CHECK(b.fight_button == kControlCount && b.own_pads.empty());
+        play_with_mouse(b), default_controls(b);
+        CHECK(!b.fight_ahead && b.fight_keys.empty());
+        b.fight_button = kCtlBlack, b.fight_ahead = true, b.stick_deadzone = 31, default_controls(b);
+        CHECK(b.fight_button == kCtlBlack && b.fight_ahead && !b.stick_deadzone);
         Settings e = default_settings();
         e.menu_text_size = 200, e.message_time = 300;
         apply_ease(e, Ease::See);
@@ -172,6 +192,95 @@ int main() {
         CHECK(once.taken(1, 1000, 0, 200) == 1 && once.taken(0, 1100, 0, 200) == 0);
         CHECK(once.taken(1, 1150, 0, 200) == 0 && once.taken(1, 1900, 0, 200) == 0);  // the tremble's press, for as long as it's held
         CHECK(once.taken(0, 1910, 0, 200) == 0 && once.taken(1, 1920, 0, 200) == 1);  // (counted from the press that was taken)
+        // The game's looks 67 ms apart (15 a second), in presses of real length: one of 80 ms or more counts,
+        // as near as such looks can tell, a brush doesn't, and one let go for longer than is ignored is a new one.
+        {
+            const auto presses = [](std::initializer_list<std::pair<uint64_t, uint64_t>> down, uint64_t apart, uint64_t from, uint32_t shortest, uint32_t again) {
+                SteadyPresses hands;
+                uint32_t seen = 0, before = 0;
+                for (uint64_t now = 1000 + from, last = 0; now < 3500; last = now, now += apart) {
+                    const bool held = std::ranges::any_of(down, [&](const auto& d) { return now >= d.first && now < d.second; });
+                    const uint32_t taken = hands.taken(held, now, shortest, again, last ? SteadyPresses::how_late(now - last) : 0);
+                    seen += taken && !before, before = taken;
+                }
+                return seen;
+            };
+            for (uint64_t from = 0; from < 67; ++from) {
+                CHECK(presses({{1500, 1634}}, 67, from, 80, 0) == 1 && presses({{1500, 1560}}, 67, from, 80, 0) == 0);
+                CHECK(presses({{1500, 1600}, {1850, 1950}}, 67, from, 0, 200) == 2);
+            }
+            for (uint64_t from = 0; from < 17; ++from) CHECK(presses({{1500, 1597}}, 16, from, 80, 0) == 1 && presses({{1500, 1579}}, 16, from, 80, 0) == 0);
+            // A stop of 300 ms, the button let go early in it: what comes after is no tremble.
+            SteadyPresses stop;
+            CHECK(stop.taken(1, 1000, 0, 100) == 1 && stop.taken(0, 1300, 0, 100, SteadyPresses::how_late(300)) == 0 && stop.taken(1, 1367, 0, 100, SteadyPresses::how_late(67)) == 1);
+            CHECK(!SteadyPresses::how_late(16) && !SteadyPresses::how_late(34) && SteadyPresses::how_late(500) == 100 && !SteadyPresses::how_late(5000));
+        }
+        // The wheel's steps are each seen, down and up again, however far apart the looks are;
+        // at 60 and 30 a second they come as they did by the clock: 50 ms down, 50 up.
+        {
+            const auto steps = [](uint32_t count, uint64_t apart, uint64_t from, uint32_t shortest) {
+                Taps wheel;
+                SteadyPresses hands;
+                const uint32_t on = shortest ? shortest + 100 : 50;
+                wheel.add(1000, count);
+                uint32_t seen = 0, before = 0;
+                for (uint64_t now = 1000 + from, last = 0; now < 9000; last = now, now += apart) {
+                    const bool down = wheel.look(now, on, shortest);
+                    if (apart <= 34) CHECK(down == ((now - 1000) / (on + 50) < count && (now - 1000) % (on + 50) < on));
+                    const uint32_t taken = hands.taken(down, now, shortest, 0, last ? SteadyPresses::how_late(now - last) : 0);
+                    seen += taken && !before, before = taken;
+                }
+                return seen;
+            };
+            for (const uint64_t apart : {4, 16, 17, 33, 40, 50, 67, 100, 150, 300, 500})
+                for (uint64_t from = 0; from < apart; from += 3)
+                    for (const uint32_t shortest : {0u, 80u, 150u})
+                        for (uint32_t count = 1; count <= 4; ++count) CHECK(steps(count, apart, from, shortest) == count);
+            Taps old;
+            old.add(1000, 2), old.add(3000, 1);  // nobody looked: the last one only
+            CHECK(old.glance(3010, 50, 0) && old.look(3010, 50, 0) && !old.look(3060, 50, 0) && !old.look(3110, 50, 0) && !old.look(3120, 50, 0));
+        }
+        // A press between two looks is seen at the next, once.
+        {
+            QuickPresses<4> quick;
+            const std::bitset<4> none, first(1);
+            quick.look(none, 1000), quick.press(0);
+            CHECK(quick.glance(none, 1067) == first && quick.look(none, 1067) == first && quick.look(none, 1134) == none);
+            quick.press(0);
+            CHECK(quick.look(first, 1200) == none && quick.look(none, 1267) == none);  // it was seen itself
+            quick.look(first, 1300), quick.press(0);
+            CHECK(quick.look(none, 1367) == none);  // (or bounced)
+            quick.press(0);
+            CHECK(quick.look(none, 1384) == none && quick.look(none, 1450) == none);  // 60 looks a second: as ever
+            quick.press(0), quick.drop();
+            CHECK(quick.look(none, 1550) == none);
+            quick.press(0);
+            CHECK(quick.look(none, 9000) == none);  // the game was loading
+        }
+        // A held button that repeats, 15, 10 and 7 looks a second: by turns. From 20 a second on, by the clock.
+        for (const uint64_t apart : {67, 100, 140}) {
+            Repeats hold;
+            bool before = hold.look(1000);
+            for (uint64_t now = 1000 + apart; now < 5000; now += apart) {
+                CHECK(hold.up(now) != before && hold.look(now) != before);
+                before = !before;
+            }
+        }
+        {
+            Repeats hold;
+            for (uint64_t now = 1000; now < 3000; now += 16) CHECK(hold.look(now) == ((now / 50 & 1) != 0));
+        }
+        // The gyroscope's readings, 4 ms apart, read together at a slow frame's end: each has its own time.
+        {
+            constexpr uint64_t kMs = 1'000'000;
+            ReadingTimes apart, close;
+            (void)apart.passed(1000 * kMs, 50 * kMs), (void)close.passed(1000 * kMs, 50 * kMs);
+            for (uint64_t k = 1; k <= 16; ++k) CHECK(std::fabs(apart.passed(1067 * kMs + k * 1000, (50 + 4 * k) * kMs) - 0.004f) < 1e-6f);
+            CHECK(std::fabs(close.passed(1016 * kMs, 54 * kMs) - 0.016f) < 1e-6f && close.passed(1016 * kMs + 1000, 58 * kMs) < 1e-5f);  // at 60 as it was
+            ReadingTimes none;  // (a controller that doesn't say)
+            (void)none.passed(1000 * kMs, 0);
+            CHECK(std::fabs(none.passed(1067 * kMs, 0) - 0.067f) < 1e-6f);
+        }
         SteadyStick still;
         float x = 0.5f, y = 0;
         still.follow(&x, &y, 1000, 50);
@@ -222,7 +331,7 @@ int main() {
         s.mask = 90;
         s.brightness = 120, s.contrast = 85, s.gamma = 140, s.saturation = 0;
         s.colour_aid = Settings::ColourAid::Tritanopia;
-        s.ambient_occlusion = 60, s.glow = 35, s.beside = 45, s.own_buttons = true, s.smooth_hud = true;
+        s.ambient_occlusion = 60, s.glow = 35, s.beside = 45, s.own_buttons = true, s.smooth_hud = true, s.sharp_textures = 70;
         s.vsync = false;
         s.adaptive_vsync = true;
         s.own_rotation = true;
@@ -231,7 +340,7 @@ int main() {
         s.low_latency = false;
         s.performance_overlay = true;
         s.anisotropy = 16;
-        s.draw_distance = 16;
+        s.draw_distance = 16, s.view_width = 133;
         s.texture_packs = false, s.dump_textures = true;
         s.aspect_w = 21, s.aspect_h = 9;
         s.resolution = 3;
@@ -265,15 +374,15 @@ int main() {
         CHECK(b.brightness == 120 && b.contrast == 85 && b.gamma == 140 && b.saturation == 0 && b.colour_aid == Settings::ColourAid::Tritanopia);
         CHECK(b.adaptive_vsync && b.own_rotation && !b.exclusive_fullscreen && Settings{}.exclusive_fullscreen);
         CHECK(b.fsr3 == Settings::Fsr3::Off);
-        CHECK(b.ambient_occlusion == 60 && b.glow == 35 && b.beside == 45 && b.own_buttons && b.smooth_hud);
+        CHECK(b.ambient_occlusion == 60 && b.glow == 35 && b.beside == 45 && b.own_buttons && b.smooth_hud && b.sharp_textures == 70);
         {  // The effects aren't the console's: off as the game starts and while Original shows its picture, the player's again after.
             const Settings fresh = default_settings();
-            CHECK(!fresh.ambient_occlusion && !fresh.glow && !fresh.beside && !fresh.own_buttons && !fresh.smooth_hud);
+            CHECK(!fresh.ambient_occlusion && !fresh.glow && !fresh.beside && !fresh.own_buttons && !fresh.smooth_hud && !fresh.sharp_textures);
             Settings shown = b;
             set_original_display(shown, true);
-            CHECK(!shown.ambient_occlusion && !shown.glow && !shown.beside && !shown.smooth_hud);
+            CHECK(!shown.ambient_occlusion && !shown.glow && !shown.beside && !shown.smooth_hud && !shown.sharp_textures);
             set_original_display(shown, false);
-            CHECK(shown.ambient_occlusion == 60 && shown.glow == 35 && shown.beside == 45 && shown.smooth_hud);
+            CHECK(shown.ambient_occlusion == 60 && shown.glow == 35 && shown.beside == 45 && shown.smooth_hud && shown.sharp_textures == 70);
         }
         // FSR 3 is the anti-aliasing, in its mode (either key first), and SMAA's off with it.
         const Settings f = parse_settings("[display]\nfsr3_mode = balanced\nantialiasing = fsr3\n", warnings);
@@ -283,7 +392,7 @@ int main() {
         CHECK(parse_settings("[display]\nfsr3_frame_generation = on\n", warnings).fsr3_fg);
         CHECK(parse_settings("[display]\nfsr3_mode = performance\n", warnings).fsr3 == Settings::Fsr3::Off);
         CHECK(warnings.empty());
-        CHECK(b.frame_rate == Settings::FrameRate::Unlimited && !b.low_latency && b.performance_overlay && b.anisotropy == 16 && b.draw_distance == 16);
+        CHECK(b.frame_rate == Settings::FrameRate::Unlimited && !b.low_latency && b.performance_overlay && b.anisotropy == 16 && b.draw_distance == 16 && b.view_width == 133);
         CHECK(!b.texture_packs && b.dump_textures && b.texture_pack_size == 2048);
         CHECK(b.hud_size == 150 && b.frame_limit == 117 && b.unfocused_limit == 15);
         CHECK(b.aspect_w == 21 && b.aspect_h == 9 && b.resolution == 3 && b.hud == Settings::Hud::Middle);
@@ -311,24 +420,25 @@ int main() {
         const std::string changed = "[comfort]\ngame_speed = 80\ndamage_taken = 50\nreaper_time = 200\nmessage_time = 300\n"
                                     "button_scene_time = 150\nbutton_scene_penalty = off\nbutton_scene_auto = on\nhold_to_shake = on\n"
                                     "camera_shake = 0\ncamera_turn_speed = 60\nsteady_lights = on\nshow_health = on\n"
-                                    "skip_cutscenes = on\nquick_transitions = on ; a note\nskip_intro = on\n"
+                                    "skip_cutscenes = on\nfast_cutscenes = on\nquick_transitions = on ; a note\nskip_intro = on\n"
                                     "button_scene_fail = off\nscare_flash = off\nshow_hud = off\n"
-                                    "damage_dealt = 150\ncamera_follow = 0\ncamera_distance = 125\ncamera_height = 200\nmark_ghouls = on\nscene_clock = on\nmedal_in_reach = on\n"
+                                    "damage_dealt = 150\ncamera_follow = 0\ncamera_distance = 125\ncamera_height = 200\nmark_ghouls = on\nscene_clock = on\nmedal_in_reach = on\ngoals = on\nrun_clock = on\n"
                                     "show_way = stuck\n"
                                     "show_book = on\n"
-                                    "fight_auto = on\n";
+                                    "fight_auto = on\n"
+                                    "play_as_amber = on\n";
         const Settings made = parse_settings("", warnings);
-        CHECK(made.button_fail && made.scare_flash && made.show_hud && !made.skip_intro);
-        CHECK(made.damage_dealt == 100 && made.camera_follow == 100 && made.camera_distance == 100 && made.camera_height == 100 && !made.mark_ghouls && !made.scene_clock && !made.medal_in_reach);
-        CHECK(made.show_way == Settings::ShowWay::Off && !made.show_book && !made.fight_auto);
+        CHECK(made.button_fail && made.scare_flash && made.show_hud && !made.skip_intro && !made.fast_cutscenes);
+        CHECK(made.damage_dealt == 100 && made.camera_follow == 100 && made.camera_distance == 100 && made.camera_height == 100 && !made.mark_ghouls && !made.scene_clock && !made.medal_in_reach && !made.goals && !made.run_clock);
+        CHECK(made.show_way == Settings::ShowWay::Off && !made.show_book && !made.fight_auto && !made.play_as_amber);
         const Settings s = parse_settings(settings_text(parse_settings(changed, warnings)), warnings);
         CHECK(warnings.empty());
         CHECK(s.game_speed == 80 && s.damage_taken == 50 && s.reaper_time == 200 && s.message_time == 300 && s.button_time == 150);
         CHECK(!s.button_penalty && s.button_auto && s.hold_to_shake && s.camera_shake == 0 && s.camera_turn_speed == 60);
-        CHECK(s.steady_lights && s.show_health && s.skip_cutscenes && s.quick_transitions && s.skip_intro);
+        CHECK(s.steady_lights && s.show_health && s.skip_cutscenes && s.fast_cutscenes && s.quick_transitions && s.skip_intro);
         CHECK(!s.button_fail && !s.scare_flash && !s.show_hud);
-        CHECK(s.damage_dealt == 150 && s.camera_follow == 0 && s.camera_distance == 125 && s.camera_height == 200 && s.mark_ghouls && s.scene_clock && s.medal_in_reach);
-        CHECK(s.show_way == Settings::ShowWay::Stuck && s.show_book && s.fight_auto);
+        CHECK(s.damage_dealt == 150 && s.camera_follow == 0 && s.camera_distance == 125 && s.camera_height == 200 && s.mark_ghouls && s.scene_clock && s.medal_in_reach && s.goals && s.run_clock);
+        CHECK(s.show_way == Settings::ShowWay::Stuck && s.show_book && s.fight_auto && s.play_as_amber);
         CHECK(parse_settings("[comfort]\nshow_way = always\n", warnings).show_way == Settings::ShowWay::Always && warnings.empty());
         const Settings bad = parse_settings("[comfort]\ngame_speed = 40\ndamage_taken = 101\ncamera_shake = 101\ndamage_dealt = 50\ncamera_distance = 50\n", warnings);
         CHECK(warnings.size() == 5 && bad.damage_dealt == 100 && bad.camera_distance == 100 && bad.game_speed == 100 && bad.damage_taken == 100 && bad.camera_shake == 100);
@@ -343,6 +453,16 @@ int main() {
         const Settings b = parse_settings(settings_text(s), warnings);
         CHECK(warnings.empty() && !b.backup_saves && b.backup_folder == s.backup_folder);
         CHECK(!parse_settings("[Saves]\nBackup = Off ; not here\n", warnings).backup_saves && warnings.empty());
+    }
+    // [mods]: none by default; written and read back in their order, whatever is in a name.
+    {
+        Settings s = default_settings();
+        CHECK(s.mods.empty());
+        s.mods = {"Better Kitchen", "a, b ; c #2", "Zombis \u00e9t\u00e9"};
+        std::vector<std::string> warnings;
+        CHECK(parse_settings(settings_text(s), warnings).mods == s.mods && warnings.empty());
+        CHECK(parse_settings("[Mods]\nUse = Two, One,, Two\n", warnings).mods == std::vector<std::string>({"Two", "One"}) && warnings.empty());
+        CHECK(parse_settings("[mods]\nuse = \"One\n", warnings).mods.empty() && warnings.size() == 1);
     }
     // Lines that can't be read: each named, each left at its default, the rest still read.
     {
@@ -467,6 +587,17 @@ int main() {
         s.resolution = 0;  // auto: the nearest whole multiple of 480 lines to what is shown
         resolution_scale(s, 4.0f / 3.0f, 1440, &x, &y);
         CHECK(y == 3 && x >= 3);
+        // The lines shown: whole multiples of 480 alone with the integer
+        // scaling (1200 lines show 960, drawn as 960), the window's stretched.
+        s.scaling = Settings::Scaling::Fit;
+        CHECK(lines_shown(s, 4.0f / 3.0f, 1920, 1200) == 1200 && lines_shown(s, 16.0f / 9, 1280, 800) == 720);
+        s.scaling = Settings::Scaling::Integer;
+        CHECK(lines_shown(s, 4.0f / 3.0f, 1920, 1200) == 960 && lines_shown(s, 4.0f / 3.0f, 1280, 800) == 480);
+        CHECK(lines_shown(s, 4.0f / 3.0f, 1280, 960) == 960 && lines_shown(s, 4.0f / 3.0f, 400, 300) == 300);
+        resolution_scale(s, 4.0f / 3.0f, lines_shown(s, 4.0f / 3.0f, 1920, 1200), &x, &y);
+        CHECK(x == 2 && y == 2);
+        s.scaling = Settings::Scaling::Stretch;
+        CHECK(lines_shown(s, 16.0f / 9, 1280, 1024) == 1024);
     }
     // The controller's layout: the defaults are its own, a changed one reads
     // back, a file from before [controller] keeps the defaults, and a line
@@ -565,6 +696,26 @@ int main() {
         CHECK(warnings.size() == 4 && settings_text(again) == text);
         // The defaults keep nothing extra.
         CHECK(default_settings().unknown.empty());
+    }
+    // What 0.54.0 refuses: beside the nearest it takes, which counts only while it is as written.
+    {
+        const Control misc2 = Control(kExtraMisc2);
+        std::vector<std::string> warnings;
+        Settings s = default_settings();
+        s.damage_taken = 0, s.reaper_time = 1000, s.stick_shift = misc2, s.fight_button = misc2, s.pad[kCtlA] = misc2;
+        s.own_pads["045e:0b13"] = default_pad_map(), s.own_pads["045e:0b13"][kCtlB] = misc2;
+        std::string text = settings_text(s);
+        for (const char* line : {"damage_taken = 25", "damage_taken_newer = 0", "reaper_time = 400", "reaper_time_newer = 1000", "stick_shift = none",
+                                 "stick_shift_newer = misc2", "fight_button = none", "fight_button_newer = misc2", "a = a", "a_newer = misc2", "b = b", "b_newer = misc2"})
+            CHECK(has(text, ("\n" + std::string(line) + "\n").c_str()));
+        const Settings back = parse_settings(text, warnings);
+        CHECK(warnings.empty() && back.unknown.empty() && settings_text(back) == text);
+        CHECK(back.damage_taken == 0 && back.reaper_time == 1000 && back.stick_shift == misc2 && back.fight_button == misc2 && back.pad == s.pad && back.own_pads == s.own_pads);
+        CHECK(setting_lines(s).at("comfort.damage_taken") == "0" && !setting_lines(s).contains("comfort.damage_taken_newer"));
+        text.replace(text.find("damage_taken = 25"), 17, "damage_taken = 50");  // (set there since)
+        const Settings since = parse_settings(text, warnings);
+        CHECK(warnings.empty() && since.damage_taken == 50 && since.reaper_time == 1000 && !has(settings_text(since), "damage_taken_newer"));
+        CHECK(!has(settings_text(default_settings()), "_newer"));
     }
     // The menu's text size and the two pauses: off (and 100) by default, kept
     // by the file, each read into its own field, out of range named.
@@ -802,6 +953,23 @@ int main() {
         const fs::path fresh = base / "fresh";
         CHECK(load_settings(fresh).volume == default_settings().volume && fs::is_regular_file(settings_file(fresh), ec));
         CHECK(!load_settings(fresh).unread);
+#if defined(_WIN32)
+        {   // Held by another program for a moment, without sharing: read once it is let go.
+            Settings mine = load_settings(fresh);
+            mine.volume = 3;
+            CHECK(save_settings(fresh, mine));
+            std::FILE* const held = _wfsopen(settings_file(fresh).c_str(), L"rb", _SH_DENYRW);
+            CHECK(held != nullptr);
+            std::thread lets_go([held] {
+                std::this_thread::sleep_for(std::chrono::milliseconds(150));
+                if (held) std::fclose(held);
+            });
+            const Settings read = load_settings(fresh);
+            lets_go.join();
+            CHECK(!read.unread && read.volume == 3);
+            CHECK(save_settings(fresh, default_settings()));
+        }
+#endif
         // A settings file that's there but can't be read (here a folder in
         // its place; for a player, a cloud copy not downloaded): the defaults,
         // which are never saved over it, by the menu or anything else.
@@ -848,11 +1016,11 @@ int main() {
             }
             return joined;
         };
-        const std::string pages = source_of({"ui/menu.cpp", "ui/saves_section.cpp"});
-        const std::string joined = pages + source_of({"platform/settings.cpp", "ui/menu_widgets.hpp", "host/spoken_text.hpp", "host/comfort.cpp"});
+        const std::string pages = source_of({"ui/menu.cpp", "ui/saves_section.cpp", "ui/run_section.cpp", "ui/mods_section.cpp"});
+        const std::string joined = pages + source_of({"platform/settings.cpp", "ui/menu_widgets.hpp", "ui/goals.hpp", "ui/run_clock.hpp", "host/spoken_text.hpp", "host/comfort.cpp", "host/start_up.cpp"});
         // Messages put together elsewhere, which the table has whole: each of
         // a phrase's own pieces has to be in one of these.
-        const std::string elsewhere = source_of({"host/d3d.cpp", "host/play_tools.cpp", "host/texture_packs.cpp", "platform/saves.cpp"});
+        const std::string elsewhere = source_of({"host/d3d.cpp", "host/play_tools.cpp", "host/run_clock.cpp", "host/texture_packs.cpp", "host/mods.cpp", "platform/saves.cpp"});
         const auto made_elsewhere = [&](const std::string& english) {
             static const std::regex place("\\{[0-9]\\}");
             for (std::sregex_token_iterator it(english.begin(), english.end(), place, -1), end; it != end; ++it)
@@ -877,6 +1045,9 @@ int main() {
             for (std::sregex_iterator it(text.begin(), text.end(), form), end; it != end; ++it) found.push_back(it->str());
             return found;
         };
+        // (The goals' words are in a table of their own.)
+        for (const qilin::Goal& goal : qilin::kGoals)
+            for (const char* words : {goal.name, goal.what, goal.group, qilin::fair_words(goal.fair)}) CHECK(!words || find_phrase(words));
         for (const Phrase& p : kPhrases) {
             CHECK(english.insert(p.english).second);
             std::string literal;
@@ -899,6 +1070,18 @@ int main() {
                 }
             }
         }
+        {
+            // The boxes before the game's window: what start_up.cpp says there is in the table.
+            const std::string boxes = source_of({"host/start_up.cpp"});
+            static const std::regex said("(?:tell\\(box, |\\bsay\\(|[?:] )\"([A-Z][^\"]{9,})\"");
+            size_t found = 0;
+            for (std::sregex_iterator it(boxes.begin(), boxes.end(), said), end; it != end; ++it, ++found)
+                if (!english.contains((*it)[1].str())) {
+                    std::fprintf(stderr, "no translation in menu_phrases.inc: %s\n", (*it)[1].str().c_str());
+                    ++failures;
+                }
+            CHECK(found >= 10);
+        }
         for (const Help& h : kHelp) CHECK(joined.find('"' + std::string(h.label) + '"') != std::string::npos);
         const auto stands_for_a_setting = [](const std::string& name) {
             const bool any_end = name.ends_with('*');
@@ -910,12 +1093,12 @@ int main() {
         // are neither in the table nor here, the same in every language or not shown.
         {
             static const std::set<std::string> kAsTheyAre = {
-                "SMAA", "ZL", "ZR", "SL", "SR", "Menu", "Options", "View", "Create", "Share", "Select", "English", "Deutsch", "Fran\\xc3\\xa7", "ais", "Espa\\xc3\\xb1ol", "Italiano", "21:9 ultrawide", "32:9 super ultrawide",
+                "SMAA", "ZL", "ZR", "SL", "SR", "RB", "LB", "SR (R)", "SL (L)", "SL (R)", "SR (L)", "Fn (R)", "Fn (L)", "Menu", "Options", "View", "Create", "Share", "Select", "English", "Deutsch", "Fran\\xc3\\xa7", "ais", "Espa\\xc3\\xb1ol", "Italiano", "21:9 ultrawide", "32:9 super ultrawide",
                 "%.1f fps  %.2f ms", "1%% low %.1f  0.1%% low %.1f", "%d ms", " Hz)", "gamecontrollerdb.txt",
                 // The report's text, the log's, addresses and ImGui's names.
                 "Grabbed by the Ghoulies QilinRecomp ", "\\nSystem: ", "\\nGraphics: ", "Window: ", ", full screen, ",
                 " Hz\\nSettings not at their defaults:\\n", "qilin: Vulkan error %d in the settings menu\\n",
-                "qilin_run: the settings can't be saved to %s\\n", "file://", "file:///", "partition1", "Settings", "pages", "keys", "hold", "letters", "QILIN_TEXT_SCALE"};
+                "qilin_run: the settings can't be saved to %s\\n", "file://", "file:///", "partition1", "Settings", "pages", "keys", "hold", "letters", "runs", "QILIN_TEXT_SCALE"};
             const auto letters = [](const std::string& text) {  // two together, but for a format's and what ImGui hides
                 size_t run = 0;
                 for (size_t i = 0; i < text.size(); ++i) {
@@ -991,6 +1174,68 @@ int main() {
                     std::fprintf(stderr, "no label for it in menu_settings.inc: %s\n", line.c_str());
                     ++failures;
                 }
+            // What "This page's defaults" puts back is what the page shows: each setting changed by itself, then every page's defaults.
+            {
+                struct PageOf { const char* function; void (*defaults)(Settings&); std::set<std::string> kept; };
+                const PageOf kPagesOf[] = {
+                    {"controls_page", default_controls, {}}, {"display_page", default_display, {}},
+                    // (The sound alone, as the menu says; and reading aloud stays.)
+                    {"game_page", default_sound, {"console.language", "display.menu_language", "display.menu_text_size", "display.menu_contrast", "saves.backup", "saves.folder", "mods.use"}},
+                    {"comfort_page", default_comfort, {"comfort.read_menu", "comfort.reading_speed"}}, {"extras_page", default_extras, {}}};
+                // A page's source with that of the parts it calls.
+                const auto drawn_by = [&](const char* function) {
+                    std::vector<std::string> names = {function};
+                    std::string source;
+                    static const std::regex call("\\b([a-z_]+)\\(");
+                    for (size_t k = 0; k < names.size(); ++k) {
+                        const size_t from = pages.find("void Menu::" + names[k] + "(");
+                        if (from == std::string::npos) continue;
+                        const std::string body = pages.substr(from, pages.find("\n}\n", from) - from);
+                        source += body;
+                        for (std::sregex_iterator it(body.begin(), body.end(), call), end; it != end; ++it)
+                            if (const std::string name = (*it)[1].str(); std::ranges::find(names, name) == names.end()) names.push_back(name);
+                    }
+                    return source;
+                };
+                std::map<std::string, Settings> changed;
+                for (const auto& [name, value] : default_lines())
+                    for (const char* other : {"on", "off", "50", "100", "150", "300", "30", "7", "2", "paddle1", "K", "a", "always", "stuck", "left", "french", "protanopia", "crt", "integer", "fit",
+                                              "middle", "custom", "original", "smaa", "native", "quality", "16:9", "wide", "center", "1024", "some"}) {
+                        std::vector<std::string> none;
+                        const size_t dot = name.find('.');
+                        const Settings s = parse_settings("[" + name.substr(0, dot) + "]\n" + (name == "display.fsr3_mode" ? "antialiasing = fsr3\n" : "") + name.substr(dot + 1) + " = " + other + "\n", none);
+                        if (setting_lines(s).at(name) == value) continue;
+                        changed.emplace(name, s);
+                        break;
+                    }
+                for (const auto& [name, value] : default_lines())
+                    if (!changed.contains(name)) std::fprintf(stderr, "no other value tried for %s\n", name.c_str()), ++failures;
+                std::set<std::string> shown_somewhere;
+                for (const PageOf& page : kPagesOf) {
+                    const std::string source = drawn_by(page.function);
+                    std::set<std::string> shown;
+                    for (const SettingOf& k : kSettingOf) {
+                        if (source.find('"' + std::string(k.label) + '"') == std::string::npos) continue;
+                        std::istringstream names(k.names);
+                        for (std::string name; std::getline(names, name, ',');)
+                            for (const auto& [line, value] : default_lines())
+                                if (name.ends_with('*') ? line.starts_with(name.substr(0, name.size() - 1)) : line == name) shown.insert(line);
+                    }
+                    for (const auto& [name, settings] : changed) {
+                        const bool here = shown.contains(name);
+                        if (here) shown_somewhere.insert(name);
+                        if (name == "display.fullscreen") continue;  // (the window's as it is)
+                        Settings s = settings;
+                        page.defaults(s);
+                        if ((setting_lines(s).at(name) == default_lines().at(name)) != (here && !page.kept.contains(name))) {
+                            std::fprintf(stderr, "%s: \"This page's defaults\" and what the page shows differ in %s\n", page.function, name.c_str());
+                            ++failures;
+                        }
+                    }
+                }
+                for (const auto& [name, settings] : changed)
+                    if (!shown_somewhere.contains(name) && name != "display.fullscreen") std::fprintf(stderr, "on no page: %s\n", name.c_str()), ++failures;
+            }
             // The other words Find knows a setting by.
             labels.clear();
             for (const Also& a : kAlso) {
@@ -1069,6 +1314,12 @@ int main() {
             CHECK(r.battery_limit == 40 && r.stick_direct && r.shared_controllers && r.stick_shift == l.stick_shift);
             CHECK(r.gyro == l.gyro && r.gyro_speed == 250 && r.gyro_button == kCtlLeftTrigger && r.own_pads == l.own_pads && r.pad == default_pad_map());
             CHECK(settings_text(r) == settings_text(l));
+            CHECK(l.any_controller && !l.dpad_walks && !l.light_bar && !l.trigger_rumble && !l.trigger_resistance);
+            l.any_controller = false, l.dpad_walks = l.light_bar = true, l.trigger_rumble = 30, l.trigger_resistance = 60;
+            l.fight_button = Control(kExtraMisc6), l.unknown.clear(), said.clear();
+            const Settings t = parse_settings(settings_text(l), said);
+            CHECK(said.empty() && !t.any_controller && t.dpad_walks && t.light_bar && t.trigger_rumble == 30 && t.trigger_resistance == 60);
+            CHECK(t.fight_button == Control(kExtraMisc6) && settings_text(t) == settings_text(l));
             default_controls(r);
             CHECK(r.own_pads.empty() && r.gyro == Settings::Gyro::Off && r.battery_limit == 40);
             said.clear();
@@ -1076,6 +1327,26 @@ int main() {
                                "[controller pad]\na = b\n", said);
             CHECK(said.size() == 4 && !r.battery_limit && r.gyro == Settings::Gyro::Off && r.stick_shift == kControlCount);
             CHECK(r.own_pads.size() == 1 && r.own_pads["057e:2009"][kCtlA] == kCtlB && r.own_pads["057e:2009"][kCtlB] == kCtlB && r.pad[kCtlA] == kCtlA);
+        }
+
+        // A note after a number, a word or a list of keys, ';' being a key too.
+        {
+            std::vector<std::string> none;
+            const Settings f = parse_settings("[controls]\nrumble_strength = 50 ; mine\nmouse_menus = on ; too\na = Space, E ; jump\n"
+                                              "b = Space, ;\nx = ; ; that key\ny = Space, ; , E\nwalk = Left Ctrl ; slow\n", none);
+            using Keys = std::vector<std::string>;
+            CHECK(none.empty() && f.rumble_strength == 50 && f.mouse_menus && f.walk_keys == Keys{"Left Ctrl"});
+            CHECK((f.keys[kCtlA] == Keys{"Space", "E"} && f.keys[kCtlB] == Keys{"Space", ";"} && f.keys[kCtlX] == Keys{";"}));
+            CHECK((f.keys[kCtlY] == Keys{"Space", ";", "E"}));
+        }
+        // A network's folder, written plainly in quotes or with each backslash doubled.
+        for (const char* typed : {"\\\\nas\\my saves", "\"\\\\nas\\my saves\"", "\"\\\\nas\\my saves\\\"", "\"\\\\nas\\my saves\\\" # mine", "\"\\\\\\\\nas\\\\my saves\""}) {
+            std::vector<std::string> none;
+            Settings f = parse_settings(std::string("[saves]\nfolder = ") + typed + "\n", none);
+            if (f.backup_folder.ends_with('\\')) f.backup_folder.pop_back();
+            CHECK(none.empty() && f.backup_folder == "\\\\nas\\my saves");
+            f.backup_folder += ", 2";  // (written in quotes)
+            CHECK(parse_settings(settings_text(f), none).backup_folder == f.backup_folder && none.empty());
         }
 
         // The backups' folder as it is typed, quoted or not, and as the file writes it.
@@ -1135,6 +1406,13 @@ int main() {
             t.mouse_invert = false;
             play_with_mouse(t);
             CHECK(settings_text(t) == before && !t.before_mouse);
+            // A key of its set anew and the camera unticked, then the button twice: still the keys from before it.
+            play_with_mouse(t);
+            t.keys[kCtlY] = {"K"}, t.mouse_camera = false;
+            play_with_mouse(t);
+            CHECK(plays_with_mouse(t) && t.before_mouse && t.before_mouse->keys[kCtlA] == std::vector<std::string>{"P"});
+            play_with_mouse(t);
+            CHECK(settings_text(t) == before);
             read.mouse_invert = false, play_with_mouse(read);
             CHECK(settings_text(read) == settings_text(default_settings()));
             play_with_mouse(read), apply_key_layout(read, KeyLayout::Default);
@@ -1161,6 +1439,23 @@ int main() {
             turn_with_stick(t.pad, t.fight_button);
             turn_with_stick(t.pad, t.fight_button);
             CHECK(t.fight_button == kCtlBlack);
+            // Two kinds of controller, both turned so: the fighting button is there until neither is.
+            t = default_settings();
+            turn_with_stick(t, t.pad);
+            t.own_pads["045e:0b13"] = t.pad;
+            turn_with_stick(t, t.pad);
+            CHECK(t.pad == default_pad_map() && t.fight_button == kCtlRightTrigger);
+            forget_own_pad(t, "045e:0b13");
+            CHECK(t.own_pads.empty() && t.fight_button == kControlCount);
+            // "Default keys and buttons" takes the mouse's play and the stick's camera with it, and leaves what isn't theirs.
+            t.mouse_stick = true;
+            const std::string plain = settings_text(t);
+            play_with_mouse(t), turn_with_stick(t, t.pad);
+            default_keys_and_buttons(t);
+            CHECK(settings_text(t) == plain);
+            t.fight_button = kCtlBlack, t.fight_ahead = true, t.keys[kCtlA] = {"P"}, t.pad[kCtlA] = kCtlB;
+            default_keys_and_buttons(t);
+            CHECK(std::ranges::equal(t.keys, default_settings().keys) && t.pad == default_pad_map() && t.fight_button == kCtlBlack && t.fight_ahead && t.mouse_stick);
         }
         {
             // What a message names.
@@ -1210,7 +1505,22 @@ int main() {
             Settings again = parse_settings(settings_text(t), said);
             CHECK(said.empty() && plays_with_mouse(again) && !again.before_mouse);
             play_with_mouse(again, folder);
-            CHECK(settings_text(again) == before && !std::filesystem::exists(folder / "ghoulies-before-mouse.ini"));
+            CHECK(settings_text(again) == before);
+            // The mouse brought back by "Undo this visit's changes", and left once more.
+            Settings undone = parse_settings(settings_text(t), said);
+            play_with_mouse(undone, folder);
+            CHECK(settings_text(undone) == before);
+            // The camera unticked or the fight key changed by hand: the button puts the mouse's play right, and then the own keys back.
+            for (const bool restarted : {false, true}) {
+                Settings by_hand = parse_settings(before, said);
+                play_with_mouse(by_hand, folder);
+                by_hand.mouse_camera = false;
+                if (restarted) by_hand = parse_settings(settings_text(by_hand), said), by_hand.fight_keys = {"V"};
+                play_with_mouse(by_hand, folder);
+                CHECK(plays_with_mouse(by_hand));
+                play_with_mouse(by_hand, folder);
+                CHECK(settings_text(by_hand) == before);
+            }
         }
         now.language_mask = (1u << 1) | (1u << 2);  // the Japanese disc: no French
         now.unread = true;
@@ -1275,6 +1585,10 @@ int main() {
         CHECK(edited && save_settings(folder, *edited) && !fs::exists(folder / "ghoulies.ini.edited"));
         fs::remove_all(folder, ec);
     }
+    // The computer's language, for the first start: only one of the disc's.
+    CHECK(console_language("de") == 3 && console_language("de_AT") == 3 && console_language("fr-CA") == 4 && console_language("en") == 1 && console_language("zh") == 8);
+    CHECK(console_language("") == 0 && console_language("nl") == 0 && console_language("fil") == 0 && console_language("d") == 0);
+    CHECK(!Settings{}.supports_language(console_language("ja")) && !Settings{}.supports_language(console_language("nl")) && Settings{}.supports_language(console_language("it")));
     if (failures) {
         std::fprintf(stderr, "%d check(s) failed\n", failures);
         return 1;

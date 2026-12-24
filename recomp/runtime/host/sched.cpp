@@ -684,8 +684,11 @@ bool watch_frames(Clock::time_point now, std::chrono::seconds most) {
     return true;
 }
 
+std::atomic<bool> g_run_ends{false};
+
 // Runs of --play have no clock thread, and are over in seconds: one that hangs
-// is told apart from one whose time was up, and ends.
+// is told apart from one whose time was up, and ends. One that's ending draws
+// no more, and writes the pictures still waiting (--dump-frames): a minute.
 void watch_play() {
     name_thread("play watch");
     for (Clock::time_point before = Clock::now();;) {
@@ -697,7 +700,7 @@ void watch_play() {
             std::fflush(stdout);
         }
         const std::unique_lock lk(s().mu, std::try_to_lock);  // (held for good by the one that hangs, perhaps)
-        if (!watch_frames(Clock::now(), std::chrono::seconds(4))) continue;
+        if (!watch_frames(Clock::now(), std::chrono::seconds(g_run_ends ? 60 : 4))) continue;
         std::printf("qilin_run: play: HUNG: the game stopped drawing (its threads are in the log)\n");
         std::fflush(nullptr);
         if (std::getenv("QILIN_PROFILE")) std::exit(4);  // (its report is written at the exit)
@@ -711,7 +714,7 @@ void clock_thread() {
     std::unique_lock lk(s().mu);
     for (;;) {
         s().clock_until = next_clock_deadline();
-        s().clock_cv.wait_until(lk, s().clock_until);
+        s().clock_cv.wait_until(lk, s().clock_until - std::chrono::duration_cast<Clock::duration>(clock::ahead()));
         s().clock_until = Clock::time_point::min();
         const Clock::time_point now = clock::now();
         process_time(lk, now);
@@ -1721,11 +1724,12 @@ void init_main(rt::Context& c, uint32_t kthread, GuestCall call) {
 }
 
 bool started() { return s().main != nullptr; }
+void run_ends() { g_run_ends = true; }
 bool on_main_thread() { return !started() || std::this_thread::get_id() == s().main_host; }
 
 void sleep_until(Clock::time_point t) {
     if (!t_self || !started()) {
-        std::this_thread::sleep_until(t);
+        std::this_thread::sleep_until(t - std::chrono::duration_cast<Clock::duration>(clock::ahead()));
         return;
     }
     wait({}, false, t);
@@ -1768,6 +1772,16 @@ void yield_until(Clock::time_point t) {
     note_due(me->deadline);
     switch_out(me, lk);
     me->yielding = false;  // (its deadline may have ended it first)
+}
+
+void leap_to(Clock::time_point t) {
+    if (clock::is_virtual()) return;
+    const auto by = t - clock::now();
+    if (by <= Clock::duration::zero()) return;
+    if (!t_self || !started()) return clock::leap(by);
+    std::unique_lock lk(s().mu);
+    clock::leap(by);
+    process_time(lk, clock::now());
 }
 
 void run_soon(void (*work)()) {

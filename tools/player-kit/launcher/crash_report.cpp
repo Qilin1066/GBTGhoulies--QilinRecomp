@@ -203,7 +203,7 @@ struct ReportStage {
     fs::path directory;
     ~ReportStage() {
         std::error_code ec;
-        fs::remove_all(long_path(directory), ec);
+        remove_tree(directory, ec);
     }
 };
 

@@ -29,6 +29,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstdint>
 #include <expected>
 #include <filesystem>
 #include <optional>
@@ -90,6 +91,12 @@ std::expected<void, std::string> check_unpacked(const std::filesystem::path& fol
 std::expected<std::filesystem::path, std::string> unpack_disc_image(const Kit& kit, const std::optional<DolphinTool>& configured,
                                                                   const std::filesystem::path& image, bool frontend = false,
                                                                   const std::atomic<bool>* cancel = nullptr);
+
+// An image that can't be read to its end (its drive taken out, a bad sector): `why`, and what to do.
+std::string image_unreadable(const std::filesystem::path& image, std::string_view why);
+// The kit's extractor failed on `image` with `said` (the end of its errors): what to do, where that tells
+// it: the image can't be read, or what comes out of it can't be written to `place`, which needs `bytes` free. Else "".
+std::string extraction_advice(const std::filesystem::path& image, std::string_view said, const std::filesystem::path& place, std::uint64_t bytes);
 
 // What a disc's preparation stopped by the player says.
 inline constexpr std::string_view kPreparationStopped = "Stopped: nothing was kept. Choose it again to start over.";

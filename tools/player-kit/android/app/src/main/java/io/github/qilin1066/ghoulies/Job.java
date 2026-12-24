@@ -2,9 +2,11 @@ package io.github.qilin1066.ghoulies;
 
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.PowerManager;
+import android.os.SystemClock;
 import android.util.Log;
 import java.util.ArrayList;
 import java.util.List;
@@ -29,6 +31,8 @@ final class Job {
     private static final List<Runnable> WATCHERS = new ArrayList<>();  // called on the main thread
     private static Job current;
     private static String failedTitle, failure;  // the last work's, until a screen has shown it
+    // The same in the launcher's choices: Android may end the app before the player comes to look.
+    private static final String FAILED_TITLE = "failed-title", FAILURE = "failure";
     private static String finished;  // the last work's doneText, if it ended well
     // What was being done when Android ended the app, kept in the launcher's choices: COPY, BUILD.
     static final String DOING = "doing", COPY = "copy", BUILD = "build";
@@ -36,6 +40,7 @@ final class Job {
     volatile String title;
     private volatile String doneText, failedText;
     private final Thread thread;
+    private final long started = SystemClock.elapsedRealtime();
     private String text;
     private int percent = -1;
     private boolean stopping;
@@ -58,6 +63,7 @@ final class Job {
             failure = finished = null;
             current = new Job(context, title, doneText, failedTitle, task);
         }
+        keepFailure(context, null, null);
         try {
             context.startForegroundService(new Intent(context, JobService.class));
         } catch (IllegalStateException | SecurityException e) {
@@ -98,7 +104,8 @@ final class Job {
             Log.i("QilinJob", title + ": stopped");
         } catch (Exception e) {
             Log.w("QilinJob", title, e);
-            said = e.getMessage() != null ? e.getMessage() : e.toString();
+            Exception told = DeviceBuild.explained(app, e);
+            said = told.getMessage() != null ? told.getMessage() : told.toString();
         } finally {
             if (awake.isHeld()) awake.release();
             doing(app, null);
@@ -107,9 +114,15 @@ final class Job {
             failedTitle = failedText;
             failure = well ? null : stopping ? stopReason : said;
             finished = well ? doneText : null;
+            if (failure != null) keepFailure(app, failedTitle, failure);
             current = null;
         }
         changed();
+    }
+
+    private static void keepFailure(Context context, String title, String text) {
+        context.getSharedPreferences("launcher", Context.MODE_PRIVATE).edit()
+            .putString(FAILED_TITLE, title).putString(FAILURE, text).commit();
     }
 
     // Said as a part of the work begins that is worth telling of if the app is ended in it; null: over.
@@ -134,6 +147,11 @@ final class Job {
 
     static synchronized boolean stopping() { return current != null && current.stopping; }
 
+    // Begun within the last second: a second tap on the button that began it, which is Stop by now.
+    static synchronized boolean justBegun() {
+        return current != null && SystemClock.elapsedRealtime() - current.started < 1000;
+    }
+
     // `reason` is told to the player; null when it was their own wish.
     static void stop(String reason) {
         synchronized (Job.class) {
@@ -156,11 +174,13 @@ final class Job {
         return said;
     }
 
-    // What went wrong, {title, message}, once; null when nothing did.
-    static synchronized String[] takeFailure() {
-        if (failure == null) return null;
-        String[] said = { failedTitle, failure };
+    // What went wrong, {title, message}, once; null when nothing did. Also before the app was ended.
+    static synchronized String[] takeFailure(Context context) {
+        SharedPreferences kept = context.getSharedPreferences("launcher", Context.MODE_PRIVATE);
+        String[] said = { kept.getString(FAILED_TITLE, null), kept.getString(FAILURE, null) };
         failure = null;
+        if (said[1] == null) return null;
+        keepFailure(context, null, null);
         return said;
     }
 

@@ -21,6 +21,14 @@ int main() {
         game_clock_look(t + 20s);
         game_clock_pause(false);
         if (game_clock_slept(t + 20s) != 9950ms) return 13;
+        // The time away has the sleep in the pause as well, and another app in front; a sleep within that isn't twice in it.
+        if (game_clock_away(t + 20s) != 9950ms + 18950ms) return 14;
+        const auto from = game_clock_away(t + 20s);
+        game_left(true);
+        game_clock_look(t + 40s);
+        game_left(false);
+        const auto left = game_clock_away(t + 40s) - from;
+        if (left < 0ns || left > 5s) return 15;
     }
     clock::use_virtual();
     clock::spend(1ms);

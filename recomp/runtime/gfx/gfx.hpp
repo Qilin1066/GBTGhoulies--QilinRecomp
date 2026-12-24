@@ -200,6 +200,10 @@ struct DrawCmd {
     // The floor drawn again with a picture projected onto it: a character's
     // shadow, or a pool of light (host/d3d.cpp, is_floor_projection).
     bool floor_projection = false;
+    // FSR 3: something of the room drawn after its scene ended (a lamp's
+    // halo, behind a button scene's panel), to be hidden by what's before it:
+    // tested against the scene's depth made as large as the frame.
+    bool after_scene = false;
     // Lines' width in pixels of the target (1 where the device draws only
     // thin lines: wide_lines()).
     float line_width = 1;
@@ -267,6 +271,9 @@ public:
     // Ends the frame: the back buffer becomes the front buffer (a flip, as
     // D3D's Swap), and the oldest buffer becomes the new back buffer.
     virtual void present() = 0;
+    // The same for a frame that no one is to see (a cutscene that runs fast
+    // has more than the display could show): the window keeps its picture.
+    virtual void present_unseen() { present(); }
     // Shows the front buffer again, with the overlay (a paused game's
     // frame under the menu); no flip.
     virtual void present_again() = 0;
@@ -532,6 +539,9 @@ public:
         bool cut = false;  // the camera cut away: no history
         // The camera's vertical field of view (radians) and planes.
         float fov_y = 1.0f, near_plane = 0.1f, far_plane = 1000.0f;
+        // The picture is what was drawn since the depth was last cleared: what
+        // moved before that (a mirror's room, turned over) isn't in the depth.
+        bool after_clear = false;
     };
     virtual void end_scene(const SceneEnd& s) { (void)s; }
     // The picture's effects on the 3D scene, over what the back buffer holds

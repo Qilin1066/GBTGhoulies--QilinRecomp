@@ -251,7 +251,22 @@ void Voice::release() {
         return;
     }
     if (stage_ == Stage::Release) return;
-    stage_ = Stage::Release, stage_frames_ = 0, release_from_ = level_;
+    stage_ = Stage::Release, stage_frames_ = 0;
+    release_start_ = std::min(255u, uint32_t(level_ * 2048.0f) / 8) * 8, release_to_ = level_;
+}
+
+// A release's level at the end of its `block`th 32 frames, as measured on a
+// retail console (xemu pull request 3105) for a release of R units: the
+// level it began at (held as a byte) for one block, then falling by
+// e^(-1/2R) a block, and from 11R blocks on in a straight line to nothing at
+// 15R, in 2048ths. (It fell in one straight line, which is far too loud for
+// most of its way: half of the time gone, at -6 dB where the console's is at
+// -35.)
+float Voice::release_level(uint64_t block) const {
+    const double r = double(eg_.release), t = double(block), start = double(release_start_);
+    const double line = floor_small(start * 2.0 * (15.0 * r - t) / (2048.0 * r) + 0.5);
+    if (block >= 11 * uint64_t(eg_.release)) return float(line / 2048.0);
+    return float(std::max(floor_small(start * double(math::exp(float(-t / (2.0 * r))))), line) / 2048.0);
 }
 
 float Voice::envelope_step() {
@@ -277,24 +292,25 @@ float Voice::envelope_step() {
                 level_ = 1.0f;
                 break;
             case Stage::Decay: {
-                // To about -64 dB over the decay time (the APU's curve), or the sustain level.
+                // By e^(-1/2R) every 32 frames for a decay of R units (the APU's curve, measured as the release's), to the sustain level.
                 const float sustain = float(eg_.sustain & 0xFF) / 255.0f;
                 const uint64_t t = eg_.decay * kEnvelopeUnit;
                 if (n >= t) { next(Stage::Sustain); continue; }
-                level_ = std::max(sustain, math::exp(-7.34f * float(n + 1) / float(t)));
+                level_ = std::max(sustain, math::exp(-8.0f * float(n + 1) / float(t)));
                 if (level_ <= sustain) { next(Stage::Sustain); continue; }
                 break;
             }
             case Stage::Sustain: level_ = float(eg_.sustain & 0xFF) / 255.0f; return level_;
             case Stage::Release: {
-                const uint64_t t = eg_.release * kEnvelopeUnit;
-                if (n + 1 >= t) {
+                if (n + 1 >= release_frames()) {
                     level_ = 0.0f;
                     stage_ = Stage::Off;
                     playing_ = false;  // the release over, the voice stops
                     return 0.0f;
                 }
-                level_ = release_from_ * (1.0f - float(n + 1) / float(t));
+                // (The gain goes from one block's level to the next's over its 32 frames.)
+                if (n % 32 == 0) release_from_ = release_to_, release_to_ = release_level(n / 32);
+                level_ = release_from_ + (release_to_ - release_from_) * (float(n % 32) / 32.0f);
                 break;
             }
         }
@@ -404,9 +420,23 @@ bool Voice::process(const uint8_t* mem, size_t mem_size, uint32_t frames) {
         filter_source(mem, mem_size, frames, hrtf3d);
         rest_ = unfed && settle_filters(frames, ch) ? std::min(rest_ + frames, kHrtfReach) : 0;
     }
-    if (hrtf3d) head_filter(frames);
-    else hrtf_live_ = false;
+    if (hrtf3d) {
+        head_filter(frames);
+    } else {
+        if (submix_ && ch == 1 && !quiet_) keep_past(frames);
+        hrtf_live_ = false;
+    }
     return true;
+}
+
+// What a source without a place played last, for the head-related filter if it
+// is given one with the sound under way (mix_changed).
+void Voice::keep_past(uint32_t frames) {
+    constexpr size_t kPast = kHrtfReach - 1;
+    if (hrtf_history_.size() != kPast) hrtf_history_.assign(kPast, 0.0f);
+    const size_t n = std::min(kPast, size_t(frames));
+    std::copy(hrtf_history_.begin() + std::ptrdiff_t(n), hrtf_history_.end(), hrtf_history_.begin());
+    std::copy(scratch_.begin() + std::ptrdiff_t(frames - n), scratch_.begin() + std::ptrdiff_t(frames), hrtf_history_.end() - std::ptrdiff_t(n));
 }
 
 // With nothing coming in, a one-pole filter's rounding can hold it a few
@@ -434,7 +464,7 @@ void Voice::filter_source(const uint8_t* mem, size_t mem_size, uint32_t frames, 
     const float identity[2][2] = {{1, 0}, {0, 1}};
     uint32_t render_frames = frames;
     if (stage_ == Stage::Release) {
-        const uint64_t end = eg_.release * kEnvelopeUnit;
+        const uint64_t end = release_frames();
         render_frames = static_cast<uint32_t>(std::min<uint64_t>(frames, end - std::min(end, stage_frames_)));
     }
     if (render_frames) render(mem, mem_size, inter_.data(), ch, identity, render_frames);
@@ -514,7 +544,7 @@ void Voice::head_filter(uint32_t frames) {
     const int32_t signed_itd = std::clamp(three_d.itd, -63, 63);
     const uint32_t itd = uint32_t(std::abs(signed_itd));
     const size_t hist = kHrtfReach - 1;
-    if (!hrtf_live_) hrtf_history_.assign(hist, 0.0f);
+    if (!hrtf_live_ && !std::exchange(past_kept_, false)) hrtf_history_.assign(hist, 0.0f);
     // The delay's sign names the ear, as DirectSound's lookup makes it
     // (the left table's delay past the azimuth split, else the right's
     // negated): positive delays the left ear. (Checked against the
@@ -636,6 +666,36 @@ void Voice::mix(const uint8_t* mem, size_t mem_size, Bins& out, uint32_t frames,
     fresh_ = false;
 }
 
+bool Voice::same_routes(const Voice& other) const {
+    return (three_d.active && three_d.hrtf) == (other.three_d.active && other.three_d.hrtf) && mix_bins_explicit == other.mix_bins_explicit &&
+           std::equal(mix_bins.begin(), mix_bins.end(), other.mix_bins.begin(), other.mix_bins.end(),
+                      [](const MixBinVolume& a, const MixBinVolume& b) { return a.bin == b.bin; });
+}
+
+void Voice::mix_changed(Voice& was, Bins& out, uint32_t frames) {
+    Bins before;
+    before.clear(frames);
+    was.measured = was.followed = false;
+    was.input_ = input_;
+    was.mix(nullptr, 0, before, frames);
+    for (uint32_t b = 0; b < kMixBinCount; ++b) {
+        if (!(before.used >> b & 1)) continue;
+        const float* from = before.bin(b);
+        float* to = out.bin(b);
+        for (uint32_t i = 0; i < std::min(frames, kGainRampFrames); ++i) to[i] += from[i] * (1.0f - float(i) / float(kGainRampFrames));
+    }
+    out.used |= before.used;
+    fresh_ = true;
+    // The head-related filter coming on hears what sounded before: begun with
+    // silence, the ear the sound reaches later (by up to 63 frames) had nothing
+    // until the fade was over, and then all of it at once.
+    if (three_d.active && three_d.hrtf && !hrtf_live_ && hrtf_history_.size() == kHrtfReach - 1) {
+        past_kept_ = true;
+        i3dl2_[0] = i3dl2_[1] = double(hrtf_history_.back());
+    }
+    mix(nullptr, 0, out, frames);
+}
+
 void Voice::follow(const float* row, float g, uint32_t frames) {
     for (uint32_t i = 0; i < frames; ++i) level_now_.loudest = std::max(level_now_.loudest, std::fabs(row[i] * g));
     if (const float x = row[frames - 1] * g; std::fabs(x) > std::fabs(level_now_.last)) level_now_.last = x;
@@ -647,6 +707,54 @@ void Voice::make_submix(uint32_t channels) {
     format_.channels = channels;
     format_.rate = kOutputRate;
     playing_ = true;
+}
+
+void Voice::clear_input(uint32_t frames) {
+    input_.assign(size_t(frames) * format_.channels, 0.0f);
+    if (ending_.empty()) return;
+    const size_t n = std::min(input_.size(), ending_.size());
+    std::copy_n(ending_.begin(), n, input_.begin());
+    ending_.erase(ending_.begin(), ending_.begin() + std::ptrdiff_t(n));
+}
+
+void Endings::add(const Voice& v, const uint8_t* mem, size_t mem_size, Voice* submix) {
+    if (!v.sounding()) return;
+    Voice end = v, input;  // (the voice itself stays where it is: a flush says how far it came)
+    end.measured = end.followed = false;
+    last_.clear(kFrames);
+    if (submix) input.make_submix(submix->format_.channels), input.clear_input(kFrames);
+    end.mix(mem, mem_size, last_, kFrames, submix ? &input : nullptr);
+    const auto down = [](size_t frame) { return 1.0f - float(frame) / float(kFrames); };
+    if (submix) {
+        const std::vector<float>& from = input.input_;
+        if (submix->ending_.size() < from.size()) submix->ending_.resize(from.size(), 0.0f);
+        for (size_t i = 0; i < from.size(); ++i) submix->ending_[i] += from[i] * down(i / submix->format_.channels);
+    }
+    if (!last_.used) return;
+    // What's left of the endings before it moves to the front.
+    if (at_ >= kFrames) rest_.clear(kFrames);
+    for (uint32_t b = 0; b < kMixBinCount; ++b) {
+        if (!((rest_.used | last_.used) >> b & 1)) continue;
+        float* to = rest_.bin(b);
+        if (at_ && at_ < kFrames) std::copy(to + at_, to + kFrames, to), std::fill(to + (kFrames - at_), to + kFrames, 0.0f);
+        const float* from = last_.bin(b);
+        for (uint32_t i = 0; i < kFrames; ++i) to[i] += from[i] * down(i);
+    }
+    rest_.used |= last_.used;
+    at_ = 0;
+}
+
+void Endings::mix(Bins& out) {
+    if (at_ >= kFrames) return;
+    const uint32_t n = std::min(out.frames, kFrames - at_);
+    for (uint32_t b = 0; b < kMixBinCount; ++b) {
+        if (!(rest_.used >> b & 1)) continue;
+        const float* from = rest_.bin(b) + at_;
+        float* to = out.bin(b);
+        for (uint32_t i = 0; i < n; ++i) to[i] += from[i];
+    }
+    out.used |= rest_.used;
+    at_ += n;
 }
 
 void Voice::mix_into(const uint8_t* mem, size_t mem_size, Voice& submix, uint32_t frames) {

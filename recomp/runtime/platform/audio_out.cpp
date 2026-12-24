@@ -168,6 +168,19 @@ void AudioOut::Opening::run() {
     if (order != Order::NamedOnly && !quiet) std::printf("qilin_run: no sound device yet; still trying\n");
 }
 
+void Splice::apply(float* frames, uint32_t count, uint32_t channels, const std::vector<float>& last) {
+    if (!count || !channels) return;
+    if (cut_) {
+        cut_ = false;
+        left_ = last.size() == channels ? kFrames : 0;
+        off_.assign(channels, 0.0f);
+        for (uint32_t c = 0; left_ && c < channels; ++c) off_[c] = last[c] - frames[c];
+    }
+    if (off_.size() != channels) left_ = 0;
+    for (uint32_t i = 0; left_ && i < count; ++i, --left_)
+        for (uint32_t c = 0; c < channels; ++c) frames[size_t(i) * channels + c] += off_[c] * (float(left_) / float(kFrames));
+}
+
 AudioOut::AudioOut() = default;
 
 bool AudioOut::start(uint32_t rate, uint32_t channels, const std::string& device) {
@@ -258,8 +271,8 @@ bool AudioOut::take_opening() {
         if (o->id) rejected_device_id_ = o->id;
         return false;
     }
-    // The stream there was plays until its replacement has opened and started.
-    close_device();
+    // The stream there was plays until its replacement has opened and started, and then what it still has.
+    leave_device();
     stream_ = std::exchange(o->stream, nullptr);
     retrying_quietly_ = false;
     channels_ = o->channels;
@@ -267,7 +280,7 @@ bool AudioOut::take_opening() {
     full_since_ = 0;
     flowing_ = false;
     fade_in_ = kFade;
-    last_.clear();
+    last_.clear(), splice_.forget();
     selected_device_id_ = o->id;
     if (o->id) rejected_device_id_ = 0;
     opened_at_ = now;
@@ -315,6 +328,7 @@ void AudioOut::follow_device() {
 void AudioOut::look_after() {
     if (!rate_) return;
     const uint64_t now = SDL_GetTicks();
+    if (leaving_ && now >= leaving_until_) let_leaving_go();
     if (opening_) {
         if (!opening_->done) return;
         (void)take_opening();
@@ -354,6 +368,7 @@ AudioOut::Status AudioOut::status() const {
 
 AudioOut::~AudioOut() {
     drop_opening();
+    let_leaving_go();
     close_device();
     if (audio_initialized_) {
         const std::lock_guard lock(audio_subsystem_mutex);
@@ -365,6 +380,26 @@ void AudioOut::close_device() {
     if (!stream_) return;
     SDL_DestroyAudioStream(stream_);
     stream_ = nullptr;
+}
+// The new device begins with a cushion of silence, about as long as what the
+// one before it has queued: that plays to its end there, brought down to
+// silence. Closed at once, its last 60 ms were cut off with a click.
+void AudioOut::leave_device() {
+    let_leaving_go();
+    if (!stream_) return;
+    if (last_.size() == channels_) {
+        std::vector<float> tail(size_t(kFade) * channels_);
+        for (uint32_t i = 0; i < kFade; ++i)
+            for (uint32_t c = 0; c < channels_; ++c) tail[size_t(i) * channels_ + c] = last_[c] * (1.0f - float(i + 1) / float(kFade));
+        (void)SDL_PutAudioStreamData(stream_, tail.data(), int(tail.size() * sizeof(float)));
+    }
+    (void)SDL_FlushAudioStream(stream_);
+    // (What is queued, and time enough for what the device has taken and not played yet.)
+    leaving_until_ = SDL_GetTicks() + uint64_t(std::max(queued_frames(), 0)) * 1000 / rate_ + 200;
+    leaving_ = std::exchange(stream_, nullptr);
+}
+void AudioOut::let_leaving_go() {
+    if (leaving_) SDL_DestroyAudioStream(std::exchange(leaving_, nullptr));
 }
 void AudioOut::failed() {
     // One that opens and never plays (a screen asleep, a remote session left)
@@ -389,6 +424,7 @@ void AudioOut::prime() {
 }
 
 void AudioOut::settle() {
+    splice_.forget();
     flowing_ = false;
     fade_in_ = kFade;
     if (!stream_ || last_.size() != channels_ || std::all_of(last_.begin(), last_.end(), [](float x) { return x == 0.0f; })) return;
@@ -417,6 +453,7 @@ void AudioOut::raise_thread_priority() { SDL_SetCurrentThreadPriority(SDL_THREAD
 void AudioOut::note_dry(uint64_t now) {
     ++dry_;
     fade_in_ = kFade;
+    last_.clear(), splice_.forget();
     if (!dry_lately_ || now - dry_since_ > kDryWindowMs) dry_since_ = now, dry_lately_ = 0;
     if (++dry_lately_ < kDryTimes) return;
     dry_lately_ = 0;
@@ -447,6 +484,7 @@ void AudioOut::prepare_catch_up(uint64_t frames) {
     if (queued < 0) { failed(); return; }
     flowing_ = false;
     fade_in_ = kFade;
+    last_.clear(), splice_.forget();
     if (!SDL_ClearAudioStream(stream_) || !SDL_SetAudioStreamFrequencyRatio(stream_, 1.0f)) { failed(); return; }
     dropped_ += uint32_t(queued) / (channels_ * uint32_t(sizeof(float)));
     ratio_ = 1.0f;
@@ -495,12 +533,14 @@ void AudioOut::push(const float* frames, uint32_t count) {
             SDL_SetError("playback device stopped consuming samples"); failed(); return;
         }
     } else full_since_ = 0;
+    if (count > room) splice_.cut();
     if (count > room) dropped_ += count - room, frames += size_t(count - room) * channels_, count = room;
     if (!count) return;
-    if (fade_in_) {
+    if (fade_in_ || splice_.working()) {
         faded_.assign(frames, frames + size_t(count) * channels_);
         for (uint32_t i = 0; fade_in_ && i < count; ++i, --fade_in_)
             for (uint32_t c = 0; c < channels_; ++c) faded_[size_t(i) * channels_ + c] *= 1.0f - float(fade_in_) / float(kFade);
+        splice_.apply(faded_.data(), count, channels_, last_);
         frames = faded_.data();
     }
     last_.assign(frames + size_t(count - 1) * channels_, frames + size_t(count) * channels_);

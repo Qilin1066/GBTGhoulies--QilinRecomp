@@ -31,6 +31,7 @@ namespace {
 constexpr uint32_t kScriptName = 0x510ED9;      // the script last asked for, after its first byte
 constexpr uint32_t kLoaderState = 0x510F5C;     // the scene loader's state (0x510E58 + 0x104): 1 running
 constexpr uint32_t kScriptFinished = 0x50E788;  // set: the script is done, the next is asked for
+constexpr uint32_t kMessage = 0x4EE1EC, kNextState = 0x584D0;  // the message's state, 0 with none up, and what sets it (comfort.cpp)
 constexpr auto kGesture = std::chrono::milliseconds(1000);  // three presses within this
 constexpr auto kPromptFor = std::chrono::milliseconds(4000);
 
@@ -53,7 +54,19 @@ bool story_page_up(const rt::Mem& m) {
     return std::strncmp(name, "id_script_", 10) == 0 && n > 4 && std::strcmp(name + n - 4, "book") == 0;
 }
 
+// The page's script is done, with nothing left over it.
+void end_page(rt::Context& c, const rt::Mem& m) {
+    if (!japan_layout() && rt::ld32(m, kMessage, 0)) {
+        const uint32_t esp = c.esp, eax = c.eax, ecx = c.ecx, edx = c.edx;
+        call_guest(c, kNextState, {0});
+        c.esp = esp, c.eax = eax, c.ecx = ecx, c.edx = edx;
+    }
+    if (!rt::ld32(m, host::layout_address(kScriptFinished), 0)) rt::st32(m, host::layout_address(kScriptFinished), 1, 0);
+}
+
 }  // namespace
+
+bool story_skipping() { return g.skipping; }
 
 bool story_skip_frame(rt::Context& c, bool a_held) {
     const rt::Mem m{c.mem, c.mem_size};
@@ -64,7 +77,7 @@ bool story_skip_frame(rt::Context& c, bool a_held) {
         // Each book script in turn as it runs; a script that isn't a book ends it.
         const uint32_t state = rt::ld32(m, host::layout_address(kLoaderState), 0);
         if (state == 1 && !story_page_up(m)) g.skipping = false;
-        else if (state == 1 && !rt::ld32(m, host::layout_address(kScriptFinished), 0)) rt::st32(m, host::layout_address(kScriptFinished), 1, 0);
+        else if (state == 1) end_page(c, m);
         return false;
     }
     if (!story_page_up(m)) {
@@ -78,7 +91,7 @@ bool story_skip_frame(rt::Context& c, bool a_held) {
         g.prompt_until = {};
         g.presses.clear();
         std::printf("qilin_run: the story skipped (A three times, then once more)\n");
-        rt::st32(m, host::layout_address(kScriptFinished), 1, 0);
+        end_page(c, m);
         return false;
     }
     if (pressed) {

@@ -13,6 +13,7 @@
 
 #include "clock.hpp"
 #include "host.hpp"
+#include "mods.hpp"
 #include "settings.hpp"
 #include "strf.hpp"
 #include "trouble.hpp"
@@ -28,12 +29,15 @@ namespace {
 // scene's 5 MB took 38 frames whatever it was read from. So while a scene's
 // file is being read (0x4DEDAC) it looks again, for a few milliseconds: more
 // with a screen between scenes up (0x54632C: its state) than in play, where a
-// room is read ahead and the frame has better uses for its time.
+// room is read ahead and the frame has better uses for its time. A screen that
+// is closed and only waits for the scene (state 2) stands still, as 0x12C340
+// steps it in states 1 and 3 alone: most of a frame's time at 60 a second.
 constexpr uint32_t kReadsDone = 0xE9E60, kReadsLeft = 0x506624, kSceneReading = 0x4DEDAC, kScreen = 0x54632C;
 // The first scene of a run, before there is any picture to keep moving, gets
 // most of its time (0x510F60: the loader's step, 0 until then).
 constexpr uint32_t kLoaderStep = 0x510F60;
-constexpr auto kUnderScreen = std::chrono::microseconds(4000), kInPlay = std::chrono::microseconds(1000), kAtTheStart = std::chrono::microseconds(50000);
+constexpr uint32_t kScreenWaits = 2;
+constexpr auto kScreenStands = std::chrono::microseconds(12000), kUnderScreen = std::chrono::microseconds(4000), kInPlay = std::chrono::microseconds(1000), kAtTheStart = std::chrono::microseconds(50000);
 
 void read_on(rt::Context& c, const rt::Mem& m) {
     static thread_local bool within = false;
@@ -44,7 +48,8 @@ void read_on(rt::Context& c, const rt::Mem& m) {
     if (!settings || settings->frame_rate == platform::Settings::FrameRate::Original) return;
     const uint32_t ret_to = c.ret_to;
     within = true;
-    const auto until = std::chrono::steady_clock::now() + (first_scene ? kAtTheStart : rt::ld32(m, kScreen, 0) ? kUnderScreen : kInPlay);
+    const uint32_t screen = rt::ld32(m, kScreen, 0);
+    const auto until = std::chrono::steady_clock::now() + (first_scene ? kAtTheStart : screen == kScreenWaits ? kScreenStands : screen ? kUnderScreen : kInPlay);
     while (rt::ld32(m, kSceneReading, 0) && rt::ld32(m, kReadsLeft, 0) && std::chrono::steady_clock::now() < until) {
         tell_finished_file_reads();
         call_guest(c, kReadsDone, {});
@@ -66,6 +71,7 @@ void disc_error(const rt::Context& c, const rt::Mem& m) {
     note_event("the game's disc-error screen", what);
     std::fprintf(stderr, "qilin: the game stops at its disc-error screen (%s). A file named above as missing or unreadable is the likely cause: extract the whole disc again.\n",
                  what.c_str());
+    mods::disc_error(last_disc_file());
 }
 
 // ---- A movie that can't be opened
@@ -110,6 +116,26 @@ void movie_end(rt::Context& c, const rt::Mem& m) {
     while (const uint32_t next = rt::ld32(m, last + 4, 0)) last = next;
     rt::st32(m, last + 4, movie, 0);
     rt::st32(m, movie, last, 0);
+}
+
+// ---- A movie freed while it is read
+
+// 0x1072B0 (eax the movie, which every other use of it is over with) frees
+// one. One read into memory whose read isn't done (+0x34) goes round in
+// 0xEA850 until it is, for bytes the next lines free: a page of the book left
+// as it opened waited for its eight. The read is told as done first, and the
+// game goes on as it does with one that was: it closes the file (its object at
+// +0x2C: a read pending at +0x110, the handle at +8), then frees the memory.
+// Not one whose memory outlives it (+0x38), which the next movie by that name is
+// played from.
+constexpr uint32_t kFreeMovie = 0x1072B0;
+
+void movie_freed(const rt::Context& c, const rt::Mem& m) {
+    const uint32_t movie = c.eax;
+    if (!movie || rt::ld32(m, movie + 0x34, 0) || rt::ld32(m, movie + 0x38, 0)) return;
+    tell_finished_file_reads();  // one that is done but not told of yet
+    const uint32_t file = rt::ld32(m, movie + 0x2C, 0);
+    if (file && rt::ld32(m, file + 0x110, 0) == 1) drop_movie_read(rt::ld32(m, file + 8, 0));
 }
 
 // ---- The opening
@@ -201,6 +227,7 @@ bool loading_begin(rt::Context& c, uint32_t fn) {
     switch (fn) {
         case kDiscError: disc_error(c, m); return true;
         case kOpenMovie: movie_begin(c, m); return true;
+        case kFreeMovie: movie_freed(c, m); return true;
         case kBetweenScenes: case kPageTurn: case kPauseMenu: quick_begin(c, m, fn); return true;
         case kReadsDone: case kStartPressed: return true;
         default: return false;
@@ -214,7 +241,7 @@ bool loading_end(rt::Context& c, uint32_t fn) {
         case kOpenMovie: movie_end(c, m); return true;
         case kStartPressed: opening(c, m); return true;
         case kBetweenScenes: case kPageTurn: case kPauseMenu: quick_end(m); return true;
-        case kDiscError: return true;
+        case kDiscError: case kFreeMovie: return true;
         default: return false;
     }
 }

@@ -365,7 +365,14 @@ void Window::set_park_pause(void (*pause)()) { g_park_pause.store(pause); }
 bool Window::fullscreen() const { return true; }  // always, on iPadOS
 bool Window::set_fullscreen(bool) { return true; }
 #else
-bool Window::minimized() const { return (SDL_GetWindowFlags(window_) & SDL_WINDOW_MINIMIZED) != 0; }
+bool Window::minimized() const {
+#if defined(__ANDROID__)
+    // Android takes the window's surface away on a thread of its own, before the flag says so (at the next pump). A frame
+    // shown in between found the surface lost and none to make it from, which stopped the game.
+    if (!SDL_GetPointerProperty(SDL_GetWindowProperties(window_), SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, nullptr)) return true;
+#endif
+    return (SDL_GetWindowFlags(window_) & SDL_WINDOW_MINIMIZED) != 0;
+}
 bool Window::fullscreen() const { return (SDL_GetWindowFlags(window_) & SDL_WINDOW_FULLSCREEN) != 0; }
 bool Window::set_fullscreen(bool on) {
     if (on == fullscreen()) return true;
@@ -416,20 +423,27 @@ bool Window::move_to_screen(int index) {
     if (ids[size_t(index)] == SDL_GetDisplayForWindow(window_)) return true;
     // Out of full screen (or maximised), over to the other screen, and back
     // into it there: each step is asked of the system, so waited for.
-    const SDL_WindowFlags was = SDL_GetWindowFlags(window_);
-    if (was & SDL_WINDOW_FULLSCREEN) {
+    const bool full = fullscreen();
+    if (full) {
         if (!set_fullscreen(false)) return false;
         SDL_SyncWindow(window_);
     }
-    if (was & SDL_WINDOW_MAXIMIZED) SDL_RestoreWindow(window_), SDL_SyncWindow(window_);
+    // (Asked only now: on Windows SDL says nothing of it in full screen, maximises
+    // the window again as that ends, and then doesn't move it: full screen went
+    // to the other screen, but the window back to the first as that ended.)
+    const bool maximized = (SDL_GetWindowFlags(window_) & SDL_WINDOW_MAXIMIZED) != 0;
+    if (maximized) SDL_RestoreWindow(window_), SDL_SyncWindow(window_);
     PlaceRect r;
     SDL_GetWindowSize(window_, &r.w, &r.h);
-    r = centred({0, 0, std::max(r.w, 1), std::max(r.h, 1)}, areas[size_t(index)]);
+    // (Its title bar on the screen: one as high as the screen had it above, out of reach.)
+    int title = 0;
+    if (!SDL_GetWindowBordersSize(window_, &title, nullptr, nullptr, nullptr)) title = 0;
+    r = centred_below({0, 0, std::max(r.w, 1), std::max(r.h, 1)}, areas[size_t(index)], title);
     bool ok = SDL_SetWindowSize(window_, r.w, r.h);
     ok = SDL_SetWindowPosition(window_, r.x, r.y) && ok;
     SDL_SyncWindow(window_);
-    if (was & SDL_WINDOW_MAXIMIZED) SDL_MaximizeWindow(window_);
-    if (was & SDL_WINDOW_FULLSCREEN) ok = set_fullscreen(true) && ok;
+    if (maximized) SDL_MaximizeWindow(window_);
+    if (full) ok = set_fullscreen(true) && ok;
     return ok;  // (Wayland places windows itself: refused there)
 }
 
@@ -455,7 +469,9 @@ bool Window::size_to_picture(uint32_t multiples, float aspect) {
     if (!SDL_SetWindowSize(window_, r.w, r.h)) return false;
     SDL_Rect usable{};
     if (SDL_GetDisplayUsableBounds(SDL_GetDisplayForWindow(window_), &usable)) {
-        r = centred(r, {usable.x, usable.y, usable.w, usable.h});
+        int title = 0;
+        if (!SDL_GetWindowBordersSize(window_, &title, nullptr, nullptr, nullptr)) title = 0;
+        r = centred_below(r, {usable.x, usable.y, usable.w, usable.h}, title);
         SDL_SetWindowPosition(window_, r.x, r.y);
     }
     return true;
@@ -658,6 +674,7 @@ void Window::pump(Input* input, const std::function<bool(const SDL_Event&)>& hoo
         }
         if (handled) continue;
         switch (e.type) {
+        case SDL_EVENT_LOW_MEMORY: low_memory_ = true; break;  // (Android's and iPadOS's)
         // Sound devices coming and going, for the log (a stop in the sound
         // with one of these near it is the device's doing).
         case SDL_EVENT_AUDIO_DEVICE_ADDED:

@@ -22,13 +22,17 @@
 
 #include "bonus_books.hpp"
 #include "button_pictures.hpp"
+#include "goals.hpp"
 #include "input.hpp"
 #include "medal_reach.hpp"
+#include "mods_shown.hpp"
 #include "named_controls.hpp"
+#include "run_clock.hpp"
 #include "saves.hpp"
 #include "settings.hpp"
 #include "system_letters.hpp"
 #include "touch_controls.hpp"
+#include "who_plays.hpp"
 
 union SDL_Event;
 
@@ -69,6 +73,8 @@ public:
     bool open() const { return open_; }
     // Closes the menu, saving its settings, as leaving it does (for the window closing while it's open).
     void close_and_save() { close(); }
+    // What was changed so far, the menu staying open: a phone may end an app that isn't in front without a word.
+    void keep();
     bool quit_requested() const { return quit_; }
     void stay_open() { quit_ = false; }  // the request isn't followed
 
@@ -83,8 +89,8 @@ public:
     void frame_shown(double ms, std::vector<std::string> details);
     // Frames between these two aren't counted (the menu's pause).
     void restart_frame_times() { frame_times_.clear(); }
-    // The page shown next: 0 Controls, 1 Display, 2 Game, 3 Comfort, 4 How to play, 5 Find (the preview's checks draw each).
-    static constexpr int kPageCount = 6;
+    // The pages, in the order of their tabs. The page shown next (the preview's checks draw each).
+    enum Page : int { kControlsPage, kDisplayPage, kGamePage, kComfortPage, kExtrasPage, kPlayPage, kFindPage, kPageCount };
     void show_page(int page) { want_page_ = page; }
     // The page shown scrolled to its `part`-th window's worth (0 its top), from
     // the next frame on; false: it ends before that (the preview's --pictures).
@@ -97,15 +103,18 @@ public:
     // Reload (texture packs) was pressed since the last call: the load folder is read again.
     bool take_reload_textures() { return std::exchange(reload_textures_, false); }
     // F6 was pressed since the last call, or a scene started again from the
-    // Comfort page; and the same of F8 and photo mode (host/play_tools.cpp).
+    // Extras page; and the same of F8 and photo mode (host/play_tools.cpp).
     bool take_again_key() { return std::exchange(again_key_, false); }
     bool take_again() { return std::exchange(again_, false); }
     bool take_photo() { return std::exchange(photo_asked_, false); }
-    // Whether they work with this disc's edition (without: nothing of them is shown).
+    // Whether they work with this disc's edition (without: there is no Extras page).
     bool play_tools = false;
     // The best time for each scene ("chapter1_scene2", milliseconds), and all of them forgotten.
-    std::function<std::vector<std::pair<std::string, uint32_t>>()> scene_times;
+    std::function<std::vector<std::pair<std::string, SceneTime>>()> scene_times;
     std::function<bool()> forget_times;
+    std::function<std::vector<GoalShown>()> goals;  // all of them, as they stand (host/goals.cpp)
+    // The mods there are, and those of the setting that aren't; their folder is made if `make` (host/mods.cpp).
+    std::function<std::vector<ModShown>(const std::vector<std::string>& wanted, bool make)> mods;
     // What is drawn for them over the frames: how photo mode works (`on`: it is), and the
     // scene's time so far with its best ("": nothing).
     void photo_mode(bool on, bool words) { photo_on_ = on, photo_words_ = words; }
@@ -113,6 +122,16 @@ public:
         clock_ = std::move(time), clock_best_ = std::move(best), clock_part_ = part_only;
     }
     void medal_in_reach(MedalShown shown) { medal_ = std::move(shown); }
+    // The runs through the story (host/run_clock.cpp; the menu's part of them is run_section.cpp), and the times of the one under way.
+    struct Runs {
+        std::function<RunsShown()> shown;
+        std::function<bool()> give_up, forget;
+        std::function<std::string(bool*)> livesplit;
+    } runs;
+    void run_clock(RunShown shown) { run_ = std::move(shown); }
+    // A goal's name (goals.hpp), or how many the save had reached before they were turned on.
+    void goal_reached(const char* name);
+    void goals_known(uint32_t count);
     // Where that picture is, or that it couldn't be written.
     void screenshot_done(const std::string& file, bool written);
     // With the menu open: how long the window may wait for something to happen
@@ -120,11 +139,13 @@ public:
     uint32_t idle_ms() const;
     // A line shown bottom left for a few seconds (where the hint goes); at
     // the menu's foot too while it is open.
-    void banner(std::string text);
+    void banner(std::string text, const std::string& also = {});  // `also`: a second one, said after it
+    bool banner_up() const;  // a line is still being read
     void settings_not_saved();  // said in the log and on screen
     // The storybook's skip prompt (the game's A button and its bat, bottom
     // right) is drawn over the frames while this is true.
     void skip_prompt(bool shown) { skip_prompt_ = shown; }
+    void goes_fast(bool on) { goes_fast_ = on; }  // a cutscene, while Start is held
     // The sounds in the world (the Comfort page's "Show where sounds come
     // from"): degrees from straight ahead, positive to the right, and 0-1 how
     // loud. Those out of view are marked at the screen's edge.
@@ -165,6 +186,7 @@ public:
     std::function<std::vector<std::string>()> last_messages;
     // The game's button pictures for what was used last (button_pictures.hpp).
     ButtonFaces button_faces();
+    PlayedWith played_with() const;
 
 private:
     qilin::MenuShortcut menu_shortcut_;
@@ -172,21 +194,34 @@ private:
     void toggle();
     void close();
     void draw_menu();
+    std::string unknown_pad() const;
+    std::string start_hint() const;
     void draw_hint();
     void draw_skip_prompt();
+    void draw_goes_fast();
     void draw_sound_marks();
     void draw_ghoul_marks();
     void draw_way_mark(const WayMark& mark, bool book);
     std::string own_words(platform::Control c);  // of a control a message names; "": it is as the message has it
     void draw_named_controls(const std::string& words);
     void books_list();
+    void goals_list();
+    void run_section();
     void see_player(const SDL_Event& e);
     void draw_photo_words();
     void place_clock();
     void draw_clock();
     float over_clock() const { return clock_box_[3] > 0 ? clock_box_[3] + 6 : 0; }  // how far up what else is at the bottom goes for it
-    void play_section();  // the Comfort page's first
     void draw_frame_times();
+    // A page: its tab's name, what draws it, and what puts back the settings it shows (none: nothing at its foot).
+    struct PageOf {
+        const char* name;
+        void (Menu::*draw)();
+        void (*defaults)(platform::Settings&);
+    };
+    static const PageOf kPages[kPageCount];
+    bool page_there(int page) const { return page != kExtrasPage || play_tools; }
+    int page_beside(int by) const;  // the page 1 on from the one shown, or -1 back
     void controls_page();
     void display_page();
     void shape_settings();       // the Display page's parts
@@ -198,7 +233,10 @@ private:
     void speaker_settings();     // the Game page's
     void about_section();
     void comfort_page();
+    void extras_page();
+    void best_times();  // its scenes' times
     void saves_section();  // the backups of the saves (saves_section.cpp)
+    void mods_section();   // mods_section.cpp
     void play_page();  // how the game is played, with the player's own keys and buttons
     void find_page();
     // Text spoken by the system's voice while the menu is read aloud (never from a hidden window, a test's).
@@ -213,6 +251,7 @@ private:
     void take_edited_file();                   // the settings file, changed by someone else while the game runs
     void page_foot(int page);        // its defaults, and what this visit changed undone
     void kept_settings();            // the profiles
+    void measure_reach();
     void controller_view();          // the sticks and triggers as they are and as the game reads them
     void window_place_settings();    // which screen, and the window's size
     // The keys of control `c`, or of the two rows after them: the walk keys and the fighting ones.
@@ -229,7 +268,6 @@ private:
     // be there now, a finger on it (false: beside it), and all let go.
     bool touch_wanted() const;
     bool touch_there() const;  // the same, but for the menu being over them
-    PlayedWith played_with() const;
     bool touch(const SDL_Event& e);
     void let_touch_go();
     bool fingers(const SDL_Event& e);  // three at once on a touch screen: the menu
@@ -277,12 +315,15 @@ private:
     bool again_key_ = false, again_ = false, photo_asked_ = false, photo_on_ = false, photo_words_ = false;
     MedalShown medal_;  // the medal in reach, drawn where the clock is
     std::string clock_, clock_best_;
-    std::array<std::string, 2> clock_lines_;
+    RunShown run_;      // under them
+    std::vector<std::string> clock_lines_;
     std::array<float, 4> clock_box_{};  // x, y, width, height; no height: not shown
     bool clock_part_ = false;
+    enum class RunAsked : uint8_t { None, GiveUp, Forget } run_asked_ = RunAsked::None;
+    std::string run_note_;
     bool times_forgotten_ = false;  // the best times: asked whether to forget them
     std::string banner_;
-    bool skip_prompt_ = false;
+    bool skip_prompt_ = false, goes_fast_ = false;
     std::vector<SoundMark> sound_marks_;
     std::array<std::array<float, 4>, 4> hud_corners_{};
     std::vector<GhoulMark> ghoul_marks_;
@@ -298,6 +339,12 @@ private:
     int capture_pad_ = -1;        // the control waiting for a controller's button, trigger or stick, or -1
     bool pad_settling_ = false;   // a controller's input was just taken: the menu ignores controllers until it's let go
     bool pad_armed_ = false;      // capture_pad_ waits: what was held when it began (a stick still pushed) has been let go
+    std::array<platform::StickReach, 2> reach_{};  // the sticks turned round, being measured
+    uint64_t reach_until_ = 0;    // ... until then (0: not now)
+    // A key, a button or the sticks waited for, and what is asked twice: no more
+    // (the page left, or its settings set otherwise meanwhile).
+    void stop_waiting() { capture_ = capture_pad_ = -1, reach_until_ = 0, profile_asked_ = 0, run_asked_ = RunAsked::None, times_forgotten_ = false; }
+    uint64_t reach_seen_ = 0;     // ... last looked at
     uint64_t capture_until_ = 0;  // when waiting gives up
     std::string note_;            // said at the menu's foot, in view whatever the page is scrolled to
     platform::Settings before_;     // as the menu was opened, for undoing
@@ -327,6 +374,9 @@ private:
     std::optional<std::filesystem::path> restore_asked_;  // the one the next start goes back to, read then too
     bool backups_listed_ = false;
     std::string saves_note_;                           // what the last press there did
+    std::vector<ModShown> mods_;              // listed as their section is first drawn in a visit
+    bool mods_listed_ = false;
+    std::vector<std::string> mods_at_start_;  // the setting the game started with
     std::vector<std::string> sound_devices_;  // the playback devices, listed when the menu opens and its list does
     SystemLetters letters_;  // for the names above and the folders'
 };

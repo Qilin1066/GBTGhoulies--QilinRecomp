@@ -61,7 +61,7 @@ constexpr Release kRelease{"https://dl.dolphin-emu.org/releases/2609/dolphin-260
 
 void remove_quietly(const fs::path& p) {
     std::error_code ec;
-    fs::remove_all(long_path(p), ec);
+    remove_tree(p, ec);
 }
 
 // A folder of this launcher's own beside the final one: two launchers

@@ -5,6 +5,7 @@
 
 #include <SDL3/SDL_cpuinfo.h>
 #include <SDL3/SDL_init.h>
+#include <SDL3/SDL_locale.h>
 #include <SDL3/SDL_messagebox.h>
 #include <SDL3/SDL_power.h>
 #include <SDL3/SDL_stdinc.h>
@@ -30,10 +31,13 @@
 #include "build_line.hpp"
 #include "crypto.hpp"
 #include "disc_image.hpp"
+#include "fatal.hpp"
 #include "file_store.hpp"
 #include "host.hpp"
+#include "menu_text.hpp"
 #include "path.hpp"
 #include "saves.hpp"
+#include "sched.hpp"
 #include "strf.hpp"
 #include "trouble.hpp"
 
@@ -42,10 +46,14 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
-#elif defined(__APPLE__)
+#else
+#include <sys/stat.h>
+#include <unistd.h>
+#if defined(__APPLE__)
 #include <sys/sysctl.h>
 #else
 #include <sys/utsname.h>
+#endif
 #endif
 
 namespace qilin::host {
@@ -55,9 +63,41 @@ namespace {
 
 constexpr const char* kTitle = "Grabbed by the Ghoulies";
 
-void tell(bool box, const std::string& text) {
-    std::fprintf(stderr, "qilin_run: %s\n", log_text(text).c_str());
-    if (box) SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_WARNING, kTitle, text.c_str(), nullptr);
+ui::Lang g_box_lang = ui::Lang::English;
+bool g_box_lang_known = false;  // set_box_language was called
+
+// The start being watched (watch_start).
+bool g_start_box = false;
+fs::path& start_data() {
+    static fs::path* p = new fs::path;  // (a stop can come as the process ends)
+    return *p;
+}
+
+// Whether the log goes to a file, as the launcher has it, which shows its end
+// itself; and whether the program was double-clicked, nobody seeing the log.
+[[maybe_unused]] bool log_in_file() {  // (not asked on phones)
+#if defined(_WIN32)
+    return GetFileType(GetStdHandle(STD_ERROR_HANDLE)) == FILE_TYPE_DISK;
+#else
+    struct stat s{};
+    return fstat(2, &s) == 0 && S_ISREG(s.st_mode);
+#endif
+}
+bool double_clicked() {
+#if defined(_WIN32)
+    DWORD both[2];  // (a console made for this program alone goes with it)
+    return GetFileType(GetStdHandle(STD_ERROR_HANDLE)) == FILE_TYPE_CHAR && GetConsoleProcessList(both, 2) == 1;
+#else
+    struct stat s{};
+    return !isatty(0) && !isatty(2) && !(fstat(2, &s) == 0 && (S_ISREG(s.st_mode) || S_ISFIFO(s.st_mode)));
+#endif
+}
+
+// `english` is a phrase of ui/menu_phrases.inc, {0}, {1} ... its values: the
+// log has it in English, the box in the player's language.
+void tell(bool box, const char* english, std::initializer_list<std::string_view> values) {
+    std::fprintf(stderr, "qilin_run: %s\n", log_text(ui::fill(english, values)).c_str());
+    if (box) SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_WARNING, kTitle, ui::fill(ui::translated(g_box_lang, english), values).c_str(), nullptr);
 }
 
 std::string date(int64_t time) {
@@ -338,6 +378,82 @@ void come_forward_when_asked() {
     });
 }
 
+uint32_t computers_language(const platform::Settings& settings) {
+    int count = 0;
+    SDL_Locale** const locales = SDL_GetPreferredLocales(&count);
+    uint32_t spoken = 0;
+    for (int i = 0; locales && i < count && !spoken; ++i)
+        if (const uint32_t one = locales[i]->language ? platform::console_language(locales[i]->language) : 0; settings.supports_language(one)) spoken = one;
+    SDL_free(locales);
+    return spoken;
+}
+
+void set_box_language(const platform::Settings& settings, bool first_start) {
+    const uint32_t computers = first_start ? computers_language(settings) : 0;
+    g_box_lang = ui::menu_lang(settings.menu_language, computers ? computers : settings.language);
+    g_box_lang_known = true;
+}
+
+// Before the start has come to its settings: they are only read.
+static void read_box_language(const fs::path& data) {
+    std::string text;
+    std::vector<std::string> warnings;
+    const bool there = platform::read_file(platform::settings_file(data), text);
+    set_box_language(platform::parse_settings(text, warnings), !there);
+}
+
+void watch_start([[maybe_unused]] const fs::path& data, [[maybe_unused]] bool box) {
+#if !defined(QILIN_IOS) && !defined(__ANDROID__)
+    g_start_box = box && !log_in_file();  // (asked now: later the log goes through a thread's pipe)
+    start_data() = data;
+    if (!g_start_box) return;
+    qilin::g_fatal_hook = [](const char* message) {
+        if (frames_shown()) return;
+        constexpr std::string_view kRenderer = "Can't start the renderer: ";  // (d3d.cpp)
+        const std::string_view text = message;
+        if (text.starts_with(kRenderer)) say_no_start(NoStart::Picture, text.substr(kRenderer.size()));
+        else say_no_start(NoStart::Stopped, text);
+    };
+#endif
+}
+
+void say_no_start(NoStart what, std::string_view why) {
+    if (!g_start_box || (what == NoStart::NoGame && !double_clicked())) return;
+#if defined(__APPLE__)
+    if (!sched::on_main_thread()) return;  // (a box is the main thread's there, which may wait for this one)
+#endif
+    if (!std::exchange(g_start_box, false)) return;  // one is enough
+    if (!g_box_lang_known) read_box_language(start_data());
+    const auto say = [](const char* english) { return ui::translated(g_box_lang, english); };
+    const char* text = nullptr;
+    switch (what) {
+        case NoStart::NoGame:
+            text = say("This program plays the game from its disc, and none was given. Start the game with the launcher, or drop the disc's image or folder on this program.");
+            break;
+        case NoStart::Disc:
+            // (xiso.cpp's words for a file past the image's end: it is there and connected, only not whole.)
+            text = why.ends_with("is outside the image")
+                       ? say("The game's disc can't be used ({0}). The image is damaged or cut short: copy it again, or make a new one of your disc.")
+                       : say("The game's disc can't be used ({0}). Is the drive it is on connected, and was the disc's image or folder moved or renamed?");
+            break;
+        case NoStart::Release:
+            text = say("This disc isn't the release the game was made from ({0}). Use that release's disc, or build the game again from this one.");
+            break;
+        case NoStart::Picture:
+            text = say("The game can't show its picture ({0}). It needs Vulkan 1.3: update the graphics driver.");
+            break;
+        case NoStart::Stopped: text = say("The game stopped before it showed a picture: {0}"); break;
+    }
+    SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, kTitle, ui::fill(text, {why}).c_str(), nullptr);
+}
+
+void say_running_already(const fs::path& data, bool box) {
+    read_box_language(data);
+    std::error_code ec;
+    tell(box, "Grabbed by the Ghoulies is already running with the data folder {0}. Close it first: two copies would write over each other's saves and settings.",
+         {utf8_path(fs::absolute(data, ec))});
+}
+
 void look_after_saves(const fs::path& data, const platform::Settings& settings, bool box) {
     const fs::path folder = saves::backup_folder(data, settings.backup_folder);
     if (const size_t n = saves::remove_unfinished(data, folder))
@@ -348,7 +464,8 @@ void look_after_saves(const fs::path& data, const platform::Settings& settings, 
         std::string why;
         const auto files = saves::open(*asked, &why);
         if (files && put_back(data, folder, *files, *asked, &why)) std::printf("qilin_run: the saves are back as in %s\n", log_path(*asked).c_str());
-        else tell(box, "The saves can't be put back from " + utf8_path(*asked) + " (" + why + "). They are left as they were.");
+        else tell(box, "The saves can't be put back from {0} ({1}). They are left as they were.",
+                  {utf8_path(*asked), box ? ui::translated_message(g_box_lang, why) : why});
         saves::end_restore(data);
     }
     if (!settings.backup_saves) return;
@@ -373,20 +490,23 @@ void look_after_saves(const fs::path& data, const platform::Settings& settings, 
 
 void check_data_folder(const fs::path& data, bool box) {
     std::error_code ec;
-    if (!fs::is_directory(data, ec)) return;  // said already
+    if (!fs::is_directory(data, ec)) {  // (the log has why)
+        if (box) tell(box, "The data folder {0} can't be written to (a read-only folder or a full disk): the game can't save.", {utf8_path(data)});
+        return;
+    }
     const fs::path probe = data / "write-test.tmp";
     std::FILE* f = open_file(probe, "wb");
     const bool written = f && std::fputc('x', f) != EOF && std::fflush(f) == 0;
     if (f) std::fclose(f);
     fs::remove(probe, ec);
     if (!written) {
-        tell(box, "The data folder " + utf8_path(data) + " can't be written to (a read-only folder or a full disk): the game can't save.");
+        tell(box, "The data folder {0} can't be written to (a read-only folder or a full disk): the game can't save.", {utf8_path(data)});
         return;
     }
     const fs::space_info space = fs::space(data, ec);
     if (!ec && space.available < (uint64_t(32) << 20))
-        tell(box, strf("Only %llu MB are free on the disk with the game's saves (%s). It may not be able to save.",
-                       static_cast<unsigned long long>(space.available >> 20), utf8_path(data).c_str()));
+        tell(box, "Only {0} MB are free on the disk with the game's saves ({1}). It may not be able to save.",
+             {std::to_string(space.available >> 20), utf8_path(data)});
 }
 
 void check_disc_folder(const fs::path& disc, bool box) {
@@ -396,10 +516,10 @@ void check_disc_folder(const fs::path& disc, bool box) {
         if (!(disc_image::covers(disc) ? disc_image::is_directory(disc / folder, ec) : fs::is_directory(existing_any_case(disc / folder), ec))) missing += (missing.empty() ? "" : ", ") + std::string(folder);
     }
     if (!missing.empty())
-        tell(box, "The game's folder " + utf8_path(disc) + " isn't the whole disc (missing: " + missing +
-                      "). The game will stop at a disc error or miss its movies. " +
-                      (disc_image::covers(disc) ? "Make the disc image again: this one isn't the game's whole disc."
-                                                : "Extract the whole disc again: every file and folder."));
+        tell(box, disc_image::covers(disc)
+                      ? "The game's disc image {0} isn't the whole disc (missing: {1}). The game will stop at a disc error or miss its movies. Make the disc image again."
+                      : "The game's folder {0} isn't the whole disc (missing: {1}). The game will stop at a disc error or miss its movies. Extract the whole disc again: every file and folder.",
+             {utf8_path(disc), missing});
 }
 
 bool reset_settings(const fs::path& data) {
@@ -432,12 +552,13 @@ bool note_start(const fs::path& data, bool ask) {
     }
     bool reset = false;
     if (failed >= 2 && ask) {
-        const SDL_MessageBoxButtonData buttons[] = {{SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT | SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT, 0, "Keep my settings"},
-                                                    {0, 1, "Use the defaults"}};
+        const auto say = [](const char* english) { return ui::translated(g_box_lang, english); };
+        const SDL_MessageBoxButtonData buttons[] = {{SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT | SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT, 0, say("Keep my settings")},
+                                                    {0, 1, say("Use the defaults")}};
+        const std::string question = std::string(say("The game stopped before showing a picture the last times it was started.")) + "\n\n" +
+                                     say("Start with the default settings? Yours are kept beside them, in ghoulies.ini-before-reset. Your saves aren't touched.");
         const SDL_MessageBoxData box{SDL_MESSAGEBOX_WARNING, nullptr, kTitle,
-                                     "The game stopped before showing a picture the last times it was started.\n\n"
-                                     "Start with the default settings? Yours are kept beside them, in ghoulies.ini-before-reset. "
-                                     "Your saves aren't touched.",
+                                     question.c_str(),
                                      2, buttons, nullptr};
         int pressed = 0;
         if (SDL_ShowMessageBox(&box, &pressed) && pressed == 1) reset = reset_settings(data);
@@ -476,23 +597,9 @@ void log_computer() {
 void log_settings(const platform::Settings& settings) {
     // The settings file's own lines, those that aren't the defaults'. (The
     // sound device and the backups' folder can hold a name: only that they're set.)
-    const auto lines = [](const platform::Settings& s) {
-        std::map<std::string, std::string> out;
-        const std::string text = platform::settings_text(s);
-        std::string section;
-        for (size_t at = 0; at < text.size();) {
-            const size_t end = std::min(text.find('\n', at), text.size());
-            const std::string line = text.substr(at, end - at);
-            at = end + 1;
-            if (line.empty() || line[0] == '#') continue;
-            if (line[0] == '[') section = line.substr(1, line.find(']') - 1) + ".";
-            else if (const size_t eq = line.find(" ="); eq != std::string::npos) out[section + line.substr(0, eq)] = line.substr(std::min(eq + 3, line.size()));
-        }
-        return out;
-    };
-    const auto defaults = lines(platform::default_settings());
+    const platform::SettingLines& defaults = platform::default_lines();
     std::string changed;
-    for (const auto& [key, value] : lines(settings)) {
+    for (const auto& [key, value] : platform::setting_lines(settings)) {
         const auto it = defaults.find(key);
         if (it == defaults.end() || it->second == value) continue;
         changed += (changed.empty() ? "" : ", ") + key + " = " + (key == "sound.device" || key == "saves.folder" ? "(set)" : value);

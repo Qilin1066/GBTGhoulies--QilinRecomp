@@ -18,6 +18,7 @@
 #include "kit_text.hpp"
 #include "platform.hpp"
 #include "process.hpp"
+#include "tidy.hpp"
 
 namespace qilin::launcher {
 
@@ -217,6 +218,8 @@ std::expected<fs::path, std::string> install_update(const Kit& kit, const Releas
     progress.unpacking = false;
     const StayAwake awake;
     if (cancel) return std::unexpected("The update was stopped.");
+    // (The old kit goes with everything in it. Said before anything is fetched.)
+    if (std::string disc = disc_in_kit(kit); !disc.empty()) return std::unexpected(std::move(disc));
     if (!portable_plain_name(release.asset_name)) return std::unexpected("The release has an invalid download name.");
     if (!(release.asset_size >= 0 && release.asset_size <= 9007199254740991.0) || std::floor(release.asset_size) != release.asset_size)
         return std::unexpected("The release has an invalid download size.");
@@ -231,7 +234,8 @@ std::expected<fs::path, std::string> install_update(const Kit& kit, const Releas
     if (std::string place = app_place_note(kit); !place.empty()) return std::unexpected(std::move(place));
 #endif
     const auto reserved = staging_folder(kit);
-    if (!reserved) return std::unexpected("Can't make a folder beside this one for the download (" + reserved.error() + ").");
+    if (!reserved) return std::unexpected("Can't make a folder beside this one for the download (" + reserved.error() +
+                                        "). Move this folder to a place that can be written to, such as your home folder, then try again.");
     const auto& staging = *reserved;
     const StagingRelease release_staging{staging};
     const auto give_up = [&](std::string message) {
@@ -243,7 +247,7 @@ std::expected<fs::path, std::string> install_update(const Kit& kit, const Releas
         }
 #endif
         std::error_code ignored;
-        fs::remove_all(long_path(staging), ignored);
+        remove_tree(staging, ignored);
         return std::unexpected(std::move(message) + " Nothing was changed.");
     };
     fs::create_directory(long_path(staging / "unpacked"), ec);
@@ -286,6 +290,9 @@ std::expected<fs::path, std::string> install_update(const Kit& kit, const Releas
     if (cancel) return give_up("The update was stopped.");
     const fs::path unpack_log = staging / "unpack.log";
     const auto unpacked = unpack(archive, staging / "unpacked", unpack_log, &cancel);
+    if (cancel) return give_up("The update was stopped.");
+    // (The programs and libraries. A small file a power cut spoils, the next compile names.)
+    if (unpacked) settle_on_disk(staging / "unpacked", 1 << 20, &cancel);
     if (cancel) return give_up("The update was stopped.");
     if (!unpacked) {
         const std::string detail = tail(unpack_log, 20);
@@ -347,7 +354,7 @@ std::expected<fs::path, std::string> install_update(const Kit& kit, const Releas
         return give_up("The current app is incomplete. Its previous version was kept.");
     // Named after the new app, so the new launcher's start-up (clean_after_update) removes it.
     const fs::path old_app = with_suffix(target, ".old");
-    fs::remove_all(old_app, ec);
+    remove_tree(old_app, ec);
     if (ec) return give_up("An earlier update's " + show(old_app.filename()) + " can't be removed (" + ec.message() + ").");
     if (const auto moved = move(kit.top, old_app); !moved) return give_up("Can't move this app aside (" + moved.error() + ").");
     if (const auto moved = move(app, target); !moved) {
@@ -356,7 +363,7 @@ std::expected<fs::path, std::string> install_update(const Kit& kit, const Releas
         if (!failures.empty()) return stuck("Can't move the new app into place (" + moved.error() + ").", failures);
         return give_up("Can't move the new app into place (" + moved.error() + ").");
     }
-    fs::remove_all(long_path(staging), ec);
+    remove_tree(staging, ec);
     return target / "Contents" / "MacOS" / from_utf8(exe);  // the old app goes at the next start
 #else
     fs::path root = staging / "unpacked" / from_utf8(kit.package);
@@ -400,9 +407,12 @@ std::expected<fs::path, std::string> install_update(const Kit& kit, const Releas
         if (!failures.empty()) return stuck("Can't move the new kit into place (" + moved.error() + ").", failures);
         return give_up("Can't move the new kit into place (" + moved.error() + ").");
     }
-    fs::path launcher_old = with_suffix(kit.launcher, ".old");
-    fs::remove(launcher_old, ec);
-    if (fs::exists(launcher_old, ec))
+    // One the player renamed goes into this update's folder: beside itself nothing would
+    // know it for the launcher's later, and a "<name>.old" there may be the player's own.
+    const bool own_name = show(kit.launcher.filename()).starts_with("Play ");
+    fs::path launcher_old = own_name ? with_suffix(kit.launcher, ".old") : staging / "previous-launcher";
+    if (own_name) fs::remove(launcher_old, ec);
+    if (own_name && fs::exists(launcher_old, ec))
         launcher_old = with_suffix(kit.launcher, "." + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".old");
     // The new kit back into the download, the old one back in place: the second
     // can't run while the first failed (kit/ is still there), so it isn't tried.
@@ -452,7 +462,7 @@ std::expected<fs::path, std::string> install_update(const Kit& kit, const Releas
         }
     }
     std::error_code ignore;
-    fs::remove_all(long_path(staging), ignore);
+    remove_tree(staging, ignore);
     return target;
 #endif
 }
@@ -494,7 +504,7 @@ void clean_after_update(const Kit& kit) {
                 const auto remove_folder = [&](const fs::path& p) {
                     if (!plain_directory(p)) return;
                     std::error_code rm;
-                    fs::remove_all(long_path(p), rm);
+                    remove_tree(p, rm);
                     if (rm) {
                         left = true;
                         failed.push_back(show(p) + ": " + rm.message());
@@ -530,7 +540,7 @@ void clean_after_update(const Kit& kit) {
 #if defined(__APPLE__)
                 const fs::path previous_app = with_suffix(top, ".old");
                 if (fs::exists(long_path(previous_app), ec)) {
-                    fs::remove_all(long_path(previous_app), ec);
+                    remove_tree(previous_app, ec);
                     if (ec) {
                         left = true;
                         failed.push_back(show(previous_app) + ": " + ec.message());

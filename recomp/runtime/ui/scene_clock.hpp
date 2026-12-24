@@ -38,19 +38,30 @@ inline std::string_view story_scene(std::string_view script) {
 // A part of the story the player plays (not a page of the book, nor a view of a room).
 inline bool played_part(std::string_view script) { return script.ends_with("playcam") && !story_scene(script).empty(); }
 
-using SceneTimes = std::map<std::string, uint32_t>;  // "chapter2a_scene10": the best, in milliseconds
+// A time in milliseconds; `helped`: with settings that do some of the player's work (run_clock.hpp's notes).
+struct SceneTime {
+    uint32_t ms = 0;
+    bool helped = false;
+    constexpr SceneTime(uint32_t time = 0, bool help = false) : ms(time), helped(help) {}
+    bool operator==(const SceneTime&) const = default;
+    // Whether it takes the place of `best` (0: none). One without help goes before any with it.
+    bool better_than(const SceneTime& best) const { return !best.ms || (helped == best.helped ? ms < best.ms : best.helped); }
+};
+using SceneTimes = std::map<std::string, SceneTime>;  // "chapter2a_scene10": the best
 
 class SceneClock {
 public:
     struct Finished {
         std::string scene;
         uint32_t ms = 0;
+        bool helped = false;
     };
     // A frame of the script `script` ("" while none runs), with `story` the
     // scripts in the story's order. `seconds`: the frame's length, 0 while the
     // player isn't in control. `finished`: the game has gone on from it. Gives
     // the scene and its time once, as a scene played from its start is done.
-    std::optional<Finished> frame(std::string_view script, const std::vector<std::string>& story, double seconds, bool finished) {
+    // `helped`: the settings do some of the player's work in this frame.
+    std::optional<Finished> frame(std::string_view script, const std::vector<std::string>& story, double seconds, bool finished, bool helped = false) {
         if (script.empty()) {  // between two scripts, or the same one loading again
             loading_ = true, missed_ = false;
             return std::nullopt;
@@ -60,10 +71,11 @@ public:
         loading_ = missed_ = false;
         if (part_.empty() || done_) return std::nullopt;
         now_ += seconds;
+        if (seconds > 0) helped_ |= helped;
         if (!finished || !(now_ > from_)) return std::nullopt;  // (a part that has only begun isn't over: the word is the last one's)
         done_ = true;
         if (!last_ || !whole_) return std::nullopt;
-        return Finished{std::string(story_scene(part_)), ms()};
+        return Finished{std::string(story_scene(part_)), ms(), helped_};
     }
     // A frame of `script` that wasn't counted, the clock being off. Turned on
     // again in the middle of a part, it doesn't know the part's time: that is
@@ -75,6 +87,7 @@ public:
     }
     bool running() const { return !part_.empty(); }
     bool whole() const { return whole_; }  // played from the scene's start
+    bool goes_on() const { return from_ > 0; }  // the part that runs isn't the scene's first
     uint32_t ms() const { return uint32_t(std::min(now_ * 1000 + 0.5, 4e9)); }
     std::string scene() const { return std::string(story_scene(part_)); }
 
@@ -92,13 +105,13 @@ private:
             last = s;
         }
         if (found && previous.empty()) {
-            now_ = from_ = 0, whole_ = true;
+            now_ = from_ = 0, whole_ = true, helped_ = helped_from_ = false;
         } else if (script == before_ && !done_) {
-            now_ = from_;  // the same part again
+            now_ = from_, helped_ = helped_from_;  // the same part again
         } else if (found && before_ == previous && done_) {
-            from_ = now_;  // on from the part before
+            from_ = now_, helped_from_ = helped_;  // on from the part before
         } else {
-            now_ = from_ = 0, whole_ = false;
+            now_ = from_ = 0, whole_ = false, helped_ = helped_from_ = false;
         }
         part_ = before_ = script;
         last_ = found && script == last;
@@ -108,6 +121,7 @@ private:
     std::string part_, before_;  // the played part that runs ("": none), and the last one that did
     double now_ = 0, from_ = 0;  // seconds: the scene's so far, and as the part began
     bool loading_ = true, missed_ = false, done_ = false, whole_ = false, last_ = false;
+    bool helped_ = false, helped_from_ = false;  // ... with help so far, and as the part began
 };
 
 // "1:23.4"
@@ -118,8 +132,10 @@ inline std::string clock_words(uint32_t ms) {
     return text;
 }
 
-// The file: a line for each scene, "chapter2a_scene10 = 83421". Lines that
-// aren't one are left out.
+// The file: a line for each scene, "chapter2a_scene10 = 83421", with " with
+// help" after a time that had some (a version that doesn't know it leaves that
+// line out). Lines that aren't one are left out.
+inline constexpr std::string_view kWithHelp = " with help";
 inline SceneTimes read_scene_times(std::string_view text) {
     SceneTimes times;
     while (!text.empty()) {
@@ -132,15 +148,16 @@ inline SceneTimes read_scene_times(std::string_view text) {
         const std::string_view scene = line.substr(0, equals), number = line.substr(equals + 3);
         uint32_t ms = 0;
         const auto r = std::from_chars(number.data(), number.data() + number.size(), ms);
-        if (r.ec != std::errc() || r.ptr != number.data() + number.size() || !ms) continue;
+        const std::string_view after = r.ec == std::errc() ? number.substr(size_t(r.ptr - number.data())) : std::string_view();
+        if (r.ec != std::errc() || (!after.empty() && after != kWithHelp) || !ms) continue;
         if (story_scene(std::string(scene) + "_") != scene) continue;
-        times[std::string(scene)] = ms;
+        times[std::string(scene)] = SceneTime(ms, !after.empty());
     }
     return times;
 }
 inline std::string scene_times_text(const SceneTimes& times) {
     std::string text = "# The best time for each scene of the story (comfort.scene_clock), in milliseconds.\n";
-    for (const auto& [scene, ms] : times) text += scene + " = " + std::to_string(ms) + "\n";
+    for (const auto& [scene, time] : times) text += scene + " = " + std::to_string(time.ms) + std::string(time.helped ? kWithHelp : "") + "\n";
     return text;
 }
 
@@ -150,8 +167,8 @@ inline std::pair<std::string_view, std::string_view> chapter_and_scene(std::stri
     if (!scene.starts_with("chapter") || at == std::string_view::npos) return {};
     return {scene.substr(7, at - 7), scene.substr(at + 6)};
 }
-inline std::vector<std::pair<std::string, uint32_t>> in_story_order(const SceneTimes& times) {
-    std::vector<std::pair<std::string, uint32_t>> list(times.begin(), times.end());
+inline std::vector<std::pair<std::string, SceneTime>> in_story_order(const SceneTimes& times) {
+    std::vector<std::pair<std::string, SceneTime>> list(times.begin(), times.end());
     std::ranges::stable_sort(list, [](const auto& a, const auto& b) {
         const auto [ca, sa] = chapter_and_scene(a.first);
         const auto [cb, sb] = chapter_and_scene(b.first);

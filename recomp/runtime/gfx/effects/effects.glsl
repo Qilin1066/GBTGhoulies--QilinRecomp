@@ -66,10 +66,15 @@ void main() {
         return;
     }
     // The surface's normal from its neighbours, each way from the nearer in
-    // depth (the other may lie across an edge).
+    // depth (the other may lie across an edge). At the picture's own edges
+    // there is one: the other is this pixel again, no way at all, and a normal of
+    // it is no number (a shaded frame around the picture).
     const vec3 l = p - place(at - vec2(1, 0)), r = place(at + vec2(1, 0)) - p;
     const vec3 u = p - place(at - vec2(0, 1)), d = place(at + vec2(0, 1)) - p;
-    vec3 n = normalize(cross(abs(l.z) < abs(r.z) ? l : r, abs(u.z) < abs(d.z) ? u : d));
+    const ivec2 here = ivec2(at);
+    const bool left = here.x > low().x && (here.x >= high().x || abs(l.z) < abs(r.z));
+    const bool above = here.y > low().y && (here.y >= high().y || abs(u.z) < abs(d.z));
+    vec3 n = normalize(cross(left ? l : r, above ? u : d));
     const vec3 eye = normalize(-p);
     if (dot(n, eye) < 0.0) n = -n;
     const float reach = k.own.x, across = 0.5 * (k.lens.x + k.lens.y) / (p.z * k.depths.z) * reach;  // in this pass's pixels
@@ -100,7 +105,11 @@ void main() {
             for (int s = 0; s < kSteps; ++s) {
                 float t = (float(s) + start) / float(kSteps);
                 t = t * t * walk + 1.3;  // closer together near the pixel
-                const vec3 to_it = place(at + way * to * t) - p;
+                const vec2 there = at + way * to * t;
+                // Past the picture's edge nothing is known: the edge's own pixel in
+                // its place stood out of any leaning surface, a shaded frame.
+                if (any(lessThan(there, vec2(low()))) || any(greaterThanEqual(there, vec2(high() + 1)))) break;
+                const vec3 to_it = place(there) - p;
                 const float far = length(to_it);
                 // Fading out toward the reach: what is farther doesn't count.
                 const float weight = clamp(2.0 - 2.0 * far / reach, 0.0, 1.0);

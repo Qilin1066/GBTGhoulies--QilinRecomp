@@ -123,7 +123,7 @@ private:
 };
 
 enum class Op : uint8_t {
-    Clear, Present, PresentAgain, ShowFront, SetPicture, SetAnisotropy, SetOverlay, WriteFrameBuffer, WriteFrameBufferRect,
+    Clear, Present, PresentUnseen, PresentAgain, ShowFront, SetPicture, SetAnisotropy, SetOverlay, WriteFrameBuffer, WriteFrameBufferRect,
     SetGammaRamp, CreateTexture, UpdateTexture, DestroyTexture, ArenaFree, Draw, CreateRenderTarget, CreateDepthTarget,
     SetRenderTarget, SetTargetScale, PackDepth, WriteRenderTarget, CopyFrameToTarget, EndScene, SceneEffects, Narrow, Prepare
 };
@@ -210,8 +210,10 @@ public:
         b.cmds.push_back(k);
     }
 
-    void present() override {
-        cur_->cmds.push_back({Op::Present});
+    void present() override { flip(Op::Present); }
+    void present_unseen() override { flip(Op::PresentUnseen); }
+    void flip(Op how) {
+        cur_->cmds.push_back({how});
         front_ = back_, back_ = (back_ + 1) % buffers_;
         ++frames_;
         queue_present();
@@ -720,6 +722,7 @@ private:
                 break;
             }
             case Op::Present: r_->present(); break;
+            case Op::PresentUnseen: r_->present_unseen(); break;
             case Op::PresentAgain: r_->present_again(); break;
             case Op::ShowFront: r_->show_front(); break;
             case Op::SetPicture: {

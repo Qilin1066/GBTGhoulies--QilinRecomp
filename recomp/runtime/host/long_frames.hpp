@@ -20,17 +20,32 @@ struct Frame {
     double total = 0;         // from Swap to Swap
     double game = 0;          // the part of it up to Swap
     double files = 0;         // reading, writing and opening files (in the game's part)
+    double pictures = 0;      // read back for --dump-frames, a capture or the search for flashes (in the game's part)
     double pipelines = 0;     // made by the GPU's compiler as draws needed them
     double textures = 0;      // made or written
     double gpu_wait = 0;      // for the GPU to be done with an earlier frame
     double display_wait = 0;  // for the display to give an image back
     double worked = -1;       // the game's thread's own processor time; -1: not known
+
+    // What of the presenting none of these explains: the drawing itself, and
+    // the wait for the next frame's time.
+    double presenting() const { return std::max(0.0, total - game - pipelines - textures - gpu_wait - display_wait); }
 };
 
-enum class Cause { Files, Pipelines, Textures, Gpu, Display, Game, HeldUp };
-inline constexpr size_t kCauses = 7;
+enum class Cause { Files, Pictures, Pipelines, Textures, Gpu, Display, Game, Presenting, HeldUp };
+inline constexpr size_t kCauses = 9;
 inline constexpr const char* kNames[kCauses] = {
-    "files", "pipelines made", "textures", "the GPU", "the display", "the game's own work", "the game's thread not running (other programs, or the system)"};
+    "files", "pictures kept (--dump-frames, a capture)", "pipelines made", "textures", "the GPU", "the display", "the game's own work", "drawing and presenting", "the game's thread not running (other programs, or the system)"};
+
+// Whether the log takes a frame of `total` ms where frames have been taking
+// `usual` (0: not known yet): over 25 ms and one and a half times that, a
+// picture missed at 60 a second (only from 42 ms on, one of 33 was seen as a
+// jerk and never named), or over 10 ms and two and a half times that, one
+// missed at a high refresh rate. At the console's 30 it stays over 50 ms.
+inline bool is_long(double total, double usual) {
+    if (usual <= 0) return total > 50;
+    return (total > 25 && total > usual * 1.5) || (total > 10 && total > usual * 2.5);
+}
 
 // What frames have been taking: a running average, a long one counted as at
 // most four usual ones.
@@ -40,27 +55,38 @@ public:
         const double share = seen_ ? 0.05 : 1.0, most = seen_ ? usual_.total * 4 : f.total;
         const auto mix = [&](double& to, double now) { to += (std::min(now, most) - to) * share; };
         mix(usual_.total, f.total), mix(usual_.game, f.game), mix(usual_.gpu_wait, f.gpu_wait), mix(usual_.display_wait, f.display_wait);
+        mix(presenting_, f.presenting());
         seen_ = true;
     }
     const Frame& frame() const { return usual_; }  // (all 0 before the first)
+    double presenting() const { return presenting_; }
 
 private:
     Frame usual_;
+    double presenting_ = 0;
     bool seen_ = false;
 };
 
 // The largest part of what the frame took over a usual one. The waits for
 // the GPU and the display are part of every frame, so only what is over the
-// usual counts; so for the game's part, less the files read in it. A long
+// usual counts; so for the game's part, less the files read and the pictures
+// kept in it, and for
+// what is left of the presenting (40 ms of it with 2 ms over textures was put
+// down to the textures). A long
 // part of the game's in which its thread had the processor less than half
 // the time was spent waiting for it (`worked` is known to about 16 ms on
-// Windows: said only of 40 ms and more).
-inline Cause cause(const Frame& f, const Frame& usual) {
-    const double game = f.game - f.files - usual.game;
-    const std::array<double, 6> over = {f.files, f.pipelines, f.textures, f.gpu_wait - usual.gpu_wait, f.display_wait - usual.display_wait, game};
+// Windows: said only of 40 ms and more), unless the renderer, which it may
+// have waited for, was at something else for most of that: 37 ms of 45 were
+// pipelines, and other programs were blamed.
+inline Cause cause(const Frame& f, const Usual& usually) {
+    const Frame& usual = usually.frame();
+    const double own = f.game - f.files - f.pictures, game = own - usual.game;
+    const std::array<double, 8> over = {f.files, f.pictures, f.pipelines, f.textures, f.gpu_wait - usual.gpu_wait, f.display_wait - usual.display_wait, game,
+                                        f.presenting() - usually.presenting()};
     const auto most = Cause(std::ranges::max_element(over) - over.begin());
-    if (most == Cause::Game && f.worked >= 0 && f.game - f.files > 40 && f.worked < (f.game - f.files) / 2) return Cause::HeldUp;
-    return most;
+    if (most != Cause::Game || f.worked < 0 || own <= 40 || f.worked >= own / 2) return most;
+    const auto drawing = std::ranges::max_element(over.begin() + size_t(Cause::Pipelines), over.begin() + size_t(Cause::Game));
+    return *drawing * 2 > own - f.worked ? Cause(drawing - over.begin()) : Cause::HeldUp;
 }
 
 // How many lines the log takes: 40 a second and 2000 at first, 200 more each

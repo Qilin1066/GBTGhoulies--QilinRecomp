@@ -70,20 +70,26 @@ uint32_t ghoul_ahead(const rt::Mem& m, uint32_t who, float x, float z) {
     return best;
 }
 
-thread_local bool t_held = false;  // the button, at the last look,
-thread_local float t_faced = 0;    // ... and the way Cooper faced as it went down
+// For each port: another controller's, let go, had the way he faced taken anew
+// at every look, and he turned on and on.
+struct Held {
+    bool now = false;  // the button, at the last look,
+    float faced = 0;   // ... and the way Cooper faced as it went down
+};
+thread_local std::array<Held, platform::Input::kPorts> t_held;
 
 }  // namespace
 
-void fight_nearest(const rt::Mem& m, platform::PadState& s) {
-    const bool held = std::exchange(t_held, s.fight);
+void fight_nearest(const rt::Mem& m, platform::PadState& s, uint32_t port) {
+    Held& before = t_held[port % t_held.size()];
+    const bool held = std::exchange(before.now, s.fight);
     const platform::Settings* const settings = d3d_config().settings;
     const bool by_himself = !s.fight && settings && settings->fight_auto;
     if ((!s.fight && !by_himself) || japan_layout() || !walks_about(m, true)) return;
     if (std::abs(int(s.thumbs[2])) > kOwnPush || std::abs(int(s.thumbs[3])) > kOwnPush) return;
     const uint32_t who = rt::ld32(m, kPlayers, 0) - kPlayerNode, mind = rt::ld32(m, who + kMind, 0), camera = rt::ld32(m, kCamera, 0);
     if (!camera) return;
-    if (!held) t_faced = ldf(m, who + kRound);
+    if (!held) before.faced = ldf(m, who + kRound);
     // The picture's right, level with the floor; ahead is a quarter turn from it.
     const float right_x = ldf(m, camera + kRight), right_z = ldf(m, camera + kRight + 8);
     const bool where_it_looks = !by_himself && settings && settings->fight_ahead && settings->frame_rate != platform::Settings::FrameRate::Original;
@@ -92,7 +98,7 @@ void fight_nearest(const rt::Mem& m, platform::PadState& s) {
     float x = 0, z = 0;
     if (foe && ghoul(m, foe)) x = ldf(m, foe + kPlace) - ldf(m, who + kPlace), z = ldf(m, foe + kPlace + 8) - ldf(m, who + kPlace + 8);
     if (where_it_looks && !(x * x + z * z > 0.01f)) x = right_z, z = -right_x;
-    if (!(x * x + z * z > 0.01f)) x = std::sin(t_faced), z = std::cos(t_faced);
+    if (!(x * x + z * z > 0.01f)) x = std::sin(before.faced), z = std::cos(before.faced);
     float side = x * right_x + z * right_z, ahead = x * right_z - z * right_x;
     const float length = std::sqrt(side * side + ahead * ahead);
     if (!(length > 1e-4f)) return;

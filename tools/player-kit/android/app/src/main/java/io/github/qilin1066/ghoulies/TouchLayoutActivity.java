@@ -22,5 +22,10 @@ public final class TouchLayoutActivity extends Activity {
         bars.hide(WindowInsets.Type.systemBars());
     }
 
+    @Override protected void onPause() {
+        if (!isFinishing()) editor.keep();
+        super.onPause();
+    }
+
     @Override public void onBackPressed() { editor.finish(); }
 }

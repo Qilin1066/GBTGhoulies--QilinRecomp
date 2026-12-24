@@ -29,7 +29,7 @@ int failures = 0;
     } while (0)
 
 constexpr uint32_t kRam = 0x700000, kStack = 0x8000, kBack = 0x1234;
-constexpr uint32_t kByName = 0x36030, kPartByName = 0x34A70, kSteps = 0x112560, kSprings = 0x10B1F0;
+constexpr uint32_t kByName = 0x36030, kPartByName = 0x34A70, kSteps = 0x112560, kSprings = 0x10B1F0, kThrough = 0x551A0;
 std::unique_ptr<uint8_t[]> g_ram;
 rt::Context g_c{};
 platform::Settings g_s;
@@ -370,6 +370,89 @@ void cloths() {
     set(kMesh + 12, 0x7FC00000u);
     CHECK(left_alone(kSprings, {8}));
 }
+
+// ---- A line against a mesh's triangles
+
+double over_root(float squared) { return 1.0 / std::sqrt(double(squared)); }  // stands in for 0x1534C0
+
+using Corner = std::array<float, 3>;
+Corner corner_at(uint32_t a) { return {number(a), number(a + 4), number(a + 8)}; }
+Corner away(const Corner& a, const Corner& b) { return {a[0] - b[0], a[1] - b[1], a[2] - b[2]}; }
+Corner cross(const Corner& a, const Corner& b) { return {a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]}; }
+float product(const Corner& a, const Corner& b, const std::array<size_t, 3>& in) { return a[in[0]] * b[in[0]] + a[in[1]] * b[in[1]] + a[in[2]] * b[in[2]]; }
+
+bool goes_through(const Corner& from, const Corner& way, const Corner& p, const Corner& q, const Corner& r, uint32_t far) {  // 0x103400
+    const Corner one = away(q, p), two = away(r, p), across = cross(way, two), to = away(from, p);
+    const float facing = product(across, one, {1, 2, 0});
+    if (number(0x32B27C) > facing) return false;
+    const float u = product(to, across, {2, 1, 0});
+    if (0 > u || u > facing) return false;
+    const Corner turned = cross(to, one);
+    const float v = product(way, turned, {1, 2, 0});
+    if (0 > v || v + u > facing) return false;
+    const float along = product(turned, two, {2, 1, 0}) / facing;
+    set(far, along);
+    return !(0 > along || along > 1);
+}
+uint32_t through_of(uint32_t list, uint32_t points, uint32_t from, uint32_t way, uint32_t normal, uint32_t wanted, uint32_t without, uint32_t far) {  // 0x551A0
+    uint32_t met = 0;
+    for (uint32_t t = word(list + 4); t < word(list + 4) + word(list) * 20; t += 20) {
+        const uint32_t kind = word(t + 0xC);
+        if (!(kind & wanted)) continue;
+        if ((without & 0xFFF3BFFF) && (without & kind)) continue;
+        if ((kind & 0xC4000) && !(~without & kind & 0xC4000)) continue;
+        const Corner p = corner_at(points + word(t) * 12), q = corner_at(points + word(t + 4) * 12), r = corner_at(points + word(t + 8) * 12);
+        if (!goes_through(corner_at(from), corner_at(way), p, q, r, far)) continue;
+        met = t;
+        for (uint32_t w = 0; w < 12; w += 4) set(way + w, number(way + w) * number(far));
+        const Corner n = cross(away(q, p), away(r, p));
+        const float squared = n[0] * n[0] + n[1] * n[1] + n[2] * n[2];
+        for (uint32_t w = 0; w < 3; ++w) set(normal + 4 * w, squared != 0 ? float(over_root(squared) * double(n[w])) : n[w]);
+        if (number(far) == 0) break;
+    }
+    return met;
+}
+
+void lines() {
+    constexpr uint32_t kList = 0x9000, kPoints = 0x100000, kTriangles = 0x200000, kFrom = 0xA000, kWay = 0xA010, kNormal = 0xA020, kFar = 0xA030;
+    host::register_hle(0x1534C0, "over the root", [](rt::Context& c) {
+        const float squared = std::bit_cast<float>(host::arg(c, 0));
+        host::ret(c, 0x99, 0);
+        c.ftop = (c.ftop - 1) & 7, c.st[c.ftop] = over_root(squared);
+    });
+    set(0x32B27C, 2e-7f), set(0x32B0F8, 1.0f), set(0x32B100, 0.0f), set(kList + 4, kTriangles);
+    g_c.fpcw = 0x27F;
+    const uint32_t kinds[] = {1, 2, 3, 0x4000, 0x4001, 0x80000, 0xC4002, 0};
+    int met = 0, missed = 0, shortened = 0;
+    for (int round = 0; round < 200; ++round) {
+        // Numbers of a coarse grid: edges, corners and ends met exactly.
+        const bool coarse = round % 2;
+        const auto any = [&] { return coarse ? float(int32_t(g_random() % 9) - 4) / 2 : float(int32_t(g_random() % 4001) - 2000) / 700; };
+        const uint32_t n = g_random() % 24;
+        set(kList, n);
+        for (uint32_t k = 0; k < 30 * 3; ++k) set(kPoints + k * 4, any());
+        for (uint32_t k = 0; k < n; ++k) {
+            for (uint32_t w = 0; w < 3; ++w) set(kTriangles + k * 20 + w * 4, uint32_t(g_random() % 30));
+            set(kTriangles + k * 20 + 0xC, kinds[g_random() % std::size(kinds)]), set(kTriangles + k * 20 + 0x10, uint32_t(g_random()));
+        }
+        for (uint32_t w = 0; w < 3; ++w) set(kFrom + 4 * w, any()), set(kWay + 4 * w, 2 * any()), set(kNormal + 4 * w, 7.0f);
+        set(kFar, 7.0f);
+        const uint32_t wanted = round % 5 ? ~0u : kinds[g_random() % std::size(kinds)], without = round % 3 ? 0u : kinds[g_random() % std::size(kinds)];
+        const uint32_t top = g_c.ftop, tags = g_c.ftag;
+        g_c.eax = kList;
+        CHECK(same(kThrough, {kPoints, kFrom, kWay, kNormal, wanted, without, kFar}, true, [&] {
+            const uint32_t at = through_of(kList, kPoints, kFrom, kWay, kNormal, wanted, without, kFar);
+            ++(at ? met : missed), shortened += at && number(kFar) < 1;
+            return at;
+        }));
+        CHECK(g_c.ftop == top && g_c.ftag == tags);
+    }
+    CHECK(met > 20 && missed > 20 && shortened > 10);
+    // A list past the memory's end: the game's to do.
+    set(kList, 10u), set(kList + 4, kRam - 100), g_c.eax = kList;
+    CHECK(left_alone(kThrough, {kPoints, kFrom, kWay, kNormal, ~0u, 0, kFar}));
+    set(kList, 0u);
+}
 }  // namespace
 
 int main() {
@@ -383,6 +466,7 @@ int main() {
     names();
     floors();
     cloths();
+    lines();
     CHECK(left_alone(0x1234, {}));
     // The console's own pace: all of it the game's to do.
     g_s.frame_rate = platform::Settings::FrameRate::Original;

@@ -196,6 +196,13 @@ inline const std::vector<uint32_t> kTimeActorHooks = {
     0x076720,  // an electric effect's sparks
     0x057450,  // a portrait's blink
     0x05D710,  // a cloth whose texture ripples, drawn
+    0x076390,  // the dust puffed from a ghoul's bones
+    0x0CBD90,  // a thing thrown at its target
+    0x1488D0,  // its flight
+    0x080200,  // a character's fall in a leap
+    0x133E50,  // the same when knocked down
+    0x09FA80,  // the blunderbuss's shots, one after the other
+    0x07D5A0,  // the right stick let go with a gun in hand
 };
 // The functions that shaking free, flickering lights and the rest of
 // time_ui.cpp are timed at, in this layout only too.
@@ -204,6 +211,7 @@ inline const std::vector<uint32_t> kTimeUiHooks = {
     0x1185E0,  // the level's light, which a script can have flicker
     0x0FDDA0,  // the room's lamps, some of random colour or reach
     0x0EE560,  // the sound of an effect's particle landing
+    0x019B40,  // the sound of a character's step
     0x11B7F0,  // the shimmer's vertices
     0x1301A0,  // the health roulette
 };
@@ -239,12 +247,25 @@ inline const std::vector<uint32_t> kComfortHooks = {
     0x03DF40,  // an effect started by its name: a scare's red flash
     0x132290,  // the health, score and countdowns drawn
 };
+// The one thing the game draws solid at a place on the screen (aspect.cpp), in this layout only too.
+inline const std::vector<uint32_t> kScreenModelHooks = {
+    0x06D6C0,  // the bat over the button to press, in the scenes where buttons are pressed in time
+};
+// The functions that ask who is played (play_as.cpp), in this layout only too.
+inline const std::vector<uint32_t> kPlayAsHooks = {
+    0x124420,  // a scene's files asked for, the player's among them
+    0x123A30,  // who a script has the player be
+    0x046F40,  // the figure on the map between scenes
+    0x0576D0,  // the head beside a message
+    0x057B00,  // the voice of a message
+};
 // The functions loading.cpp acts at: the reads, the disc-error screen, movies,
 // the opening and the book's pages, in this layout only too.
 inline const std::vector<uint32_t> kLoadingHooks = {
     0x0E9E60,  // which file reads are done, once a frame
     0x032700,  // the disc-error screen, which never ends
     0x1071A0,  // a movie opened
+    0x1072B0,  // a movie freed
     0x1431B0,  // whether Start was pressed in the opening sequence
     0x12B370,  // the book between scenes, closing and opening again
     0x083D90,  // a page of the book turned, in its menus
@@ -259,11 +280,11 @@ inline const std::vector<uint32_t> kSceneStartHooks = {
 // The loops that move the cloths, done in cloth.cpp, in this layout only too.
 // Each reads its arguments, the cloth and the constants of the image, writes
 // to the cloth alone, and is made to find nothing to go through by a count of
-// the cloth's (or its planes') that its return puts back.
+// the cloth's that its return puts back.
 inline const std::vector<uint32_t> kClothHooks = {
     0x102280,  // the springs between the points
     0x10C340,  // the springs against a room's triangles
-    0x114910,  // the points against the planes round a cloth
+    0x114910,  // the points against people and the planes round a cloth
     0x04B800,  // the points' normals and greys
 };
 // The loops that unpack the game's files (zlib's), done in unpack.cpp, in this
@@ -273,7 +294,7 @@ inline const std::vector<uint32_t> kUnpackHooks = {
     0x164EF0,  // inflate_fast
     0x163DA0,  // adler32
 };
-// Small loops of a scene's first frame, done whole in scene_setup.cpp, in this
+// Small loops, most of a scene's first frame, done whole in scene_setup.cpp, in this
 // layout only too: rt::instead_of says whether one was, and the lifted function
 // runs where it wasn't. Each does what the function does to the memory, to the
 // registers its caller reads and to the stack, its `ret` with it.
@@ -282,6 +303,7 @@ inline const std::vector<uint32_t> kInsteadHooks = {
     0x034A70,  // a part of an open bundle by its name
     0x112560,  // which cells of a floor lie level with those round them
     0x10B1F0,  // a cloth's points and springs, made of a mesh
+    0x0551A0,  // which triangles of a mesh's cell a line goes through (in play too)
 };
 // A library's own data section holding tables of its functions: Bink's
 // blitter tables in BINKDATA point into the BINK… sections.
@@ -449,7 +471,7 @@ inline const std::vector<PinnedOnly> kRuntimePinned = {
     {"d3d.cpp: D3D's data (dirty-bit and state tables, push-buffer sizes, viewports, fog, shader constants)",
      {0x17F798, 0x17FAB8, 0x17FB78, 0x17FC28, 0x17FCF8, 0x17FD10, 0x17FD90, 0x180144, 0x180D50, 0x184360, 0x184478, 0x1845AC, 0x1845B0,
       0x203730, 0x203734, 0x20A148, 0x20A260, 0x32CF41, 0x32CF60, 0x32CF70, 0x32CF80, 0x434240}},
-    {"d3d.cpp, aspect.cpp: the game's display formats and widescreen flag, the comic pages' widening", {0x42A460, 0x5077F8, 0x509703, 0x4231BC}},
+    {"d3d.cpp, aspect.cpp: the game's display formats and widescreen flag, the comic pages' widening, the button scenes' bat", {0x42A460, 0x5077F8, 0x509703, 0x4231BC, 0x6D6C0}},
     {"dsound.cpp: the HRTF lookup and DirectSound's stream vtables", {0x1E3B88, 0x1E34AC, 0x32B100, 0x20A028, 0x20A038}},
     {"game_fixes.cpp: the screen transitions' globals and calls", {0x12C830, 0x32B244, 0x39510, 0x431370, 0x5096C0, 0x510F80}},
     {"game_fixes.cpp: the projected shadows' functions and casters",
@@ -459,11 +481,11 @@ inline const std::vector<PinnedOnly> kRuntimePinned = {
      {0x1162F0, 0x5462F0, 0x5462F8, 0x32B124, 0x115BB0, 0x4312C4, 0x102500, 0x1151F0, 0x32B10C, 0x32B200, 0x114090, 0x159BA0, 0x5077A8}},
     {"time_world.cpp: the button scenes' camera", {0x84E50, 0x5096C0, 0x54DD7C}},
     {"time_actors.cpp: what moves by the frame, and its data",
-     {0x33C80, 0x48F90, 0x3FB80, 0x44A90, 0x446A0, 0x10CFE0, 0x6EA00, 0x6CFD0, 0x76720, 0x57450, 0x5D710, 0x5096C0, 0x4312C4, 0x4E1738,
+     {0x33C80, 0x48F90, 0x3FB80, 0x44A90, 0x446A0, 0x10CFE0, 0x6EA00, 0x6CFD0, 0x76720, 0x57450, 0x5D710, 0x76390, 0xCBD90, 0x1488D0, 0x80200, 0x133E50, 0x9FA80, 0x7D5A0, 0x5096C0, 0x4312C4, 0x4E1738,
       0x511B20, 0x4E60B8, 0x4E60BC, 0x5462B0}},
     {"time_ui.cpp: what goes by the frame, and its data",
-     {0x109810, 0x1185E0, 0xFDDA0, 0xEE560, 0x11B7F0, 0x1301A0, 0x11E9C9, 0x5096C0, 0x4DEA58, 0x50E944, 0x50E94C, 0x509B7C, 0x510648,
-      0x51064C, 0x32B314, 0x433BE8, 0x433C60, 0x50E950, 0x50E948, 0x509B3C}},
+     {0x109810, 0x1185E0, 0xFDDA0, 0xEE560, 0x19B40, 0x11B7F0, 0x1301A0, 0x11E9C9, 0x5096C0, 0x4DEA58, 0x50E944, 0x50E94C, 0x509B7C, 0x510648,
+      0x51064C, 0x511B40, 0x32B314, 0x433BE8, 0x433C60, 0x50E950, 0x50E948, 0x509B3C}},
     {"time_more.cpp: what counts frames, and its data",
      {0x1137E0, 0xD9640, 0xE62F0, 0xDDF20, 0x12C340, 0x475B0, 0x5096C0, 0x4312C4, 0x4DEA58, 0x50E388, 0x54632C, 0x546348}},
     {"comfort.cpp: the functions the comfort settings act at, and their data",
@@ -471,14 +493,18 @@ inline const std::vector<PinnedOnly> kRuntimePinned = {
       0x78840, 0x783A0, 0x784B0, 0x434014, 0x5493E0, 0x4E1C34, 0x4DE9AC, 0x511B38, 0x50DD80, 0x5077A8,
       0x30F144, 0x50EA9C, 0x433BE8, 0x51248C, 0x50E768, 0x4EE1EC, 0x4EE1F0, 0x506534, 0x506C60, 0x433C14, 0x5122F0}},
     {"loading.cpp: the reads, the disc-error screen, movies and the opening",
-     {0xE9E60, 0x32700, 0x1071A0, 0x1431B0, 0xF72D0, 0x506624, 0x4DEDAC, 0x54632C, 0x4DD8F8, 0x50E0B4, 0x510F5C}},
+     {0xE9E60, 0x32700, 0x1071A0, 0x1072B0, 0x1431B0, 0xF72D0, 0x506624, 0x4DEDAC, 0x54632C, 0x4DD8F8, 0x50E0B4, 0x510F5C}},
+    {"scene_files.cpp: the scenes, the screens between them and the books", {0x42AC80, 0x43147C, 0x422078}},
     {"play_tools.cpp: a scene started again, photo mode, the scene's clock, a challenge's medals and the saves that wait",
      {0x11EB30, 0x4A310, 0xF2780, 0x510E58, 0x510ED8, 0x510F5C, 0x430D0C, 0x506C74, 0x50E788, 0x50E78C, 0x511B64, 0x4312DC, 0x510CE8, 0x5096C0,
       0x51248C, 0x30F144, 0x50E768, 0x4EE1EC, 0x5493E0, 0x4E1C34, 0x4DE9AC, 0x433BE8, 0x511B40, 0x4E16A0, 0x50EA9C, 0x5043CC,
       0x430D94, 0x506C90, 0x506C84, 0x10E450, 0xF3590, 0x5462E4, 0x4E17C8, 0x4E17CC, 0x4E17D8, 0x4E17DC, 0x5251FC, 0x525B84, 0x505680, 0x54597C,
       0x512C6C, 0x5149F8, 0x5138D0, 0x512F48, 0x512B78, 0x506C6C, 0xF3290, 0x10DA80, 0xF32F0, 0x4E1A34, 0x10E800, 0x10E850,
       0x5064E0, 0x5064D8, 0x512B74, 0x51056C, 0x511B48}},
-    {"story_skip.cpp: the scene loader's globals", {0x50E788, 0x510E58, 0x510ED9, 0x510F5C}},
+    {"xinput.cpp: the port the game listens to, a level's flags and Cooper's health", {0x50E0F8, 0x5493E0, 0x4E1C34, 0x511B40}},
+    {"fast_scene.cpp: what tells a room's cutscene",
+     {0x510ED8, 0x510F5C, 0x50E788, 0x50E78C, 0x51248C, 0x4EE1EC, 0x510CE8, 0x5493E0, 0x4E1C34, 0x4DE9AC}},
+    {"story_skip.cpp: the scene loader's globals, and the message over a page", {0x50E788, 0x510E58, 0x510ED9, 0x510F5C, 0x4EE1EC, 0x584D0}},
 };
 
 // Every address with an anchor: the code addresses above and the runtime's.

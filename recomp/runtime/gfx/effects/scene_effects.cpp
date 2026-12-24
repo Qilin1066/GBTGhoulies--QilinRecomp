@@ -80,8 +80,8 @@ void SceneEffects::destroy() {
     layout_ = VK_NULL_HANDLE, set_layout_ = VK_NULL_HANDLE, linear_ = nearest_ = VK_NULL_HANDLE, device_ = VK_NULL_HANDLE;
 }
 
-SceneEffects::Image SceneEffects::make(VkFormat format, uint32_t w, uint32_t h) {
-    Image im;
+// Into `im`, which is empty: what is made before a step fails is its owner's to drop.
+void SceneEffects::make(Image& im, VkFormat format, uint32_t w, uint32_t h) {
     im.format = format, im.width = w, im.height = h;
     VkImageCreateInfo info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     info.imageType = VK_IMAGE_TYPE_2D;
@@ -111,7 +111,6 @@ SceneEffects::Image SceneEffects::make(VkFormat format, uint32_t w, uint32_t h) 
     view.format = format;
     view.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     check(vkCreateImageView(device_, &view, nullptr, &im.view), "vkCreateImageView");
-    return im;
 }
 
 void SceneEffects::drop(Image& im) {
@@ -128,8 +127,8 @@ bool SceneEffects::needs_occlusion_images(const Frame& f) const {
 void SceneEffects::make_occlusion_images(const Frame& f) {
     drop_occlusion_images();
     const uint32_t step = occlusion_step(f.height), w = (f.width + step - 1) / step, h = (f.height + step - 1) / step;
-    near_ = make(kDepthFormat, w, h);
-    for (Image& im : open_) im = make(kOpenFormat, w, h);
+    make(near_, kDepthFormat, w, h);
+    for (Image& im : open_) make(im, kOpenFormat, w, h);
 }
 void SceneEffects::drop_occlusion_images() { drop(near_), drop(open_[0]), drop(open_[1]); }
 
@@ -141,7 +140,7 @@ void SceneEffects::make_glow_images(const View& v, float shape) {
     drop_glow_images();
     VkExtent2D size = light_size(v, shape);
     for (levels_ = 0; levels_ < kLevels && (!levels_ || size.height >= kLightLines >> (kLevels - 1)); ++levels_) {
-        light_[levels_] = make(kLightFormat, size.width, size.height);
+        make(light_[levels_], kLightFormat, size.width, size.height);
         size = {std::max(size.width / 2, 1u), std::max(size.height / 2, 1u)};
     }
 }

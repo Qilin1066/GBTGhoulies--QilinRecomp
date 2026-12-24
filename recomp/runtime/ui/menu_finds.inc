@@ -10,6 +10,7 @@
 {"Anti-aliasing", {"aa jaggies jagged stairs taa msaa fxaa smaa fsr", "aa treppchen treppeneffekt zacken", "aa crénelage escaliers dents de scie", "aa dientes de sierra antialiasing", "aa scalettature seghettature"}},
 {"FSR 3 frame generation", {"framegen interpolation fps", "zwischenbildberechnung interpolation", "génération d'images interpolation", "generación de fotogramas interpolación", "generazione di fotogrammi interpolazione"}},
 {"Anisotropic filtering", {"af texture blurry floor", "af texturfilter unscharf", "af textures floues sol", "af texturas borrosas", "af texture sfocate"}},
+{"Width of the view", {"fov field of view zoom ultrawide closer farther", "fov sichtfeld zoom näher weiter kamera", "fov zoom caméra plus loin plus près", "fov zoom cámara lejos cerca", "fov zoom telecamera lontano vicino"}},
 {"Draw distance", {"view distance far pop-in", "weitsicht ferne aufploppen", "distance de vue lointain apparition", "distancia de visión lejos", "distanza di visuale lontano"}},
 {"Frame rate", {"fps framerate hz 30 60 120 144 stutter smooth", "fps framerate hz bilder pro sekunde ruckeln flüssig", "fps framerate hz fréquence fluidité saccades", "fps framerate hz fotogramas fluidez tirones", "fps framerate hz frequenza fluidità scatti"}},
 {"Frame rate limit", {"fps cap limiter gsync freesync vrr heat fan", "fps begrenzen limit gsync freesync vrr lüfter hitze", "fps plafond limiteur gsync freesync vrr ventilateur chauffe", "fps tope limitador gsync freesync vrr ventilador calor", "fps tetto limitatore gsync freesync vrr ventola calore"}},
@@ -63,7 +64,7 @@
 {"Show where sounds come from", {"deaf hearing captions subtitles accessibility", "gehörlos schwerhörig untertitel barrierefreiheit", "sourd malentendant sous-titres accessibilité", "sordo subtítulos accesibilidad", "sordo sottotitoli accessibilità"}},
 {"Read this menu aloud (F2)", {"screen reader narrator blind tts speech accessibility", "bildschirmleser sprachausgabe blind barrierefreiheit", "lecteur d'écran synthèse vocale aveugle accessibilité", "lector de pantalla narrador ciego accesibilidad", "lettore schermo sintesi vocale cieco accessibilità"}},
 {"Messages that close by themselves", {"text subtitles duration", "text untertitel dauer", "texte sous-titres durée", "texto subtítulos duración", "testo sottotitoli durata"}},
-{"Start skips every cutscene, new ones too", {"skip cinematics movies intro", "filme intro überspringen", "sauter vidéos intro", "omitir vídeos escenas intro", "saltare filmati intro"}},
+{"Start skips the book's story pages, new ones too", {"skip cinematics movies intro", "filme intro überspringen", "sauter vidéos intro", "omitir vídeos escenas intro", "saltare filmati intro"}},
 {"Start at the book, without the opening", {"skip intro logos boot", "intro logos überspringen", "intro logos sauter", "intro logos saltar omitir", "intro loghi saltare"}},
 // ---- play (host/play_tools.cpp)
 {"Clock for each scene", {"timer speedrun stopwatch best times record", "stoppuhr bestzeiten speedrun rekord", "minuteur speedrun record meilleurs temps", "cronómetro speedrun récord mejores tiempos", "orologio speedrun record tempi migliori"}},
@@ -82,3 +83,14 @@
 {"Turn it the other way", {"mouse inverted x axis", "maus invertieren x-achse", "souris inverser axe x", "ratón invertir eje x", "mouse invertire asse x"}},
 {"The mouse works the game's menus", {"click pause book pointer", "klicken pause buch zeiger", "cliquer pause livre pointeur", "clic pausa libro puntero", "clic pausa libro puntatore"}},
 {"It hits where the camera looks", {"aim attack direction mouse", "zielen angriff richtung maus", "viser attaque direction souris", "apuntar ataque dirección ratón", "mirare attacco direzione mouse"}},
+// ---- who is played
+{"Play the story as Amber", {"girl character heroine swap", "mädchen figur heldin tauschen", "fille personnage héroïne changer", "chica personaje heroína cambiar", "ragazza personaggio eroina cambiare"}},
+// ---- goals
+{"Goals to reach", {"achievements trophies unlock progress list", "erfolge trophäen freischalten fortschritt liste", "succès trophées débloquer progression liste", "logros trofeos desbloquear progreso lista", "trofei successi sbloccare progressi elenco"}},
+// ---- mods
+{"Look for mods", {"addon modification custom files replace", "erweiterung modifikation dateien ersetzen", "extension modification fichiers remplacer", "modificación archivos reemplazar", "modifica file sostituire"}},
+{"Sharper textures", {"blurry upscale hd texture filter detail", "unscharf verschwommen hochskalieren hd texturfilter", "floues agrandir hd filtre détail", "borrosas escalar hd filtro detalle", "sfocate ingrandire hd filtro dettaglio"}},
+// ---- a whole run (host/run_clock.cpp)
+{"Clock for a whole run", {"timer speedrun stopwatch splits livesplit whole story", "stoppuhr speedrun zwischenzeiten livesplit", "minuteur speedrun temps intermédiaires livesplit", "cronómetro speedrun tiempos parciales livesplit", "orologio speedrun tempi intermedi livesplit"}},
+// ---- cutscenes fast (host/fast_scene.cpp)
+{"Holding Start plays the rooms' cutscenes fast", {"skip cinematics fast forward speed up", "zwischensequenzen überspringen vorspulen schneller", "sauter cinématiques avance rapide accélérer", "saltar omitir escenas avance rápido acelerar", "saltare filmati avanti veloce accelerare"}},

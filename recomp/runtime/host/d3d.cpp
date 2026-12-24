@@ -46,6 +46,7 @@
 #include <vector>
 
 #include "driver_ahead.hpp"
+#include "flash_watch.hpp"
 #include "gfx.hpp"
 #include "nv2a_shaders.hpp"
 #include "spirv.hpp"
@@ -54,6 +55,7 @@
 #include "clock.hpp"
 #include "host.hpp"
 #include "fixed_function.hpp"
+#include "floor_cut.hpp"
 #include "hash_bytes.hpp"
 #include "ready_bytes.hpp"
 #include "ready_pipelines.hpp"
@@ -61,9 +63,11 @@
 #include "build_line.hpp"
 #include "hud_placement.hpp"
 #include "long_frames.hpp"
+#include "mods.hpp"
 #include "start_up.hpp"
 #include "trouble.hpp"
 #include "scene_motion.hpp"
+#include "screen_place.hpp"
 #include "profiler.hpp"
 #include "sched.hpp"
 #include "spoken_text.hpp"
@@ -75,6 +79,7 @@
 #include "settings.hpp"
 #include "strf.hpp"
 #include "surface_memory.hpp"
+#include "sharp_textures.hpp"
 #include "texture_packs.hpp"
 #include "button_pictures.hpp"
 
@@ -212,6 +217,8 @@ struct Device {
     std::chrono::nanoseconds slept{0};  // of the computer's sleep, what these clocks have left out (leave_out_sleep)
     uint32_t still = 0;                 // how many reasons the game stands still for (stand_still)
     std::chrono::steady_clock::time_point still_from{};
+    bool fast = false;                  // a cutscene runs fast (fast_scene.cpp): since the last frame,
+    std::chrono::steady_clock::time_point fast_next{}, fast_seen{};  // ... when the next frame is due, and the last one shown was (the host's clock)
     uint32_t quiet = 0;                 // ... and the sound and the motors rest for (quiet)
     bool photo = false;                 // photo mode (play_tools.cpp)
     // The flat draws' extents in the frame buffer (x0, x1, y0, y1, the
@@ -220,6 +227,7 @@ struct Device {
     uint32_t floor_projections = 0;  // traced since the last Swap: a "draw" line's number, and its "recorded" line's
     std::array<hud::Rect, 4> hud_corners{};  // where the frame's flat pieces are in each corner (hud::add_to_corner), for the sounds' names
     std::vector<hud::Rect> flat_in_play;  // the HUD's pieces as the pause menu came up (while hud_paused)
+    bool flat_of_page = false;            // some of these are the pause menu's page's, which nothing went by
     bool hud_paused = false;
     uint32_t hud_closing = 0;  // the Swap at which the menu was closed
     std::vector<std::array<float, 4>> flat_now, flat_before;  // the last Swap's present (the frame rate counter)  // when the last early acquire returned (the display's refresh)
@@ -252,20 +260,26 @@ struct Device {
     // came yet, and whether the scene was ended (the HUD's first draw).
     struct Scene {
         struct Seen {
-            uint32_t draws = 0;
-            scene_motion::Mat clip{}, screen{};
+            uint32_t draws = 0, earlier = 0;  // earlier: of them, before the depth was last cleared
+            scene_motion::Mat clip{}, screen{}, eye{};  // eye: the room to the eye, by the game's camera (none: all 0)
             gfx::Rect view;  // the viewport of the first of them
         };
         std::unordered_map<uint64_t, Seen> cameras;  // this frame's camera matrices (with the screen's), by their floats
-        scene_motion::Mat before{};                  // last frame's camera's screen matrix
+        scene_motion::Mat before{}, eye_before{};    // last frame's camera's screen matrix, and its eye
         bool had = false;                            // last frame had one
         float width = 640, height = 480;             // the back buffer's, the game's pixels
         bool drawn = false, ended = false;
+        bool fsr3 = false;           // the renderer began this frame with FSR 3 on, whatever was set since (fsr3_here)
         bool occluded = false;       // the ambient occlusion is over this frame's solid things (new_depth)
         bool smoke = false;          // a see-through draw came
         uint32_t solid[2] = {};      // draws that write depth, before the first of those and after
         bool mixed = false, mixed_now = false;  // many came after, last frame or in this one
-        bool book = false;           // the storybook is up, or no room: its white paper isn't a lamp (no effects)
+        bool book = false;           // the storybook or a message's page is up, or no room: its white paper isn't a lamp (no effects)
+        struct Copy {
+            uint32_t target;
+            std::vector<gfx::Renderer::CopyRegion> regions;
+        };
+        std::vector<Copy> copies;    // pictures the game took of the frame since its last draw into it, the scene not ended (copy_again)
         // Things that move on their own (DrawCmd::vs_uniforms_before): each
         // 3D draw's vertex uniforms, this frame's and last frame's, by the
         // draw (its program, primitive, vertices, indices and first texture,
@@ -280,8 +294,9 @@ struct Device {
             std::array<uint64_t, 4> compared{}, read{};  // the vec4s compared (its position's), and kept (all it reads)
         };
         std::unordered_map<uint64_t, Masks> masks;  // by program
+        uint32_t late = 0;           // 3D draws into the frame after the scene's end (counted for the traces alone)
         uint32_t swept = 0;                                              // d.swaps at the last sweep of objects
-        uint32_t moved = 0;                                              // this frame's draws that moved on their own
+        uint32_t moved = 0, moved_earlier = 0;  // this frame's draws that moved on their own; of them, before the depth was last cleared
     } scene;
     // Bumped whenever the CPU may have changed a resource's memory: a lock
     // or a destroy (both reach D3D_BlockOnResource), or a CopyRects. A
@@ -411,6 +426,7 @@ struct Device {
     // Programs that take the eye position to clip space by four constants
     // in a row (the projection: camera_matrix_of): the first, or -1.
     std::unordered_map<uint64_t, int> camera_matrix;
+    std::unordered_map<uint64_t, int> picture_matrix;  // and its projected picture's (picture_matrix_of)
     // Each stage's palette as last read, with its hash (stage_texture).
     struct StagePalette {
         std::array<uint8_t, 256 * 4> bytes{};
@@ -445,6 +461,7 @@ struct Device {
         uint64_t seen = 0;          // track.gen when they were last found the same (0: compare)
         uint32_t dims = 2;
         bool linear = false;
+        bool empty_edges = false;  // a target's: its outermost texels are known to hold 0 (stays_inside)
         uint32_t width = 0, height = 0, depth = 1;
         uint32_t used = 0;  // the swap it was last drawn in (stage_texture's)
         uint32_t data = 0;  // its texels' guest address (stage_texture's)
@@ -458,6 +475,9 @@ struct Device {
         uint64_t pack_pictures = 0;  // and the packs' pictures() it came from
         uint64_t pack_own = 0;       // the packs' own_generation() it was decoded at, for a button's picture (0: it isn't one)
         bool pack_replaced = false;
+        std::string sharp_name;  // it may be made sharper (sharp_textures.hpp), once a surface of the scene is seen to show it
+        uint32_t sharp_format = 0, sharp_size = 0;  // its header's words, for that
+        uint64_t pack_needs = 0;     // the replacement waits for so much of the GPU's memory (replacement_room; 0: only to be read)
         bool pack_undumped = false;  // not saved yet: too many waited to be written (TexturePacks::dump)
         int32_t level_shift = 0;  // how many levels more than the game's texture its replacement has above the same size
         // Its texels' changes within half a second of the one before, in a
@@ -529,6 +549,10 @@ struct Device {
         uint32_t checked_swap = UINT32_MAX;  // when they were last found the same: the swap, and vertex_epoch then
         uint64_t checked_epoch = 0;
         uint64_t sample = 0;             // sample_bytes of src
+        // Its triangles, once a picture is projected onto them (cut_floor),
+        // and the whole buffer's `seen` they were taken at.
+        std::unique_ptr<floor_cut::Floor> floor;
+        uint64_t floor_seen = 0;
     };
 #if defined(_MSC_VER)
 #pragma warning(pop)
@@ -716,6 +740,11 @@ struct Device {
     } track;
     TexturePacks packs;  // replacements and dumps (texture_packs.hpp; the settings' texture_packs and dump_textures)
     size_t pack_bytes = 0;  // of replacements given to the GPU since the last Swap (stage_texture)
+    // What the GPU's memory has left for more of them, and the swap it was
+    // last asked in (replacement_room); and the packs' generation that a
+    // replacement was left out of for it, and that was said.
+    uint64_t pack_room = 0, pack_full = 0, pack_full_said = 0;
+    std::optional<uint32_t> pack_looked;
 };
 Device* g_device = nullptr;
 #if defined(QILIN_IOS)
@@ -741,6 +770,15 @@ void park_from_pump() {
 #endif
 void apply_settings(Device& d, const platform::Settings& s);
 void stand_still(Device& d, bool on);
+#if defined(__ANDROID__) || defined(QILIN_IOS)
+// A phone's app that isn't in front may be ended without a word, by the system or with a swipe: what is written as the
+// game quits or its menu closes is written as it is left.
+void keep_all(Device& d) {
+    if (d.menu) d.menu->keep();
+    host::keep_goals();
+    host::keep_runs();
+}
+#endif
 // A trace of what the game draws, for finding rendering bugs (docs/graphics.md):
 // QILIN_TRACE_DRAWS=N[,M] logs every clear, draw and copy of frames N to M
 // (default N) on stderr, with the state that matters; QILIN_TRACE_MATCH=a|b
@@ -990,15 +1028,16 @@ constexpr auto kYield = std::chrono::milliseconds(2);
 constexpr auto kFinish = std::chrono::microseconds(2500);  // the scheduler gave the thread back up to 2.1 ms late
 void pace_to(std::chrono::steady_clock::time_point t) {
     using Clock = std::chrono::steady_clock;
+    using host::clock::now;  // (`t` is its time)
     if (host::clock::is_virtual()) return host::sched::sleep_until(t);
     auto ms = [](Clock::duration x) { return std::chrono::duration<double, std::milli>(x).count(); };
     double sched_late = 0;
-    if (t - Clock::now() > kFinish) {
+    if (t - now() > kFinish) {
         host::sched::pace_until(t - kFinish);
-        sched_late = std::max(0.0, ms(Clock::now() - (t - kFinish)));
+        sched_late = std::max(0.0, ms(now() - (t - kFinish)));
     }
     host::sched::precise_wait_until(t);
-    profiler::wait_ended(sched_late, std::max(0.0, ms(Clock::now() - t)));
+    profiler::wait_ended(sched_late, std::max(0.0, ms(now() - t)));
 }
 // The rate the clock keeps frames to, or 0 where it keeps none (the display's
 // refresh does, or nothing). `by_display`: with vsync and a window, where a
@@ -1022,7 +1061,38 @@ uint32_t limit_now(const platform::Settings& s, bool focused, bool on_battery) {
     if (on_battery) hold(s.battery_limit);
     return limit;
 }
+// A cutscene that runs fast (fast_scene.cpp): the next frame at once, eight
+// times as many as on the console at most, each two vblanks after the last by
+// the runtime's clock, which is moved on to there. In steps, the game's other
+// threads and the sound having their turn at each: what one of them does every
+// few milliseconds isn't left undone for a whole frame. A computer that takes
+// longer than a console's frame for one has nothing to move on. (In virtual
+// time, where nothing waits for a display, only the step is the console's.)
+constexpr uint32_t kFastFrames = 8;
+void fast_pacing(rt::Context& c, Device& d) {
+    using Clock = std::chrono::steady_clock;
+    const auto real = [](double seconds) { return std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(seconds)); };
+    const uint32_t target = std::max(d.vblanks + 2, vblanks_elapsed(d));
+    const auto at = d.epoch + real((double(target) + 0.001) / kVblankHz);
+    if (host::clock::is_virtual()) {
+        host::sched::sleep_until(at);
+    } else {
+        const auto now = Clock::now();
+        d.fast_next = std::max(d.fast_next + real(2 / kVblankHz / kFastFrames), now);
+        if (d.fast_next > now) pace_to(host::clock::now() + (d.fast_next - now));
+        host::sched::yield_until(host::clock::now() + std::chrono::milliseconds(1));
+        for (auto t = host::clock::now(); t < at; t = host::clock::now()) {
+            host::sched::leap_to(std::min(at, t + std::chrono::milliseconds(8)));
+            pump_audio(c);
+            host::sched::yield_until(host::clock::now() + std::chrono::milliseconds(1));
+        }
+    }
+    mirror_device(c, d);
+    run_vblanks(c, d, target, true);
+}
+
 void frame_pacing(rt::Context& c, Device& d) {
+    if (d.fast) return fast_pacing(c, d);
     using Rate = platform::Settings::FrameRate;
     using Clock = std::chrono::steady_clock;
     if (d.frame_rate == Rate::Original) {
@@ -1069,7 +1139,7 @@ void frame_pacing(rt::Context& c, Device& d) {
         const auto before_refresh = d.last_refresh + period - std::chrono::microseconds(1500);
         give_way(before_refresh);
         by_display = d.renderer->acquire_early();
-        if (by_display) d.last_refresh = Clock::now();
+        if (by_display) d.last_refresh = host::clock::now();
     }
     if (!by_display) {
         auto wake = now + kYield;
@@ -1108,9 +1178,51 @@ void stop_run(const Device& d) {
     std::exit(0);
 }
 
+// QILIN_FIND_FLASHES=DIR: each frame that is unlike the one before it and the
+// one after where those are alike is named, with what was up, and the three
+// written to DIR; a cut's first and last picture too (flash_watch.hpp).
+const char* flash_dir() {
+    static const char* const dir = std::getenv("QILIN_FIND_FLASHES");
+    return dir && *dir ? dir : nullptr;
+}
+void watch_for_flashes(Device& d, uint64_t n) {
+    const char* const dir = flash_dir();
+    if (!dir) return;
+    static gfx::FlashWatch watch;
+    static uint32_t found = 0;
+    static bool book[3] = {};  // the last three frames' (Scene::book)
+    book[0] = book[1], book[1] = book[2], book[2] = d.scene.book;
+    if (!watch.see(d.renderer->read_front_buffer())) return;
+    const gfx::Flash& f = watch.found();
+    using Kind = gfx::FlashWatch::Kind;
+    std::fprintf(stderr, "qilin: flash: frame %llu, %u squares within %u,%u to %u,%u (two frames before the scene's frame %lld)%s%s\n", (unsigned long long)(n - 2),
+                 f.squares, f.x, f.y, f.right, f.bottom, (long long)host::scene_tour_frame_number(),
+                 watch.kind() == Kind::AfterCut ? ", the first after a cut" : watch.kind() == Kind::BeforeCut ? ", the last before a cut" : "",
+                 book[0] ? ", the storybook up" : "");
+    if (++found > 100) return;  // (named all the same)
+    for (uint32_t k = 1; k < 4; ++k)
+        gfx::write_png_later(strf("%s/flash_%05llu_%05llu.png", dir, (unsigned long long)(n - 2), (unsigned long long)(n - 4 + k)), watch.frames[k]);
+}
+
+// What reading pictures back took since the last long-frame look: part of the
+// next frame's time, and no player's run has it. (Counted as the game's own
+// work, every 60th frame of a tour with --dump-every 60 looked like a stop.)
+double g_pictures_ms = 0;
+struct KeepsPictures {
+    std::chrono::steady_clock::time_point from = std::chrono::steady_clock::now();
+    KeepsPictures() = default;
+    KeepsPictures(const KeepsPictures&) = delete;
+    KeepsPictures& operator=(const KeepsPictures&) = delete;
+    ~KeepsPictures() { g_pictures_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - from).count(); }
+};
+
 void deliver_frame(Device& d) {
     host::frame_shown();  // (--press counts them)
     const uint64_t n = d.renderer->frames_presented();
+    if (flash_dir()) {
+        const KeepsPictures timed;
+        watch_for_flashes(d, n);
+    }
     // The frame's biased and projected draws as the command buffers have
     // them, for the trace: in the order of their "draw" lines.
     if (g_recorded_watched) {
@@ -1131,6 +1243,7 @@ void deliver_frame(Device& d) {
     const bool in_dump = !d.config.dump_scene_frames ||
                          (at != UINT64_MAX && at >= d.config.dump_scene_from && at - d.config.dump_scene_from < d.config.dump_scene_frames);
     if ((!d.config.dump_dir.empty() && in_dump && n % d.config.dump_every == 0) || g_capture.log || (trace_dir && trace_draws(d) && std::exchange(g_trace_matched, false))) {
+        const KeepsPictures timed;
         // QILIN_DUMP_SHOWN=1920x1080: as a window of that size shows them, with the picture's own settings
         // (anti-aliasing, FSR, colours, the CRT), which the game's 640x480 leaves out and averages away.
         const std::pair<uint32_t, uint32_t> shown = dump_shown();
@@ -1298,7 +1411,13 @@ void create_device(rt::Context& c) {
     // The window dragged by its frame (Windows) or the app sent away
     // (Android) holds this thread in the window's events while the game's
     // clocks and the mixer run on: the game stands still for it.
-    if (platform::Window* w = d->config.window) w->set_on_held([dp = d.get()](bool on) { stand_still(*dp, on); });
+    if (platform::Window* w = d->config.window) w->set_on_held([dp = d.get()](bool on) {
+#if defined(__ANDROID__)
+        host::game_left(on);
+        if (on) keep_all(*dp);
+#endif
+        stand_still(*dp, on);
+    });
     for (int k = 0; k < 3; ++k)
         for (int i = 0; i < 256; ++i) d->gamma[k][i] = uint8_t(i);
     if (d->config.settings) apply_settings(*d, *d->config.settings);
@@ -1546,7 +1665,7 @@ void track_resource(rt::Context& c, Device& d, uint32_t resource, bool destroy, 
 // so its image is copied into guest memory first (cpu_frame_to_guest).
 void cpu_frame_to_guest(rt::Context& c, Device& d, uint32_t index);
 void sweep_vertex_runs(Device& d, uint32_t idle);
-constexpr uint32_t kLoaderState = 0x510F5C;  // the scene loader's: 1 while a scene runs, 3 to 5 from one asked for to its start
+constexpr uint32_t kLoaderState = 0x510F5C;  // the scene loader's (host::script_there)
 void age_vertex_runs(Device& d, uint32_t idle, uint32_t parts);
 uint32_t swaps_for(const Device& d, uint32_t console_swaps);
 void measure_swap_rate(Device& d);
@@ -1774,7 +1893,23 @@ void clear_color_channels(gfx::Renderer& renderer, std::span<const gfx::Rect> re
     }
 }
 
-void new_depth(rt::Context& c, Device& d);  // within the 3D scene (with issue_draw)
+void new_depth(rt::Context& c, Device& d, bool wiped);  // within the 3D scene (with issue_draw)
+
+// How much narrower the flat pieces are drawn, for their own shape on a
+// picture wider than 4:3 (issue_draw): 1 for not at all.
+float hud_squeeze(const Device& d) {
+    const platform::Settings* s = d.config.settings;
+    return s && s->hud != platform::Settings::Hud::Stretched && d.aspect > 4.0f / 3.0f + 1e-3f ? (4.0f / 3.0f) / d.aspect : 1.0f;
+}
+
+// The same for the button scenes' bat. On the butler's page, which has one
+// too, the game draws in a 4:3 part of the frame: there it has its shape.
+float bat_squeeze(rt::Context& c, const Device& d) {
+    if (!drawing_screen_model()) return 1.0f;
+    const uint32_t view = g_device_storage + host::device_offset(kDevViewport);
+    const auto size = surface_size(c, ld(c, g_device_storage + host::device_offset(kDevRenderTarget)));
+    return ld(c, view) == 0 && ld(c, view + 8) == size.first ? hud_squeeze(d) : 1.0f;
+}
 
 void clear(rt::Context& c) {
     Device& d = device("D3DDevice_Clear");
@@ -1795,11 +1930,15 @@ void clear(rt::Context& c) {
     const int32_t vx2 = vx1 + int32_t(ld(c, g_device_storage + host::device_offset(kDevViewport) + 8)), vy2 = vy1 + int32_t(ld(c, g_device_storage + host::device_offset(kDevViewport) + 12));
     std::vector<gfx::Rect> list;
     const uint32_t n = rects && count ? count : 1;
+    // (The depth under the button scenes' bat, where the bat is: issue_draw.)
+    const float squeeze = bat_squeeze(c, d), middle = float(vx1 + vx2) * 0.5f;
     for (uint32_t i = 0; i < n; ++i) {
         int32_t x1 = vx1, y1 = vy1, x2 = vx2, y2 = vy2;
         if (rects && count) {
-            x1 = std::max(vx1, int32_t(ld(c, rects + 16 * i))), y1 = std::max(vy1, int32_t(ld(c, rects + 16 * i + 4)));
-            x2 = std::min(vx2, int32_t(ld(c, rects + 16 * i + 8))), y2 = std::min(vy2, int32_t(ld(c, rects + 16 * i + 12)));
+            int32_t left = int32_t(ld(c, rects + 16 * i)), right = int32_t(ld(c, rects + 16 * i + 8));
+            if (squeeze != 1) left = int32_t(std::floor(middle + (float(left) - middle) * squeeze)), right = int32_t(std::ceil(middle + (float(right) - middle) * squeeze));
+            x1 = std::max(vx1, left), y1 = std::max(vy1, int32_t(ld(c, rects + 16 * i + 4)));
+            x2 = std::min(vx2, right), y2 = std::min(vy2, int32_t(ld(c, rects + 16 * i + 12)));
         }
         if (x2 > x1 && y2 > y1) list.push_back({x1, y1, uint32_t(x2 - x1), uint32_t(y2 - y1)});
     }
@@ -1828,12 +1967,16 @@ void clear(rt::Context& c) {
                      list[0].w, list[0].h));
     if (whole && std::ranges::find(d.frame_buffers, ld(c, g_device_storage + host::device_offset(kDevRenderTarget))) != d.frame_buffers.end())
         d.across.from = 1, d.across.to = 0;  // (what was there is gone)
-    if (f & gfx::kClearDepth) new_depth(c, d);
+    if (f & gfx::kClearDepth) new_depth(c, d, whole);
     if (f) d.renderer->clear(list.data(), uint32_t(list.size()), f, rgba, z, stencil & 0xFF);
     if (mask && mask != 0xF) clear_color_channels(*d.renderer, list, mask, rgba);
     if ((flags & kClearTarget) && !d.targets.empty()) {
         const uint32_t data = ld(c, ld(c, g_device_storage + host::device_offset(kDevRenderTarget)) + 4);
-        if (auto target = d.targets.find(data); target != d.targets.end()) target->second.guest_current = false;
+        if (auto target = d.targets.find(data); target != d.targets.end()) {
+            target->second.guest_current = false;
+            bool& empty = target->second.texture.empty_edges;
+            empty = color == 0 && (whole || empty);
+        }
     }
     ret(c, 0, 24);
 }
@@ -1920,6 +2063,9 @@ void tell_troubles(Device& d) {
         case host::Notice::SaveWritten: d.menu->banner("The save that had to wait is on the disk now."); break;
         case host::Notice::DiscGone: d.menu->banner("The game's files can't be read: is the drive they are on still connected?"); break;
         case host::Notice::ImageFailed: d.menu->banner("A picture couldn't be saved: is the disk full?"); break;
+        case host::Notice::Mods:
+            if (std::string said = host::mods::notice(); !said.empty()) d.menu->banner(std::move(said));
+            break;
     }
 }
 
@@ -1936,7 +2082,9 @@ void apply_settings(Device& d, const platform::Settings& s) {
     p.fsr3_ratio = platform::fsr3_ratio(s.fsr3);
     p.fsr3_fg = p.fsr3 && s.fsr3_fg;
     p.occlusion = float(s.ambient_occlusion) / 100.0f, p.glow = float(s.glow) / 100.0f;
-    p.beside = float(s.beside) / 100.0f;
+    // Off, the pages aren't followed: turned on again in a room, the menu
+    // showed it with the sides of the last page over it.
+    if (std::exchange(p.beside, float(s.beside) / 100.0f) > 0 && p.beside <= 0) d.across = {}, d.renderer->narrow(0, 1, 1);
     p.look = gfx::Picture::Look(uint8_t(s.look));
     p.scanlines = float(s.scanlines) / 100.0f;
     p.mask = float(s.mask) / 100.0f;
@@ -1960,12 +2108,13 @@ void apply_settings(Device& d, const platform::Settings& s) {
     if (!d.config.settings_folder.empty()) {
         const std::filesystem::path textures = qilin::native_path(d.config.settings_folder) / "textures";
         d.packs.configure(s.texture_packs ? textures / "load" : std::filesystem::path{}, s.dump_textures ? textures / "dump" : std::filesystem::path{},
-                          {.max_size = s.texture_pack_size, .blocks = d.renderer->takes_blocks(), .bc7 = d.renderer->takes_bc7()});
+                          {.max_size = s.texture_pack_size, .blocks = d.renderer->takes_blocks(), .bc7 = d.renderer->takes_bc7(), .sharpen = s.sharp_textures});
     }
     prepare_shadow_shaders(d);
     apply_volume(d, s);
     set_sound_options({float(s.music_volume) / 100.0f, float(s.effects_volume) / 100.0f, float(s.movie_volume) / 100.0f,
-                       float(s.speech_volume) / 100.0f, float(s.balance) / 100.0f, s.mono, s.night_mode, s.headphones, s.sound_delay, s.show_sounds || s.rumble_sounds});
+                       float(s.speech_volume) / 100.0f, float(s.balance) / 100.0f, s.mono, s.night_mode, s.headphones, s.sound_delay, s.show_sounds || s.rumble_sounds,
+                       s.frame_rate == platform::Settings::FrameRate::Original || host::clock::is_virtual_console()});
     // The sound's device and layout as they change. The first call only
     // notes them: the runtime has opened the sound by then, with
     // --audio-channels where it was given.
@@ -1995,8 +2144,8 @@ void update_aspect(rt::Context& c, Device& d, bool settings_changed) {
     const auto [shown_w, shown_h] = dump_shown();  // (without a window, QILIN_DUMP_SHOWN's is the screen)
     const float screen = d.config.window ? d.config.window->screen_aspect() : shown_w && shown_h ? float(shown_w) / float(shown_h) : 0.0f;
     const float aspect = game_aspect_ratio(platform::aspect_ratio(*s, screen));
+    set_game_aspect(mem(c), aspect, true, float(s->view_width) / 100.0f);  // (nothing, if both are as they were)
     if (aspect != d.aspect) {
-        set_game_aspect(mem(c), aspect, true);
         d.aspect = aspect;
         d.picture.aspect = aspect;
         d.renderer->set_picture(d.picture);
@@ -2005,7 +2154,7 @@ void update_aspect(rt::Context& c, Device& d, bool settings_changed) {
     if (d.config.window) {
         uint32_t ww = 0, wh = 0;
         d.config.window->pixel_size(&ww, &wh);
-        if (ww && wh) shown = std::min(wh, uint32_t(float(ww) / aspect));
+        if (ww && wh) shown = platform::lines_shown(*s, aspect, ww, wh);
     }
     uint32_t sx = 1, sy = 1;
     platform::resolution_scale(*s, aspect, shown, &sx, &sy);
@@ -2052,6 +2201,7 @@ void park_in_background(Device& d);
 // the menu's Quit, stops the runtime.
 void pump_window(Device& d) {
     platform::Window* w = d.config.window;
+    if (!w && d.config.input && host::sched::on_main_thread()) host::device_script_frame(*d.config.input);
     if (!w || !host::sched::on_main_thread()) return;  // SDL's events belong to the first thread (macOS)
 #if defined(QILIN_IOS)
     g_pumping = true;
@@ -2095,6 +2245,8 @@ void pump_window(Device& d) {
         // its own close saves them (they were lost).
         if (d.menu && d.menu->open()) d.menu->close_and_save();
         std::fflush(stderr);
+        host::keep_goals();
+        host::keep_runs();
         if (!g_stop_asked) std::printf("qilin_run: the window was closed after %u frames\n", d.swaps);
         std::fflush(stdout);
         host::shutdown_player();
@@ -2121,6 +2273,8 @@ void park_in_background(Device& d) {
     parked = true;
     const auto from = host::clock::now();
     park_drawing(d, true);
+    host::game_left(true);
+    keep_all(d);
     stand_still(d, true);
     std::printf("qilin_run: parked in the background after %u frames\n", d.swaps);
     std::fflush(stdout);
@@ -2129,6 +2283,7 @@ void park_in_background(Device& d) {
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
     park_drawing(d, false);
+    host::game_left(false);
     stand_still(d, false);
     std::printf("qilin_run: back from the background after %.1f s\n", std::chrono::duration<double>(host::clock::now() - from).count());
     std::fflush(stdout);
@@ -2141,14 +2296,13 @@ void park_in_background(Device& d) {
 // (long_frames.hpp) and all its parts: the game's own work up to Swap, the
 // files it read, pipelines the GPU's compiler made for its draws, textures
 // made or written, the waits for the GPU and the display, and presenting
-// and pacing. A stutter report then says which it was. Long is over 50 ms
-// and one and a half times what frames have been taking, or over 10 ms and
-// two and a half times that (a dropped frame at a high refresh rate).
+// and pacing. A stutter report then says which it was. Which are long:
+// long_frames::is_long.
 long_frames::Tally g_long_frames;  // the run's, said as it ends
 void note_long_frame(Device& d, std::chrono::steady_clock::time_point present_from) {
     const auto now = std::chrono::steady_clock::now();
     const gfx::Renderer::Costs costs = d.renderer->take_costs();
-    const double read_ms = double(take_file_read_ns()) / 1e6;
+    const double read_ms = double(take_file_read_ns()) / 1e6, pictures_ms = std::exchange(g_pictures_ms, 0.0);
     static long_frames::Usual usual;
     static long_frames::Budget budget;
     static double worked_before = 0;
@@ -2156,11 +2310,11 @@ void note_long_frame(Device& d, std::chrono::steady_clock::time_point present_fr
     if (d.frame_began != std::chrono::steady_clock::time_point{}) {
         auto ms = [](auto t) { return std::chrono::duration<double, std::milli>(t).count(); };
         const double total = ms(now - d.frame_began);
-        const long_frames::Frame frame{total,           ms(present_from - d.frame_began), read_ms, costs.pipeline_ms, costs.texture_ms,
+        const long_frames::Frame frame{total,           ms(present_from - d.frame_began), read_ms, pictures_ms, costs.pipeline_ms, costs.texture_ms,
                                        costs.gpu_wait_ms, costs.display_wait_ms,           worked - worked_before};
         const double usually = usual.frame().total;
-        if ((total > 50 && total > usually * 1.5) || (usually > 0 && total > 10 && total > usually * 2.5)) {
-            const long_frames::Cause cause = long_frames::cause(frame, usual.frame());
+        if (long_frames::is_long(total, usually)) {
+            const long_frames::Cause cause = long_frames::cause(frame, usual);
             const char* const mostly = long_frames::kNames[size_t(cause)];
             const double at = std::chrono::duration<double>(now.time_since_epoch()).count();
             g_long_frames.add(cause, total);
@@ -2169,10 +2323,10 @@ void note_long_frame(Device& d, std::chrono::steady_clock::time_point present_fr
                 if (const uint64_t more = budget.take_left_out())
                     std::fprintf(stderr, "qilin: %llu long frames before this one weren't logged\n", static_cast<unsigned long long>(more));
                 std::fprintf(stderr,
-                             "qilin: frame %u took %.1f ms (usually %.1f), mostly over %s: the game %.1f ms (files %.1f ms; its thread worked %.1f ms), "
+                             "qilin: frame %u took %.1f ms (usually %.1f), mostly over %s: the game %.1f ms (files %.1f ms, pictures kept %.1f ms; its thread worked %.1f ms), "
                              "presenting %.1f ms; %u pipelines made for draws, %.1f ms; %u textures made or written, %.1f ms; waited %.1f ms for the GPU, "
                              "%.1f ms for the display; ended at %.3f s on the steady clock\n",
-                             d.swaps, total, usually, mostly, frame.game, read_ms, frame.worked, ms(now - present_from), costs.pipelines, costs.pipeline_ms,
+                             d.swaps, total, usually, mostly, frame.game, read_ms, pictures_ms, frame.worked, ms(now - present_from), costs.pipelines, costs.pipeline_ms,
                              costs.textures, costs.texture_ms, costs.gpu_wait_ms, costs.display_wait_ms, at);
             }
         }
@@ -2192,15 +2346,17 @@ bool g_capture_wanted = false;  // a test run asks for a capture
 // A test run: if the data folder has selftest.txt when the game starts, its
 // lines are played, each "SECONDS what": `key NAME [held SECONDS]` holds a
 // key (SDL's name, as in the settings file; a quarter of a second unless
-// said), `capture` is F9, `quit` ends the run. Seconds count from the first
+// said), `capture` is F9, `set SECTION NAME = VALUE` changes a setting as the
+// menu does (a line of the settings file; the file stays as it was), `quit`
+// ends the run. Seconds count from the first
 // frame, leaving out the time captures take. The file is renamed
 // selftest.ran first, so it runs once. It lets a build be tried on a
 // player's machine, on their GPU, without them playing it: the log and the
 // captures say what happened.
 struct TestStep {
     double at = 0;
-    enum What : uint8_t { Down, Up, Capture, Quit } what = Down;
-    std::string key;
+    enum What : uint8_t { Down, Up, Capture, Set, Quit } what = Down;
+    std::string key;  // or the setting's section and line
 };
 void test_run(Device& d) {
     static std::vector<TestStep> steps;
@@ -2236,6 +2392,8 @@ void test_run(Device& d) {
                 steps.push_back({s.at + held, TestStep::Up, name});
             } else if (what == "capture") {
                 steps.push_back({s.at, TestStep::Capture, {}});
+            } else if (std::string section, setting; what == "set" && words >> section && std::getline(words, setting)) {
+                steps.push_back({s.at, TestStep::Set, "[" + section + "]\n" + setting});
             } else if (what == "quit") {
                 steps.push_back({s.at, TestStep::Quit, {}});
             } else {
@@ -2270,6 +2428,16 @@ void test_run(Device& d) {
                 if (!platform::hold_key(s.key, s.what == TestStep::Down)) std::printf("qilin_run: the test run names a key SDL doesn't know: %s\n", s.key.c_str());
                 break;
             case TestStep::Capture: g_capture_wanted = true; break;
+            case TestStep::Set: {
+                std::vector<std::string> warnings;
+                platform::Settings& now_set = *d.config.settings;
+                now_set = platform::parse_settings(platform::settings_text(now_set) + "\n" + s.key + "\n", warnings);
+                for (const std::string& w : warnings) std::printf("qilin_run: the test run's setting: %s\n", w.c_str());
+                apply_settings(d, now_set);
+                d.settings_changed = true;
+                std::printf("qilin_run: swap %u: the test run set %s\n", d.swaps, s.key.substr(s.key.find('\n') + 1).c_str());
+                break;
+            }
             case TestStep::Quit:
                 std::fflush(stderr);
                 std::printf("qilin_run: the test run ended after %u frames\n", d.swaps);
@@ -2416,11 +2584,19 @@ bool play_tools(rt::Context& c, Device& d) {
         quiet(d, d.photo = now.photo);
         if (!now.photo && d.config.input) d.config.input->hold_until_released();  // the press that ended it isn't also the game's
     }
+    RunNow run = run_frame(mem(c), now.scene);
+    GoalSaid goal;
+    if (!now.photo) goal = goals_frame(mem(c), d.menu && !now.said && !run.said && !d.menu->banner_up());  // (the clocks' line is read first: a goal's took its place a frame later)
     if (!d.menu) return false;
-    if (now.said) d.menu->banner(ui::fill(now.said, {now.values[0], now.values[1]}));
+    const std::string of_run = run.said ? ui::fill(run.said, {run.values[0], run.values[1], run.values[2]}) : std::string();
+    if (now.said) d.menu->banner(ui::fill(now.said, {now.values[0], now.values[1]}), of_run);
+    else if (run.said) d.menu->banner(of_run);
+    if (goal.known) d.menu->goals_known(goal.known);
+    else if (goal.name) d.menu->goal_reached(goal.name);
     d.menu->photo_mode(now.photo, now.words);
     d.menu->scene_clock(std::move(now.clock), std::move(now.best), now.part_only);
     d.menu->medal_in_reach(std::move(now.medal));
+    d.menu->run_clock(std::move(run.shown));
     return now.take_picture;
 }
 // The part of the window the game's picture has.
@@ -2487,6 +2663,15 @@ void screenshot_said(Device& d) {
 void next_scene(Device& d);  // the 3D scene's end, at a Swap (with issue_draw)
 void note_assembled_shaders(const rt::Context& c, Device& d);
 
+// Whether the storybook or a message's page is up (Scene::book). Asked at a Swap, and again before
+// a frame's first draw of the scene: the game puts the page away as the frame
+// begins, and by the Swap before it a room's first frame had no effects.
+void look_for_book(const rt::Context& c, Device& d) {
+    if (host::japan_layout()) return;
+    constexpr uint32_t kLevelOn = 0x5493E0, kErrorDialog = 0x4DE9AC;  // (as in comfort.cpp)
+    d.scene.book = !ld(c, kLevelOn) || ld(c, kErrorDialog) || host::message_page_up(mem(c));
+}
+
 void swap(rt::Context& c) {
     Device& d = device("D3DDevice_Swap");
     const uint32_t flags = arg(c, 0) ? arg(c, 0) : 5u;
@@ -2520,15 +2705,24 @@ void swap(rt::Context& c) {
         }
         see_sounds(c, d);
     }
-    if (d.menu) d.menu->tick();  // what's drawn over this frame (the hint, the frame rate counter, the skip prompt)
-    const auto present_from = std::chrono::steady_clock::now();
-    next_scene(d);
-    if (!host::japan_layout()) {
-        constexpr uint32_t kLevelOn = 0x5493E0, kBookPage = 0x4DE9AC, kLoadingScreen = 0x54632C;  // (as in comfort.cpp and loading.cpp)
-        d.scene.book = !ld(c, kLevelOn) || ld(c, kBookPage) || ld(c, kLoadingScreen);
+    // A cutscene that runs fast: its frames come faster than a display takes them, so fifty a second are shown.
+    if (const bool fast = host::fast_scene_frame(mem(c), d.menu && d.menu->open()); fast != d.fast) {
+        d.fast = fast;
+        host::unheard_audio(fast);
+        if (d.config.input) d.config.input->pause_rumble(fast);
+        if (d.menu) d.menu->goes_fast(fast);
+        std::printf("qilin_run: swap %u: %s\n", d.swaps, fast ? "a cutscene runs fast (Start held)" : "... and at its own speed again");
     }
+    const auto present_from = std::chrono::steady_clock::now();
+    const bool seen = !d.fast || present_from - d.fast_seen >= std::chrono::milliseconds(20);
+    if (seen) d.fast_seen = present_from;
+    if (d.menu && seen) d.menu->tick();  // what's drawn over this frame (the hint, the frame rate counter, the skip prompt)
+    next_scene(d);
+    look_for_book(c, d);
     give_across(d);
-    d.renderer->present();
+    if (seen) d.renderer->present();
+    else d.renderer->present_unseen();
+    d.scene.fsr3 = d.picture.fsr3;
     if (d.menu && d.config.settings && d.config.settings->performance_overlay) {
         const auto now = std::chrono::steady_clock::now();
         if (d.last_shown.time_since_epoch().count()) {
@@ -2567,8 +2761,22 @@ void swap(rt::Context& c) {
     const bool reload_packs = d.menu && d.menu->take_reload_textures();
     if (reload_packs) d.packs.reload();
     give_buttons(d);
+    host::comfort_by_keys(!d.menu ? host::device_script_by_keys() : d.menu->played_with() == ui::PlayedWith::Keyboard);
     d.packs.update();  // (texture packs: the settings' changes, and the replacements read since)
     if (reload_packs) d.menu->banner(d.packs.found());
+    if (d.config.window && d.config.window->take_low_memory()) {
+        d.packs.low_memory();
+        host::note_event("the system is short of memory");
+    }
+    // Pictures of a pack left out, once each time its folder is read (after what else is being said).
+    if (d.menu && !d.menu->banner_up()) {
+        if (d.packs.take_left_out()) {
+            d.menu->banner("Texture packs: a picture can't be used, and the game's own is drawn. The log says which and why.");
+        } else if (d.pack_full != d.pack_full_said) {
+            d.pack_full_said = d.pack_full;
+            d.menu->banner("Texture packs: the graphics card's memory is full, so some of the game's own textures are drawn. For more room, lower Largest replacement on the menu's Display page.");
+        }
+    }
     d.pack_bytes = 0;
     mute_follows_focus(d);
     tell_troubles(d);
@@ -2590,6 +2798,9 @@ void swap(rt::Context& c) {
         m->scene_times = best_scene_times;
         if (!japan_layout()) m->last_messages = [] { return host::last_messages(); };
         m->forget_times = forget_scene_times;
+        m->goals = goals_shown;
+        m->mods = host::mods::shown;
+        m->runs = {runs_shown, give_up_run, forget_runs, write_livesplit};
         if (m->ok()) d.menu = std::move(m);
     }
     // The menu open: the game stands still under it. Its frame is shown again
@@ -2632,7 +2843,7 @@ void swap(rt::Context& c) {
     // Runs not drawn for 4 seconds leave the vertex arena; a third of one
     // while the game goes from one scene to the next, whose first frames would
     // find the arena full of the last one's, or fill pieces of it not made yet.
-    const bool between = ld(c, host::layout_address(kLoaderState)) != 1;
+    const bool between = !host::script_there(ld(c, host::layout_address(kLoaderState)));
     if (between && !d.between_scenes) d.track.loaded.clear(), d.ready_texels.ask();
     if (!between && d.between_scenes) d.scene_from = d.swaps;
     // (A scene's first second has what it needs of it.)
@@ -2811,7 +3022,8 @@ void copy_rects(rt::Context& c) {
         for (const Move& mv : moves)
             regions.push_back({uint32_t(mv.l), uint32_t(mv.t), uint32_t(mv.r - mv.l), uint32_t(mv.b - mv.t), uint32_t(mv.x), uint32_t(mv.y)});
         d.renderer->copy_frame_to_target(frame, t.texture.id, regions);
-        t.guest_current = false;
+        if (d.scene.drawn && !d.scene.ended && frame == d.renderer->back_index()) d.scene.copies.push_back({t.texture.id, std::move(regions)});
+        t.guest_current = t.texture.empty_edges = false;
         ret(c, 0, 20);
         return;
     }
@@ -3010,6 +3222,7 @@ struct Vertices {
     // flat draws need where they are on screen).
     const uint8_t* positions = nullptr;
     uint32_t position_stride = 0, position_format = 0;
+    Device::VertexRun* run = nullptr;  // and the run they are
     Vertices() { std::fill_n(arena, 16, gfx::DrawCmd::kNoArena); }
 };
 
@@ -3031,6 +3244,29 @@ int camera_matrix_of(const gfx::vsh::Program& p) {
             return -1;
         if (i == 0) n = in.constant, seen = 0, temp = a.index, mac = in.mac;
         if (n < 0 || in.constant != n + i || a.index != temp || in.mac != mac || (seen & (1 << i))) return -1;
+        seen |= 1 << i;
+    }
+    return seen == 15 && n + 4 <= 192 ? n : -1;
+}
+
+// The constant the matrix of a program's projected picture starts at (stage
+// 0's s, t and q: the first, second and fourth of its rows): its only writes
+// of oT0 dp4 of v0 with four constants in a row, none of which it writes
+// itself; else -1.
+int picture_matrix_of(const gfx::vsh::Program& p) {
+    int n = -1, seen = 0;
+    for (const gfx::vsh::Instruction& in : p.code) {
+        if (!in.out_mask) continue;
+        if (in.out_is_const) return -1;
+        if (in.out_address != gfx::vsh::kT0) continue;
+        const int i = std::countl_zero(uint8_t(in.out_mask << 4));  // x 0 … w 3
+        const gfx::vsh::Operand& a = in.a;
+        if (in.out_from_ilu || in.mac != gfx::vsh::Mac::Dp4 || std::popcount(in.out_mask) != 1 || in.relative || a.kind != gfx::vsh::Src::Input ||
+            a.index != 0 || a.negate || a.swizzle[0] != 0 || a.swizzle[1] != 1 || a.swizzle[2] != 2 || a.swizzle[3] != 3 ||
+            in.b.kind != gfx::vsh::Src::Const || in.b.negate || in.b.swizzle[0] != 0 || in.b.swizzle[1] != 1 || in.b.swizzle[2] != 2 || in.b.swizzle[3] != 3)
+            return -1;
+        if (!seen) n = in.constant - i;
+        if (n < 0 || in.constant != n + i || (seen & (1 << i))) return -1;
         seen |= 1 << i;
     }
     return seen == 15 && n + 4 <= 192 ? n : -1;
@@ -3177,7 +3413,7 @@ Vertices take_vertices() {
     Vertices v = std::move(t_spare_vertices);
     if (!v.store) v.store = std::make_unique<Floats[]>(16), v.attr = v.store.get();  // (the spare is out: a draw within a draw)
     v.count = v.mask = v.constant = 0;
-    v.positions = nullptr;
+    v.positions = nullptr, v.run = nullptr;
     std::fill_n(v.arena, 16, gfx::DrawCmd::kNoArena);
     return v;
 }
@@ -3244,6 +3480,7 @@ constexpr uint32_t kUnstableChanges = 3, kUnstableSwaps = 300;
 void forget_vertex_run(Device& d, Device::VertexRun& r) {
     if (r.vertices) d.renderer->arena_free(r.first, r.vertices);
     r.vertices = 0;
+    r.floor.reset();
     if (r.whole) --r.whole->runs, r.whole = nullptr;
 }
 void forget_whole_buffer(Device& d, Device::WholeBuffer& w) {
@@ -3498,7 +3735,7 @@ bool stream_from_arena(rt::Context& c, Device& d, const VertexLayout& vl, uint32
     auto from_arena = [&](uint32_t first) {
         v.mask |= fed;
         for (uint32_t bits = fed; bits; bits &= bits - 1) v.arena[std::countr_zero(bits)] = first;
-        if (fed & 1) v.positions = mem(c).base + stream_at + sl[0].offset, v.position_stride = stride, v.position_format = sl[0].format;
+        if (fed & 1) v.positions = mem(c).base + stream_at + sl[0].offset, v.position_stride = stride, v.position_format = sl[0].format, v.run = &r;
         return true;
     };
     const bool same_run = r.at == stream_at && r.stride == stride && r.count == count && r.layout == layout && r.base == base;
@@ -3843,6 +4080,24 @@ void sweep_textures(const uint8_t* guest, Device& d) {
 // copied within its first frame held that frame up.
 constexpr size_t kPackBytesPerSwap = size_t{64} << 20;
 
+// The bytes replacements may still take of the GPU's memory, by what the
+// driver allows this program and it uses, in MB: an eighth is left for the
+// frame's own images. Nothing bounded them before: a hundred pictures of
+// 4096x4096 (85 MB each with their levels) went past an 8 GB card, into the
+// computer's memory, and with that full the run ended.
+uint64_t room_for_replacements(uint32_t used, uint32_t allowed) {
+    const uint32_t keep = used + std::clamp(allowed / 8, 128u, 512u);
+    return allowed > keep ? uint64_t(allowed - keep) << 20 : 0;
+}
+uint64_t replacement_room(Device& d) {
+    if (!d.pack_looked || d.swaps - *d.pack_looked >= 16) {
+        uint32_t used = 0, allowed = 0;
+        d.pack_room = d.renderer->gpu_memory(&used, &allowed) ? room_for_replacements(used, allowed) : UINT64_MAX;
+        d.pack_looked = d.swaps;
+    }
+    return d.pack_room;
+}
+
 const Device::CachedTexture* stage_texture(rt::Context& c, Device& d, const char* fn, uint32_t tex, uint32_t stage) {
     if (const Device::CachedTexture* t = target_texture(c, d, tex)) return t;
     if (const Device::CachedTexture* t = depth_texture(c, d, tex)) return t;
@@ -3884,12 +4139,13 @@ const Device::CachedTexture* stage_texture(rt::Context& c, Device& d, const char
     // again: Reload, or another largest size, showed the game's own textures
     // for as long as the whole pack took to read.
     if (e.id && e.pack_replaced && e.pack_generation != d.packs.generation() && !e.pack_own && !d.packs.own(e.pack_name) && d.packs.has(e.pack_name)) {
-        const bool current = e.pack_pictures == d.packs.pictures();
+        const bool current = e.pack_pictures == d.packs.pictures(e.pack_name);
         if ((current || !pack_room || !d.packs.ready(e.pack_name)) && e.texels.size() == shape.bytes && std::memcmp(e.texels.data(), texels, shape.bytes) == 0) {
             if (!current && !d.packs.ready(e.pack_name)) (void)d.packs.replacement(e.pack_name, shape.levels > 1);  // (asked for)
             e.pack_generation = d.packs.generation();
             if (current) e.pack_waiting.clear();
             else e.pack_waiting = e.pack_name;
+            if (d.packs.made_sharper(e.pack_name) && d.packs.want_dump(e.pack_name)) e.pack_undumped = true;  // (saving switched on since)
         }
     }
     // Texture packs: decoded again when the packs have changed since it was
@@ -3897,10 +4153,10 @@ const Device::CachedTexture* stage_texture(rt::Context& c, Device& d, const char
     // been read since (or can't be, the last one still drawn), or there's room
     // now to save it (texture_packs.hpp).
     const bool packs_again = e.id && ((e.pack_generation != d.packs.generation() && (d.packs.active() || e.pack_replaced)) ||
-                                      (!e.pack_waiting.empty() && pack_room && d.packs.ready(e.pack_waiting)) ||
+                                      (!e.pack_waiting.empty() && pack_room && (!e.pack_needs || e.pack_needs <= replacement_room(d)) && d.packs.ready(e.pack_waiting)) ||
                                       (e.pack_replaced && !e.pack_waiting.empty() && d.packs.failed(e.pack_waiting)) ||
                                       (e.pack_own && e.pack_own != d.packs.own_generation()) ||
-                                      (e.pack_undumped && d.packs.dump_room(size_t(e.width) * e.height * 4)));
+                                      (e.pack_undumped && (pack_room || !e.pack_replaced) && d.packs.dump_room(size_t(e.width) * e.height * 4)));
     if (!packs_again && since == Since::Same) {
         if (check_tracking() && std::memcmp(e.texels.data(), texels, shape.bytes) != 0) tracking_missed(d, "a texture", data);
         // (As it stands now: its later draws, until the next write event, needn't look at its pages again.)
@@ -3929,16 +4185,31 @@ const Device::CachedTexture* stage_texture(rt::Context& c, Device& d, const char
         // coordinates (not a cube, volume or linear one), by the hash of its
         // texels, header words and palette: drawn as its replacement once
         // that is ready, else dumped (once) if dumping is on.
-        e.pack_generation = d.packs.generation(), e.pack_waiting.clear(), e.pack_replaced = e.pack_undumped = false, e.level_shift = 0, e.pack_own = 0;
+        e.pack_generation = d.packs.generation(), e.pack_waiting.clear(), e.pack_replaced = e.pack_undumped = false, e.level_shift = 0, e.pack_own = 0, e.pack_needs = 0;
+        e.sharp_name.clear();
         if (e.id && !packs_again) e.pack_churn = d.swaps - e.pack_changed <= 30 ? e.pack_churn + 1 : 0, e.pack_changed = d.swaps;
         if (d.packs.active() && t.faces == 1 && t.depth == 1 && !t.linear) {
             const std::string name =
                 pack_name(t.width, t.height, pack_key(pack_bytes_hash(texels, shape.bytes), format, size, palette ? pack_bytes_hash(palette, kPaletteBytes) : 0));
             if (d.packs.own(name)) e.pack_own = d.packs.own_generation();
+            // (Not one that changes as it is shown, a movie or a page being written.)
+            if (d.packs.sharpens(name) && !shape.palettized && shape.levels > 1 && !e.pack_churn && sharp_scale(t.width, t.height) > 1) e.sharp_name = name, e.sharp_format = format, e.sharp_size = size;
+            // The game's own is saved, also where it is drawn sharper: a file of the pack's is none to save.
+            if (e.pack_churn < 3 && d.packs.want_dump(name) && (!d.packs.has(name) || d.packs.made_sharper(name))) {
+                const gfx::TextureData im = t.blocks == gfx::Blocks::None ? gfx::TextureData{} : gfx::decode_texture(shape, texels);
+                const std::vector<uint8_t>& rgba = t.blocks == gfx::Blocks::None ? t.rgba : im.rgba;
+                std::vector<uint32_t> first(size_t(t.width) * t.height);
+                std::memcpy(first.data(), rgba.data(), first.size() * 4);
+                e.pack_undumped = !d.packs.dump(name, t.width, t.height, std::move(first));
+            }
             if (d.packs.has(name)) {
                 // (No room this frame: asked for all the same, so it's read meanwhile.)
                 const auto p = pack_room || !d.packs.ready(name) ? d.packs.replacement(name, t.levels > 1) : nullptr;
-                if (p) {
+                // (Without room for it on the GPU the game's own is drawn, until there is.)
+                if (p && !e.pack_own && p->bytes() > replacement_room(d)) {
+                    e.pack_waiting = name, e.pack_needs = p->bytes();
+                    if (!d.packs.made_sharper(name)) d.pack_full = d.packs.generation();
+                } else if (p) {
                     // (Read ahead with its levels, where the original has none: the largest alone.)
                     const uint32_t levels = t.levels > 1 ? p->levels : 1;
                     // (Every level, one after the other, as TextureData lays them out.)
@@ -3956,16 +4227,11 @@ const Device::CachedTexture* stage_texture(rt::Context& c, Device& d, const char
                     }
                     t.owner = p;
                     d.pack_bytes += t.borrowed.size();
-                    e.pack_replaced = true, e.pack_name = name, e.pack_pictures = d.packs.pictures();
+                    if (d.pack_room != UINT64_MAX) d.pack_room -= std::min<uint64_t>(d.pack_room, t.borrowed.size());  // (the driver counts it once it's made)
+                    e.pack_replaced = true, e.pack_name = name, e.pack_pictures = d.packs.pictures(name);
                 } else {
                     e.pack_waiting = name;
                 }
-            } else if (e.pack_churn < 3 && d.packs.want_dump(name)) {
-                const gfx::TextureData im = t.blocks == gfx::Blocks::None ? gfx::TextureData{} : gfx::decode_texture(shape, texels);
-                const std::vector<uint8_t>& rgba = t.blocks == gfx::Blocks::None ? t.rgba : im.rgba;
-                std::vector<uint32_t> first(size_t(t.width) * t.height);
-                std::memcpy(first.data(), rgba.data(), first.size() * 4);
-                e.pack_undumped = !d.packs.dump(name, t.width, t.height, std::move(first));
             }
         }
         e.sample = sample_bytes(texels, shape.bytes);
@@ -4236,7 +4502,7 @@ Device::TargetTexture& texture_target(rt::Context& c, Device& d, uint32_t data, 
     if (t.guest != guest && !overwritten) {
         if (trace_draws(d)) trace_line(strf("upload %u rt=%08X id=%u\n", d.swaps, data, t.texture.id));
         d.renderer->write_render_target(t.texture.id, guest_image(c, data, w, h, linear, pitch));
-        t.guest_current = true;
+        t.guest_current = true, t.texture.empty_edges = false;
     }
     t.guest = guest;
     if (compare || since == Since::Same) t.seen = seen_now(d, since);
@@ -4745,6 +5011,7 @@ struct Translated {
     bool passthrough = false, fixed_function = false;
     const int* position_at = nullptr;  // the program's position matrix (flat draws), where known
     const int* camera_at = nullptr;    // the program's camera matrix (FSR 3), where known
+    const int* picture_at = nullptr;   // the program's projected picture's matrix (cut_floor), where known
     StageBinding binding;
 };
 
@@ -4815,6 +5082,35 @@ bool is_character_shadow(const gfx::DrawCmd& cmd, const gfx::nv2a::CombinerSetup
     return cmd.floor_projection && cs.texture_modes == 1 && cs.texture_dims[0] == 2;
 }
 
+// Sharper textures (sharp_textures.hpp): what a draw's textures are used for.
+// Only the picture on a surface of the 3D scene (drawn with depth) is made
+// sharper. With it goes the light that falls on it, with the room's painted
+// shadows: a texture of one level, where a surface's picture has several
+// (sharp_name is only of those). The picture is the first of a draw's
+// textures, or the second after such a light; any other is kept. What is
+// thrown on the floor or drawn into a silhouette makes the characters' shadows
+// and the pools of light: a texture seen there once stays the game's own for
+// good, wherever else it is used.
+void note_texture_uses(Device& d, const StageBinding& b, const gfx::DrawCmd& cmd, bool surface, bool lights) {
+    for (size_t stage = 0; stage < 4; ++stage) {
+        if (!b.t[stage] || b.t[stage]->sharp_name.empty()) continue;
+        auto& e = const_cast<Device::CachedTexture&>(*b.t[stage]);  // (the cache's own, which only lends them as const)
+        const bool picture = stage == 0 || (stage == 1 && b.t[0] && b.levels[0] == 1);
+        if (!picture || lights) {
+            d.packs.keep_plain(e.sharp_name, lights ? "for shadows" : "over another");
+            e.sharp_name.clear();
+            if (e.pack_replaced || !e.pack_waiting.empty()) e.pack_generation = ~uint64_t{0};  // (made again from the game's at its next draw)
+        } else if (surface && !e.pack_replaced && (e.pack_waiting.empty() || !d.packs.has(e.pack_waiting))) {
+            gfx::TextureShape shape;
+            std::string why;
+            if (gfx::texture_shape(e.sharp_format, e.sharp_size, &shape, &why) && shape.bytes == e.texels.size() &&
+                d.packs.sharpen(e.sharp_name, shape, e.texels.data(), cmd.samplers[stage].u == gfx::Address::Wrap, cmd.samplers[stage].v == gfx::Address::Wrap))
+                e.pack_waiting = e.sharp_name;
+            else e.sharp_name.clear();
+        }
+    }
+}
+
 // The draw's pixel shader set to the setup's with a look (nv2a::ShadowLook).
 void set_shadow_shader(Device& d, gfx::nv2a::ShadowLook look, gfx::DrawCmd& cmd, gfx::nv2a::CombinerSetup& cs) {
     cs.shadow = look;
@@ -4858,6 +5154,70 @@ void prepare_shadow_shaders(Device& d) {
         set_shadow_shader(d, look, cmd, cs);
         d.renderer->prepare(cmd);
     }
+}
+
+// How far past the picture's edges, in its widths, a floor projection's
+// shader can still draw something; negative where that isn't known. A softened
+// shadow's drops every pixel past its blur and half its footprint (soft_shadow:
+// at most 0.1). The others take the texture's empty border there, and the
+// alpha test drops what has none; the filter takes in half a texel of the
+// picture, but may reach further into a smaller level, or along a slope with
+// anisotropic filtering. A clamped picture goes on past its edges with its
+// outermost texels: the same as the border where those are known to be empty
+// (stays_inside; the 640x480 pictures of webs and curtains, 0x5DA50).
+float picture_reach(const gfx::DrawCmd& cmd, const gfx::nv2a::CombinerSetup& cs, const StageBinding& b, uint32_t anisotropy) {
+    if (!cmd.floor_projection || cs.texture_dims[0] != 2) return -1;
+    if (cs.shadow == gfx::nv2a::kShadowSoft) return cmd.fs_uniforms[gfx::nv2a::kFsAlphaRef * 4 + 2] + 0.11f;
+    const gfx::SamplerDesc& s = cmd.samplers[0];
+    // The colour is r0's, t0 * v0 from the only combiner; its alpha the alpha of both.
+    const bool plain = (cs.combiner_count & 0xFF) == 1 && cs.alpha_outputs[0] == 0xC0 && cs.final_abcd == 0xC && cs.final_efgh == 0x1C80 && cs.alpha_func == 0x204;
+    const bool bordered = s.u == gfx::Address::Border && s.v == gfx::Address::Border && s.border == 0;
+    const bool clamped = s.u == gfx::Address::Clamp && s.v == gfx::Address::Clamp && b.t[0] && b.t[0]->empty_edges;
+    return plain && (bordered || clamped) && !s.mipmaps && anisotropy <= 1 && b.t[0] && std::min(b.t[0]->width, b.t[0]->height) >= 16 ? 0.05f : -1;
+}
+
+// Whether triangles with these positions (four floats each) stay two texels
+// and more within a target of this size, before the eye: what is inside a
+// triangle lies between its corners, and the GPU's rounding is far less.
+// `m`: the program's position matrix, x, y, z and w its rows; `scale` and
+// `offset`: the viewport's, which take x / w and y / w to the target's texels.
+bool stays_inside(const float* m, const float* scale, const float* offset, const Floats& positions, uint32_t count, uint32_t width, uint32_t height) {
+    if (positions.size() < size_t(count) * 4) return false;
+    for (uint32_t i = 0; i < count; ++i) {
+        const float* p = &positions[size_t(i) * 4];
+        const auto row = [&](size_t r) { return p[0] * m[r] + p[1] * m[r + 1] + p[2] * m[r + 2] + p[3] * m[r + 3]; };
+        const float w = row(12), x = row(0) / w * scale[0] + offset[0], y = row(4) / w * scale[1] + offset[1];
+        if (!(w > 1e-3f && x >= 2 && y >= 2 && x <= float(width) - 2 && y <= float(height) - 2)) return false;
+    }
+    return true;
+}
+
+// A floor projection's triangles that its picture can't touch, left out
+// (floor_cut.hpp): `cmd` gets the others' indices, which are good until the
+// next. False: none are left.
+bool cut_floor(const Device& d, gfx::DrawCmd& cmd, const Vertices& v, const Translated& tr) {
+    constexpr uint32_t kFloat3 = 0x32;
+    if (cmd.primitive != gfx::Primitive::Triangles || cmd.indices || cmd.indices_u16 || !v.run || !v.positions || v.position_format != kFloat3 ||
+        v.count < 3 || v.count > 0xFFFF || !tr.picture_at || *tr.picture_at < 0 || cmd.vs_uniforms_before)
+        return true;
+    const float reach = picture_reach(cmd, tr.cs, tr.binding, d.config.settings ? d.config.settings->anisotropy : 1);
+    if (reach < 0) return true;
+    Device::VertexRun& r = *v.run;
+    const uint64_t seen = r.whole ? r.whole->seen : 0;
+    if (!r.floor || r.floor_seen != seen) {
+        if (!r.floor) r.floor = std::make_unique<floor_cut::Floor>();
+        floor_cut::take_floor(v.positions, v.position_stride, v.count, *r.floor);
+        r.floor_seen = seen;
+    }
+    // (A linear texture's coordinates are in texels, which the shader scales.)
+    float matrix[16];
+    std::copy_n(cmd.vs_uniforms + size_t(*tr.picture_at) * 4, 16, matrix);
+    for (size_t k = 0; k < 4; ++k) matrix[k] *= tr.binding.scale[0][0], matrix[4 + k] *= tr.binding.scale[0][1];
+    thread_local std::vector<uint16_t> t_left;
+    floor_cut::touched(*r.floor, matrix, reach, t_left);
+    if (t_left.size() == size_t(r.floor->count) * 3) return true;
+    cmd.indices_u16 = t_left.data(), cmd.index_count = uint32_t(t_left.size()), cmd.base_vertex = 0;
+    return !t_left.empty();
 }
 
 // QILIN_FLOOR_PROJECTIONS=solid, nodepth, off, or some of them with commas:
@@ -4966,7 +5326,8 @@ void translate_state(rt::Context& c, Device& d, const char* fn, uint32_t prim, c
             if (!prog) unmodelled(fn, "a vertex program that doesn't decode (" + error + ")");
         }
     }
-    if (prog && !passthrough) d.position_matrix[vs_key] = position_matrix_of(*prog), d.camera_matrix[vs_key] = camera_matrix_of(*prog);
+    if (prog && !passthrough) d.position_matrix[vs_key] = position_matrix_of(*prog), d.camera_matrix[vs_key] = camera_matrix_of(*prog),
+                                 d.picture_matrix[vs_key] = picture_matrix_of(*prog);
     auto& vs_code = shader_code(d, vs_key);
     if (vs_code.empty()) {
         try {
@@ -5160,6 +5521,7 @@ void translate_state(rt::Context& c, Device& d, const char* fn, uint32_t prim, c
     o.passthrough = passthrough, o.fixed_function = fixed_function;
     o.position_at = passthrough ? nullptr : find_kept(d, d.position_matrix, vs_key);
     o.camera_at = passthrough ? nullptr : find_kept(d, d.camera_matrix, vs_key);
+    o.picture_at = passthrough ? nullptr : find_kept(d, d.picture_matrix, vs_key);
     cmd.fs_uniforms_id = next_uniforms_id();
 }
 
@@ -5277,6 +5639,12 @@ void compare_translations(const Device& d, const char* fn, StateCache& sc, const
                      (unsigned long long)(sc.hits + sc.misses), d.swaps, fn, what.c_str());
 }
 
+// Whether QILIN_FSR3_TRACE or QILIN_EFFECTS_TRACE asks for the scene's lines.
+bool scene_trace() {
+    static const bool on = std::getenv("QILIN_FSR3_TRACE") || std::getenv("QILIN_EFFECTS_TRACE");
+    return on;
+}
+
 // The projection most of this frame's 3D draws used so far, or null.
 const Device::Scene::Seen* scene_camera(const Device& d) {
     const Device::Scene::Seen* most = nullptr;
@@ -5284,6 +5652,11 @@ const Device::Scene::Seen* scene_camera(const Device& d) {
         if (!most || seen.draws > most->draws) most = &seen;
     return most;
 }
+
+// This frame's scene is FSR 3's: it is on, or was as the frame began and the
+// renderer draws it small. Without its end told, the HUD of the frame after
+// FSR 3 was turned off went into the small picture and was enlarged with it.
+bool fsr3_here(const Device& d) { return d.picture.fsr3 || d.scene.fsr3; }
 
 // The picture's effects on the 3D scene (Renderer::scene_effects) are on.
 bool effects_on(const Device& d) { return !d.scene.book && (d.picture.occlusion > 0 || d.picture.glow > 0); }
@@ -5301,46 +5674,102 @@ void count_mixed(Device& d) {
 // nothing see-through came before that).
 void draw_scene_effects(Device& d, bool ended) {
     if (d.scene.book) return;
-    const Device::Scene::Seen* camera = scene_camera(d);
+    // The lens is that of what the depth is of: a mirror's room, turned over,
+    // has as many draws as the room after it and another depth, and the two
+    // took turns by a draw or two (the freezer, darker for single frames).
+    const Device::Scene::Seen* camera = scene_motion::most_since_clear(d.scene.cameras);
+    if (!camera) camera = scene_camera(d);
     if (!camera) return;
+    // A page that look_for_book doesn't know: in a wide frame its 4:3
+    // viewport tells it from a room.
+    if (!scene_motion::shows_room(float(camera->view.w) / d.scene.width, float(camera->view.h) / d.scene.height, d.aspect)) return;
     gfx::Renderer::SceneEffects e;
     e.occlusion = !d.scene.occluded && scene_motion::pinhole(camera->screen, &e.across, &e.down, &e.middle_x, &e.middle_y, &e.a, &e.b);
     e.glow = ended;
     e.view = camera->view;
     d.scene.occluded = true;
+    // The projection the lens is from, and the frame's others.
+    static const bool trace = std::getenv("QILIN_EFFECTS_TRACE") != nullptr;
+    if (trace) {
+        std::string line = strf("qilin: effects frame %u:%s%s", d.swaps, e.occlusion ? " occlusion" : "", e.glow ? " glow" : "");
+        for (const auto& [key, seen] : d.scene.cameras) {
+            float across = 0, down = 0, x = 0, y = 0, a = 0, b = 0;
+            const bool lens = scene_motion::pinhole(seen.screen, &across, &down, &x, &y, &a, &b);
+            line += strf("; %s%u draws, %u since the depth was cleared, view %d,%d %ux%u", &seen == camera ? "used: " : "", seen.draws, seen.draws - seen.earlier, seen.view.x, seen.view.y, seen.view.w, seen.view.h);
+            if (lens) line += strf(", lens %.2f %.2f, depth %.7g / (z - %.9g)", double(across), double(down), double(b), double(a));
+        }
+        std::fprintf(stderr, "%s\n", line.c_str());
+    }
     d.renderer->scene_effects(e);
+}
+
+void end_scene(Device& d);
+// The game's pictures of the frame taken as the scene ended, taken again once
+// the effects and FSR 3 are done with it. The book that opens on a room has
+// each frame's on its page, and the slime and the closing book the last
+// frame's: without the glow, and with FSR 3 the smaller scene stretched, the
+// room changed as they came and went.
+void copy_again(Device& d) {
+    for (const Device::Scene::Copy& k : std::exchange(d.scene.copies, {})) d.renderer->copy_frame_to_target(d.renderer->back_index(), k.target, k.regions);
 }
 
 // The depth is cleared within the scene: a room with a mirror (a floor of
 // ice, a wet one) is drawn turned over first, then, after a clear, as it is,
-// and each has an occlusion of its own.
-void new_depth(rt::Context& c, Device& d) {
-    if (!d.scene.drawn || d.scene.ended || d.picture.occlusion <= 0) return;
+// and each has an occlusion of its own. Where the colour goes too (`wiped`) a
+// page is put over the room: the scene ended there if the page has its
+// picture, else nothing of what was drawn is in the frame. The page has no
+// effects: the glow made the paper of the book white all over.
+void new_depth(rt::Context& c, Device& d, bool wiped) {
+    if (!d.scene.drawn || d.scene.ended || (!fsr3_here(d) && d.picture.occlusion <= 0 && !(wiped && d.picture.glow > 0))) return;
     const uint32_t target = ld(c, g_device_storage + host::device_offset(kDevRenderTarget));
     if (std::find(d.frame_buffers.begin(), d.frame_buffers.end(), target) == d.frame_buffers.end()) return;
-    if (!d.scene.occluded) draw_scene_effects(d, false);
+    if (wiped && !d.scene.copies.empty()) {
+        end_scene(d);
+        copy_again(d);
+        d.joinable = {};
+        return;
+    }
+    if (wiped) d.scene.cameras.clear(), d.joinable = {}, d.scene.book = true;  // (joinable points into them)
+    else if (d.picture.occlusion > 0 && !d.scene.occluded) draw_scene_effects(d, false);
     d.scene.occluded = false;
+    for (auto& [key, seen] : d.scene.cameras) seen.earlier = seen.draws;
+    d.scene.moved_earlier = d.scene.moved;
     count_mixed(d);
 }
 
 // FSR 3's scene ends (Renderer::end_scene): with the reprojection and the
 // lens, from the projection most of this frame's 3D draws used and last frame's.
 void end_fsr3_scene(Device& d) {
-    const Device::Scene::Seen* now = scene_camera(d);
+    const Device::Scene::Seen* now = scene_motion::camera_of_picture(d.scene.cameras);
     scene_motion::Camera cam;
     if (now && d.scene.had) cam = scene_motion::find_camera(d.scene.before, now->screen, now->clip, d.scene.width, d.scene.height);
+    // The projections have the lens alone: a cut from one view to another
+    // with the same lens is the game's camera's, which the draws' rows hold.
+    if (now && cam.found && now->eye[15] != 0 && d.scene.eye_before[15] != 0) {
+        float across = 0, down = 0, x = 0, y = 0, a = 0, b = 0;
+        cam.cut = cam.cut || (scene_motion::pinhole(now->screen, &across, &down, &x, &y, &a, &b) &&
+                              scene_motion::view_cut(d.scene.eye_before, now->eye, double(across), double(down), double(d.scene.width)));
+    }
     d.scene.had = now != nullptr;
-    if (now) d.scene.before = now->screen;
+    if (now) d.scene.before = now->screen, d.scene.eye_before = now->eye;
     gfx::Renderer::SceneEnd e;
     e.camera = cam.found;
     e.cut = cam.cut;
     std::copy(cam.reproject.begin(), cam.reproject.end(), e.reproject);
     e.fov_y = cam.fov_y, e.near_plane = cam.near_plane, e.far_plane = cam.far_plane;
+    e.after_clear = now && (now->draws - now->earlier) * 4 >= now->draws;
     static const bool trace = std::getenv("QILIN_FSR3_TRACE") != nullptr;
-    if (trace)
-        std::fprintf(stderr, "qilin: FSR 3 frame %u: %zu camera matrices, the most drawn %u times%s%s; fov %.1f, planes %.2f to %.0f; %u draws moved on their own\n",
-                     d.swaps, d.scene.cameras.size(), now ? now->draws : 0u, cam.found ? "" : ", no motion", cam.cut ? ", a cut" : "",
-                     double(cam.fov_y) * 57.29578, double(cam.near_plane), double(cam.far_plane), d.scene.moved);
+    if (trace) {
+        std::string line = strf("qilin: FSR 3 frame %u: %zu camera matrices, the most drawn %u times%s%s; fov %.1f, planes %.2f to %.0f; %u draws moved on their own, %u of them before the depth was cleared",
+                                d.swaps, d.scene.cameras.size(), now ? now->draws : 0u, cam.found ? "" : ", no motion", cam.cut ? ", a cut" : "",
+                                double(cam.fov_y) * 57.29578, double(cam.near_plane), double(cam.far_plane), d.scene.moved, d.scene.moved_earlier);
+        for (const auto& [key, seen] : d.scene.cameras) {
+            float across = 0, down = 0, x = 0, y = 0, a = 0, b = 0;
+            line += strf("; %s%u draws, %u since the depth was cleared", &seen == now ? "used: " : "", seen.draws, seen.draws - seen.earlier);
+            if (scene_motion::pinhole(seen.screen, &across, &down, &x, &y, &a, &b)) line += strf(", lens %.2f %.2f, depth %.7g / (z - %.9g)", double(across), double(down), double(b), double(a));
+        }
+        std::fprintf(stderr, "%s\n", line.c_str());
+    }
     d.renderer->end_scene(e);
 }
 
@@ -5353,21 +5782,24 @@ void end_scene(Device& d) {
             std::fprintf(stderr, "qilin: effects frame %u: %u solid draws, %u more after the first see-through one\n", d.swaps, d.scene.solid[0], d.scene.solid[1]);
         draw_scene_effects(d, true);
     }
-    if (d.picture.fsr3) end_fsr3_scene(d);
+    if (fsr3_here(d)) end_fsr3_scene(d);
 }
 
 // At a Swap: the scene ended if the HUD didn't end it.
 void next_scene(Device& d) {
-    if ((d.picture.fsr3 || effects_on(d)) && d.scene.drawn && !d.scene.ended) end_scene(d);
-    if (!d.scene.drawn || !d.picture.fsr3) d.scene.had = false;
+    if ((fsr3_here(d) || effects_on(d)) && d.scene.drawn && !d.scene.ended) end_scene(d);
+    if (!d.scene.drawn || !fsr3_here(d)) d.scene.had = false;
     d.scene.cameras.clear();
     d.scene.occurrences.clear();
-    d.scene.moved = 0;
+    d.scene.moved = d.scene.moved_earlier = 0;
+    if (const uint32_t late = std::exchange(d.scene.late, 0))  // (what a scene ended too early leaves out)
+        std::fprintf(stderr, "qilin: scene of frame %u: %u 3D draws after its end\n", d.swaps, late);
     if (d.swaps >= d.scene.swept + 600) {  // the draws not seen lately forgotten
         d.scene.swept = d.swaps;
         std::erase_if(d.scene.objects, [&](const auto& e) { return e.second.swap + 2 < d.swaps; });
     }
-    d.scene.drawn = d.scene.ended = d.scene.occluded = false;
+    d.scene.drawn = d.scene.ended = d.scene.occluded = d.scene.book = false;  // (look_for_book says the last again)
+    d.scene.copies.clear();
     count_mixed(d);
     d.scene.mixed = std::exchange(d.scene.mixed_now, false);
 }
@@ -5433,7 +5865,7 @@ constexpr uint32_t kJoinedMost = 64;
 // game reads back of a draw, the device's flags, is as after any.
 bool draws_nothing(const Device& d) {
     static const bool asked = std::getenv("QILIN_NO_DRAW") != nullptr;
-    return asked || (host::self_playing() && d.config.dump_dir.empty());
+    return asked || (host::self_playing() && d.config.dump_dir.empty() && !flash_dir());
 }
 // A draw left out: true, and the device's flags as issue_draw leaves them.
 bool left_out(rt::Context& c, Device& d) {
@@ -5631,31 +6063,47 @@ void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertic
     // The pause menu's picture is grabbed for a page of the book, which is 4:3
     // whatever the screen's shape: there the game's own layout has its shape
     // already, and squeezed for the screen its words were half as wide.
-    const bool squeeze_hud = hs && hs->hud != platform::Settings::Hud::Stretched && d.aspect > 4.0f / 3.0f + 1e-3f && !(flat && on_pause_page(c));
+    const bool on_page = flat && on_pause_page(c);
+    const bool squeeze_hud = hud_squeeze(d) != 1 && !on_page;
     const bool custom_hud = hs && hs->hud_placement == platform::Settings::HudPlacement::Custom;
     hud::Offset hud_offset;
     float corner_size = 1;  // hud_size, for a corner's piece
-    if (flat && (squeeze_hud || custom_hud)) {
+    // The pieces are noted where nothing is moved too (4:3, stretched, the
+    // pause menu's page): the first frame after a change of the settings had
+    // none to go by, and each letter and each part of a corner went its own way.
+    // Once the page is gone its own are no guide to the HUD's.
+    if (squeeze_hud && !custom_hud && std::exchange(d.flat_of_page, false)) d.flat_before.clear(), d.flat_now.clear();
+    if (flat && hs) {
         const uint32_t target = ld(c, dev + host::device_offset(kDevRenderTarget));
         const bool frame_buffer = std::find(d.frame_buffers.begin(), d.frame_buffers.end(), target) != d.frame_buffers.end();
         const float w = float(target_w);
         if (frame_buffer && ld(c, dev + host::device_offset(kDevViewport)) == 0 && ld(c, dev + host::device_offset(kDevViewport) + 8) == target_w && flat_x1 - flat_x0 < 0.9f * w) {
             const hud::Rect piece = {flat_x0, flat_x1, flat_y0, flat_y1};
             d.flat_now.push_back(piece);
-            // (The pause menu's title reaches the clock beside it, which went to the middle with it as it flew off.)
-            const bool in_play = d.hud_paused && hud::one_of(piece, d.flat_in_play, w);
-            const hud::Rect line = in_play ? hud::line_of(piece, {d.flat_in_play}, w) : hud::line_of(piece, {d.flat_before, d.flat_now}, w);
-            const int side = hs->hud == platform::Settings::Hud::Middle ? 0 : hud::side_of(line[0], line[1], w);
-            const float k = squeeze_hud ? (4.0f / 3.0f) / d.aspect : 1.0f;
-            float about = side < 0 ? 0.0f : side > 0 ? w : w * 0.5f;
-            hud::Placement p;
-            const float size = float(hs->hud_size) / 100.0f;
-            if (custom_hud && hud::corner_placement(line, in_play ? d.flat_in_play : d.flat_before, w, float(target_h), k * size, hs->hud_inset_x,
-                                                    hs->hud_inset_y, &p, size))
-                about = p.about, hud_offset = p.offset, corner_size = size;
-            vsu[gfx::nv2a::kVsPixels * 4 + 1] = k * corner_size;
-            vsu[gfx::nv2a::kVsPixels * 4 + 2] = about;
+            d.flat_of_page |= on_page && !custom_hud;
+            if (squeeze_hud || custom_hud) {
+                // (The pause menu's title reaches the clock beside it, which went to the middle with it as it flew off.)
+                const bool in_play = d.hud_paused && hud::one_of(piece, d.flat_in_play, w);
+                const hud::Rect line = in_play ? hud::line_of(piece, {d.flat_in_play}, w) : hud::line_of(piece, {d.flat_before, d.flat_now}, w);
+                const int side = hs->hud == platform::Settings::Hud::Middle ? 0 : hud::side_of(line[0], line[1], w);
+                const float k = squeeze_hud ? hud_squeeze(d) : 1.0f;
+                float about = side < 0 ? 0.0f : side > 0 ? w : w * 0.5f;
+                hud::Placement p;
+                const float size = float(hs->hud_size) / 100.0f;
+                if (custom_hud && hud::corner_placement(line, in_play ? d.flat_in_play : d.flat_before, w, float(target_h), k * size, hs->hud_inset_x,
+                                                        hs->hud_inset_y, &p, size))
+                    about = p.about, hud_offset = p.offset, corner_size = size;
+                vsu[gfx::nv2a::kVsPixels * 4 + 1] = k * corner_size;
+                vsu[gfx::nv2a::kVsPixels * 4 + 2] = about;
+            }
         }
+    }
+    // The bat over the button to press is a model at a place in the frame's
+    // pixels: left where it was it was beside its button, and as wide as the
+    // picture. The buttons are a line across the middle and so go about it.
+    if (!flat && drawing_screen_model()) {
+        vsu[gfx::nv2a::kVsPixels * 4 + 1] = bat_squeeze(c, d);
+        vsu[gfx::nv2a::kVsPixels * 4 + 2] = float(target_w) * 0.5f;
     }
     if (flat && hs && hs->show_sounds && ld(c, dev + host::device_offset(kDevViewport)) == 0 && ld(c, dev + host::device_offset(kDevViewport) + 8) == target_w &&
         flat_x1 - flat_x0 < 0.9f * float(target_w) && std::ranges::find(d.frame_buffers, ld(c, dev + host::device_offset(kDevRenderTarget))) != d.frame_buffers.end()) {
@@ -5723,7 +6171,7 @@ void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertic
     cmd.indices = nullptr, cmd.indices_u16 = nullptr, cmd.index_count = 0, cmd.base_vertex = 0;
     if (raw.at) cmd.indices_u16 = raw.at, cmd.index_count = raw.count, cmd.base_vertex = raw.base_vertex;
     else if (indexed) cmd.indices = seq.data(), cmd.index_count = uint32_t(seq.size());
-    cmd.vs_uniforms = vsu, cmd.vs_uniforms_before = nullptr;
+    cmd.vs_uniforms = vsu, cmd.vs_uniforms_before = nullptr, cmd.after_scene = false;
     cmd.vs_uniforms_id = name_vertex_uniforms(d, fixed_function);
     cmd.fs_uniforms = tr.fsu.data();
     if (trace_draws(d)) {
@@ -5814,10 +6262,10 @@ void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertic
     uint32_t *camera_draws = nullptr, *solid_draws = nullptr;  // the scene's counts this draw is in, for the fans that join it
     // The 3D scene (FSR 3's, and the optional effects'): the 3D draws into
     // the back buffer (depth tested, not flat), each program's camera matrix
-    // counted (with the screen's), until the first draw after them that's
-    // flat or isn't depth tested (the HUD, which the game draws depth tested
-    // but flat) ends it.
-    if ((d.picture.fsr3 || effects_on(d)) && !d.scene.ended &&
+    // counted (with the screen's), until the HUD's first draw after them
+    // ends it (scene_motion::ends_scene).
+    if (!d.scene.drawn && !d.scene.ended && (d.picture.occlusion > 0 || d.picture.glow > 0)) look_for_book(c, d);
+    if ((fsr3_here(d) || effects_on(d)) && !d.scene.ended &&
         std::find(d.frame_buffers.begin(), d.frame_buffers.end(), ld(c, dev + host::device_offset(kDevRenderTarget))) != d.frame_buffers.end()) {
         if (!flat && !passthrough && cmd.depth_test) {
             if (const int* at = tr.camera_at; at && *at >= 0) {
@@ -5834,9 +6282,13 @@ void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertic
                     for (int k = 0; k < 16; ++k) seen.clip[size_t(k)] = m[k];
                     seen.screen = scene_motion::screen_matrix(m, &vsu[58 * 4], &vsu[59 * 4], depth_scale);
                     seen.view = cmd.scissor;
+                    if (fsr3_here(d) && !host::japan_layout()) {
+                        const rt::Mem memory = mem(c);
+                        if (const host::ScreenPlaces places(memory); places.known()) seen.eye = places.view();
+                    }
                 }
             }
-            if (const int* at = tr.camera_at; at && *at >= 0 && d.picture.fsr3) {
+            if (const int* at = tr.camera_at; at && *at >= 0 && fsr3_here(d)) {
                 // Moved on its own: a uniform it reads differs from last
                 // frame's at the same draw, other than the camera's and the screen's.
                 uint64_t id = 0xcbf29ce484222325ull;
@@ -5898,14 +6350,30 @@ void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertic
             d.scene.solid[d.scene.smoke] += cmd.depth_write;
             if (cmd.depth_write) solid_draws = &d.scene.solid[d.scene.smoke];
             d.scene.drawn = true;
-        } else if (d.scene.drawn && (flat || !cmd.depth_test)) {
+        } else if (const auto darkens = [&] {  // (nothing of its own, what is there times a picture drawn by the game)
+                       return cmd.blend && cmd.src_color == gfx::BlendFactor::Zero && cmd.dst_color == gfx::BlendFactor::SrcColor && !cmd.depth_test && cmd.textures[0] &&
+                              std::ranges::any_of(d.targets, [&](const auto& t) { return t.second.texture.id == cmd.textures[0]; });
+                   };
+                   d.scene.drawn && scene_motion::ends_scene(flat, passthrough, cmd.depth_test, cmd.stencil_test, cs.texture_modes, darkens())) {
+            if (scene_trace())  // (what ends it too early is found by this)
+                std::fprintf(stderr, "qilin: scene of frame %u: ended after %u solid draws by one of type %u with %u vertices: flat %d, on the screen %d, depth tested %d written %d, blended %d, colour mask %X, modes %X\n",
+                             d.swaps, d.scene.solid[0] + d.scene.solid[1], prim, v.count, flat, passthrough, cmd.depth_test, cmd.depth_write, cmd.blend, cmd.write_mask, cs.texture_modes);
             end_scene(d);
+            copy_again(d);
         }
-    } else if (d.picture.fsr3 && d.scene.ended && cmd.floor_projection &&
+        d.scene.copies.clear();  // (one with more of the room drawn after it is of the room so far: a thing seen through)
+    } else if ((fsr3_here(d) || scene_trace()) && d.scene.ended && !flat && !passthrough && cmd.depth_test &&
                std::find(d.frame_buffers.begin(), d.frame_buffers.end(), ld(c, dev + host::device_offset(kDevRenderTarget))) != d.frame_buffers.end()) {
-        // The depth it's tested against is the scene's, at the render size and jittered: it lands in the wrong places.
-        if (static bool said = false; !std::exchange(said, true))
+        // Upscaling, it's tested against the scene's depth enlarged.
+        cmd.after_scene = fsr3_here(d);
+        d.scene.late += scene_trace();
+        // (A floor drawn again lies on one drawn at the render size and jittered.)
+        if (static bool said = false; fsr3_here(d) && cmd.floor_projection && !std::exchange(said, true))
             std::fprintf(stderr, "qilin: FSR 3: a shadow drawn after the scene ended (swap %u): it can flicker or be cut off with FSR 3 on\n", d.swaps);
+    }
+    if (d.packs.sharpening()) {
+        // (target_scale: into a silhouette's image. A room drawn into a page's picture shows its surfaces as ever.)
+        note_texture_uses(d, tr.binding, cmd, !flat && !passthrough && cmd.depth_test && cmd.depth_write, cmd.floor_projection || d.target_scale != 0);
     }
     const bool character_shadow = is_character_shadow(cmd, cs);
     if (character_shadow) note_shadow_draw(d, cmd, cs);
@@ -5917,7 +6385,8 @@ void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertic
             set_shadow_shader(d, gfx::nv2a::kFlatSmooth, smooth, setup);
             d.renderer->draw(smooth);
         } else if (!cmd.floor_projection || floor_projections_shown().empty()) {
-            d.renderer->draw(cmd);
+            // (Whole in a trace, whose lines count them.)
+            if (!cmd.floor_projection || trace_draws(d) || cut_floor(d, cmd, v, tr)) d.renderer->draw(cmd);
         } else {
             gfx::DrawCmd shown = cmd;  // (the translation's stays as it is)
             if (show_floor_projection(shown)) d.renderer->draw(shown);
@@ -5928,12 +6397,19 @@ void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertic
         // them (FSR 3: small spots of its picture differed). What the effects
         // count, a fan that joins counts too.
         static const bool apart = std::getenv("QILIN_NO_JOINED_DRAWS") != nullptr || std::getenv("QILIN_NO_VERTEX_CACHE") != nullptr;
-        if (prim == 7 && !apart && d.renderer->extends() && !flat && !passthrough && !fixed_function && !character_shadow && !cmd.floor_projection && !d.picture.fsr3 &&
+        if (prim == 7 && !apart && d.renderer->extends() && !flat && !passthrough && !fixed_function && !character_shadow && !cmd.floor_projection && !fsr3_here(d) &&
             !trace_draws(d) && !check_state_cache() && std::ranges::none_of(tr.binding.t, [](const auto* t) { return t && t->palettized; }))
             d.joinable = {true, d.swaps, d.memory_epoch, d.attribute_writes, d.track.gen, d.vertex_epoch, v.constant, joinable_words(c), camera_draws, solid_draws};
         if (cmd.write_mask && !d.targets.empty()) {
             const uint32_t data = ld(c, ld(c, dev + host::device_offset(kDevRenderTarget)) + 4);
-            if (auto target = d.targets.find(data); target != d.targets.end()) target->second.guest_current = false;
+            if (auto target = d.targets.find(data); target != d.targets.end()) {
+                target->second.guest_current = false;
+                if (!d.scene.copies.empty()) std::erase_if(d.scene.copies, [&](const auto& k) { return k.target == target->second.texture.id; });
+                // (Only the fixed-function draws the pictures of webs and curtains are made of: no fan joins those.)
+                bool& empty = target->second.texture.empty_edges;
+                empty = empty && fixed_function && !flat && prim >= 5 && tr.position_at && *tr.position_at >= 0 && !in_arena && !(v.constant & 1) &&
+                        stays_inside(&vsu[size_t(*tr.position_at) * 4], &vsu[58 * 4], &vsu[59 * 4], v.attr[0], v.count, target_w, target_h);
+            }
         }
     }
     t_spare_vertices = std::move(v);
@@ -7135,19 +7611,22 @@ void shutdown_d3d() {
         g_capture.log = nullptr;
         std::fprintf(stderr, "qilin: unfinished capture files remain in %s\n", host::log_path(g_capture.dir).c_str());
     }
-    if (const std::string long_ones = std::exchange(g_long_frames, {}).text(); !long_ones.empty()) std::printf("qilin_run: %s\n", long_ones.c_str());
+    if (const std::string long_ones = std::exchange(g_long_frames, {}).text(); !long_ones.empty())
+        std::printf("qilin_run: %s%s\n", long_ones.c_str(),
+                    host::clock::is_virtual() ? " (in virtual time, where files are read and unpacked on the game's thread as on the console: a player's run has other ones)" : "");
     // Menu is destroyed before its renderer; the renderer joins its worker,
     // waits for the GPU, then finalises caches and releases GPU resources.
 }
 
 void shutdown_player(int exit_code) {
+    host::sched::run_ends();
     if (platform::Input* input = config_storage().input) input->stop_rumble();
     shutdown_dsound();  // the mixer joined and a --dump-audio file finished, before the sound device goes
     // The files the game wrote, closed (kernel_io.cpp's Closer): before the
     // graphics driver's tear-down, which can take the process with it.
     finish_file_work();
     // (Dumped frames still to be written may take longer than the watch.)
-    if (g_device) begin_leaving(exit_code, config_storage().dump_dir.empty());
+    if (g_device) begin_leaving(exit_code, config_storage().dump_dir.empty() && !flash_dir());
     shutdown_d3d();     // before the window and the controllers
 }
 

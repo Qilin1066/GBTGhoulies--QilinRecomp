@@ -12,6 +12,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "window_place.hpp"
@@ -95,6 +96,8 @@ public:
     // True once if a full-screen window's picture didn't reach the screen
     // (window_sight.hpp): its swapchain is to be made anew, borderless for certain.
     bool take_unseen() { return sight_.take_remake(); }
+    // The system said since the last call that it is short of memory.
+    bool take_low_memory() { return std::exchange(low_memory_, false); }
     // `on_held` is told (inside pump, on its thread) when the system keeps
     // that thread from returning, true, and when it's over, false: a drag of
     // the window's frame on Windows, the app out of the front on Android.
@@ -124,6 +127,7 @@ private:
     Window() = default;
     ::SDL_Window* window_ = nullptr;
     bool quit_ = false;
+    bool low_memory_ = false;  // (take_low_memory)
     bool keep_pointer_ = false;
     bool sleep_allowed_ = false;
     uint32_t screens_changed_ = 0;

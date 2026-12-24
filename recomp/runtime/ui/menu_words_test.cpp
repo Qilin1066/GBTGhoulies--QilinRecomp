@@ -8,6 +8,8 @@
 #include <iterator>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 #include "imgui.h"
 #include "menu_scale.hpp"
@@ -77,9 +79,9 @@ void frame(float width, float height, uint32_t percent, bool list) {
             cell(0.26f, menu_imgui::T(pad_input_label(Control(c))), true);
         }
         for (const char* hold : {"Pressed", "Stays on", "Repeats", "While held"}) cell(0.2f, menu_imgui::T(hold), false);
+        const std::vector<const char*> pages = {"Controls", "Display", "Game", "Comfort", "Extras", "How to play", "Find"};
         float tabs = 0;
-        for (const char* tab : {"Controls", "Display", "Game", "Comfort", "How to play", "Find"})
-            tabs += ImGui::CalcTextSize(menu_imgui::T(tab)).x + 2 * ImGui::GetStyle().FramePadding.x + ImGui::GetStyle().ItemInnerSpacing.x;
+        for (const char* tab : pages) tabs += ImGui::CalcTextSize(menu_imgui::T(tab)).x + 2 * menu_imgui::tab_padding(pages, room) + 1.0f + ImGui::GetStyle().ItemInnerSpacing.x;
         if (tabs > room) too_wide("tabs", menu_imgui::T("Controls"), tabs - room);
         if (list) {  // --list: what a list's box shows only the beginning of, for whoever words them
             const float shown = room * 0.45f - ImGui::GetFrameHeight() - ImGui::GetStyle().FramePadding.x * 2;
@@ -182,6 +184,27 @@ void worked_with_keys() {
     CHECK(g.finding() == false && found("hud", false) == 1 && found("overscan", false) == 0 && found("daltonism", false) == 1);
     CHECK(found("shadows", false) == 1 && found("no such words", false) == 0 && found("", true) == 2 && found("hud", true) == 1);
     g.changed.clear();
+    // A list folded away in a section: found by its name, the setting after it still under the section's; and "Go there" opens it.
+    const auto listed = [&](const char* words) {
+        g.words_wanted = search_words(words), g.matches = 0, g.section = g.in_section = nullptr;
+        bool open = false, box = false;
+        ImGui::NewFrame();
+        ImGui::SetNextWindowSize(ImVec2(600, 400));
+        ImGui::Begin("one page", nullptr, ImGuiWindowFlags_NoDecoration);
+        menu_imgui::SeparatorText("Times and medals");
+        open = menu_imgui::FoldedList("Best times");
+        const char* const after = g.section;
+        menu_imgui::Checkbox("Medal in reach in challenges", &box);
+        ImGui::End();
+        ImGui::Render();
+        g.words_wanted.clear(), g.section_matches = false;
+        return std::pair{open, after && std::string_view(after) == "Times and medals"};
+    };
+    CHECK(listed("best times") == std::pair(false, true) && g.matches >= 1);
+    CHECK(listed("medal") == std::pair(false, true) && g.matches == 1);
+    CHECK(!listed("").first);
+    g.go_section = "Best times", g.go_item.clear();
+    CHECK(listed("").first && !g.focus_next && listed("").first);
     // A question asked from the page found: its buttons are there, whatever word was looked for.
     int answers = 0;
     g.words_wanted = search_words("hud");

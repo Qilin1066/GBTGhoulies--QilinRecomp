@@ -13,6 +13,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.util.Arrays;
 import java.util.List;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -34,6 +35,10 @@ final class Saves {
     // app from before it was kept takes the backup too.
     private static final String CONTROLS = "touch-layout.txt";
 
+    // What else the player has made, beside the settings: the goals reached, the scenes' best times, the runs,
+    // the settings' three profiles and the keys from before the mouse. Not counted either.
+    private static final String GOALS = "goals.txt", TIMES = "scene_times.txt", RUNS = "runs.txt";
+
     private Saves() {}
 
     static File dataFolder(Context context) {
@@ -41,6 +46,11 @@ final class Saves {
     }
 
     private static String settings(Context context) { return context.getString(R.string.qilin_game) + ".ini"; }
+
+    private static String[] extras(Context context) {
+        String game = context.getString(R.string.qilin_game);
+        return new String[] { GOALS, TIMES, RUNS, game + "-1.ini", game + "-2.ini", game + "-3.ini", game + "-before-mouse.ini" };
+    }
 
     static boolean any(Context context) { return new File(dataFolder(context), FOLDER).isDirectory(); }
 
@@ -54,7 +64,9 @@ final class Saves {
         return false;
     }
 
-    private static String[] names(Context context) { return new String[] { FOLDER, HEADER, AREA, settings(context) }; }
+    private static String[] names(Context context) {
+        return Stream.concat(Stream.of(FOLDER, HEADER, AREA, settings(context)), Stream.of(extras(context))).toArray(String[]::new);
+    }
 
     // A restore the app was ended in the middle of: what it had already replaced (kept in "replacing"
     // until it is through) goes back. Before a restore, a backup, and each start of the game, which
@@ -92,6 +104,12 @@ final class Saves {
                 Files.copy(controls, zip);
                 zip.closeEntry();
             }
+            for (String name : extras(context)) {
+                if (!Files.isRegularFile(data.resolve(name))) continue;
+                zip.putNextEntry(new ZipEntry(name));
+                Files.copy(data.resolve(name), zip);
+                zip.closeEntry();
+            }
             for (Path file : files) {
                 ZipEntry entry = new ZipEntry(data.relativize(file).toString());
                 entry.setTime(Files.getLastModifiedTime(file).toMillis());
@@ -127,8 +145,8 @@ final class Saves {
                     }
                     boolean save = name.startsWith(FOLDER + "/");
                     Path file = staged.resolve(name).normalize();
-                    boolean controls = name.equals(CONTROLS);
-                    if (entry.isDirectory() || !save && !controls && !name.equals(HEADER) && !name.equals(AREA) && !name.equals(settings(context)))
+                    boolean uncounted = name.equals(CONTROLS) || Arrays.asList(extras(context)).contains(name);
+                    if (entry.isDirectory() || !save && !uncounted && !name.equals(HEADER) && !name.equals(AREA) && !name.equals(settings(context)))
                         continue;
                     if (!file.startsWith(save ? staged.resolve(FOLDER) : staged))
                         throw new IOException(context.getString(R.string.not_a_backup));
@@ -140,7 +158,7 @@ final class Saves {
                         }
                     }
                     found |= save;
-                    if (!controls) ++had;
+                    if (!uncounted) ++had;
                 }
             } catch (ZipException | EOFException | IllegalArgumentException e) {
                 throw new IOException(context.getString(R.string.not_a_backup), e);

@@ -8,6 +8,7 @@
 // (time_ui.cpp), quick_transitions (game_fixes.cpp, loading.cpp).
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <cmath>
@@ -44,21 +45,27 @@ const platform::Settings& chosen() {
 // 0x4312C4, which the game sets to 1 as a scene starts and never changes. It
 // is set at each frame's start: game_speed while the player is in control
 // (the scene's mode has its byte at 0x30F144 set and nothing at 0x50E768
-// holds the characters, as the Reaper's countdown asks, 0xF2920) and no
-// message is up, and 1 in the cutscenes, whose sound goes at its own speed.
+// holds the characters, as the Reaper's countdown asks, 0xF2920), no message
+// is up and the game isn't paused, a scene is there (0x5493E0) and the game's
+// own error dialog isn't (0x4DE9AC); and 1 in the cutscenes (0x4E1C34), whose
+// sound goes at its own speed, and for the pause menu's book and the screens
+// between scenes, which move by this speed too and leave the scene's mode as
+// it was or 0. A cutscene has to be asked for by itself: the walk into a room
+// holds nobody, and in 18 rooms the scene's mode is one of play (2) by then.
 constexpr uint32_t kFrameStart = 0x33C80, kSpeed = 0x4312C4;
-constexpr uint32_t kSceneMode = 0x51248C, kModeInPlay = 0x30F144, kHeld = 0x50E768, kMessage = 0x4EE1EC;
+constexpr uint32_t kSceneMode = 0x51248C, kModeInPlay = 0x30F144, kHeld = 0x50E768, kMessage = 0x4EE1EC, kPauseMenu = 0x510CE8;
+constexpr uint32_t kLevelOn = 0x5493E0, kErrorDialog = 0x4DE9AC, kCutscene = 0x4E1C34;  // (what each means: docs/runtime.md)
 thread_local bool t_slowed = false;
 
-// Whether the player is in control, as above.
+// Whether the player is in control, as above; not whether a cutscene is on.
 bool in_play(const rt::Mem& m) {
-    return !rt::ld32(m, kHeld, 0) && !rt::ld32(m, kMessage, 0) && rt::ld8(m, kModeInPlay + rt::ld32(m, kSceneMode, 0), 0);
+    return !rt::ld32(m, kHeld, 0) && !rt::ld32(m, kMessage, 0) && !rt::ld32(m, kPauseMenu, 0) && rt::ld8(m, kModeInPlay + rt::ld32(m, kSceneMode, 0), 0);
 }
 
 void game_speed(const rt::Mem& m) {
     const uint32_t percent = chosen().game_speed;
     if (percent == 100 && !t_slowed) return;
-    t_slowed = in_play(m) && percent != 100;
+    t_slowed = percent != 100 && rt::ld32(m, kLevelOn, 0) && !rt::ld32(m, kErrorDialog, 0) && rt::ld32(m, kCutscene, 0) == ~0u && in_play(m);
     stf(m, kSpeed, t_slowed ? float(percent) / 100 : 1.0f);
 }
 
@@ -111,6 +118,7 @@ void aim_begin(const rt::Mem& m) {
 constexpr uint32_t kBringsRound = 0xAC, kTurnedByHand = 0xB0, kReversed = 0x5122D8, kBodyOf = 0x95C;
 constexpr auto kHandsOff = std::chrono::milliseconds(1500);  // for how long after a move it doesn't
 thread_local std::optional<clock::Clock::time_point> t_by_mouse;
+std::atomic<bool> g_by_keys{true};
 
 void mouse_turn(const rt::Context& c, const rt::Mem& m) {
     if (!mouse_turns_camera(chosen())) return;
@@ -138,6 +146,12 @@ void mouse_turn(const rt::Context& c, const rt::Mem& m) {
 // seconds at 0x433C14, set to 2 when it changes or is low (as 0x84E03 does
 // every frame of a button scene).
 constexpr uint32_t kHealthShown = 0x130710, kHealthTime = 0x433C14;
+// What the HUD shows waits in a list (0x1221B0 adds to it, its length is at
+// 0x511A10) for the next frame, which draws it before its own HUD (0x122230):
+// a message's first frame has the room's last heart over its page. The game's
+// own for the seconds the heart shows; kept on the screen it would be so at
+// every message.
+constexpr uint32_t kHudWaiting = 0x511A10;
 
 // 0x21120 takes the damage in eax off the health of esi (its actor at +8) and
 // returns it. The player is an actor of kind 2 at +0xCDC, or one with +0x93C
@@ -381,6 +395,7 @@ struct Beat {
     uint32_t scene = 0, beats = 0;
 };
 thread_local Beat t_beat;
+thread_local uint32_t t_scene = 0;  // for device_script.cpp's log
 
 bool awaits(const rt::Mem& m, uint32_t scene) {
     const uint32_t state = rt::ld32(m, scene + kState, 0);
@@ -436,11 +451,12 @@ bool red_flash(const rt::Mem& m, uint32_t name) {
 constexpr uint32_t kDrawHud = 0x132290, kHudOff = 4, kRoulette = 0x433BE8;
 
 // Marks over the ghouls (mark_ghouls), worked out where the game draws its
-// own things over the picture, and for as long as it would: a level going
-// (0x5493E0), no message up, no cutscene (0x4E1C34 is -1), no page of the
-// book (0x4DE9AC) and not hidden by a script; nor before the player is in
+// own things over the picture, and for as long as it would: a scene there
+// (0x5493E0), no message up, no cutscene (0x4E1C34 is -1), no error dialog
+// (0x4DE9AC) and not hidden by a script; nor before the player is in
 // control (in_play): a room's opening shot isn't a cutscene to the game, and
-// the marks stood over it, where the ghouls would be. The actors are a list from
+// the marks stood over it, where the ghouls would be; nor over the pause
+// menu's page. The actors are a list from
 // 0x511B38, each one's node 0x934 into it with the next at +4. Of an actor:
 // +0x197 not 0, not drawn; +0x124 its places in the eight lists of what is
 // drawn (0xC bytes each), all 0 while it is out of the picture: 0x3CAE0 puts it
@@ -449,9 +465,8 @@ constexpr uint32_t kDrawHud = 0x132290, kHudOff = 4, kRoulette = 0x433BE8;
 // health (+0x94, of +0x96 at most) and its height (+0x34 of the data at +8,
 // times +0x884). Its place is where 0x412A0 has it: at +8, or, held by
 // something, that point of its own at 0x50DD80 by the matrix at +0x2AC.
-constexpr uint32_t kLevelOn = 0x5493E0, kCutscene = 0x4E1C34, kBookPage = 0x4DE9AC, kActors = 0x511B38, kNode = 0x934;
+constexpr uint32_t kActors = 0x511B38, kNode = 0x934;
 constexpr uint32_t kHidden = 0x197, kDrawPlaces = 0x124, kDrawLists = 8, kBody = 0x95C, kHeldPoint = 0x50DD80;
-constexpr uint32_t kPauseMenu = 0x510CE8;
 // Where that is in the picture: screen_place.hpp.
 constexpr uint32_t kCamera = 0x5077A8;
 thread_local std::vector<GhoulMark> t_marks;
@@ -479,7 +494,7 @@ Point actor_place(const rt::Mem& m, uint32_t actor) {
 }
 
 bool marks_wanted(const rt::Mem& m) {
-    return !photo_mode_on() && rt::ld32(m, kLevelOn, 0) && in_play(m) && rt::ld32(m, kCutscene, 0) == ~0u && !rt::ld32(m, kBookPage, 0) &&
+    return !photo_mode_on() && rt::ld32(m, kLevelOn, 0) && in_play(m) && rt::ld32(m, kCutscene, 0) == ~0u && !rt::ld32(m, kErrorDialog, 0) &&
            !(rt::ld32(m, kFlags, 0) & kHudOff);
 }
 
@@ -526,17 +541,35 @@ PlayerView player_view(const rt::Context& c) {
     if (japan_layout()) return v;
     const rt::Mem m{c.mem, c.mem_size};
     v.in_room = rt::ld32(m, kLevelOn, 0) && !rt::ld32(m, kPauseMenu, 0);
-    v.goes_on = v.in_room && !rt::ld32(m, kBookPage, 0);
+    v.goes_on = v.in_room && !rt::ld32(m, kErrorDialog, 0);
     v.in_play = v.goes_on && in_play(m) && rt::ld32(m, kCutscene, 0) == ~0u;
     if (const uint32_t camera = rt::ld32(m, kCamera, 0))  // (the view matrix' third row: what is behind the camera)
         v.turned = std::atan2(ldf(m, camera + 0x88), -ldf(m, camera + 0x90)) * 57.2957795f;
     return v;
 }
 
+// The scene is one of the game's own menus: the saves, the book's pages of
+// chapters, challenges and extras, the gallery (gameselect_…), or the final
+// score. The loader has its script's name (0x510E58), and to the game it is a
+// scene as any other: 0x5493E0 is 1 in it, and there is no cutscene.
+static bool menu_scene(const rt::Mem& m) {
+    constexpr uint32_t kLoader = 0x510E58, kLoaderState = 0x510F5C, kNameSize = 0x80;
+    if (!script_there(rt::ld32(m, kLoaderState, 0))) return false;
+    std::string name;
+    for (uint32_t k = 0; k < kNameSize; ++k) {
+        const char letter = char(rt::ld8(m, kLoader + k, 0));
+        if (!letter) break;
+        name += letter;
+    }
+    return name.find("_gameselect_") != std::string::npos || name.find("_finalscore_") != std::string::npos;
+}
+
 bool game_menu_up(const rt::Mem& m) {
     if (japan_layout()) return false;
-    return rt::ld32(m, kPauseMenu, 0) || rt::ld32(m, kMessage, 0) || rt::ld32(m, kBookPage, 0) ||
-           (!rt::ld32(m, kLevelOn, 0) && rt::ld32(m, kCutscene, 0) == ~0u);
+    // (6: a challenge is over, "Restart Challenge" and "Back to Menu" stand over the room: 0x4A4D0. A scene's start sets 1.)
+    constexpr uint32_t kChallengeState = 0x4E17C8, kChallengeMenu = 6;
+    return rt::ld32(m, kPauseMenu, 0) || rt::ld32(m, kMessage, 0) || rt::ld32(m, kErrorDialog, 0) || rt::ld32(m, kChallengeState, 0) == kChallengeMenu ||
+           ((!rt::ld32(m, kLevelOn, 0) || menu_scene(m)) && rt::ld32(m, kCutscene, 0) == ~0u);
 }
 
 const std::vector<std::string>& last_messages() { return t_messages; }
@@ -546,6 +579,19 @@ std::string message_shown(const rt::Mem& m) {
     if (japan_layout() || t_messages.empty()) return {};
     const uint32_t state = rt::ld32(m, kMessage, 0);
     return state >= 1 && state <= 3 ? t_messages.front() : std::string();
+}
+
+// A message (0x4EE1EC: its state) has a frame (0x4EE22C) with a camera of its
+// own, "dialog" (0x4EE230). 0x584D0 makes that the picture's camera (0x4E16A0),
+// and the room isn't drawn while it is; or, where the message (0x4EE1E0 of the
+// eight at 0x4E61D0, 0x1002 bytes each) has its last word set, the room is
+// drawn and 0x58150 clears it all away, colour and depth, before the frame.
+bool message_page_up(const rt::Mem& m) {
+    constexpr uint32_t kFrame = 0x4EE22C, kDialog = 0x4EE230, kPictureCamera = 0x4E16A0;
+    constexpr uint32_t kNow = 0x4EE1E0, kWiped = 0x4E71D0, kSize = 0x1002, kCount = 8;
+    if (japan_layout() || !rt::ld32(m, kMessage, 0) || !rt::ld32(m, kFrame, 0)) return false;
+    const uint32_t now = rt::ld32(m, kNow, 0);
+    return rt::ld32(m, kPictureCamera, 0) == kDialog || (now < kCount && rt::ld8(m, kWiped + kSize * now, 0));
 }
 
 std::vector<GhoulMark> take_ghoul_marks() { return std::exchange(t_marks, {}); }
@@ -569,9 +615,10 @@ bool comfort_begin(rt::Context& c, uint32_t fn) {
             const uint32_t to = rt::ld32(m, c.esp + 4, 0), from = rt::ld32(m, kMessage, 0);
             t_opens.push_back(to == 2 && from != 2);
             t_new_page.push_back(to == 1 && from != 1);
+            if (to == 1 && !from && chosen().show_health) rt::st32(m, kHudWaiting, 0, 0);
             return true;
         }
-        case kButtons: buttons_begin(m, rt::ld32(m, c.esp + 4, 0)), self_play_buttons(m, rt::ld32(m, c.esp + 4, 0)); return true;
+        case kButtons: t_scene = rt::ld32(m, c.esp + 4, 0), buttons_begin(m, t_scene), self_play_buttons(m, rt::ld32(m, c.esp + 4, 0)), goals_buttons_begin(rt::ld32(m, c.esp + 4, 0)), fast_scene_buttons(); return true;
         case kRight:
             t_pressing = chosen().button_auto;
             if (!t_pressing) return true;
@@ -581,11 +628,13 @@ bool comfort_begin(rt::Context& c, uint32_t fn) {
         case kEffect: if (!chosen().scare_flash && red_flash(m, c.eax)) c.eax = 0; return true;
         case kDrawHud: hud_begin(m); return true;
         case kDistance: t_distance = rt::ld32(m, c.esp + 4, 0); return true;
-        case kAim: aim_begin(m), mouse_turn(c, m); return true;
+        case kAim: aim_begin(m), mouse_turn(c, m), camera_round_begin(m, rt::ld32(m, c.esp + 4, 0)); return true;
         case kTurn: case kSwing: case kFirstTime: case kWrong: return true;
         default: return false;
     }
 }
+
+void comfort_by_keys(bool keys) { g_by_keys = keys; }
 
 bool comfort_end(rt::Context& c, uint32_t fn) {
     const rt::Mem m{c.mem, c.mem_size};
@@ -595,19 +644,22 @@ bool comfort_end(rt::Context& c, uint32_t fn) {
                 c.xmm[0].u[0] = std::bit_cast<uint32_t>(std::bit_cast<float>(c.xmm[0].u[0]) * float(chosen().camera_turn_speed) / 100);
             return true;
         case kSwing:
-            if (mouse_turns_camera(chosen())) c.xmm[0].u[0] = 0;  // (the player's to turn)
+            if (g_by_keys && mouse_turns_camera(chosen())) c.xmm[0].u[0] = 0;  // (the player's to turn; a controller has no mouse)
             else if (chosen().camera_follow < 100)
                 c.xmm[0].u[0] = std::bit_cast<uint32_t>(std::bit_cast<float>(c.xmm[0].u[0]) * float(chosen().camera_follow) / 100);
             return true;
         case kDistance:
             if (c.eax && chosen().camera_distance != 100) stf(m, t_distance, ldf(m, t_distance) * float(chosen().camera_distance) / 100);
             return true;
-        case kAim: if (std::exchange(t_raised, false)) rt::st32(m, kHeight, t_height, 0); return true;
+        case kAim:
+            if (std::exchange(t_raised, false)) rt::st32(m, kHeight, t_height, 0);
+            camera_round_end(m);
+            return true;
         case kReaper: countdown_end(m); return true;
         case kTimeLimit: if (countdown_end(m) && c.eax == 3) c.eax = 2; return true;
         case kNextState: message_end(m), read_page(m); return true;
         case kFirstTime: if (chosen().skip_cutscenes) c.eax = 0; return true;
-        case kButtons: buttons_end(m); return true;
+        case kButtons: if (t_scene) device_script_buttons(m, std::exchange(t_scene, 0u)); buttons_end(m), goals_buttons_end(m); return true;
         case kRight: if (std::exchange(t_pressing, false)) rt::st32(m, kPresses, t_presses, 0); return true;
         case kWrong: if (chosen().button_auto || !chosen().button_penalty) c.eax = 0; return true;
         case kDrawHud: hud_end(m); return true;

@@ -387,6 +387,71 @@ bool springs(rt::Context& c, const rt::Mem& m) {
     return returned(c, m);
 }
 
+// ---- A line against a mesh's triangles
+
+// 0x551A0(the mesh's points, where the line begins, how it goes, where the
+// normal goes, which kinds of triangle count, which don't, where it says how
+// far along; eax: how many triangles and where, 20 bytes each: its three
+// points and at +0x0C its kind) shortens the line to each triangle it goes
+// through from the front (0x103400) and returns the last of them, the nearest
+// so far, or 0. The floor's cells are laid out with a line for each, and
+// people and things ask in play. Of two NaNs which comes out may differ.
+constexpr uint32_t kThrough = 0x551A0, kTriangle = 20, kOverRoot = 0x1534C0;
+constexpr uint32_t kBarriers = 0xC4000;  // kinds that count unless they are all left out
+
+bool through(rt::Context& c, const rt::Mem& m) {
+    const uint32_t count = rt::ld32(m, c.eax, 0), first = rt::ld32(m, c.eax + 4, 0);
+    if (count > c.mem_size / kTriangle) return false;
+    const uint8_t* const list = count ? bytes_at(c, first, uint64_t(count) * kTriangle) : nullptr;
+    if (count && !list) return false;
+    const uint32_t points = argument(c, m, 0), normal = argument(c, m, 3), wanted = argument(c, m, 4), without = argument(c, m, 5), far = argument(c, m, 6);
+    const uint32_t from_at = argument(c, m, 1), way_at = argument(c, m, 2);
+    using Vec = std::array<float, 3>;
+    const auto vec = [&](uint32_t at) { return Vec{number(m, at), number(m, at + 4), number(m, at + 8)}; };
+    const auto put = [&](uint32_t at, float v) { rt::st32(m, at, std::bit_cast<uint32_t>(v), 0); };
+    const auto less = [](const Vec& a, const Vec& b) { return Vec{a[0] - b[0], a[1] - b[1], a[2] - b[2]}; };
+    if (!count) return c.eax = 0, returned(c, m);
+    const float least = number(m, 0x32B27C), one = number(m, 0x32B0F8), none = number(m, 0x32B100);
+    const Vec from = vec(from_at);
+    Vec way = vec(way_at);
+    uint32_t met = 0;
+    for (uint32_t k = 0; k < count; ++k) {
+        const auto t = read<std::array<uint32_t, 4>>(list + size_t(k) * kTriangle);
+        const uint32_t kind = t[3];
+        if (!(kind & wanted) || ((without & ~kBarriers) && (kind & without)) || ((kind & kBarriers) && !(~without & kind & kBarriers))) continue;
+        const Vec corner = vec(points + t[0] * 12), a = less(vec(points + t[1] * 12), corner), b = less(vec(points + t[2] * 12), corner);
+        const float px = way[1] * b[2] - way[2] * b[1], py = way[2] * b[0] - way[0] * b[2], pz = way[0] * b[1] - way[1] * b[0];
+        const float facing = py * a[1] + pz * a[2] + a[0] * px;
+        if (least > facing) continue;
+        const Vec s = less(from, corner);
+        const float u = s[2] * pz + s[1] * py + s[0] * px;
+        if (0.0f > u || u > facing) continue;
+        const float qx = s[1] * a[2] - s[2] * a[1], qy = s[2] * a[0] - s[0] * a[2], qz = s[0] * a[1] - s[1] * a[0];
+        const float v = way[1] * qy + way[2] * qz + way[0] * qx;
+        if (0.0f > v || v + u > facing) continue;
+        const float along = (qz * b[2] + qy * b[1] + b[0] * qx) / facing;
+        put(far, along);  // (also of one it misses)
+        if (0.0f > along || along > one) continue;
+        met = first + k * kTriangle;
+        for (uint32_t w = 0; w < 3; ++w) put(way_at + 4 * w, way[w] * along);
+        way = vec(way_at);
+        const Vec across{b[2] * a[1] - b[1] * a[2], b[0] * a[2] - b[2] * a[0], b[1] * a[0] - a[1] * b[0]};
+        for (uint32_t w = 0; w < 3; ++w) put(normal + 4 * w, across[w]);
+        const float squared = across[0] * across[0] + across[1] * across[1] + across[2] * across[2];
+        if (squared != none) {
+            // One over its length, by the game's own table (left on the x87).
+            const uint32_t eax = c.eax, ecx = c.ecx, top = c.ftop, tags = c.ftag;
+            call_guest(c, kOverRoot, {std::bit_cast<uint32_t>(squared)});
+            const double by = c.st[c.ftop & 7];
+            for (uint32_t w = 0; w < 3; ++w) rt::st32(m, normal + 4 * w, rt::fst32(c.fpcw, rt::fmul_m32(c.fpcw, by, rt::ld32(m, normal + 4 * w, 0))), 0);
+            c.eax = eax, c.ecx = ecx, c.ftop = top, c.ftag = tags;
+        }
+        if (number(m, far) == none) break;
+    }
+    c.eax = met;
+    return returned(c, m);
+}
+
 bool ours() {
     const auto* settings = d3d_config().settings;
     return settings && settings->frame_rate != platform::Settings::FrameRate::Original && (!clock::is_virtual() || self_playing());  // (as cloth.cpp)
@@ -402,6 +467,7 @@ bool scene_setup_instead(rt::Context& c, uint32_t fn) {
         case kPartByName: return part_by_name(c, m);
         case kSteps: return steps(c, m);
         case kSprings: return springs(c, m);
+        case kThrough: return through(c, m);
         default: return false;
     }
 }

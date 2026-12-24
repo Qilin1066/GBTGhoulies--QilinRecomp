@@ -49,6 +49,8 @@ fs::path from_utf8(std::string_view utf8) { return fs::path(std::string(utf8)); 
 std::string show(const fs::path& path) { return path.string(); }
 
 fs::path long_path(const fs::path& path) { return path; }  // no such limit here
+fs::path path_for_tools(const fs::path& path, std::size_t) { return path; }
+void remove_tree(const fs::path& path, std::error_code& ec) { fs::remove_all(path, ec); }  // (a link is only a link here)
 fs::path plain_path(const fs::path& path) { return path; }
 
 std::optional<FileStamp> file_stamp(const fs::path& path) {
@@ -88,6 +90,7 @@ fs::path user_data_base() {
 }
 
 int system_text_percent() { return 100; }
+bool smart_app_control_on() { return false; }
 #if defined(__APPLE__)
 bool system_high_contrast() { return false; }
 #endif  // (Linux's is below: a program has to be asked)
@@ -190,18 +193,20 @@ std::string host_architecture() {
 
 bool claim_folder(const Kit& kit) {
     std::error_code ec;
-    const auto root = fs::canonical(kit.top, ec);
-    if (ec) return false;
+    auto root = fs::canonical(kit.top, ec);
+    if (ec) root = kit.top.lexically_normal();
     const std::string key = root.string();
     const std::string name = "launcher-" + sha256_hex(std::span(reinterpret_cast<const uint8_t*>(key.data()), key.size())).substr(0, 16) + ".lock";
     // Kept open (and locked) until the launcher ends.
     const std::string lock = (kit.user / name).string();
     int fd = open(lock.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
     if (fd < 0) fd = open(lock.c_str(), O_RDONLY | O_CLOEXEC);  // (root's, from a start with sudo: read is enough for a lock)
-    if (fd < 0) return false;
-    if (flock(fd, LOCK_EX | LOCK_NB) == 0) return true;
+    // Only a lock held means a launcher open: a data folder on a drive that knows no locks (some network
+    // drives), or one with no room for the file, had every start end with "already open".
+    if (fd < 0 || flock(fd, LOCK_EX | LOCK_NB) == 0) return true;
+    const bool held = errno == EWOULDBLOCK;
     close(fd);
-    return false;
+    return !held;
 }
 
 bool on_network(const fs::path& path) {
@@ -281,6 +286,17 @@ std::string cpu_identity() {
     return id;
 }
 
+// For a program of the system's own (curl, tar, xdg-open), started from Steam: Steam's older libraries,
+// which its games get first, make some of them fail ("version `OPENSSL_3' not found"), and its overlay
+// adds lines about itself to what they print. The libraries as they were before Steam, then.
+Command for_system(Command c) {
+#if defined(__linux__)
+    if (steam_libraries(environment("LD_LIBRARY_PATH"))) c.environment.emplace_back("LD_LIBRARY_PATH", environment("SYSTEM_LD_LIBRARY_PATH"));
+    if (environment("LD_PRELOAD").find("gameoverlayrenderer") != std::string::npos) c.environment.emplace_back("LD_PRELOAD", "");
+#endif
+    return c;
+}
+
 namespace {
 
 // A program on PATH (or in the usual places), if any.
@@ -299,17 +315,6 @@ fs::path find_program(std::string_view name) {
         if (access(p.c_str(), X_OK) == 0) return p;
     }
     return {};
-}
-
-// For a program of the system's own (curl, tar, xdg-open), started from Steam: Steam's older libraries,
-// which its games get first, make some of them fail ("version `OPENSSL_3' not found"), and its overlay
-// adds lines about itself to what they print. The libraries as they were before Steam, then.
-Command for_system(Command c) {
-#if defined(__linux__)
-    if (steam_libraries(environment("LD_LIBRARY_PATH"))) c.environment.emplace_back("LD_LIBRARY_PATH", environment("SYSTEM_LD_LIBRARY_PATH"));
-    if (environment("LD_PRELOAD").find("gameoverlayrenderer") != std::string::npos) c.environment.emplace_back("LD_PRELOAD", "");
-#endif
-    return c;
 }
 
 // A folder of this process's own (mkdtemp: a new name, mode 0700), removed

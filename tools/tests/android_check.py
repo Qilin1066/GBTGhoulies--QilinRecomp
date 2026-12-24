@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """The Android app checked without Gradle: every text in every language, the resources and
-manifest (aapt2), the Java (javac), and the disc image reader and
-the on-screen controls' places run on made-up images and screens.
+manifest (aapt2), the Java (javac), and the disc image reader, the on-screen controls' places,
+the reading of Android's error messages and the files of other apps run on made-up images, screens
+and failures.
 
 Needs an Android SDK with a platform and build tools (ANDROID_HOME), a JDK (JAVA_HOME or
 javac on the PATH) and SDL's sources (--sdl): what of these is missing is said, and with
@@ -81,6 +82,127 @@ public final class TouchLayoutCheck {
         check(bad.size == 200 && bad.spots[TouchLayout.A].x == -1 && bad.spots[TouchLayout.A].size == 50 &&
             bad.spots[TouchLayout.B].size == 200, "a damaged file");
         System.out.println("On-screen controls: inside the screen and clear of each other on " + screens.length + " screens");
+    }
+}
+"""
+
+TROUBLE_TEST = """package io.github.qilin1066.ghoulies;
+import java.io.*;
+public final class TroubleCheck {
+    static void check(Throwable error, Trouble want) {
+        if (Trouble.of(error) != want) { System.out.println("WRONG: " + error + " is " + Trouble.of(error) + ", not " + want); System.exit(1); }
+    }
+    public static void main(String[] args) {
+        IOException full = new IOException("write failed: ENOSPC (No space left on device)"), gone = new IOException("read failed: EIO (I/O error)");
+        check(full, Trouble.ROOM);
+        check(new RuntimeException("wrapped", full), Trouble.ROOM);
+        check(gone, Trouble.GONE);
+        check(new IOException("Transport endpoint is not connected"), Trouble.GONE);
+        // What names the file already isn't replaced by the general words.
+        check(new Trouble.Told("Android can't read demand/a.bin.", gone), Trouble.NONE);
+        check(new FileNotFoundException("open failed: ENOENT (No such file or directory)"), Trouble.NONE);
+        check(new NullPointerException(), Trouble.NONE);
+        System.out.println("Failures: a full storage and a lost one told apart");
+    }
+}
+"""
+
+OUTSIDE_TEST = """package io.github.qilin1066.ghoulies;
+import java.io.*; import java.util.*; import java.util.concurrent.*;
+public final class OutsideCheck {
+    static void check(boolean good, String what) { if (!good) { System.out.println("WRONG: " + what); System.exit(1); } }
+    static final class Source extends ByteArrayInputStream {
+        final CountDownLatch asked = new CountDownLatch(1), answers = new CountDownLatch(1), closed = new CountDownLatch(1);
+        final boolean hangs;
+        Source(boolean hangs) { super(new byte[] { 1, 2, 3 }); this.hangs = hangs; }
+        @Override public int read(byte[] into, int offset, int length) {
+            asked.countDown();
+            while (hangs && answers.getCount() != 0) try { answers.await(); } catch (InterruptedException deaf) {}
+            return super.read(into, offset, length);
+        }
+        @Override public void close() { closed.countDown(); }
+    }
+    // What a document holds after "new" was written over it: `fails` says where that goes wrong ("make", "write"),
+    // `stops` that it is stopped while the other app doesn't answer. A null `held` can't be read.
+    static String over(String held, String fails, boolean stops) throws Exception {
+        File before = File.createTempFile("before", ""), whole = File.createTempFile("whole", "");
+        String[] document = { held == null ? "?" : held };
+        CountDownLatch asked = new CountDownLatch(1), answers = new CountDownLatch(1);
+        int[] opened = new int[1];
+        Thread work = new Thread(() -> {
+            try (Outside outside = new Outside()) {
+                outside.replace(before, whole, () -> {
+                    if (fails.equals("make")) throw new IOException("no saves");
+                    java.nio.file.Files.write(whole.toPath(), "new".getBytes());
+                }, () -> {
+                    if (held == null) throw new FileNotFoundException("write only");
+                    return new ByteArrayInputStream(held.getBytes());
+                }, () -> {
+                    boolean first = opened[0]++ == 0;
+                    document[0] = "";
+                    return new OutputStream() {
+                        @Override public void write(int one) { document[0] += (char) one; }
+                        @Override public void write(byte[] from, int offset, int length) throws IOException {
+                            asked.countDown();
+                            while (first && stops && answers.getCount() != 0) try { answers.await(); } catch (InterruptedException deaf) {}
+                            boolean half = first && fails.equals("write");
+                            document[0] += new String(from, offset, half ? 2 : length);
+                            if (half) throw new IOException("write failed: EIO (I/O error)");
+                        }
+                    };
+                }, () -> document[0] = "deleted");
+                if (!fails.isEmpty() || stops) document[0] = "a failure isn't told";
+            } catch (IOException told) {}
+        });
+        work.start();
+        if (stops) {
+            check(asked.await(5, TimeUnit.SECONDS), "not written");
+            work.interrupt();
+        }
+        work.join(5000);
+        check(!work.isAlive(), "a backup that is stopped waits for an app that doesn't answer");
+        answers.countDown();
+        for (int k = 0; k < 500 && before.exists(); ++k) Thread.sleep(10);  // (the last thing done)
+        check(!before.exists() && !whole.exists(), "the copies stay");
+        return document[0];
+    }
+    public static void main(String[] args) throws Exception {
+        Source good = new Source(false);
+        try (Outside outside = new Outside(); InputStream input = outside.input(() -> good)) {
+            byte[] some = new byte[8];
+            check(input.read(some) == 3 && some[2] == 3 && input.read(some) == -1, "what is read");
+            try {
+                outside.ask(() -> { throw new FileNotFoundException("gone"); });
+                check(false, "a failure isn't told");
+            } catch (FileNotFoundException told) {}
+        }
+        check(good.closed.await(5, TimeUnit.SECONDS), "a file stays open");
+
+        Source deaf = new Source(true);
+        Thread work = new Thread(() -> {
+            try (Outside outside = new Outside(); InputStream input = outside.input(() -> deaf)) {
+                input.read(new byte[8]);
+            } catch (IOException stopped) {}
+        });
+        work.start();
+        check(deaf.asked.await(5, TimeUnit.SECONDS), "not read");
+        work.interrupt();
+        work.join(5000);
+        check(!work.isAlive(), "stopped work waits for an app that doesn't answer");
+        check(deaf.closed.getCount() == 1, "closed under a read");
+        deaf.answers.countDown();
+        check(deaf.closed.await(5, TimeUnit.SECONDS), "stopped work leaves a file open");
+
+        // A backup over one the player has, over a new document, and over one that can't be read.
+        check(over("old", "", false).equals("new"), "a backup written over another");
+        check(over("", "", false).equals("new"), "a new backup");
+        check(over("old", "write", false).equals("old"), "a failed write loses the backup before");
+        check(over("old", "make", false).equals("old"), "a backup that can't be made loses the one before");
+        check(over("", "write", false).equals("deleted"), "a failed write leaves half a new file");
+        check(over("", "make", false).equals("deleted"), "a backup that can't be made leaves an empty file");
+        check(over(null, "write", false).equals("ne"), "a document that can't be read is touched again");
+        check(over("old", "", true).equals("old"), "a stopped write loses the backup before");
+        System.out.println("Files of other apps: work that is stopped doesn't wait for one that hangs");
     }
 }
 """
@@ -229,6 +351,19 @@ def main() -> int:
             print((said.stdout + said.stderr).strip())
             if said.returncode != 0:
                 errors.append("TouchLayout: " + said.stdout + said.stderr)
+            (generated / "TroubleCheck.java").write_text(TROUBLE_TEST, encoding="utf-8")
+            built = run(javac, "-encoding", "UTF-8", "-d", work / "trouble", package / "Trouble.java", generated / "TroubleCheck.java")
+            said = run(java, "-cp", work / "trouble", PACKAGE + ".TroubleCheck") if built.returncode == 0 else built
+            print((said.stdout + said.stderr).strip())
+            if said.returncode != 0:
+                errors.append("Trouble: " + said.stdout + said.stderr)
+            (generated / "OutsideCheck.java").write_text(OUTSIDE_TEST, encoding="utf-8")
+            built = run(javac, "-encoding", "UTF-8", "-d", work / "outside", package / "DiscSource.java", package / "Outside.java", package / "Trouble.java",
+                        generated / "OutsideCheck.java")
+            said = run(java, "-cp", work / "outside", PACKAGE + ".OutsideCheck") if built.returncode == 0 else built
+            print((said.stdout + said.stderr).strip())
+            if said.returncode != 0:
+                errors.append("Outside: " + said.stdout + said.stderr)
         if not android.is_file() or not aapt2:
             skipped.append(f"no Android SDK with platform {platform} that runs here (ANDROID_HOME): resources and app not compiled")
         else:

@@ -93,7 +93,13 @@ public final class GameActivity extends SDLActivity {
         }
     }
 
+    // Back from the recent apps after Android ended the game there, and by now the app is newer than
+    // the game, or the disc isn't there: the launcher says so and what to do.
+    private boolean outOfDate;
+
     @Override public void loadLibraries() {
+        outOfDate = DeviceBuild.state(this) != DeviceBuild.State.READY;
+        if (outOfDate) throw new IllegalStateException("There is no game to start now");  // (SDL starts nothing then)
         keepLog();
         System.load(getMainSharedObject());
         nativeSetenv("XDG_DATA_HOME", getFilesDir().getAbsolutePath());
@@ -102,6 +108,11 @@ public final class GameActivity extends SDLActivity {
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
+        if (outOfDate) {
+            if (isTaskRoot()) startActivity(LauncherActivity.openIntent(this));
+            finish();
+            return;
+        }
         if (mBrokenLibraries || mLayout == null || isFinishing()) return;
         TouchPad pad = TouchPad.install(this);
         touch = new TouchControls(this, pad, getIntent().getIntExtra(TOUCH, TouchControls.AUTOMATIC), TouchEditor.load(this));
@@ -187,6 +198,10 @@ public final class GameActivity extends SDLActivity {
         return super.dispatchKeyEvent(event);
     }
 
+    // The manifest's landscape, either way up, holds. SDL would let a window that can be resized turn with the device: a
+    // phone held upright played in a strip across the middle.
+    @Override public void setOrientationBis(int width, int height, boolean resizable, String hint) {}
+
     @Override protected String getMainSharedObject() {
         return DeviceBuild.library(this).getAbsolutePath();
     }
@@ -219,8 +234,15 @@ public final class GameActivity extends SDLActivity {
         }
     }
 
+    // From here on it is over (Report.playing), though the process takes a moment more to end.
+    @Override public void finish() {
+        Report.playing(this).delete();
+        super.finish();
+    }
+
     // Not on in another app's place: the game stands still by now.
     @Override protected void onStop() {
+        if (editor != null) editor.keep();
         hush();
         super.onStop();
     }

@@ -2,6 +2,7 @@ package io.github.qilin1066.ghoulies;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.ActivityManager;
 import android.app.AlertDialog;
 import android.app.NotificationManager;
 import android.content.ActivityNotFoundException;
@@ -37,7 +38,6 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 import java.io.File;
-import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -51,7 +51,7 @@ import org.libsdl.app.TouchPad;
 // The app's first screen: takes the player's own Xbox disc, builds the game from it on the device
 // and starts it. The work itself is Job's, which goes on without this screen.
 public final class LauncherActivity extends Activity {
-    private static final int IMPORT_FOLDER = 1, EXPORT_LOG = 2, IMPORT_IMAGE = 3, BACK_UP = 4, RESTORE = 5;
+    private static final int IMPORT_FOLDER = 1, EXPORT_LOG = 2, IMPORT_IMAGE = 3, BACK_UP = 4, RESTORE = 5, OPENED = 6;
     private static final String PLAY = "io.github.qilin1066.PLAY";
     private static final String STAGING = "disc.importing";
     private static final String RELEASES = "https://github.com/Qilin1066/GBTGhoulies--QilinRecomp/releases";
@@ -66,6 +66,10 @@ public final class LauncherActivity extends Activity {
     private Button play, image, folder, place, touch, arrange, backUp, restore, space, log;
     private View column;
     private AlertDialog problem;
+    // The question about a file the player has chosen, asked again when the screen is made again.
+    private AlertDialog question;
+    private int asking;
+    private Uri askedOf;
     // A card put in or taken out.
     private final StorageManager.StorageVolumeCallback volumes = new StorageManager.StorageVolumeCallback() {
         @Override public void onStateChanged(StorageVolume volume) { update(); }
@@ -73,10 +77,26 @@ public final class LauncherActivity extends Activity {
 
     static boolean inFront() { return front != null; }
 
-    // Straight to the game: the icon's shortcut, and the finished build's notification.
+    // Straight to the game: the icon's shortcut, and the finished build's notification. (Not with
+    // CLEAR_TOP, here or below: it would end a game that waits in the background.)
     static Intent playIntent(Context context) {
         return new Intent(PLAY).setClass(context, LauncherActivity.class)
-            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+    }
+
+    // What the app's icon does: back to where the player was.
+    static Intent openIntent(Context context) {
+        return new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER).setClass(context, LauncherActivity.class)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+    }
+
+    // The icon, where the app was begun another way (the Play shortcut): Android puts a new screen
+    // over what is there, a waiting game too, instead of going back to it.
+    private boolean overOwnScreen() {
+        if (!Intent.ACTION_MAIN.equals(getIntent().getAction()) || isTaskRoot()) return false;
+        for (ActivityManager.AppTask task : getSystemService(ActivityManager.class).getAppTasks())  // (those this app began)
+            if (task.getTaskInfo().taskId == getTaskId()) return true;
+        return false;
     }
 
     static File gameFolder(Context context) {
@@ -158,6 +178,11 @@ public final class LauncherActivity extends Activity {
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
+        if (state == null && overOwnScreen()) {
+            finish();
+            return;
+        }
+        Uri again = state == null ? null : state.getParcelable("asked-of", Uri.class);
         LinearLayout view = new LinearLayout(this);
         view.setOrientation(LinearLayout.VERTICAL);
         TextView name = text(view, 28, true);
@@ -222,7 +247,7 @@ public final class LauncherActivity extends Activity {
             tidied = true;
             Context app = getApplicationContext();
             new Thread(() -> DeviceBuild.tidy(app, importDestination(app), STAGING), "tidy").start();
-            PlayedImage.dropOthers(app);
+            PlayedImage.dropOthers(app, again);
             // (A build cut short says so itself: UNFINISHED.)
             if (Job.COPY.equals(Job.takeCutShort(app))) PROBLEMS.add(new String[] { getString(R.string.copy_failed), getString(R.string.copy_cut_short) });
         }
@@ -231,6 +256,7 @@ public final class LauncherActivity extends Activity {
             getContentResolver().notifyChange(DocumentsContract.buildRootsUri(getPackageName() + ".files"), null);
         update();
         (play.isEnabled() ? play : image).requestFocus();  // for a controller or a remote: its A button does the next thing
+        if (again != null && Job.current() == null) ask(state.getInt("asking"), again);
         // Not from the recent apps' list, which starts the app with the intent of days ago.
         if (state == null && (getIntent().getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) == 0) asked(getIntent());
         // CI's check of the toolchain in an emulator (a debug APK only): see DeviceBuild.selfTest.
@@ -241,6 +267,7 @@ public final class LauncherActivity extends Activity {
     @Override protected void onStart() {
         super.onStart();
         front = this;
+        JobService.clearEndNote(this);
         Job.watch(watcher);
         update();
         getSystemService(StorageManager.class).registerStorageVolumeCallback(getMainExecutor(), volumes);
@@ -261,7 +288,18 @@ public final class LauncherActivity extends Activity {
             problem.setOnDismissListener(null);
             problem.dismiss();
         }
+        if (question != null) {
+            question.setOnDismissListener(null);
+            question.dismiss();
+        }
         super.onDestroy();
+    }
+
+    @Override protected void onSaveInstanceState(Bundle state) {
+        super.onSaveInstanceState(state);
+        if (question == null) return;
+        state.putInt("asking", asking);
+        state.putParcelable("asked-of", askedOf);
     }
 
     @Override protected void onNewIntent(Intent intent) {
@@ -276,11 +314,11 @@ public final class LauncherActivity extends Activity {
         } else sharedImage(intent);
     }
 
-    private boolean shortcutSet;
+    private Boolean shortcutSet;  // null: as the app's last start left it
 
     // "Play" on a long press of the app's icon, while there is something to play.
     private void playShortcut(boolean ready) {
-        if (ready == shortcutSet) return;
+        if (shortcutSet != null && ready == shortcutSet) return;
         shortcutSet = ready;
         ShortcutManager shortcuts = getSystemService(ShortcutManager.class);
         if (shortcuts == null) return;  // (a television's)
@@ -303,9 +341,39 @@ public final class LauncherActivity extends Activity {
             message(getString(R.string.app_name), getString(R.string.busy));
             return;
         }
-        new AlertDialog.Builder(this).setTitle(R.string.app_name).setMessage(R.string.use_disc)
-            .setPositiveButton(R.string.use, (dialog, which) -> chosen(IMPORT_IMAGE, uri))
-            .setNegativeButton(android.R.string.cancel, null).show();
+        ask(OPENED, uri);
+    }
+
+    // What to do with a file: one opened with the app, a disc image or a backup.
+    private void ask(int about, Uri uri) {
+        Context app = getApplicationContext();
+        AlertDialog.Builder box = new AlertDialog.Builder(this).setNegativeButton(android.R.string.cancel, null);
+        switch (about) {
+        case OPENED:
+            box.setTitle(R.string.app_name).setMessage(R.string.use_disc)
+                .setPositiveButton(R.string.use, (dialog, which) -> chosen(IMPORT_IMAGE, uri));
+            break;
+        case IMPORT_IMAGE:
+            box.setTitle(R.string.image_how).setMessage(R.string.image_how_more)
+                .setPositiveButton(R.string.image_play, (dialog, which) ->
+                    importDisc((target, progress) -> readImage(app, () -> PlayedImage.link(app, uri, target, progress))))
+                .setNeutralButton(R.string.image_copy, (dialog, which) -> copyImage(app, uri));
+            break;
+        case RESTORE:
+            box.setTitle(R.string.restore).setMessage(R.string.restore_sure)
+                .setPositiveButton(R.string.restore, (dialog, which) -> work(R.string.restoring, R.string.restored, R.string.restore, progress -> {
+                    try (Outside outside = new Outside(); InputStream input = outside.input(() -> input(app, uri))) {
+                        Saves.restore(app, input);
+                    }
+                }));
+            break;
+        default:
+            return;
+        }
+        asking = about;
+        askedOf = uri;
+        // (An answer may ask the next question before this one is gone.)
+        question = box.setOnDismissListener(dialog -> { if (dialog == question) question = null; }).show();
     }
 
     private boolean hasTouch() { return getPackageManager().hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN); }
@@ -377,7 +445,7 @@ public final class LauncherActivity extends Activity {
         backUp.setEnabled(Saves.any(this));
         restore.setEnabled(true);
         if (inFront()) {
-            String[] failure = Job.takeFailure();
+            String[] failure = Job.takeFailure(this);
             if (failure != null) problem(failure[0], failure[1]);
             String finished = Job.takeFinished();
             if (finished != null) Toast.makeText(this, finished, Toast.LENGTH_LONG).show();
@@ -497,12 +565,11 @@ public final class LauncherActivity extends Activity {
     // The next copy goes there; the one there is, if it is elsewhere, is moved when the player agrees.
     private void keepAt(File folder, boolean usual) {
         File now = gameFolder(this);
-        Runnable choice = () -> {
-            choices().edit().putString("place", usual ? "" : folder.getPath()).apply();
-            update();
-        };
+        SharedPreferences choices = choices();
+        Runnable choice = () -> choices.edit().putString("place", usual ? "" : folder.getPath()).apply();
         if (!DeviceRecipe.identityFile(this).isFile() || now.toPath().startsWith(folder.toPath())) {
             choice.run();
+            update();
             return;
         }
         if (Saves.gameRuns(this)) {
@@ -512,10 +579,11 @@ public final class LauncherActivity extends Activity {
         Context app = getApplicationContext();
         new AlertDialog.Builder(this).setTitle(R.string.place_title).setMessage(R.string.move_sure)
             .setPositiveButton(R.string.move, (dialog, which) -> {
-                choice.run();
-                work(R.string.moving, R.string.moved, R.string.move_failed, progress ->
+                work(R.string.moving, R.string.moved, R.string.move_failed, progress -> {
                     DeviceBuild.importImage(app, importDestination(app), usual ? null : folder, true, STAGING,
-                        target -> DiscImport.copy(app, new FileTree(now), target, false, progress)));
+                        target -> DiscImport.copy(app, new FileTree(now), target, false, progress));
+                    choice.run();  // (stopped or failed, the disc is still where it was, and the screen says so)
+                });
             }).setNegativeButton(android.R.string.cancel, null).show();
     }
 
@@ -532,12 +600,16 @@ public final class LauncherActivity extends Activity {
 
     private void playOrBuild() {
         if (Job.current() != null) {
-            Job.stop(null);
+            if (!Job.justBegun()) Job.stop(null);
             return;
         }
         if (DeviceBuild.ready(this)) {
+            if (Saves.gameRuns(this)) {
+                backToGame(30);
+                return;
+            }
             try {
-                if (!Saves.gameRuns(this)) Saves.recover(this);  // before the game makes new saves in their place
+                Saves.recover(this);  // before the game makes new saves in their place
             } catch (IOException e) {
                 problem(getString(R.string.restore), e.getMessage() != null ? e.getMessage() : e.toString());
                 return;
@@ -558,6 +630,16 @@ public final class LauncherActivity extends Activity {
                 .setPositiveButton(R.string.build_anyway, (dialog, which) -> build())
                 .setNegativeButton(android.R.string.cancel, null).show();
         } else build();
+    }
+
+    // The game that waits in the background comes to the front again. One that has just been left still
+    // has its process for a moment, in which SDL starts no other: that is waited for, three seconds at most.
+    private void backToGame(int tries) {
+        if (tries == 0 || Report.playing(this).isFile()) startGame();
+        else if (!Saves.gameRuns(this)) playOrBuild();
+        else play.postDelayed(() -> {
+            if (inFront() && !isFinishing()) backToGame(tries - 1);
+        }, 100);
     }
 
     private void startGame() {
@@ -633,8 +715,10 @@ public final class LauncherActivity extends Activity {
             message(getString(R.string.free_space), getString(R.string.close_game));
             return;
         }
+        DeviceBuild.State state = DeviceBuild.state(this);
+        boolean built = state == DeviceBuild.State.READY || state == DeviceBuild.State.IMAGE_GONE || state == DeviceBuild.State.CARD_OUT;
         new AlertDialog.Builder(this).setTitle(R.string.free_space)
-            .setMessage(disc ? R.string.space_disc_sure : R.string.space_compiler_sure)
+            .setMessage(disc ? R.string.space_disc_sure : built ? R.string.space_compiler_sure : R.string.space_unbuilt_sure)
             .setPositiveButton(R.string.delete, (dialog, which) -> work(R.string.deleting, 0, R.string.free_space, progress -> {
                 if (disc) DeviceBuild.removeDisc(app, importDestination(app));
                 else DeviceBuild.freeSpare(app);
@@ -672,8 +756,9 @@ public final class LauncherActivity extends Activity {
             // Kept for as long as the copy runs: the picker's own permission ends with this screen.
             boolean kept = !own && keepAccess(app, uri);
             if (!importDisc((target, progress) -> {
-                try {
-                    DiscImport.copy(app, own ? new FileTree(new File(uri.getPath())) : new DocumentTree(app, uri), target, true, progress);
+                try (Outside outside = new Outside()) {
+                    DiscSource disc = outside.source(() -> own ? new FileTree(new File(uri.getPath())) : new DocumentTree(app, uri));
+                    DiscImport.copy(app, disc, target, true, progress);
                 } finally {
                     if (kept) dropAccess(app, uri);
                 }
@@ -681,60 +766,61 @@ public final class LauncherActivity extends Activity {
             break;
         case IMPORT_IMAGE:
             // Played from where it is, if it is a file of this device's that may be read again later.
-            if (PlayedImage.local(uri) && (own || keepAccess(app, uri))) {
-                new AlertDialog.Builder(this).setTitle(R.string.image_how).setMessage(R.string.image_how_more)
-                    .setPositiveButton(R.string.image_play, (dialog, which) ->
-                        importDisc((target, progress) -> readImage(app, () -> PlayedImage.link(app, uri, target, progress))))
-                    .setNeutralButton(R.string.image_copy, (dialog, which) -> copyImage(app, uri))
-                    .setNegativeButton(android.R.string.cancel, null).show();
-            } else copyImage(app, uri);
+            if (PlayedImage.local(uri) && (own || keepAccess(app, uri))) ask(IMPORT_IMAGE, uri);
+            else copyImage(app, uri);
             break;
         case EXPORT_LOG:
             work(R.string.saving, 0, R.string.save_log, progress -> {
-                try (OutputStream output = output(app, uri)) { Report.write(app, output); }
+                try (Outside outside = new Outside(); OutputStream output = outside.output(() -> output(app, uri))) {
+                    Report.write(app, output);
+                }
             });
             break;
         case BACK_UP:
             work(R.string.saving, R.string.saved, R.string.back_up, progress -> {
-                // (In the app's own folder it has the name of the backup before it, which stays until this one is whole.)
-                File whole = own ? new File(uri.getPath()) : null, part = own ? new File(uri.getPath() + ".part") : null;
-                try {
-                    try (OutputStream output = own ? new FileOutputStream(part) : output(app, uri)) { Saves.backUp(app, output); }
-                    if (own && !part.renameTo(whole)) throw new IOException(app.getString(R.string.cannot_write));
-                } catch (IOException | RuntimeException e) {  // half a backup would be taken for one
-                    try {
-                        if (own) part.delete();
-                        else DocumentsContract.deleteDocument(app.getContentResolver(), uri);
-                    } catch (IOException | RuntimeException left) {
-                        e.addSuppressed(left);
+                if (!own) {
+                    File before = File.createTempFile("before", ".zip", app.getCacheDir()), ready = File.createTempFile("backup", ".zip", app.getCacheDir());
+                    try (Outside outside = new Outside()) {
+                        outside.replace(before, ready, () -> backUp(app, ready), () -> input(app, uri), () -> output(app, uri),
+                            () -> DocumentsContract.deleteDocument(app.getContentResolver(), uri));
                     }
+                    return;
+                }
+                // (In the app's own folder it has the name of the backup before it, which stays until this one is whole.)
+                File whole = new File(uri.getPath()), part = new File(uri.getPath() + ".part");
+                try {
+                    backUp(app, part);
+                    if (!part.renameTo(whole)) throw new IOException(app.getString(R.string.cannot_write));
+                } catch (IOException | RuntimeException e) {
+                    part.delete();
                     throw e;
                 }
             });
             break;
         case RESTORE:
-            new AlertDialog.Builder(this).setTitle(R.string.restore).setMessage(R.string.restore_sure)
-                .setPositiveButton(R.string.restore, (dialog, which) -> work(R.string.restoring, R.string.restored, R.string.restore, progress -> {
-                    try (InputStream input = app.getContentResolver().openInputStream(uri)) {
-                        if (input == null) throw new IOException(app.getString(R.string.not_a_backup));
-                        Saves.restore(app, input);
-                    }
-                })).setNegativeButton(android.R.string.cancel, null).show();
+            ask(RESTORE, uri);
             break;
         default:
             break;
         }
     }
 
+    private static void backUp(Context app, File to) throws IOException {
+        try (OutputStream output = new FileOutputStream(to)) {
+            Saves.backUp(app, output);
+        }
+    }
+
     // A copy of an image reads it to the end with this screen gone, by the descriptor it holds.
     private void copyImage(Context app, Uri uri) {
         importDisc((target, progress) -> readImage(app, () -> {
-            try (ParcelFileDescriptor file = app.getContentResolver().openFileDescriptor(uri, "r")) {
-                if (file == null) throw new IOException(app.getString(R.string.image_unreadable));
-                if (file.getStatSize() < 0) throw new IOException(app.getString(R.string.image_not_here));  // a stream, from a cloud
-                try (FileInputStream input = new FileInputStream(file.getFileDescriptor())) {
-                    DiscImport.copy(app, new XboxDisc(input.getChannel()), target, true, progress);
-                }
+            try (Outside outside = new Outside()) {
+                DiscSource disc = outside.source(() -> {
+                    ParcelFileDescriptor file = outside.keep(PlayedImage.openAny(app, uri));
+                    if (file.getStatSize() < 0) throw new IOException(app.getString(R.string.image_not_here));  // a stream, from a cloud
+                    return PlayedImage.disc(outside, file);
+                });
+                DiscImport.copy(app, disc, target, true, progress);
             }
         }));
     }
@@ -781,7 +867,7 @@ public final class LauncherActivity extends Activity {
             Job.doing(app, Job.COPY);
             DeviceBuild.importImage(app, importDestination(app), place, false, STAGING, target -> copy.copy(target, progress));
             Job.doing(app, null);
-            PlayedImage.dropOthers(app);
+            PlayedImage.dropOthers(app, null);
             // Straight on: the player may have left it to itself.
             if (!supported(app) || lowCharge(app) > 0) return;
             progress.stage(app.getString(R.string.building), app.getString(R.string.build_done), app.getString(R.string.build_failed));
@@ -794,8 +880,24 @@ public final class LauncherActivity extends Activity {
 
     // "wt": a shorter file written over a longer one leaves none of the old one's end.
     private static OutputStream output(Context app, Uri uri) throws IOException {
-        OutputStream output = app.getContentResolver().openOutputStream(uri, "wt");
-        if (output == null) throw new IOException(app.getString(R.string.cannot_write));
-        return output;
+        Exception why = null;
+        try {
+            OutputStream output = app.getContentResolver().openOutputStream(uri, "wt");
+            if (output != null) return output;
+        } catch (IOException | RuntimeException e) {  // its drive gone, a provider that takes no files
+            why = e;
+        }
+        throw new Trouble.Told(app.getString(R.string.cannot_write), why);
+    }
+
+    private static InputStream input(Context app, Uri uri) throws IOException {
+        Exception why = null;
+        try {
+            InputStream input = app.getContentResolver().openInputStream(uri);
+            if (input != null) return input;
+        } catch (IOException | RuntimeException e) {
+            why = e;
+        }
+        throw new Trouble.Told(app.getString(R.string.image_unreadable), why);
     }
 }

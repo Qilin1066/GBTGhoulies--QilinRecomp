@@ -1284,6 +1284,9 @@ int main(int argc, char** argv) {
         // NaN rules: indefinite for invalid operations; larger payload; QNaN beats SNaN.
         CHECK(dbits(fadd(pc24, INFINITY, -INFINITY)) == kX87Indefinite);
         CHECK(dbits(fdiv(pc24, 0.0, 0.0)) == kX87Indefinite);
+        // A finite number of more than 24 bits over an infinity: a zero with the quotient's sign.
+        CHECK(dbits(fdiv(pc24, -1.0 / 3.0, INFINITY)) == dbits(-0.0) && dbits(fdiv(pc24, -1.0 / 3.0, -INFINITY)) == 0);
+        CHECK(dbits(fdiv_m32(pc24, 1.0 / 3.0, 0xFF800000u)) == dbits(-0.0) && dbits(fdiv_m32(pc24, -1.0 / 3.0, 0xFF800000u)) == 0);
         CHECK(dbits(fsqrt(pc24, -1.0)) == kX87Indefinite);
         CHECK(dbits(fadd(pc24, D(0x7FF8000000000001ull), D(0xFFF8000000000002ull))) == 0xFFF8000000000002ull);
         CHECK(dbits(fmul(pc24, D(0x7FF0000000000005ull), D(0x7FF8000000000001ull))) == 0x7FF8000000000001ull);

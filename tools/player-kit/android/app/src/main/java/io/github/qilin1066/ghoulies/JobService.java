@@ -5,6 +5,7 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.ServiceInfo;
@@ -45,7 +46,10 @@ public final class JobService extends Service {
         // Started again by Android, which had ended the app to make room.
         String cut = intent == null ? Job.takeCutShort(this) : null;
         if (intent == null && Job.current() == null && !Job.BUILD.equals(cut)) {
-            if (cut != null) note(getString(R.string.copy_cut_short));
+            if (cut != null) {
+                note(getString(R.string.copy_cut_short));
+                Job.doing(this, cut);  // said by the app's screen too: the note may be turned off, or wiped away
+            }
             stopSelf();
             return START_NOT_STICKY;
         }
@@ -78,6 +82,9 @@ public final class JobService extends Service {
     }
 
     static boolean running() { return running; }
+
+    // The app's screen is there, and says what the note about the finished work does.
+    static void clearEndNote(Context context) { context.getSystemService(NotificationManager.class).cancel(END_NOTE); }
 
     @Override public void onDestroy() {
         running = false;
@@ -119,9 +126,7 @@ public final class JobService extends Service {
     }
 
     private PendingIntent openApp() {
-        return PendingIntent.getActivity(this, 0, new Intent(this, LauncherActivity.class)
-            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP),
-            PendingIntent.FLAG_IMMUTABLE);
+        return PendingIntent.getActivity(this, 0, LauncherActivity.openIntent(this), PendingIntent.FLAG_IMMUTABLE);
     }
 
     private Notification workNote() {

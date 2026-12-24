@@ -33,6 +33,10 @@ inline uint32_t (*g_guest_function_at)(uint32_t address) = nullptr;
 // The host thread's name (name_thread), for a crash outside the game's threads.
 inline thread_local const char* t_thread_name = nullptr;
 
+// The names of the mods in use (mods.cpp, as the game starts), so that their
+// faults aren't taken for the game's or the runtime's.
+inline char g_mods_in_use[160] = "";
+
 // Lines into `out` (at most `size` bytes; the count written).
 // The frames shown, the disc file opened last, the last call to the runtime.
 size_t describe_run(char* out, size_t size);
@@ -47,7 +51,7 @@ std::string_view trouble_report();
 // A sentence for the player about something that went wrong outside the
 // game's own messages, shown over the next frame. Constant strings (they are
 // translated as the menu's are).
-enum class Notice : int { None, SaveFailed, SaveWaits, SaveWritten, DiscGone, ImageFailed };
+enum class Notice : int { None, SaveFailed, SaveWaits, SaveWritten, DiscGone, ImageFailed, Mods };
 inline std::atomic<Notice> g_notice{Notice::None};
 
 }  // namespace qilin::host

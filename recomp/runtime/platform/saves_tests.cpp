@@ -120,6 +120,7 @@ int main() {
     const fs::path folder = saves::backup_folder(data, "");
     CHECK(folder == data / "save-backups" && saves::backup_folder(data, "elsewhere") == data / "elsewhere" &&
           saves::backup_folder(data, qilin::utf8_path(root / "cloud")) == root / "cloud");
+    CHECK(saves::backup_folder(data, '"' + qilin::utf8_path(root / "cloud") + '"') == root / "cloud");  // ("Copy as path")
     fs::path made;
     CHECK(saves::back_up(folder, {}, 3, &made, &why) && made.empty());  // no saves: no empty backup pushing a real one out
     for (int k = 0; k < 5; ++k) {
@@ -154,6 +155,25 @@ int main() {
         CHECK(fs::exists(crowd / name(1, 20)) && !fs::exists(crowd / name(5, 10)) && fs::exists(crowd / name(5, 11)));  // the evening's first one went
         files.back().bytes = "newer still";
         CHECK(saves::back_up(crowd, files, 3, &made, &why, crowd / name(1, 20)) && fs::exists(crowd / name(1, 20)) && saves::backups(crowd).size() == 3);
+    }
+    // One the player renamed or copied to keep it is listed, but is neither deleted nor counted.
+    {
+        const fs::path named = root / "named";
+        const char* const theirs[] = {"ghoulies-saves-20200101-200000 before the boss.zip", "ghoulies-saves-20200101-200000 - Copy.zip", "ghoulies-saves-20200101-200000_02 (1).zip"};
+        for (const char* name : theirs) write(named / name, archive);
+        for (const char* name : {"ghoulies-saves-20200102-200000.zip", "ghoulies-saves-20200102-200000_02.zip", "ghoulies-saves-20200103-200000.zip"}) write(named / name, archive);
+        files.back().bytes = "after the boss";
+        CHECK(saves::back_up(named, files, 2, &made, &why) && !made.empty() && saves::backups(named).size() == 5);
+        for (const char* name : theirs) CHECK(fs::exists(named / name));
+        CHECK(fs::exists(named / "ghoulies-saves-20200103-200000.zip") && !fs::exists(named / "ghoulies-saves-20200102-200000_02.zip"));
+    }
+    // One made while the clock was ahead is the first by name from then on: the same saves still aren't kept twice.
+    {
+        const fs::path ahead = root / "ahead";
+        write(ahead / "ghoulies-saves-29990101-120000.zip", archive);
+        files.back().bytes = "after the clock was set back";
+        CHECK(saves::back_up(ahead, files, 5, &made, &why) && !made.empty());
+        CHECK(saves::back_up(ahead, files, 5, &made, &why) && made.empty() && saves::backups(ahead).size() == 2);
     }
     // A restore begun and not ended is done again at the next start, and not a third time.
     CHECK(saves::ask_restore(data, folder / "one.zip"));

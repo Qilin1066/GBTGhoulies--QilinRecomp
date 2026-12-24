@@ -3,6 +3,7 @@
 // and disc folders, and the log's lines about the computer and the run.
 #pragma once
 
+#include <cstdint>
 #include <filesystem>
 #include <span>
 #include <string>
@@ -29,6 +30,29 @@ int run_saves_command(const SavesCommand& command, const std::filesystem::path& 
 // forward when another copy asks (Linux; Windows needs nothing for it).
 bool bring_running_game_forward();
 void come_forward_when_asked();
+
+// The language of the boxes shown before the game's window: the menu's by the
+// settings, or the computer's where there are none yet. The log stays English.
+void set_box_language(const platform::Settings& settings, bool first_start);
+// The first language the computer prefers that the disc has (XC_LANGUAGE's number); 0: none.
+uint32_t computers_language(const platform::Settings& settings);
+// A start that ends before the first picture, which a player who starts the
+// game by a double click saw nothing of: a box says why (the log has its line
+// already). None where somebody else says it: a run nobody watches (`box`
+// false), a log kept in a file (the launcher shows its end), Android and iOS.
+// watch_start: from now on, the stops of report_fatal (fatal.hpp) too.
+enum class NoStart {
+    NoGame,   // no disc was given: the program itself was double-clicked
+    Disc,     // the disc, moved, unplugged or damaged
+    Release,  // another release's disc
+    Picture,  // no window, or no Vulkan
+    Stopped,  // anything else
+};
+void watch_start(const std::filesystem::path& data, bool box);
+void say_no_start(NoStart what, std::string_view why);
+// The data folder is in use by another copy, whose window can't be brought
+// forward. (Its settings are only read, for the language.)
+void say_running_already(const std::filesystem::path& data, bool box);
 
 // As the game starts, the data folder this run's alone (lock_folder) and the
 // disk not yet the game's: a save cut off as it was written gets its last

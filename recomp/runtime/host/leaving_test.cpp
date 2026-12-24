@@ -1,7 +1,8 @@
 // A fall while the game closes (crash.cpp's begin_leaving): the process ends
 // with the run's own exit code, 0 here, so the test passes by crashing. The
 // crash is the one seen in a graphics driver, a thread calling address 0;
-// with "exception", an exception nobody caught.
+// with "exception", an exception nobody caught; with "abort", a library's
+// own check failing.
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -33,6 +34,8 @@ int main(int argc, char** argv) {
     if (qilin::g_leaving.load() != 0) return 2;
     if (argc > 1 && std::string_view(argv[1]) == "exception") {
         std::thread([] { throw std::runtime_error("the test's"); }).join();
+    } else if (argc > 1 && std::string_view(argv[1]) == "abort") {
+        std::thread([] { std::abort(); }).join();
     } else {
         std::thread([] {
             qilin::host::guard_thread_stack();

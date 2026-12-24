@@ -8,6 +8,7 @@
 //   qilin imports  <game>                     the kernel functions it imports, by name
 //   qilin disc     <image>                    the files on a disc image
 //   qilin extract  <image> --out <dir> [--only <path>]
+//   qilin extract  <image> --size              how many bytes its files are
 //                                             files from a disc image (outside the repo, or an ignored folder)
 //   qilin cfg      <game> [--json out.json]   function discovery + control flow, summary
 //   qilin align    <game>                     how directly-called functions are aligned, per code section
@@ -161,6 +162,7 @@ int usage() {
                "  qilin imports  <game>\n"
                "  qilin disc     <image>\n"
                "  qilin extract  <image> --out <dir> [--only <path>]\n"
+               "  qilin extract  <image> --size\n"
                "  qilin cfg      <game> [--json out.json]\n"
                "  qilin align    <game>\n"
                "  qilin suspects <game>\n"
@@ -227,6 +229,7 @@ std::optional<std::string> validate_command(std::string_view command, std::span<
             (a == "--out" && (command == "lift" || command == "extract")) ||
             ((a == "--range" || a == "--inline") && command == "lift") ||
             (a == "--only" && (command == "lift" || command == "extract")) ||
+            (a == "--size" && command == "extract") ||
             ((a == "-o" || a == "--linear") && command == "insns") || (a == "--list" && command == "coverage");
         if (a.starts_with('-')) {
             if (!allowed) return "unsupported option for " + std::string(command) + ": " + std::string(a);
@@ -244,7 +247,8 @@ std::optional<std::string> validate_command(std::string_view command, std::span<
             }
         } else if (command != "image" || a.empty() || ++positional > 1) return "unexpected positional argument";
     }
-    if ((command == "extract" || command == "lift") && !seen.contains("--out")) return "--out is required";
+    if (seen.contains("--size") && seen.size() > 1) return "--size goes with no other option";
+    if ((command == "extract" || command == "lift") && !seen.contains("--out") && !seen.contains("--size")) return "--out is required";
     if (command == "image" && positional != 1) return "image requires one output path";
     if (command == "lift" && seen.contains("--range") && seen.contains("--only")) return "--range and --only are mutually exclusive";
     return {};
@@ -626,6 +630,16 @@ int cmd_lift(const Xbe& xbe, std::span<const uint8_t> file, const game::Selected
             conv.before_entry.insert(address);
             conv.after_return.insert(address);
         }
+        for (const uint32_t address : game::kPlayAsHooks) {
+            if (!cfg.functions().contains(address)) throw Failure{std::format("no function starts at {:08X}, which game.hpp's kPlayAsHooks names", address)};
+            conv.before_entry.insert(address);
+            conv.after_return.insert(address);
+        }
+        for (const uint32_t address : game::kScreenModelHooks) {
+            if (!cfg.functions().contains(address)) throw Failure{std::format("no function starts at {:08X}, which game.hpp's kScreenModelHooks names", address)};
+            conv.before_entry.insert(address);
+            conv.after_return.insert(address);
+        }
         for (const uint32_t address : game::kLoadingHooks) {
             if (!cfg.functions().contains(address)) throw Failure{std::format("no function starts at {:08X}, which game.hpp's kLoadingHooks names", address)};
             conv.before_entry.insert(address);
@@ -951,6 +965,16 @@ int cmd_disc(const std::string& path) {
 }
 
 int cmd_extract(const std::string& path, std::span<const std::string_view> args) {
+    if (std::ranges::contains(args, std::string_view("--size"))) {
+        // For the launcher, short of room: the image itself is mostly larger.
+        const auto disc = Xiso::open(path);
+        if (!disc) throw Failure{path + ": " + disc.error()};
+        uint64_t bytes = 0;
+        for (const XisoFile& file : disc->files())
+            if (!file.directory) bytes += file.size;
+        std::println("{}", bytes);
+        return 0;
+    }
     auto outdir = opt(args, "--out");
     if (!outdir) return usage();
     auto iso = Xiso::open(path);

@@ -18,6 +18,9 @@
 #include <fstream>
 #include <functional>
 #include <span>
+#include <string>
+#include <string_view>
+#include <system_error>
 
 #include "bring_forward.hpp"
 #include "kit.hpp"
@@ -43,6 +46,67 @@ fs::path long_path(const fs::path& path) {
     // file whose whole path passes the limit.
     if (text.starts_with(L"\\\\")) return fs::path(L"\\\\?\\UNC\\" + text.substr(2));  // \\server\share\...
     return fs::path(L"\\\\?\\" + text);
+}
+
+namespace {
+
+// `at` and, unless it is a link, all in it; what the folder's list says of it is
+// `entry`. 0, or the first error. (OneDrive's folders carry a mark as links do,
+// but stand for no other place.)
+DWORD remove_entry(const std::wstring& at, const WIN32_FIND_DATAW& entry) {
+    const bool folder = entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY;
+    const bool link = (entry.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && IsReparseTagNameSurrogate(entry.dwReserved0);
+    if (folder && !link) {
+        WIN32_FIND_DATAW inner{};
+        const HANDLE list = FindFirstFileW((at + L"\\*").c_str(), &inner);
+        if (list == INVALID_HANDLE_VALUE) return GetLastError();
+        DWORD failed = 0;
+        do {
+            const std::wstring_view name = inner.cFileName;
+            if (name != L"." && name != L"..") failed = remove_entry(at + L"\\" + inner.cFileName, inner);
+        } while (!failed && FindNextFileW(list, &inner));
+        if (!failed && GetLastError() != ERROR_NO_MORE_FILES) failed = GetLastError();
+        FindClose(list);
+        if (failed) return failed;
+    }
+    if (folder ? RemoveDirectoryW(at.c_str()) : DeleteFileW(at.c_str())) return 0;
+    const DWORD error = GetLastError();
+    return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND ? 0 : error;  // (gone meanwhile)
+}
+
+}  // namespace
+
+void remove_tree(const fs::path& path, std::error_code& ec) {
+    ec.clear();
+    std::wstring at = long_path(path).native();
+    while (at.ends_with(L'\\')) at.pop_back();
+    WIN32_FIND_DATAW entry{};
+    const HANDLE found = FindFirstFileW(at.c_str(), &entry);
+    DWORD failed = 0;
+    if (found == INVALID_HANDLE_VALUE) {
+        failed = GetLastError();
+        if (failed == ERROR_FILE_NOT_FOUND || failed == ERROR_PATH_NOT_FOUND) return;
+    } else {
+        FindClose(found);
+        failed = remove_entry(at, entry);
+    }
+    if (!failed) return;
+    ec = std::make_error_code(failed == ERROR_ACCESS_DENIED || failed == ERROR_SHARING_VIOLATION || failed == ERROR_LOCK_VIOLATION ? std::errc::permission_denied
+                              : failed == ERROR_DIR_NOT_EMPTY ? std::errc::directory_not_empty
+                                                              : std::errc::io_error);
+}
+
+fs::path path_for_tools(const fs::path& path, std::size_t room) {
+    constexpr std::size_t kMost = MAX_PATH - 1, kFolders = 100;  // (nothing in a game's folder is as far down as that)
+    std::error_code ec;
+    const std::size_t length = fs::absolute(path, ec).native().size();
+    if (ec || length + std::max(room, kFolders) <= kMost) return path;
+    const fs::path whole = long_path(path);
+    if (length + room > kMost) return whole;
+    const std::size_t prefix = whole.native().size() - length;
+    for (fs::recursive_directory_iterator it(whole, ec), end; !ec && it != end; it.increment(ec))
+        if (it->path().native().size() - prefix > kMost) return whole;
+    return path;
 }
 
 fs::path plain_path(const fs::path& path) {
@@ -108,6 +172,14 @@ int system_text_percent() {
         percent < 100 || percent > 225)
         return 100;
     return static_cast<int>(percent);
+}
+
+bool smart_app_control_on() {
+    DWORD state = 0;  // 0 off, 1 on, 2 evaluating
+    DWORD size = sizeof state;
+    return RegGetValueW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\CI\\Policy", L"VerifiedAndReputablePolicyState", RRF_RT_REG_DWORD,
+                        nullptr, &state, &size) == ERROR_SUCCESS &&
+           state == 1;
 }
 
 bool system_high_contrast() {
@@ -186,13 +258,13 @@ std::string host_architecture() { return "x86_64"; }  // the Windows download is
 bool claim_folder(const Kit& kit) {
     std::error_code ec;
     std::wstring folder = fs::canonical(long_path(kit.top), ec).wstring();
-    if (ec) return false;
+    if (ec) folder = long_path(kit.top.lexically_normal()).wstring();  // (a drive that can't say its final path, as some RAM disks)
     for (wchar_t& c : folder) c = static_cast<wchar_t>(towlower(c));
     const std::string key = narrow(folder);
     const std::string name = "Local\\QilinRecomp-launcher-" + sha256_hex(std::span(reinterpret_cast<const uint8_t*>(key.data()), key.size()));
     // Kept until the launcher ends.
     const HANDLE mutex = CreateMutexW(nullptr, FALSE, widen(name).c_str());
-    if (!mutex) return false;
+    if (!mutex) return GetLastError() != ERROR_ACCESS_DENIED;  // (denied: another has it, started as administrator)
     if (GetLastError() != ERROR_ALREADY_EXISTS) return true;
     CloseHandle(mutex);
     return false;

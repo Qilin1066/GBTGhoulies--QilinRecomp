@@ -173,15 +173,24 @@ final class DeviceBuild {
                 if (free >= needed) return;
             }
         }
-        throw new IOException(context.getString(R.string.no_room, DiscImport.megabytes(needed), DiscImport.megabytes(free)));
+        throw new IOException(context.getString(R.string.no_room, DiscImport.megabytes(needed), DiscImport.megabytes(free),
+            storageName(context, folder)));
+    }
+
+    // As Android's settings call it. (The app's private folders are in no volume: the device's own.)
+    private static String storageName(Context context, File folder) {
+        StorageManager storage = context.getSystemService(StorageManager.class);
+        StorageVolume volume = storage.getStorageVolume(folder);
+        return (volume != null ? volume : storage.getPrimaryStorageVolume()).getDescription(context);
     }
 
     // A failure in words that say what to do, where it is one the player can do something about.
-    private static IOException explained(Context context, IOException error) {
-        for (Throwable cause = error; cause != null; cause = cause.getCause())
-            if (cause.getMessage() != null && (cause.getMessage().contains("ENOSPC") || cause.getMessage().contains("No space left")))
-                return new IOException(context.getString(R.string.storage_full), error);
-        return error;
+    static Exception explained(Context context, Exception error) {
+        switch (Trouble.of(error)) {
+        case ROOM: return new IOException(context.getString(R.string.storage_full), error);
+        case GONE: return new IOException(context.getString(R.string.storage_gone), error);
+        default: return error;
+        }
     }
 
     private static boolean kitComplete(Path kit) {
@@ -213,11 +222,21 @@ final class DeviceBuild {
                 else {
                     Files.createDirectories(output.getParent());
                     Files.copy(zip, output, StandardCopyOption.REPLACE_EXISTING);
+                    if (Files.size(output) >= 1 << 20) toStorage(output);  // (a small one that is spoilt stops the compiler: buildLocked)
                 }
             }
         }
         if (!kitComplete(kit)) throw new IOException("The compiler kit is incomplete. Reinstall the app.");
         writeText(marker, version);
+    }
+
+    // Everything in a copy of the disc, a file or a folder.
+    private static void allToStorage(Path root) throws IOException {
+        List<Path> files;
+        try (Stream<Path> all = Files.walk(root)) {
+            files = all.filter(Files::isRegularFile).collect(Collectors.toList());
+        }
+        for (Path file : files) toStorage(file);
     }
 
     // A program that ran and said no, not one that memory or room ran out for.
@@ -293,11 +312,7 @@ final class DeviceBuild {
                 StandardOpenOption.CREATE, StandardOpenOption.WRITE);
              FileLock lock = channel.tryLock()) {
             if (lock == null) throw new IOException("A build or game import is already running.");
-            try {
-                operation.run();
-            } catch (IOException e) {
-                throw explained(context, e);
-            }
+            operation.run();
         } catch (OverlappingFileLockException e) {
             throw new IOException("A build or game import is already running.", e);
         } finally {
@@ -364,9 +379,11 @@ final class DeviceBuild {
                 copy.copy(staged.toFile());
                 if (!Files.isDirectory(staged) && !presentFile(staged))
                     throw new IOException("The game copy is empty or missing.");
+                allToStorage(staged);
                 Files.move(staged, next, StandardCopyOption.ATOMIC_MOVE);
                 copied = true;
                 writeText(receipt, nextSelection);
+                toStorage(receipt);
                 Files.move(receipt, root.resolve("image-selection"), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
             } catch (IOException | InterruptedException | RuntimeException error) {
                 discardFailedImport(staged, error);
@@ -793,7 +810,14 @@ final class DeviceBuild {
                     .collect(Collectors.toList());
             }
             if (sources.size() < 2) throw new IOException("The recompiler did not generate game code.");
-            Path output = compileAndLink(context, kit, stage, generated, sources, progress);
+            Path output;
+            try {
+                output = compileAndLink(context, kit, stage, generated, sources, progress);
+            } catch (StepFailed e) {
+                // The kit's own files may have been spoilt (the phone switched off just after they were unpacked): anew next time.
+                Files.deleteIfExists(kit.resolve("apk-version"));
+                throw e;
+            }
             if (!input.equals(inputId(context))) throw new IOException("The game image changed during compilation.");
             toStorage(output);  // (before it is read-only)
             if (Files.size(output) == 0 || !output.toFile().setReadOnly())

@@ -4,7 +4,6 @@
 // needs one, and a Steam Deck has none). One page of the window, for main.cpp.
 #pragma once
 
-#include <algorithm>
 #include <cstddef>
 #include <filesystem>
 #include <functional>
@@ -14,6 +13,7 @@
 #include <vector>
 
 #include "desktop_text.hpp"
+#include "folder_list.hpp"
 #include "imgui.h"
 #include "kit.hpp"
 #include "launcher_text.hpp"
@@ -67,8 +67,7 @@ public:
                 ::ImGui::GetCursorScreenPos().x + ::ImGui::GetContentRegionAvail().x)
                 ::ImGui::SameLine();
             ::ImGui::PushID(static_cast<int>(i));
-            if (::ImGui::Button(name.c_str())) next = drive;  // (a drive's own name)
-            ui::read_item(name);
+            if (ui::NameButton(name)) next = drive;
             ::ImGui::PopID();
         }
         ::ImGui::PushTextWrapPos(0.0f);
@@ -96,12 +95,16 @@ public:
             if (top) close = true;
             else next = at_.parent_path();
         }
-        for (std::size_t i = 0; i < entries_.size(); ++i) {
-            const Entry& entry = entries_[i];
-            ::ImGui::PushID(static_cast<int>(i));
-            if (ui::Selectable((entry.name + (entry.folder ? "/" : "")).c_str())) (entry.folder ? next : picked) = at_ / from_utf8(entry.name);
-            ::ImGui::PopID();
-        }
+        // (Only the rows in view are drawn: a folder can hold tens of thousands.)
+        ImGuiListClipper rows;
+        rows.Begin(static_cast<int>(entries_.size()));
+        while (rows.Step())
+            for (int i = rows.DisplayStart; i < rows.DisplayEnd; ++i) {
+                const FolderEntry& entry = entries_[static_cast<std::size_t>(i)];
+                ::ImGui::PushID(i);
+                if (ui::NameRow(entry.name + (entry.folder ? "/" : ""))) (entry.folder ? next : picked) = at_ / from_utf8(entry.name);
+                ::ImGui::PopID();
+            }
         if (entries_.empty() && problem_.empty()) ui::Text(folder_ ? "No folders in here." : "Nothing to choose in here.");
         ::ImGui::EndChild();
 
@@ -115,38 +118,16 @@ public:
     }
 
 private:
-    struct Entry {
-        std::string name;
-        bool folder = false;
-    };
-
     void go(const std::filesystem::path& to) {
-        namespace fs = std::filesystem;
         at_ = to.has_filename() || !to.has_relative_path() ? to : to.parent_path();
-        entries_.clear();
-        problem_.clear();
         focus_ = true;
-        std::error_code ec;
-        for (fs::directory_iterator it(long_path(at_), ec), end; !ec && it != end; it.increment(ec)) {
-            std::string name = show(it->path().filename());
-            if (name.empty() || name.front() == '.') continue;  // hidden, as in a file manager
-            std::error_code each;
-            const bool folder = it->is_directory(each);
-            if (!folder && (folder_ || !it->is_regular_file(each) || !(every_file_ || extensions_.empty() || has_extension(name, extensions_)))) continue;
-            entries_.push_back({std::move(name), folder});
-            if (entries_.size() >= 5000) break;
-        }
-        if (ec) problem_ = ec.message();
-        std::ranges::sort(entries_, [](const Entry& a, const Entry& b) {
-            if (a.folder != b.folder) return a.folder;
-            return std::ranges::lexicographical_compare(a.name, b.name, [](char x, char y) { return small_letter(x) < small_letter(y); });
-        });
+        entries_ = list_folder(at_, every_file_ ? std::vector<std::string>() : extensions_, !folder_, problem_);
     }
 
     std::string title_, problem_;
     std::filesystem::path at_, home_;
     std::vector<std::string> extensions_, drives_;
-    std::vector<Entry> entries_;
+    std::vector<FolderEntry> entries_;
     Chosen chosen_;
     bool folder_ = false, every_file_ = false, open_ = false, focus_ = false;
 };

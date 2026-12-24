@@ -22,9 +22,13 @@ std::filesystem::path from_utf8(std::string_view utf8);
 
 // `path`, usable past Windows' 260-character limit even where long paths
 // aren't switched on: absolute, with Windows' \\?\ prefix when it's long.
-// Unchanged on Linux and macOS. Only for the launcher's own file operations,
-// never for paths handed to other programs.
+// Unchanged on Linux and macOS. Only for the launcher's own file operations:
+// what other programs are given is path_for_tools'.
 std::filesystem::path long_path(const std::filesystem::path& path);
+// A file or folder as another program is told it: as it is, or as long_path
+// where Windows would otherwise not find it, or something in the folder
+// (`room`: how much longer what will be written in it may be).
+std::filesystem::path path_for_tools(const std::filesystem::path& path, std::size_t room = 0);
 // `path` without Windows' \\?\ prefix (\\?\C:\x as C:\x, \\?\UNC\server\share
 // as \\server\share); unchanged otherwise, and on Linux and macOS. A program
 // started by such a path (a frontend may start the launcher that way) gets
@@ -76,6 +80,10 @@ std::filesystem::path system_fonts_folder();
 int system_text_percent();
 bool system_high_contrast();
 
+// Whether Windows 11's Smart App Control is on (not only evaluating), which
+// refuses programs nobody signed, as a game built here is.
+bool smart_app_control_on();
+
 // Whether `path` is on another computer (a network share, a mounted one).
 bool on_network(const std::filesystem::path& path);
 // Whether two folders that are there are on the same drive.
@@ -102,6 +110,12 @@ private:
 
 // Brings forward the window of the running program at `exe` (bring_forward.hpp).
 bool bring_window_forward(const std::filesystem::path& exe);
+
+// Removes a file, or a folder with all in it, as std::filesystem's remove_all,
+// but on Windows never what a link in it leads to: libc++'s, which the
+// downloads are built with, goes into a junction (a folder the player keeps
+// on another drive, say) and empties it. The link itself goes.
+void remove_tree(const std::filesystem::path& path, std::error_code& ec);
 
 // Replaces `to` with `from` in one step (a rename over it).
 std::expected<void, std::string> rename_over(const std::filesystem::path& from, const std::filesystem::path& to);

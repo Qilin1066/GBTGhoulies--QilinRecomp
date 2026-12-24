@@ -7,6 +7,7 @@
 #include "trouble.hpp"
 
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <initializer_list>
 #include <algorithm>
@@ -111,6 +112,7 @@ void VirtualMemory::init(uint8_t* ram, uint32_t lo, uint32_t hi, bool host_backe
     host_backed_ = host_backed;
     committed_ = reserved_ = 0;
     regions_.clear();
+    searched_ = {};
 }
 
 uint32_t VirtualMemory::reserve(uint32_t base, uint32_t size, uint32_t protect, bool top_down, uint32_t align, uint32_t lowest,
@@ -152,7 +154,14 @@ uint32_t VirtualMemory::reserve(uint32_t base, uint32_t size, uint32_t protect, 
                 found = at >= lim_lo && at + bytes <= lim_hi && (it == regions_.end() || it->first >= at + bytes);
             }
         } else {
-            for (auto it = regions_.rbegin(); !found && it != regions_.rend();) {
+            // From where an earlier search for as much or less ended: a
+            // scene's hundreds of resources lie side by side, and each walked
+            // past all of those before it.
+            uint64_t highest_start = UINT32_MAX;
+            for (const Searched& s : searched_)
+                if (s.bytes && s.bytes <= bytes && s.align <= align && s.limit >= lim_hi) highest_start = std::min(highest_start, s.start);
+            const uint64_t from = std::min<uint64_t>(highest_start + bytes + align - 1, UINT32_MAX);
+            for (auto it = std::make_reverse_iterator(regions_.upper_bound(uint32_t(from))); !found && it != regions_.rend();) {
                 const uint64_t below = it->first;
                 ++it;
                 if (below < bytes) break;  // (nor below any lower one)
@@ -161,6 +170,10 @@ uint32_t VirtualMemory::reserve(uint32_t base, uint32_t size, uint32_t protect, 
             }
         }
         if (!found) return 0;
+        if (top_down) {
+            Searched& s = searched_[std::min<size_t>(size_t(std::bit_width(bytes / kPage)) - 1, searched_.size() - 1)];
+            if (!s.bytes || (bytes <= s.bytes && align <= s.align && lim_hi >= s.limit)) s = {bytes, align, lim_hi, at};
+        }
     }
     reserved_ += bytes;
     regions_[uint32_t(at)] = Region{uint32_t(bytes), protect, std::vector<uint32_t>(size_t(bytes / kPage), 0)};
@@ -212,6 +225,7 @@ bool VirtualMemory::release(uint32_t base) {
     if (host_backed_) free_guest_pages(base, it->second.size);
     for (const uint32_t p : it->second.page_protect) committed_ -= p ? kPage : 0;
     reserved_ -= it->second.size;
+    for (Searched& s : searched_) s.start = std::max<uint64_t>(s.start, uint64_t(base) + it->second.size);
     regions_.erase(it);
     return true;
 }

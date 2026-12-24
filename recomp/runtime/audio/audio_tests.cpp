@@ -388,8 +388,9 @@ int main() {
         CHECK(run_pitch(INT32_MIN, INT32_MIN) == low);
     }
 
-    // The envelope: release units of 512 frames, linear to silence, then the
-    // voice stops; attack rises linearly from the start.
+    // The envelope: attack rises linearly from the start; the release, in
+    // units of 512 frames, falls as measured on a retail console, then the
+    // voice stops.
     {
         std::vector<int16_t> dc(4096, 16384);
         std::memcpy(mem.data() + 0x1000, dc.data(), dc.size() * 2);
@@ -405,10 +406,24 @@ int main() {
         o = stereo(e, 8);
         CHECK(near(o[0], 0.5f, 1e-3f));  // hold, decay to the full sustain
         e.release();
+        // From full (2040 of 2048) by e^(-1/2) every 32 frames, the gain moving
+        // over them, then from 11 of them a line to nothing at 15.
         o = stereo(e, 256);
-        CHECK(e.playing() && near(o[2 * 255], 0.25f, 2e-3f));
+        CHECK(e.playing() && o[0] == 0.5f && o[2 * 32] == 0.5f * 2040 / 2048 && o[2 * 64] == 0.5f * 1237 / 2048);
+        CHECK(o[2 * 48] == 0.25f * (2040 + 1237) / 2048 && o[2 * 128] == 0.5f * 455 / 2048);
         o = stereo(e, 300);
+        CHECK(o[2 * (384 - 256)] == 0.5f * 8 / 2048 && o[2 * (478 - 256)] > 0.0f && o[2 * (480 - 256)] == 0.0f);
         CHECK(!e.playing() && near(o[2 * 299], 0.0f));
+        // The decay the same way: e^(-1/2R) every 32 frames.
+        audio::Voice fall;
+        fall.set_format(audio::Format{});
+        fall.set_data(0x1000, uint32_t(dc.size() * 2));
+        audio::Envelope decay;
+        decay.mode = 3, decay.decay = 2, decay.sustain = 0;
+        fall.set_envelope(decay);
+        fall.play(true);
+        o = stereo(fall, 640);
+        CHECK(near(o[2 * 127], 0.5f * std::exp(-1.0f), 1e-5f) && near(o[2 * 511], 0.5f * std::exp(-4.0f), 1e-5f));
         // Without an envelope a release is a stop.
         audio::Voice q;
         q.set_format(audio::Format{});
@@ -426,7 +441,7 @@ int main() {
         stereo(stream, 1000);
         CHECK(!stream.playing() && stream.take_completed().empty());
         const auto remainder = stream.flush();
-        CHECK(remainder.size() == 1 && remainder[0].id == 1 && remainder[0].bytes == (600 + 512) * 2);
+        CHECK(remainder.size() == 1 && remainder[0].id == 1 && remainder[0].bytes == (600 + 480) * 2);
 
         // A paused stream's envelope waits with it (Pause(2) until
         // SynchPlayback): the attack starts when it's resumed (it ran on in
@@ -647,6 +662,40 @@ int main() {
             CHECK(b.bin(audio::kFrontCenter)[63] == 0.0f && b.bin(audio::kLowFrequency)[63] == 0.0f);
             CHECK(near(b.bin(audio::kBackLeft)[63], speakers == 4 ? 0.5f : 0.0f) && b.bin(audio::kBackRight)[63] == 0.0f);
         }
+    }
+
+    // ... and in mono on six: the front pair is all that plays there, so a
+    // movie's bins are those of two speakers (dsound.cpp's movie_speakers).
+    // With all six the left came out 4.6 dB louder than the right.
+    {
+        const std::vector<audio::MixBinVolume> six = {{0, 0}, {1, 0}, {2, 0}, {3, 0}, {4, 0}, {5, 0}};
+        const auto heard = [&](uint32_t bins_for, uint32_t side) {
+            std::vector<int16_t> one(1024);
+            for (size_t i = side; i < one.size(); i += 2) one[i] = 8192;
+            std::memcpy(mem.data() + 0x5000, one.data(), one.size() * 2);
+            audio::Format both;
+            both.channels = 2;
+            audio::Voice movie;
+            movie.set_format(both);
+            movie.set_data(0x5000, uint32_t(one.size() * 2));
+            movie.mix_bins = audio::movie_bins(six, bins_for);
+            movie.play(true);
+            audio::Bins b;
+            b.clear(512);
+            movie.mix(mem.data(), mem.size(), b, 512);
+            std::vector<float> played(512 * 6);
+            for (uint32_t i = 0; i < 512; ++i)
+                for (uint32_t k = 0; k < 6; ++k) played[i * 6 + k] = b.bin(k)[i];
+            audio::FinishOptions o;
+            o.mono = true;
+            audio::Finish finish;
+            finish.set(o);
+            finish.process(played.data(), 6, 512);
+            CHECK(played[511 * 6] == played[511 * 6 + 1]);
+            return played[511 * 6];
+        };
+        CHECK(near(heard(2, 0), 0.125f) && near(heard(2, 1), 0.125f));
+        CHECK(heard(6, 0) > 1.6f * heard(6, 1));
     }
 
     // A 3D voice's filter moves from the last one over 32 samples when its
@@ -1165,7 +1214,7 @@ int main() {
                     hash = (hash ^ voice.position_bytes()) * 0x100000001B3ull;
                 }
         // The cursor is wrapped or stopped at the end of the mix block.
-        const uint64_t expected = 0xe82be3cb90bfa03cull;
+        const uint64_t expected = 0xf6f33ce971af7b04ull;
         if (hash != expected) std::printf("voice battery hash %016llx\n", (unsigned long long)hash);
         CHECK(hash == expected);
     }
@@ -1283,6 +1332,45 @@ int main() {
         float step = 0;
         for (size_t i = 1; i < 1024; ++i) step = std::max(step, std::fabs(flat[2 * i] - flat[2 * i - 2]));
         CHECK(step < 0.002f && flat[2 * 1023] == 0.0f);
+        // What puts a delay in the way (night mode, a limiter) while a tone goes
+        // on, and a tone cut and going on from elsewhere behind one: with the
+        // queue's own 5 ms from silence over it there is no step (0.05 to 0.3 of
+        // them before), and nothing of before the cut is heard. With nothing in the way a cut changes nothing.
+        {
+            audio::FinishOptions night, loud, mono;
+            night.night = true, loud.boost = 2.0f, mono.mono = true;
+            const auto play_tone = [](audio::Finish& way, uint32_t channels, size_t from, size_t frames, float amplitude) {
+                std::vector<float> all(frames * channels), left(frames);
+                for (size_t i = 0; i < all.size(); ++i) all[i] = amplitude * float(std::cos(0.02 * double(from + i / channels)));
+                for (size_t at = 0; at < frames; at += 256) way.process(&all[at * channels], channels, uint32_t(std::min<size_t>(256, frames - at)));
+                for (size_t i = 0; i < frames; ++i) left[i] = all[i * channels];
+                return left;
+            };
+            const auto worst = [](const std::vector<float>& played) {
+                float last = 0, largest = 0;
+                for (size_t i = 0; i < played.size(); ++i) {
+                    const float now = played[i] * std::min(float(i) / 240.0f, 1.0f);
+                    largest = std::max(largest, std::fabs(now - last)), last = now;
+                }
+                return largest;
+            };
+            for (const auto& [options, channels] : {std::pair{night, 2u}, {loud, 2u}, {mono, 6u}}) {
+                audio::Finish way;
+                (void)play_tone(way, channels, 0, 4800, 0.2f);
+                way.set(options);
+                CHECK(worst(play_tone(way, channels, 4800, 4800, 0.2f)) < 0.03f);
+                way.cut();
+                const auto after = play_tone(way, channels, 9600, 480, 0.0f);
+                CHECK(std::ranges::all_of(after, [](float s) { return s == 0.0f; }));
+            }
+            audio::Finish plain;
+            (void)play_tone(plain, 2, 0, 480, 0.2f);
+            plain.cut();
+            CHECK(play_tone(plain, 2, 480, 1, 0.2f)[0] == 0.2f * float(std::cos(0.02 * 480.0)));
+            plain.cut(72);  // (a limiter's before it)
+            const auto late = play_tone(plain, 2, 480, 480, 0.2f);
+            CHECK(late[71] == 0.0f && late[100] != 0.0f && late[400] == 0.2f * float(std::cos(0.02 * 880.0)));
+        }
         // Night mode: a quiet tone up by about 12 dB, a full one down by as much, the quiet of the quiet left quiet.
         o = {}, o.night = true;
         const auto level = [&](float amplitude) {
@@ -1347,6 +1435,119 @@ int main() {
         src.mix_into(mem.data(), mem.size(), sub, 256);
         (void)stereo(sub, 256);
         CHECK(near(sub.take_peak(), 0.25f, 1e-3f) && sub.take_peak() == 0.0f);
+    }
+
+    // A voice stopped in the middle of its wave: its next 5 ms go on, down to
+    // silence, straight to the bins and through a submix. Without Endings the
+    // wave ended in a step of its whole height.
+    {
+        std::vector<int16_t> wave(4096);
+        for (size_t i = 0; i < wave.size(); ++i) wave[i] = int16_t(std::lround(16384.0 * std::cos(double(i) * 0.02)));
+        std::memcpy(mem.data() + 0x100, wave.data(), wave.size() * 2);
+        const uint32_t bytes = uint32_t(wave.size() * 2);
+        for (const bool through : {false, true}) {
+            audio::Voice sub;
+            sub.make_submix(1);
+            sub.mix_bins = {{audio::kFrontLeft, 0}};
+            audio::Endings endings;
+            std::vector<float> heard;
+            const auto play = [&](std::vector<audio::Voice*> voices) {
+                audio::Bins bins;
+                bins.clear(32);
+                sub.clear_input(32);
+                for (audio::Voice* each : voices) each->mix(mem.data(), mem.size(), bins, 32, through ? &sub : nullptr);
+                sub.mix(mem.data(), mem.size(), bins, 32);
+                endings.mix(bins);
+                heard.insert(heard.end(), bins.bin(audio::kFrontLeft), bins.bin(audio::kFrontLeft) + 32);
+            };
+            audio::Voice a, b;
+            for (audio::Voice* each : {&a, &b}) {
+                each->set_format(audio::Format{});
+                each->set_data(0x100, bytes);
+                each->mix_bins = {{audio::kFrontLeft, 0}};
+                each->mix_bins_explicit = true;
+                if (through) each->mix_bins.clear();
+                each->play(false);
+            }
+            // Not a voice that hasn't sounded yet.
+            CHECK(!b.sounding());
+            endings.add(b, mem.data(), mem.size(), through ? &sub : nullptr);
+            play({});
+            CHECK(std::all_of(heard.begin(), heard.end(), [](float x) { return x == 0.0f; }));
+            heard.clear();
+            for (int k = 0; k < 10; ++k) play({&a, &b});
+            const uint32_t at = a.position_bytes();
+            endings.add(a, mem.data(), mem.size(), through ? &sub : nullptr);
+            CHECK(a.playing() && a.position_bytes() == at);
+            a.stop();
+            for (int k = 0; k < 3; ++k) play({&b});
+            endings.add(b, mem.data(), mem.size(), through ? &sub : nullptr);  // while the first one's is still going
+            b.stop();
+            for (int k = 0; k < 10; ++k) play({});
+            float most = 0;
+            for (size_t i = 33; i < heard.size(); ++i) most = std::max(most, std::fabs(heard[i] - heard[i - 1]));
+            CHECK(most < 0.026f);  // (the two waves' own steepest, 0.02, and the way down; a cut was 0.5)
+            CHECK(heard[320] == 2.0f * float(wave[320]) / 32768.0f);  // the first frame after the stop, as it would have been
+            CHECK(heard[416 + 239] != 0.0f && std::all_of(heard.begin() + 416 + 240, heard.end(), [](float x) { return x == 0.0f; }));
+        }
+        // A paused stream comes in again from silence.
+        audio::Voice s;
+        s.set_format(audio::Format{});
+        s.make_stream();
+        s.queue_packet(0x100, bytes, 1);
+        (void)stereo(s, 64);
+        s.pause(true);
+        CHECK(!s.sounding());
+        s.come_in(), s.pause(false);
+        audio::Bins again;
+        again.clear(64);
+        s.mix(mem.data(), mem.size(), again, 64);
+        const float* x = again.bin(audio::kFrontLeft);
+        CHECK(x[0] == 0.0f && std::fabs(x[1]) < 0.02f && x[40] == float(wave[104]) / 32768.0f);
+    }
+
+    // A source given its place while its sound plays (five bins become a 3D
+    // voice's seven, through the head-related filter): from the one to the
+    // other over 32 frames, not in one, and the ear it reaches later (by more
+    // than those 32) with it: its filter hears what sounded before.
+    for (const int32_t itd : {0, 9, 40, 63, -40}) {
+        audio::Voice src, sub;
+        src.set_format(audio::Format{});
+        const int16_t level[4] = {16384, 16384, 16384, 16384};
+        std::memcpy(mem.data() + 0x100, level, sizeof level);
+        src.set_data(0x100, sizeof level);
+        src.play(true);
+        sub.make_submix(1);
+        sub.mix_bins = {{0, 0}, {1, 0}, {2, -300}, {4, -600}, {5, -600}};
+        sub.mix_bins_explicit = true;
+        CHECK(!sub.resounding());
+        std::vector<float> heard;  // the speakers' and the ears' bins of the left side
+        audio::Voice was;
+        for (int k = 0; k < 8; ++k) {
+            sub.clear_input(64);
+            src.mix_into(mem.data(), mem.size(), sub, 64);
+            audio::Bins bins;
+            bins.clear(64);
+            if (k == 4) {
+                CHECK(sub.resounding() && sub.same_routes(sub));
+                was = sub;
+                sub.mix_bins = {{6, 0}, {8, -600}, {7, 0}, {9, -600}, {2, -300}, {10, 0}, {3, 0}};
+                sub.three_d.active = true;
+                CHECK(!sub.same_routes(was));
+                sub.three_d.hrtf = true;
+                sub.three_d.itd = itd;
+                sub.three_d.taps[0][0] = sub.three_d.taps[1][0] = 0x60;  // 1/4
+                for (uint32_t b : {6u, 7u, 8u, 9u}) sub.three_d.bin_offset[b] = -869;
+                sub.mix_changed(was, bins, 64);
+            } else {
+                sub.mix(mem.data(), mem.size(), bins, 64);
+            }
+            for (uint32_t i = 0; i < 64; ++i) heard.push_back(bins.bin(audio::kFrontLeft)[i] + bins.bin(audio::kXtlkFrontLeft)[i]);
+        }
+        float most = 0;
+        for (size_t i = 65; i < heard.size(); ++i) most = std::max(most, std::fabs(heard[i] - heard[i - 1]));
+        CHECK(most < 0.02f);  // (0.45 in one frame)
+        CHECK(heard[4 * 64] == 0.5f && heard.back() > 0.0f && heard.back() < 0.06f);
     }
 
     // A submix with a room filter on it falls all the way silent once nothing

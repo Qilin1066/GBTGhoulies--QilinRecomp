@@ -234,12 +234,20 @@ void searching() {
     check(!std::filesystem::exists(dir / "kept.bin"), "not kept while a file of the disc's can't be read");
 
     std::filesystem::remove(dir / "disc/bundles/damaged.bnl");
-    Given second, third, fourth, fifth;
-    run(second, text), finish();
-    check(until([&] { return std::filesystem::exists(dir / "kept.bin"); }), "kept once whole");
+    Given lacking, second, third, fourth, fifth;
+    std::filesystem::rename(dir / "disc/bundles/aid_script/ONE.bnl", dir / "ONE.bnl");
+    run(lacking, text), finish();
+    check(until([&] { return std::filesystem::exists(dir / "kept.bin"); }), "kept without a file the disc doesn't have");
     ready::stop();
-    // From here the disc isn't looked at: its files are gone.
-    std::filesystem::rename(dir / "disc/bundles", dir / "disc/gone");
+    std::filesystem::rename(dir / "ONE.bnl", dir / "disc/bundles/aid_script/ONE.bnl");
+    std::error_code size_ec;
+    const auto short_size = std::filesystem::file_size(dir / "kept.bin", size_ec);
+    run(second, text), finish();
+    check(until([&] { return second.count() == 6; }), "looked for again once that file is there");
+    check(until([&] { return std::filesystem::file_size(dir / "kept.bin", size_ec) > short_size && !size_ec; }), "kept once whole");
+    ready::stop();
+    // From here nothing can be found in the disc's files.
+    write(dir / "disc/bundles/aid_script/ONE.bnl", std::string(100, 'z'));
     run(third, text);
     check(until([&] { return third.count() == 6; }), "a later start has them from the file");
     ready::stop();

@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -22,6 +23,7 @@
 #include <unistd.h>
 #endif
 
+#include "flash_watch.hpp"
 #include "fsr3/fsr3_upscale.hpp"
 #include "gfx.hpp"
 #include "nv2a_shaders.hpp"
@@ -30,6 +32,7 @@
 #include "spirv.hpp"
 #include "state_guard.hpp"
 #include "texture.hpp"
+#include "volk.h"
 #include "vsh.hpp"
 
 using namespace qilin;
@@ -981,6 +984,270 @@ void shadow_regressions(gfx::Renderer& r, const gfx::Config& cfg) {
     std::puts("projected shadows: on the floor whole at every scale and in every command buffer, each with its own silhouette");
 }
 
+// FSR 3 with a room drawn twice, turned over for the mirror of its floor and,
+// after a clear of the depth, as it is: what moves in the mirror, nearer by
+// its own depth than the room, leaves no motion on the room's still stripes.
+void mirror_moves(gfx::Renderer& r, const gfx::Config& cfg) {
+    namespace vsh = gfx::vsh;
+    namespace nv2a = gfx::nv2a;
+    const uint32_t errors = r.validation_errors();
+    vsh::Program program;  // v0 through c0-c3
+    for (uint32_t k = 0; k < 4; ++k) {
+        vsh::Instruction in{};
+        in.mac = vsh::Mac::Dp4;
+        in.a.kind = vsh::Src::Input, in.b.kind = vsh::Src::Const, in.constant = uint8_t(k);
+        in.out_mask = uint8_t(8u >> k), in.out_address = vsh::kPos;
+        program.code.push_back(in);
+    }
+    vsh::Instruction divide{}, place{};
+    divide.mac = vsh::Mac::Mul, divide.ilu = vsh::Ilu::Rcc;
+    divide.a.index = 12, divide.b.kind = vsh::Src::Const, divide.constant = 58, divide.c.index = 12;
+    for (uint8_t& lane : divide.c.swizzle) lane = 3;
+    divide.out_mask = 0xE, divide.out_address = vsh::kPos, divide.ilu_temp_mask = 8;
+    place.mac = vsh::Mac::Mad;
+    place.a.index = 12, place.b.index = 1, place.c.kind = vsh::Src::Const, place.constant = 59;
+    for (uint8_t& lane : place.b.swizzle) lane = 0;
+    place.out_mask = 0xE, place.out_address = vsh::kPos, place.final = true;
+    program.code.push_back(divide), program.code.push_back(place);
+    const auto vs = nv2a::vertex_program(program, 1);
+    nv2a::CombinerSetup flat{};
+    flat.final_abcd = 1, flat.final_efgh = 0x1400;  // the final combiner's C0
+    const auto fs = nv2a::combiners(flat);
+
+    std::vector<float> vsu(nv2a::kVsUniformVec4s * 4, 0), fsu(nv2a::kFsUniformVec4s * 4, 0);
+    vsu[nv2a::kVsPixels * 4] = vsu[nv2a::kVsPixels * 4 + 1] = 1;
+    vsu[nv2a::kVsScreen * 4] = 2.0f / float(cfg.width), vsu[nv2a::kVsScreen * 4 + 1] = 2.0f / float(cfg.height), vsu[nv2a::kVsScreen * 4 + 2] = 1;
+    vsu[0] = vsu[5] = vsu[10] = vsu[15] = 1;
+    const float half_w = float(cfg.width) / 2, half_h = float(cfg.height) / 2;
+    const float to_screen[8] = {half_w, -half_h, 1, 1, half_w, half_h, 0, 0};
+    std::copy(std::begin(to_screen), std::end(to_screen), vsu.begin() + 58 * 4);
+    for (int k = 0; k < 4; ++k) fsu[nv2a::kFsTexScale * 4 + k] = 1;
+    std::vector<float> before = vsu;
+    before[3] = 14 / half_w;  // 14 pixels beside where it is now
+
+    using Vertices = std::vector<std::array<float, 4>>;
+    const auto box = [&](Vertices& to, float x0, float x1, float z) {
+        for (const auto& [x, y] : {std::pair{x0, -1.0f}, {x0, 1.0f}, {x1, 1.0f}, {x0, -1.0f}, {x1, 1.0f}, {x1, -1.0f}}) to.push_back({x, y, z, 1});
+    };
+    Vertices mirror, wall, stripes;
+    box(mirror, -1, 1, 0.3f), box(wall, -1, 1, 0.6f);
+    for (uint32_t x = 0; x + 5 < cfg.width; x += 11) box(stripes, float(x) / half_w - 1, float(x + 5) / half_w - 1, 0.5f);
+    const auto draw = [&](const Vertices& v, float light, bool moves) {
+        gfx::DrawCmd d;
+        d.vs_key = 20009, d.vs_code = &vs, d.vs_program = &program, d.fs_key = 20001, d.fs_code = &fs;
+        d.inputs = 1, d.attributes[0] = v[0].data(), d.vertex_count = uint32_t(v.size());
+        for (size_t k = 0; k < 4; ++k) fsu[nv2a::kFsFinalC0 * 4 + k] = k < 3 ? light : 1;
+        d.vs_uniforms = vsu.data(), d.fs_uniforms = fsu.data();
+        if (moves) d.vs_uniforms_before = before.data();
+        d.depth_test = d.depth_write = true;
+        d.scissor = {0, 0, cfg.width, cfg.height};
+        r.draw(d);
+    };
+    const gfx::Picture was = r.picture();
+    const float black[4] = {0, 0, 0, 1};
+    r.set_render_target(0, gfx::Renderer::kDeviceDepth);
+    // A frame without a scene, then sixteen begun with one (twice the jitter's
+    // cycle, so that each picture is of the same offset), and the last drawn.
+    const auto picture = [&](bool mirrored, bool after_clear) {
+        gfx::Picture p = was;
+        p.fsr3 = true, p.fsr3_ratio = 1.0f;
+        r.set_picture(p);
+        gfx::Image last;
+        for (int frame = 0; frame <= 15; ++frame) {
+            r.clear(nullptr, 0, gfx::kClearColor | gfx::kClearDepth, black, 1, 0);
+            if (mirrored) draw(mirror, 0.5f, frame > 0);
+            r.clear(nullptr, 0, gfx::kClearDepth, black, 1, 0);
+            draw(wall, 0.1f, false), draw(stripes, 0.9f, false);
+            gfx::Renderer::SceneEnd e;
+            e.camera = true, e.after_clear = after_clear;
+            for (int k = 0; k < 4; ++k) e.reproject[k * 5] = 1;
+            r.end_scene(e);
+            if (frame == 15) last = r.read_back_buffer();
+            r.present();
+        }
+        r.set_picture(was);
+        r.present();
+        return last;
+    };
+    const gfx::Image plain = picture(false, true);
+    const auto apart = [&](const gfx::Image& a) {
+        uint32_t n = 0;
+        for (size_t k = 0; k < plain.rgba.size(); k += 4) n += std::abs(int(a.rgba[k]) - int(plain.rgba[k])) > 12;
+        return n;
+    };
+    // Left in, it shows (once its pipeline is made, on a thread of its own), or this tests nothing.
+    uint32_t left_in = 0;
+    for (int k = 0; k < 50 && left_in <= 200; ++k) left_in = apart(picture(true, false));
+    const uint32_t differ = apart(picture(true, true)), again = apart(picture(false, true));
+    std::printf("FSR 3 after a mirror's room: %u pixels differ from the room alone, %u with the mirror's motion left in\n", differ, left_in);
+    if (gfx::fsr3_upscale_available()) CHECK(again == 0 && differ == 0 && left_in > 200);
+
+    // Upscaling twice, what's drawn after the scene's end (a light sheet
+    // between a post and the wall) is hidden by the post and nothing else:
+    // tested against the scene's depth enlarged, or, where a part of the
+    // depth was cleared since (the lower half), against nothing there.
+    Vertices post, sheet;
+    box(post, -0.75f, -0.25f, 0.3f), box(sheet, -1, 1, 0.45f);
+    const auto wrong_pixels = [&](bool after_scene, bool cleared) {
+        gfx::Picture p = was;
+        p.fsr3 = true, p.fsr3_ratio = 2.0f;
+        r.set_picture(p);
+        gfx::Image last;
+        for (int frame = 0; frame < 3; ++frame) {
+            r.clear(nullptr, 0, gfx::kClearColor | gfx::kClearDepth, black, 1, 0);
+            draw(wall, 0.1f, false), draw(post, 0.1f, false);
+            gfx::Renderer::SceneEnd e;
+            e.camera = true;
+            for (int k = 0; k < 4; ++k) e.reproject[k * 5] = 1;
+            r.end_scene(e);
+            const gfx::Rect lower{0, int32_t(cfg.height / 2), cfg.width, cfg.height - cfg.height / 2};
+            if (cleared) r.clear(&lower, 1, gfx::kClearDepth, black, 1, 0);
+            for (size_t k = 0; k < 4; ++k) fsu[nv2a::kFsFinalC0 * 4 + k] = 1;
+            gfx::DrawCmd d;
+            d.vs_key = 20009, d.vs_code = &vs, d.vs_program = &program, d.fs_key = 20001, d.fs_code = &fs;
+            d.inputs = 1, d.attributes[0] = sheet[0].data(), d.vertex_count = uint32_t(sheet.size());
+            d.vs_uniforms = vsu.data(), d.fs_uniforms = fsu.data();
+            d.depth_test = true, d.after_scene = after_scene;
+            d.scissor = {0, 0, cfg.width, cfg.height};
+            r.draw(d);
+            last = r.read_back_buffer();
+            r.present();
+        }
+        r.set_picture(was);
+        r.present();
+        uint32_t n = 0;
+        for (uint32_t y = 0; y < last.height; ++y)
+            for (uint32_t x = 0; x < last.width; ++x) {
+                const float at = (float(x) + 0.5f) / float(last.width) * 2 - 1;
+                if (std::fabs(at + 0.75f) < 6.0f / float(last.width) || std::fabs(at + 0.25f) < 6.0f / float(last.width)) continue;  // (its edges)
+                const bool hidden = at > -0.75f && at < -0.25f && !(cleared && y >= last.height / 2);
+                n += (last.rgba[(size_t(y) * last.width + x) * 4] < 128) != hidden;
+            }
+        return n;
+    };
+    const uint32_t before_end = wrong_pixels(false, false), after_end = wrong_pixels(true, false), after_part = wrong_pixels(false, true);
+    std::printf("FSR 3 upscaling, drawn after the scene's end: %u pixels wrong, %u with part of the depth cleared, %u against the small depth\n", after_end, after_part,
+                before_end);
+    if (gfx::fsr3_upscale_available()) CHECK(after_end == 0 && after_part == 0 && before_end > 200);
+    CHECK(r.validation_errors() == errors);
+}
+
+// A corner exactly level with the camera (w of 0), as a curtain beside it has
+// for a frame now and then: the triangle is drawn as it is with the corner a
+// hair to either side, not as a spike to the middle of the screen.
+void level_with_camera(gfx::Renderer& r, const gfx::Config& cfg) {
+    namespace vsh = gfx::vsh;
+    namespace nv2a = gfx::nv2a;
+    const uint32_t errors = r.validation_errors();
+    vsh::Program program;  // v0 through c0-c3, then the end every program has: rcc, c-38 and c-37
+    for (uint32_t k = 0; k < 4; ++k) {
+        vsh::Instruction in{};
+        in.mac = vsh::Mac::Dp4;
+        in.a.kind = vsh::Src::Input, in.b.kind = vsh::Src::Const, in.constant = uint8_t(k);
+        in.out_mask = uint8_t(8u >> k), in.out_address = vsh::kPos;
+        program.code.push_back(in);
+    }
+    vsh::Instruction divide{}, place{};
+    divide.mac = vsh::Mac::Mul, divide.ilu = vsh::Ilu::Rcc;
+    divide.a.index = 12, divide.b.kind = vsh::Src::Const, divide.constant = 58, divide.c.index = 12;
+    for (uint8_t& lane : divide.c.swizzle) lane = 3;
+    divide.out_mask = 0xE, divide.out_address = vsh::kPos, divide.ilu_temp_mask = 8;
+    place.mac = vsh::Mac::Mad;
+    place.a.index = 12, place.b.index = 1, place.c.kind = vsh::Src::Const, place.constant = 59;
+    for (uint8_t& lane : place.b.swizzle) lane = 0;
+    place.out_mask = 0xE, place.out_address = vsh::kPos, place.final = true;
+    program.code.push_back(divide), program.code.push_back(place);
+    const auto vs = nv2a::vertex_program(program, 1);
+    nv2a::CombinerSetup flat{};
+    flat.final_abcd = 1, flat.final_efgh = 0x1400;  // the final combiner's C0
+    const auto fs = nv2a::combiners(flat);
+
+    std::vector<float> vsu(nv2a::kVsUniformVec4s * 4, 0), fsu(nv2a::kFsUniformVec4s * 4, 0);
+    vsu[nv2a::kVsPixels * 4] = vsu[nv2a::kVsPixels * 4 + 1] = 1;
+    vsu[nv2a::kVsScreen * 4] = 2.0f / float(cfg.width), vsu[nv2a::kVsScreen * 4 + 1] = 2.0f / float(cfg.height), vsu[nv2a::kVsScreen * 4 + 2] = 1;
+    vsu[0] = vsu[5] = vsu[10] = vsu[14] = 1, vsu[11] = -0.1f;  // x, y, z - 0.1 and w = z: a camera at 0 looking along z
+    const float half_w = float(cfg.width) / 2, half_h = float(cfg.height) / 2;
+    const float to_screen[8] = {half_w, -half_h, 1, 1, half_w, half_h, 0, 0};
+    std::copy(std::begin(to_screen), std::end(to_screen), vsu.begin() + 58 * 4);
+    for (int k = 0; k < 4; ++k) fsu[nv2a::kFsTexScale * 4 + k] = fsu[nv2a::kFsFinalC0 * 4 + k] = 1;
+
+    const float black[4] = {0, 0, 0, 1};
+    r.set_render_target(0, gfx::Renderer::kDeviceDepth);
+    // Two corners on the screen's lower half, the third `z` before the camera, first, second or last.
+    const auto picture = [&](float z, uint32_t turn) {
+        const float corners[3][4] = {{0.3f, -1.0f, z, 1}, {0.1f, -0.5f, 1, 1}, {0.6f, -0.5f, 1, 1}};
+        float at[3][4];
+        for (uint32_t k = 0; k < 3; ++k) std::copy_n(corners[(k + turn) % 3], 4, at[k]);
+        gfx::DrawCmd d;
+        d.vs_key = 20007, d.vs_code = &vs, d.fs_key = 20001, d.fs_code = &fs;
+        d.inputs = 1, d.attributes[0] = &at[0][0], d.vertex_count = 3;
+        d.vs_uniforms = vsu.data(), d.fs_uniforms = fsu.data();
+        d.scissor = {0, 0, cfg.width, cfg.height};
+        r.clear(nullptr, 0, gfx::kClearColor | gfx::kClearDepth | gfx::kClearStencil, black, 1, 0);
+        r.draw(d);
+        return r.read_back_buffer();
+    };
+    for (uint32_t turn = 0; turn < 3; ++turn) {
+        const gfx::Image before = picture(1e-6f, turn), behind = picture(-1e-6f, turn);
+        const gfx::Image im = picture(0, turn);
+        uint32_t covered = 0, wrong = 0, above = 0;
+        for (uint32_t y = 0; y < cfg.height; ++y)
+            for (uint32_t x = 0; x < cfg.width; ++x) {
+                const bool drawn = pixel_is(im, x, y, 255, 255, 255, 255);
+                covered += pixel_is(before, x, y, 255, 255, 255, 255);
+                wrong += drawn != pixel_is(before, x, y, 255, 255, 255, 255) && drawn != pixel_is(behind, x, y, 255, 255, 255, 255);
+                above += drawn && y + 1 < cfg.height * 3 / 4;  // (nothing of it is higher than its two corners)
+            }
+        if (wrong || above || covered < 20)
+            std::fprintf(stderr, "a corner level with the camera, turn %u: %u pixels wrong, %u above the triangle, of %u\n", turn, wrong, above, covered);
+        CHECK(covered >= 20 && wrong == 0 && above == 0);
+    }
+    CHECK(r.validation_errors() == errors);
+}
+
+// QILIN_FIND_FLASHES: a wedge there for one frame is found, where it is; one
+// that stays, one that flies past and a cut are not.
+void flash_checks() {
+    const auto picture = [](uint32_t wedge_at, uint8_t ground) {  // 0: no wedge
+        gfx::Image im;
+        im.width = 160, im.height = 120;
+        im.rgba.assign(size_t(160) * 120 * 4, ground);
+        for (uint32_t y = 40; wedge_at && y < 80; ++y)
+            for (uint32_t x = wedge_at; x < wedge_at + 24; ++x) std::fill_n(&im.rgba[(size_t(y) * 160 + x) * 4], 3, uint8_t(200));
+        return im;
+    };
+    const auto flashes = [&](std::initializer_list<gfx::Image> frames) {
+        gfx::FlashWatch watch;
+        uint32_t n = 0;
+        for (const gfx::Image& im : frames)
+            if (watch.see(im)) {
+                ++n;
+                CHECK(watch.found().squares == 15 && watch.found().x == 48 && watch.found().y == 40 && watch.found().right == 72 && watch.found().bottom == 80);
+            }
+        return n;
+    };
+    const gfx::Image none = picture(0, 60), there = picture(48, 60), other = picture(0, 160);
+    CHECK(flashes({none, none, there, none, none, none}) == 1);
+    CHECK(flashes({none, none, there, there, there, there}) == 0);
+    CHECK(flashes({picture(8, 60), picture(40, 60), picture(72, 60), picture(104, 60), picture(136, 60), none}) == 0);
+    CHECK(flashes({none, none, none, other, other, other}) == 0);
+    // A cut whose first picture lacks something, or has too much, is found, and so is the last before one.
+    const gfx::Image odd = picture(48, 160);
+    const auto kinds = [](std::initializer_list<gfx::Image> frames) {
+        gfx::FlashWatch watch;
+        std::string s;
+        for (const gfx::Image& im : frames)
+            if (watch.see(im)) s += watch.kind() == gfx::FlashWatch::Kind::AfterCut ? 'a' : watch.kind() == gfx::FlashWatch::Kind::BeforeCut ? 'b' : 'x';
+        return s;
+    };
+    const gfx::Image dark = picture(0, 10), dark_wedge = picture(48, 10);
+    CHECK(kinds({other, other, other, dark_wedge, dark, dark, dark}) == "a");
+    CHECK(kinds({dark, dark, dark, dark_wedge, other, other, other}) == "b");
+    CHECK(kinds({other, other, other, dark_wedge, dark_wedge, dark_wedge, dark}) == "");
+    CHECK(kinds({other, dark, other, dark, other}) == "");
+    CHECK(kinds({none, none, none, odd, odd, odd}) == "");
+}
+
 // Everything that needs no GPU: the file writers, the shader translators, the texture decoders.
 // The render thread's batches kept for the next ones: the last used first, and
 // no more bytes than it may, whichever of them were large.
@@ -1021,6 +1288,7 @@ void shader_code_checks() {
 }
 
 void format_checks(const std::string& fixture_id) {
+    flash_checks();
     state_guard_checks();
     spare_batches_checks();
     shader_code_checks();
@@ -2341,6 +2609,18 @@ int main(int argc, char** argv) {
             CHECK(level(off, half - 1) == 128 && level(off, 2) == 128 && level(off, half + 4) == 128);
             CHECK(level(on, half - 1) < 120 && level(on, 2) > level(on, half - 1) && level(on, half + 8) >= 126);
             CHECK(level(sky, half - 1) == 128 && level(sky, 2) == 128);
+            // A plain wall has none, its pixels at the frame's edges included.
+            gfx::Picture shade;
+            shade.occlusion = 1;
+            r->set_picture(shade);
+            r->clear(nullptr, 0, gfx::kClearColor | gfx::kClearDepth | gfx::kClearStencil, half_grey, 0.5f, 0);
+            e.occlusion = true, e.glow = false;
+            r->scene_effects(e);
+            const gfx::Image wall = r->read_back_buffer();
+            uint32_t shaded = 0;
+            for (size_t i = 0; i < wall.rgba.size(); i += 4) shaded += wall.rgba[i] < 124;
+            if (shaded) std::fprintf(stderr, "occlusion: %u pixels of a plain wall shaded, the corner's %d\n", shaded, wall.rgba[0]);
+            CHECK(shaded == 0);
             // Of 1,920 lines it is found at a quarter of the size: shade up to the edge, none over it.
             gfx::Config tall = cfg;
             tall.width = 320, tall.height = 240, tall.scale_x = tall.scale_y = 8;
@@ -2383,6 +2663,52 @@ int main(int argc, char** argv) {
         for (int k = 0; k < 2; ++k) r->present();  // (their images go)
         CHECK(r->validation_errors() == 0);
         std::puts("effects on the scene: shade by a step in depth, a glow around a bright square, nothing with both off");
+
+        // No memory for an effect's images: the frame stays as it was, and the
+        // run goes on (it ended). Glow's second image fails, so one is half made.
+        lit(0, white);  // (what a read-back needs is there)
+        static PFN_vkAllocateMemory allocate = nullptr;
+        static int left = 0;
+        allocate = vkAllocateMemory, left = 1;
+        vkAllocateMemory = [](VkDevice device, const VkMemoryAllocateInfo* info, const VkAllocationCallbacks* with, VkDeviceMemory* memory) -> VkResult {
+            return left-- > 0 ? allocate(device, info, with, memory) : VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        };
+        gfx::Image without;
+        bool went_on = true;
+        try {
+            without = lit(1, white);
+        } catch (const std::exception&) {
+            went_on = false;
+        }
+        vkAllocateMemory = allocate;
+        CHECK(went_on && left < 0 && without.rgba == off.rgba);
+        CHECK(lit(1, white).rgba == off.rgba);  // (off for the rest of the run)
+
+        // Memory refused once, by either name for it, for a target and for a
+        // large texture's staging buffer: what is given back is waited for,
+        // and the run goes on (it ended at a buffer, or at the other name).
+        static VkResult refusal = VK_SUCCESS;
+        for (const VkResult name : {VK_ERROR_OUT_OF_DEVICE_MEMORY, VK_ERROR_OUT_OF_HOST_MEMORY})
+            for (const int before : {0, 1}) {  // (the image's own memory, then its texels')
+                refusal = name, left = before;
+                vkAllocateMemory = [](VkDevice device, const VkMemoryAllocateInfo* info, const VkAllocationCallbacks* with, VkDeviceMemory* memory) -> VkResult {
+                    return left-- != 0 ? allocate(device, info, with, memory) : refusal;
+                };
+                gfx::TextureData big;
+                big.width = big.height = 3072, big.rgba.assign(size_t(3072) * 3072 * 4, 0x5A), big.rgba[1] = 0x11, big.rgba[2] = 0x22, big.rgba[3] = 0x33;
+                uint32_t id = 0;
+                try {
+                    id = r->create_texture(big);
+                    r->read_back_buffer();
+                } catch (const std::exception&) {
+                }
+                vkAllocateMemory = allocate;
+                CHECK(id != 0 && left < 0);
+                if (id) r->destroy_texture(id);
+            }
+        r->set_picture({});
+        for (int k = 0; k < 2; ++k) r->present();
+        CHECK(r->validation_errors() == 0);
     }
 
     // DXT1, 3 and 5 sampled from their blocks on the GPU (BC1-3) against the
@@ -2558,6 +2884,7 @@ int main(int argc, char** argv) {
             r->set_picture(was);
             r->present();
             r->destroy_texture(tex);
+            mirror_moves(*r, cfg);
         }
     }
 
@@ -2778,6 +3105,7 @@ int main(int argc, char** argv) {
     }
 
     shadow_regressions(*r, cfg);
+    level_with_camera(*r, cfg);
 
     // The pipeline library: two pipelines drawn with are kept in it; one's
     // blend factor damaged in the file, the next run leaves that one out

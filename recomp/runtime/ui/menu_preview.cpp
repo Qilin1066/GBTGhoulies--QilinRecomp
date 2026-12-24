@@ -42,8 +42,10 @@
 
 #include "command_line.hpp"
 #include "gfx.hpp"
+#include "goals.hpp"
 #include "input.hpp"
 #include "menu.hpp"
+#include "menu_widgets.hpp"
 #include "menu_picture.hpp"
 #include "path.hpp"
 #include "settings.hpp"
@@ -140,16 +142,17 @@ void show_marks(ui::Menu& menu, const std::string& line) {
         marks.push_back({azimuth, strength, kept.c_str(), foe});
     }
     menu.sound_marks(std::move(marks));
-    menu.scene_clock({}, {}, false), menu.medal_in_reach({}), menu.photo_mode(false, false), menu.skip_prompt(false), menu.way_mark({}), menu.book_mark({}), menu.message_up({});
+    menu.scene_clock({}, {}, false), menu.medal_in_reach({}), menu.run_clock({}), menu.photo_mode(false, false), menu.skip_prompt(false), menu.goes_fast(false), menu.way_mark({}), menu.book_mark({}), menu.message_up({});
     std::array<std::array<float, 4>, 4> corners{};
     size_t corner = 0;
     for (size_t at = line.find(';'); at != std::string::npos; at = line.find(';', at + 1)) {
         const std::string item = line.substr(at + 1, line.find(';', at + 1) - at - 1);
-        char first[32] = {}, second[32] = {};
+        char first[32] = {}, second[32] = {}, third[32] = {};
         int medal = 0, has = 0;
         std::array<float, 4> r{};
         if (std::sscanf(item.c_str(), "hud %f %f %f %f", &r[0], &r[1], &r[2], &r[3]) == 4) corners[corner++ % 4] = r;
         else if (std::sscanf(item.c_str(), "clock %31s %31s", first, second) >= 1) menu.scene_clock(first, second, false);
+        else if (std::sscanf(item.c_str(), "run %31s %31s %31s", first, second, third) >= 2) menu.run_clock({first, second, third});
         else if (std::sscanf(item.c_str(), "medal %d %d %31s %31s", &medal, &has, first, second) == 4 && medal >= 0 && medal < 4 && has >= -1 && has < 4)
             menu.medal_in_reach({MedalInReach::kAt, medal, has, first, second});
         else if (item == "photo") menu.photo_mode(true, true);
@@ -159,6 +162,7 @@ void show_marks(ui::Menu& menu, const std::string& line) {
             menu.book_mark(ui::Menu::WayMark{r[0], r[1], r[0] < 0 || r[0] > 1 || r[1] < 0 || r[1] > 1});
         else if (item.starts_with("message ")) menu.message_up(item.substr(8));
         else if (item == "skip") menu.skip_prompt(true);
+        else if (item == "fast") menu.goes_fast(true);
         else if (item.starts_with("said ")) menu.banner(item.substr(5));
     }
     menu.hud_corners(corners);
@@ -207,6 +211,7 @@ int main(int argc, char** argv) {
                 return 2;
             }
         }
+        else if (a == "--open-folds") ui::menu_imgui::g_state.folds_open = true;
         else if (a == "--hidden") hidden = true;
         else {
             std::fprintf(stderr, "usage: qilin_menu_preview [--data-dir DIR] [--frames N] [--open-menu] [--hidden] [--gpu N] [--size WxH] [--pictures DIR [--find WORDS | --marks FILE]]\n");
@@ -255,7 +260,7 @@ int main(int argc, char** argv) {
 
     std::unique_ptr<ui::Menu> menu;
     auto last = std::chrono::steady_clock::now();
-    int shot_page = find.empty() ? 0 : ui::Menu::kPageCount - 1, shot_part = 0, shot_wait = 0;  // --pictures: which is next
+    int shot_page = find.empty() ? 0 : int(ui::Menu::kFindPage), shot_part = 0, shot_wait = 0;  // --pictures: which is next
     for (uint64_t frame = 0; frames < 0 || frame < uint64_t(frames); ++frame) {
         if (menu) window->pump(&input, [&](const SDL_Event& e) { return menu->handle(e); });
         else window->pump(&input);
@@ -303,10 +308,10 @@ int main(int argc, char** argv) {
         }
         if (menu && open_menu && pictures.empty() && frames > 0 && frame % 8 == 7) {
             const int page = int(frame / 8 % ui::Menu::kPageCount);
-            static constexpr uint32_t kLanguages[ui::Menu::kPageCount] = {3, 4, 5, 6, 3, 4};
+            static constexpr uint32_t kLanguages[ui::Menu::kPageCount] = {3, 4, 5, 6, 3, 4, 5};
             settings.menu_language = kLanguages[page];
-            settings.menu_contrast = page == 2;
-            if (page == ui::Menu::kPageCount - 1) menu->look_for("hud");
+            settings.menu_contrast = page == ui::Menu::kGamePage;
+            if (page == ui::Menu::kFindPage) menu->look_for("hud");
             else menu->show_page(page);
         }
         if (menu) menu->tick();
@@ -326,7 +331,27 @@ int main(int argc, char** argv) {
             // As in the game, with made-up best times.
             m->play_tools = true;
             m->last_messages = [] { return std::vector<std::string>{"Crivens: The key is hidden somewhere in this room, sir.", "Look for the Grab icon."}; };
-            m->scene_times = [] { return std::vector<std::pair<std::string, uint32_t>>{{"chapter1_scene2", 61300}, {"chapter2a_scene10", 83456}}; };
+            m->scene_times = [] { return std::vector<std::pair<std::string, qilin::SceneTime>>{{"chapter1_scene2", 61300}, {"chapter2a_scene10", {83456, true}}}; };
+            m->mods = [](const std::vector<std::string>&, bool) {
+                return std::vector<ModShown>{{"Better Kitchen", true, 14, 0, ""}, {"Loud Zombies", true, 3, 1, "xwavebank/099edd10"}, {"My first try", true, 0, 0, ""}, {"Old one", false, 0, 0, ""}};
+            };
+            m->runs.shown = [] {
+                RunsShown shown;
+                shown.done = {{"2026-12-24", "2:58:41.3", "3:40:02.9", 3, 0, true}, {"2026-12-20", "2:49:10.0", "4:01:12.5", 1, kNoteFight | kNoteQuick, false}};
+                shown.best = {{"1:01.3", {"chapter1_scene1", 61300, 90000}}, {"1:23.4", {"chapter1_scene3", 144700, 201000}}};
+                shown.now = RunsShown::Line{"2026-12-24", "12:34.5", "20:11.2", 2, kNoteCutscenes, false};
+                return shown;
+            };
+            m->runs.give_up = m->runs.forget = [] { return true; };
+            m->runs.livesplit = [](bool* written) { return *written = true, std::string("C:/Games/ghoulies.lss"); };
+            m->goals = [] {
+                std::vector<GoalShown> list;
+                for (const Goal& goal : kGoals) {
+                    const size_t n = list.size();
+                    list.push_back({&goal, n % 3 == 0, n % 6 == 0 ? "2026-12-24" : "", goal.needs / 3});
+                }
+                return list;
+            };
             {
                 std::array<uint8_t, 13> found{0xFF, 0x0F, 0xF7, 0x5E, 0x21};
                 m->bonus_books(books_by_chapter(found));

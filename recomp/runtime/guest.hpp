@@ -1210,6 +1210,7 @@ QILIN_COLD inline double fmul_all(uint32_t cw, double a, double b, double r) {
 }
 QILIN_COLD inline double fdiv_all(uint32_t cw, double a, double b, double r) {
     return x87_arith(cw, a, b, r, [](double x, double y, double q) {
+        if (!finite64(y)) return 0.0;  // x / infinity: q is the exact zero, and q*y no number
         const double rem = std::fma(-q, y, x);  // x - q*y, exact
         if (rem == 0.0) return 0.0;  // exact
         return (rem < 0.0) != (y < 0.0) ? -1.0 : 1.0;  // sign of x/y - q

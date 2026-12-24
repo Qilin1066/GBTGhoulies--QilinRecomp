@@ -46,7 +46,23 @@ int main() {
     if (spin < 300us || spin > 320us) return 1;
     if (next_spin(spin, 700us, 300us) != 1400us || next_spin(spin, 9000us, 300us) != 2000us) return 1;
 
+    // The clock moved on by itself: a wait's end is its time, and takes the host no longer.
+    {
+        namespace clock = qilin::host::clock;
+        if (clock::ahead() != 0ns) return 1;
+        const auto from = clock::now(), host = Clock::now();
+        clock::leap(10s);
+        clock::leap(-1s);  // never back
+        if (clock::ahead() != 10s || clock::now() - from < 10s) return 1;
+        const auto end = clock::now() + 5ms;
+        precise_wait_until(end);
+        if (clock::now() < end || Clock::now() - host > 5s) return 1;
+    }
+
     qilin::host::clock::use_virtual();
+    const auto virtual_now = qilin::host::clock::now();
+    qilin::host::clock::leap(1s);
+    if (qilin::host::clock::now() != virtual_now) return 1;
     const auto long_deadline = Clock::now() + 2s;
     precise_wait_until(long_deadline);
     if (Clock::now() >= long_deadline) return 1;

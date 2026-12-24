@@ -37,10 +37,12 @@ THEIRS = ["third_party/volk", "third_party/vulkan-headers/include", "third_party
 TESTS = [
     (r"recomp/src/|recomp/tests/|tools/difftest/harness", ["qilin_tests", "qilin_lifted_tests"]),
     (r"recomp/runtime/(guest\.hpp|dispatch\.cpp)", ["qilin_lifted_tests", "qilin_tests"]),
-    (r"recomp/src/(game\.hpp|main\.cpp)|recomp/runtime/host/(aspect|comfort|game_fixes|time_\w+|story_skip|scene_tour|self_play|play_tools)\.", ["qilin_hooks_check"]),
+    (r"recomp/src/(game\.hpp|main\.cpp)|recomp/runtime/host/(aspect|comfort|play_as|game_fixes|time_\w+|story_skip|scene_tour|self_play|play_tools)\.", ["qilin_hooks_check"]),
     (r"recomp/runtime/host/comfort", ["qilin_comfort_tests"]),
-    (r"recomp/runtime/(host/(play_tools|photo_camera|room_cells|room_path|self_play|fight_nearest|way|books|screen_place)|ui/(scene_clock|medal_reach|bonus_books))", ["qilin_play_tests"]),
+    (r"recomp/runtime/(host/(play_tools|play_as|photo_camera|room_cells|room_path|self_play|fight_nearest|way|books|goals|run_clock|screen_place)|ui/(scene_clock|run_clock|medal_reach|bonus_books|goals))", ["qilin_play_tests"]),
     (r"recomp/runtime/host/time_(world|actors|ui|more)", ["qilin_time_world_tests", "qilin_time_actors_tests", "qilin_time_ui_tests", "qilin_time_more_tests"]),
+    (r"recomp/runtime/(host/(mods|kernel_io|inflate)|ui/mods_shown)", ["qilin_mods_tests"]),
+    (r"tools/(mod_files|tests/mod_files_test)\.py", ["qilin_mod_files_test"]),
     (r"recomp/runtime/host/trouble", ["qilin_trouble_tests"]),
     (r"recomp/runtime/host/(precise_wait|clock|tsc)", ["qilin_precise_wait_test", "qilin_tsc_test"]),
     (r"recomp/runtime/host/d3d", ["qilin_d3d_lifetime_tests", "qilin_d3d_vertex_cache_tests"]),
@@ -54,7 +56,7 @@ TESTS = [
     (r".*\.sh$", ["qilin_shell_syntax_test"]),
     (r".*\.(ps1|bat)$", ["qilin_powershell_syntax_test"]),
 ]
-SCRIPTS = {"qilin_hooks_check", "qilin_android_check", "qilin_shell_syntax_test", "qilin_powershell_syntax_test"}  # nothing to build
+SCRIPTS = {"qilin_hooks_check", "qilin_android_check", "qilin_shell_syntax_test", "qilin_powershell_syntax_test", "qilin_mod_files_test"}  # nothing to build
 
 
 def git(*args):

@@ -22,7 +22,8 @@ Playing
 -------
 1. Unpack the download anywhere you can write to (your home folder is
    fine): double-click it in your file manager, or in a terminal
-   "tar xzf @PACKAGE@-*.tar.gz". Building the game needs about 2 GB free.
+   "tar xzf @PACKAGE@-*.tar.gz". Building the game needs about 2 GB free,
+   and a disc image as much again as its own size (it is unpacked).
 2. Open the @PACKAGE@ folder and double-click "Play @TITLE@"
    (if your file manager asks, choose Execute or Run). From a terminal:
    ./"Play @TITLE@"
@@ -162,7 +163,8 @@ The folder can be moved or renamed: the disc, the saves and the compiled
 files are found again, and a shortcut to the old place is put right.
 
 "More" in the launcher has, among others:
-- Text size and high contrast (Ctrl and + or - change the text anywhere).
+- The language, text size and high contrast (Ctrl and + or - change the text
+  anywhere).
 - "Read this window aloud" (F2 anywhere in the launcher): the system's voice
   (speech-dispatcher, where it is installed) reads what is new and the
   button you are on. The keyboard's arrows, Enter and Esc, or a
@@ -195,7 +197,7 @@ anything fails on the way, the old version is left as it was. You can also
 unpack a new download anywhere, even over this folder: it finds your disc
 folder and the cache by itself, and at its first start it removes files the
 new kit no longer has (anything in kit/ or LICENSES/ that kit/files.txt
-doesn't name). Your saves and settings are never in this folder, so nothing
+doesn't name, but a disc you keep there). Your saves and settings are never in this folder, so nothing
 of yours is touched.
 
 The game is compiled for this computer's processor; moved to another

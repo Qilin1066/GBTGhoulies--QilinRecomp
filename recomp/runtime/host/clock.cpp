@@ -11,6 +11,7 @@ namespace {
 std::atomic<bool> g_virtual{false};
 std::atomic<uint32_t> g_rate{0};
 std::atomic<int64_t> g_ns{0};  // virtual time: nanoseconds since it began
+std::atomic<int64_t> g_ahead{0};  // the host's clock: moved on by so many (leap)
 const Clock::time_point g_base = Clock::now();
 using Nanoseconds = std::chrono::nanoseconds;
 const int64_t kVirtualLimit = std::numeric_limits<int64_t>::max() -
@@ -26,9 +27,14 @@ uint32_t virtual_rate() { return g_rate.load(std::memory_order_relaxed); }
 bool is_virtual_console() { return is_virtual() && !virtual_rate(); }
 
 Clock::time_point now() {
-    if (!is_virtual()) return Clock::now();
+    if (!is_virtual()) return Clock::now() + std::chrono::duration_cast<Clock::duration>(ahead());
     return g_base + std::chrono::duration_cast<Clock::duration>(std::chrono::nanoseconds(g_ns.load(std::memory_order_relaxed)));
 }
+
+void leap(std::chrono::nanoseconds d) {
+    if (!is_virtual() && d.count() > 0) g_ahead.fetch_add(d.count(), std::memory_order_relaxed);
+}
+std::chrono::nanoseconds ahead() { return std::chrono::nanoseconds(g_ahead.load(std::memory_order_relaxed)); }
 
 void advance_to(Clock::time_point t) {
     if (!is_virtual() || t <= g_base) return;

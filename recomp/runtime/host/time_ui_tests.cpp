@@ -149,6 +149,33 @@ int sounds(int rate) {
     return played;
 }
 
+// How many steps sound when two footfalls come `apart` frames from each other,
+// with a ghoul's two right after each other in between, which both sound; the
+// ground's kind is as it was after each.
+int footsteps(int rate, int apart, bool given) {
+    clear();
+    constexpr uint32_t body = 0x30000, other = 0x32000;
+    for (const uint32_t b : {body, other}) {
+        rt::st8(mem(), b + 0x874, 5, 0);
+        rt::st8(mem(), b + 0x87E, 7, 0);
+        rt::st16(mem(), b + 0x880, given ? 1 : 0, 0);
+        rt::st32(mem(), b + 8, b + 0x1000, 0);
+    }
+    rt::st32(mem(), 0x511B40, body + 0x1000 + 0x93C, 0);  // the first is the player's
+    int played = 0, others = 0;
+    const auto step = [&](uint32_t b, int& count) {
+        g_c.eax = b;
+        run(0x19B40, [&] { count += rt::ld8(mem(), b + (given ? 0x87E : 0x874), 0) != 0; });
+        CHECK(rt::ld8(mem(), b + 0x874, 0) == 5 && rt::ld8(mem(), b + 0x87E, 0) == 7);
+    };
+    frames(rate, rate, [&](int i) {
+        if (i == rate / 2 || i == rate / 2 + apart) step(body, played);
+        if (i == rate / 2 + 1 || i == rate / 2 + 2) step(other, others);
+    });
+    CHECK(others == 2);
+    return played;
+}
+
 // How far the shimmer goes in 4 seconds.
 float shimmer(int rate, uint32_t caller) {
     clear();
@@ -219,6 +246,16 @@ int main() {
         CHECK(about(sounds(rate), 20));
         CHECK(std::abs(shimmer(rate, 0x11E9C9) - 0.24f) < 1e-3f);
         CHECK(about(numbers(rate), 120));
+    }
+    // The step from the walk's slow gear is one with the fast one's right after
+    // it, and only that; at the console's step both are let be.
+    for (const bool given : {false, true}) {
+        CHECK(footsteps(60, 4, given) == 1 && footsteps(144, 11, given) == 1 && footsteps(240, 20, given) == 1);
+        CHECK(footsteps(60, 7, given) == 2 && footsteps(144, 16, given) == 2 && footsteps(240, 26, given) == 2);
+        CHECK(footsteps(30, 2, given) == 2 && footsteps(20, 1, given) == 2);
+        settings.frame_rate = platform::Settings::FrameRate::Original;
+        CHECK(footsteps(240, 20, given) == 2);
+        settings.frame_rate = platform::Settings::FrameRate::Unlimited;
     }
     // The shimmer's vertices made as a level loads: the offsets are let be.
     CHECK(std::abs(shimmer(60, 0x11CCF0) - 0.48f) < 1e-4f);

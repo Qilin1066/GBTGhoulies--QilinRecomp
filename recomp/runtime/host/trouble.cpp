@@ -86,6 +86,7 @@ size_t describe_run(char* out, size_t size) {
     if (const char* call = g_last_call.load(std::memory_order_relaxed)) o.text(", last call to the runtime "), o.text(call);
     if (t_thread_name) o.text(", on the thread \""), o.text(t_thread_name), o.text("\"");
     o.text("\n");
+    if (*g_mods_in_use) o.text("  mods in use: "), o.text(g_mods_in_use), o.text("\n");
     return o.n;
 }
 

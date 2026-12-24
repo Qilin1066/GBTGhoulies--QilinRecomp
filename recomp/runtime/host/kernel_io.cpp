@@ -57,7 +57,9 @@
 #include "file_store.hpp"
 #include "game_words.hpp"
 #include "kept_files.hpp"
+#include "mods.hpp"
 #include "path.hpp"
+#include "scene_files.hpp"
 #include "sched.hpp"
 #include "settings.hpp"
 #include "start_up.hpp"
@@ -241,6 +243,8 @@ struct FileFacts {
 };
 FileFacts ask_facts(const fs::path& p);  // of the system
 uint64_t host_size(const fs::path& p);
+uint64_t tree_bytes(const fs::path& root, uint64_t cluster, bool exact);
+constexpr uint64_t kDiscSector = 2048;
 
 // The disc folder's names, with the facts of each, asked of the system once,
 // on a thread, as the game starts (know_disc). Opening a file took the game
@@ -255,8 +259,9 @@ struct DiscKnown {
         FileFacts facts;
     };
     std::string root;                    // plain()
-    std::map<std::string, Entry> names;  // by the name under the root, in lower case, '/' between
+    std::map<std::string, Entry> names;  // by the name under the root, in lower case, '/' between; "": the root
     std::set<std::string> listed;        // the folders whose every name is here
+    mutable std::atomic<uint64_t> bytes{0};  // of all the disc's files (tree_bytes), once they are counted
 };
 std::atomic<const DiscKnown*> g_disc_known{nullptr};  // never freed: another thread may be reading it
 std::atomic<uint32_t> g_disc_registered{0};           // a listing for an earlier disc isn't used
@@ -272,7 +277,9 @@ std::string plain(const fs::path& p) {
 const DiscKnown::Entry* known(const fs::path& p) {
     const DiscKnown* const disc = g_disc_known.load(std::memory_order_acquire);
     if (!disc) return nullptr;
-    const std::string whole = plain(p);
+    std::string whole = plain(p);
+    while (whole.ends_with('/')) whole.pop_back();
+    if (whole == disc->root) return &disc->names.at("");
     if (whole.size() <= disc->root.size() + 1 || !whole.starts_with(disc->root) || whole[disc->root.size()] != '/') return nullptr;
     const std::string name = whole.substr(disc->root.size() + 1);
     if (const auto it = disc->names.find(name); it != disc->names.end()) return &it->second;
@@ -290,6 +297,7 @@ void know_disc(const fs::path& root) {
         disc->root = plain(root);
         while (disc->root.ends_with('/')) disc->root.pop_back();
         std::error_code ec;
+        disc->names.emplace("", DiscKnown::Entry{root, ask_facts(root)});
         std::vector<fs::path> folders{root};
         while (!folders.empty()) {
             const fs::path folder = std::move(folders.back());
@@ -309,7 +317,10 @@ void know_disc(const fs::path& root) {
             }
             if (ec) return;  // not all of it: nothing is known
         }
-        if (g_disc_registered.load() == registered) g_disc_known.store(disc.release(), std::memory_order_release);
+        if (g_disc_registered.load() != registered) return;
+        const DiscKnown* const there = disc.release();
+        g_disc_known.store(there, std::memory_order_release);
+        there->bytes.store(tree_bytes(root, kDiscSector, false), std::memory_order_relaxed);
     }).detach();
 }
 
@@ -373,7 +384,7 @@ void note_missing(const Resolved& r) {
     // disc again. Said once, unless the folder itself is missing.
     if (const std::string name = lower(r.object); name.find("\\demand\\") != std::string::npos) {
         std::error_code ec;
-        if (fs::is_directory(r.host.parent_path(), ec)) {
+        if (fs::is_directory(look(*r.device, r.host.parent_path(), ec))) {
             static bool told = false;
             if (!std::exchange(told, true))
                 std::printf("qilin_run: %s isn't in the game folder: the game looks for some files its disc may not have "
@@ -454,6 +465,16 @@ std::optional<Resolved> resolve(std::string name, const std::string& root, uint3
             }
         }
         if (rest.empty()) return r;  // the device object itself: no host path
+        // A mod's file in place of the disc's (mods.hpp).
+        if (!d.writable && mods::active()) {
+            std::string own = low.substr(d.name.size());
+            own.erase(0, own.find_first_not_of('\\'));
+            std::ranges::replace(own, '\\', '/');
+            if (auto file = mods::stand_in(own)) {
+                r.host = std::move(*file);
+                return r;
+            }
+        }
         // A disc name found before: the disc doesn't change, and each look is
         // a call to the system for every folder in it (off Windows a name in
         // another case reads the whole folder, hundreds of files).
@@ -571,7 +592,10 @@ DiscOrder& disc_order() {
 }
 // A disc file's name in the list: under the disc's folder, '/' between, in
 // lower case (on Windows its path has the case the game asked in).
+// A mod's file has the name of the one it stands in for.
 std::string disc_name(const fs::path& host, const fs::path& disc) {
+    if (mods::active())
+        if (const std::string* own = mods::name_of(host)) return *own;
     std::string name = lower(qilin::utf8_path(host.lexically_relative(disc)));
     std::ranges::replace(name, '\\', '/');
     return name;
@@ -580,6 +604,12 @@ void note_disc_open(const Device& d, const fs::path& host) {
     std::string name = disc_name(host, d.root);
     std::snprintf(g_last_disc_file, sizeof g_last_disc_file, "%s", name.c_str());
     g_opened_now.store(std::hash<std::string>{}(name), std::memory_order_relaxed);
+    // (A developer's, and a mod's maker's: each file as the game opens it.)
+    static const bool trace = std::getenv("QILIN_TRACE_FILES") != nullptr;
+    if (trace) {
+        const std::string mod = mods::active() ? mods::whose(name) : std::string();
+        std::fprintf(stderr, "qilin: opened %s%s%s\n", name.c_str(), mod.empty() ? "" : ", from the mod ", mod.c_str());
+    }
     if (!disc_order().seen.insert(name).second) return;
     note_event("first opened", name);
     disc_order().opened.push_back(std::move(name));
@@ -909,13 +939,15 @@ StaleHistories& stale_histories() {
     return *s;
 }
 
-bool publish_history(const fs::path& folder, const std::string& bytes);
+bool publish_copy(const fs::path& folder, const std::string& bytes);
 
 // A staging folder an earlier run left (stopped while publishing, or kept
 // after a failed restore): its oldest.bin back as 5.bin if that is missing
 // (else it had dropped off the end), its finished incoming.bin published as
-// the newest copy, then the folder gone. Publications run one at a time, so
-// any staging folder seen here is an old one.
+// the newest copy, then the folder gone. A copy that can't be read or
+// published just now stays for the next time, unless a newer one is there by
+// then. Publications run one at a time, so any staging folder seen here is
+// an old one.
 void recover_history_stages(const fs::path& folder) {
     std::error_code ec;
     std::vector<fs::path> stages;
@@ -926,12 +958,25 @@ void recover_history_stages(const fs::path& folder) {
         std::error_code step;
         const fs::path last = folder / (std::to_string(kSaveHistory) + ".bin");
         if (fs::is_regular_file(stage / "oldest.bin", step) && !fs::exists(last, step) && !step) rename_held(stage / "oldest.bin", last, step);
-        std::string incoming;
-        const bool have_incoming = fs::is_regular_file(stage / "incoming.bin", step) && platform::read_file(stage / "incoming.bin", incoming);
-        fs::remove_all(stage, step);
-        if (step) continue;  // still there: left for the player, tried again next time
-        if (have_incoming && publish_history(folder, incoming))
-            std::fprintf(stderr, "qilin: the save history's copy left unfinished in %s was published\n", log_path(folder).c_str());
+        if (step && fs::exists(stage / "oldest.bin", ec)) continue;  // tried again next time
+        const fs::path waiting = stage / "incoming.bin", taken = stage / "taken.bin";
+        std::error_code there, newest;
+        if (fs::is_regular_file(waiting, there)) {
+            const auto written = fs::last_write_time(waiting, there), first = fs::last_write_time(folder / "1.bin", newest);
+            if (there || newest || first <= written) {
+                std::string incoming;
+                if (!platform::read_file(waiting, incoming)) continue;
+                // (Renamed first: a folder that then can't be removed doesn't bring it in again at every save.)
+                rename_held(waiting, taken, there);
+                if (there) continue;
+                if (!publish_copy(folder, incoming)) {
+                    rename_held(taken, waiting, there);
+                    continue;
+                }
+                std::fprintf(stderr, "qilin: the save history's copy left unfinished in %s was published\n", log_path(folder).c_str());
+            }
+        }
+        fs::remove_all(stage, step);  // (still there: left for the player, tried again next time)
     }
 }
 
@@ -939,8 +984,7 @@ void recover_history_stages(const fs::path& folder) {
 // same bytes as 1.bin's already are not published again: a file the game
 // writes back unchanged pushed the older, different copies out, five
 // synced copies of one content.
-bool publish_history(const fs::path& folder, const std::string& bytes) {
-    recover_history_stages(folder);
+bool publish_copy(const fs::path& folder, const std::string& bytes) {
     std::error_code ec;
     std::array<fs::path, kSaveHistory + 1> slots;
     std::array<bool, kSaveHistory + 1> present{}, moved{};
@@ -998,6 +1042,11 @@ bool publish_history(const fs::path& folder, const std::string& bytes) {
     else
         cleanup();
     return false;
+}
+
+bool publish_history(const fs::path& folder, const std::string& bytes) {
+    recover_history_stages(folder);
+    return publish_copy(folder, bytes);
 }
 
 bool preserve_save(const Device& device, const fs::path& path) {
@@ -1265,7 +1314,7 @@ MendedWords& mended() {
     return m;
 }
 const std::string* mended_words(const Device& d, const fs::path& host) {
-    if (d.writable) return nullptr;
+    if (d.writable || (mods::active() && mods::name_of(host))) return nullptr;  // (a mod's stands as it was made)
     MendedWords& m = mended();
     const std::string name = disc_name(host, d.root);
     if (!name.starts_with("loctext/")) return nullptr;
@@ -1503,7 +1552,9 @@ uint32_t create_file(const rt::Context& c, uint32_t phandle, uint32_t access, ui
         if (auto kept = late_saves().bytes(r->host)) return in_memory(std::move(*kept));
     if (remakes) late_saves().drop(r->host);
     std::error_code ec;
-    const auto parent = look(*r->device, r->host.parent_path(), ec);
+    // (The disc's own folder, opened to ask for its sectors' size, has none to look for above it.)
+    const bool disc_itself = !r->device->writable && r->host == r->device->root;
+    const auto parent = look(*r->device, disc_itself ? r->host : r->host.parent_path(), ec);
     if (ec || !fs::exists(parent)) {
         if (!r->device->writable && !folder_there(*r->device)) {
             if (!when_disc_is_back(r->object, true, [&] { return folder_there(*r->device); })) return kPathNotFound;
@@ -1594,7 +1645,10 @@ uint32_t create_file(const rt::Context& c, uint32_t phandle, uint32_t access, ui
     // first. Movies, sound banks and bundles are read by threads of their own
     // (MovieReader, StreamReader), and the game opens the others twice, to see
     // whether they are there and how large they are, before the time it reads.
-    const auto* const entry = r->device->writable || disposition != kOpen || (options & 0x30) || !quick_files() ? nullptr : known(r->host);
+    // Bundles too: the frame that asks for a scene opens each of its three or
+    // four twice for waiting (FILE_SYNCHRONOUS_IO), as the disc's and as the
+    // copy on Z:, only to compare their times.
+    const auto* const entry = r->device->writable || disposition != kOpen || !quick_files() ? nullptr : known(r->host);
     const bool opens_later = entry && entry->facts.exists && !entry->facts.directory;
     if (disposition == kOpen && !want_write)
         if (const std::string* words = mended_words(*r->device, r->host)) {
@@ -1835,11 +1889,15 @@ uint32_t completion_event(uint32_t handle, uint32_t* status) {
 // an SSD, and a seek for each on a hard disk. The read is pending to the
 // game, as it was on the console: it looks once a frame (0xE9FB0, the
 // status in its OVERLAPPED) and plays a movie once it's there; before it
-// frees one it waits for its read.
+// frees one it waits for its read, going round and round (0xEA850). A page
+// left as soon as it opened thus stood still until the disk had given all
+// eight: so a movie being freed is let go of first (drop, loading.cpp).
 //
-// The bytes go straight to guest memory; the status, which says they are
-// there, is written by a guest thread (sched::run_soon). Whatever else is
-// done with the handle, its close above all, waits for the read (settle).
+// The bytes are read into the reader's own memory and copied to the game's
+// once they are all there, unless the movie was dropped meanwhile: nothing is
+// written to what the game has freed. The status, which says they are there,
+// is written by a guest thread (sched::run_soon). Whatever else is done with
+// the handle, its close above all, waits for the read (settle).
 // One the disk won't give is told as read, and is blank: the game would go to
 // its disc-error screen for good at a read that failed (0x106FE0), but ends a
 // movie it can't make sense of (0x107420), so the movie is left out.
@@ -1851,6 +1909,8 @@ struct MovieRead {
     rt::Mem memory{};
     uint32_t to = 0, size = 0, iosb = 0;
     bool read = false, told = false;
+    bool copying = false;              // its bytes are on their way to the game's memory
+    std::atomic<bool> dropped{false};  // the game frees it: the reader alone has the job, and its file
 };
 class MovieReader;
 MovieReader& movie_reader();
@@ -1879,6 +1939,21 @@ public:
         h.disc_stream_position = file_io::kAppendOffset;  // (nowhere: the next read seeks)
         h.reading.reset();
     }
+    // The game frees the movie, whose bytes it has not looked at: its read is
+    // told as done, and left out, or if it is under way ends for nobody, its
+    // file closed by the reader's thread. The handle is without a file then,
+    // and its close, the next thing the game does with it, waits for nothing.
+    // (A copy under way is waited for: a millisecond at most.)
+    void drop(Handle& h) {
+        std::unique_lock lock(mutex_);
+        read_.wait(lock, [&] { return !h.reading->copying; });
+        if (h.reading->read) return;  // there already: as ever
+        h.reading->dropped = true;
+        std::erase(queue_, h.reading);
+        tell(*h.reading);
+        h.reading.reset();
+        read_.notify_all();  // (wait_all: the queue may be empty now)
+    }
     // None under way: the process may end (guest memory goes with it).
     void wait_all() {
         std::unique_lock lock(mutex_);
@@ -1896,18 +1971,21 @@ private:
         rt::st32(job.memory, job.iosb + 4, job.size, 0);
         rt::st32(job.memory, job.iosb, kSuccess, 0);
     }
-    static bool read(MovieRead& job) {
+    static bool read(MovieRead& job, std::vector<char>& bytes) {
         if (!job.file && !(job.file = open_disc_file(job.host, job.size))) return false;
         as_slow_disc(&SlowDisc::read);
         job.file->clear();
         job.file->seekg(0);
-        job.file->read(reinterpret_cast<char*>(job.memory.base + job.to), job.size);
+        bytes.resize(job.size);
+        job.file->read(bytes.data(), job.size);
         return uint64_t(job.file->gcount()) == job.size;
     }
     void run() {
         name_thread("movie reader");
+        std::vector<char> bytes;  // one movie's (4.4 MB the largest), kept while others wait
         std::unique_lock lock(mutex_);
         for (;;) {
+            if (queue_.empty()) std::vector<char>().swap(bytes);
             wake_.wait(lock, [&] { return !queue_.empty(); });
             const std::shared_ptr<MovieRead> job = std::move(queue_.front());
             queue_.pop_front();
@@ -1915,16 +1993,30 @@ private:
             lock.unlock();
             const auto began = std::chrono::steady_clock::now();
             g_game_reads.fetch_add(1, std::memory_order_relaxed);
-            const bool whole = read(*job) || when_disc_is_back(job->object, !folder_there(*job->device), [&] {
+            const bool whole = read(*job, bytes) || when_disc_is_back(job->object, !folder_there(*job->device), [&] {
+                if (job->dropped) return true;  // nobody waits for it any more
                 job->file.reset();
-                return read(*job);
+                return read(*job, bytes);
             });
             if (!whole) {
-                std::memset(job->memory.base + job->to, 0, job->size);
+                bytes.assign(job->size, 0);
                 note_failure(job->object, "reading", "the disk gave an error (is the drive or this copy of the file damaged?)");
             }
             game_read_done(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - began).count()), job->size);
             lock.lock();
+            if (job->dropped) {
+                reading_ = false;
+                read_.notify_all();
+                lock.unlock();
+                job->file.reset();
+                lock.lock();
+                continue;
+            }
+            job->copying = true;
+            lock.unlock();
+            std::memcpy(job->memory.base + job->to, bytes.data(), job->size);
+            lock.lock();
+            job->copying = false;
             job->read = true;
             reading_ = false;
             finished_.push_back(job);
@@ -1960,6 +2052,12 @@ MovieReader& movie_reader() {
 // given at once, without a wait or a pending read. A piece ahead for each of
 // the four places a file was read last (several sounds play from one bank), 4 MB
 // in all. Reads are done, and told as done, in the order they were asked for.
+//
+// Bundles have a reader of their own: with one for both, a scene's file stood
+// behind every sound asked for before it, up to seconds on a busy disk. And as
+// the game reads a bundle to its end, two pieces of eight reads each are
+// read ahead of it (1 MB, so 4 MB more at most): one wait on the disk for eight.
+//
 // The same as with movies: the status is written by a guest thread, whatever
 // waits for the file waits for its reads (wait_for_file, its close), and
 // where the disk gives nothing the read has the error, and silence.
@@ -1968,6 +2066,7 @@ struct StreamFile {
     std::string object;
     const Device* device = nullptr;
     uint64_t size = 0;
+    bool bundle = false;                 // not a sound bank
     std::unique_ptr<std::fstream> file;  // the reader's thread's alone
     int untold = 0;                      // the game's reads whose status isn't written yet
     bool closed = false;
@@ -1983,6 +2082,7 @@ struct StreamFile {
 };
 class StreamReader {
 public:
+    explicit StreamReader(bool bundles) : bundles_(bundles) {}
     static constexpr uint32_t kLeast = 512;  // (a sound's last piece may be one sector; a header's reader waits for it: wait_for_file)
     // True: the bytes are there. False: they will be, and the status is pending.
     bool read(Handle& h, uint64_t size, const rt::Mem& m, uint32_t to, uint64_t at, uint32_t n, uint32_t iosb) {
@@ -1990,6 +2090,7 @@ public:
         if (!h.stream) {
             h.stream = std::make_shared<StreamFile>();
             h.stream->host = h.host, h.stream->object = h.object, h.stream->device = h.device, h.stream->size = size;
+            h.stream->bundle = bundles_;
         }
         StreamFile& f = *h.stream;
         const auto end = std::ranges::find(f.ends, at);
@@ -1998,8 +2099,9 @@ public:
         f.ends.back() = at + n;
         const bool there = !f.untold && take(f, at, n, reinterpret_cast<char*>(m.base + to));
         if (!there) {
-            // A piece the thread hasn't come to: this read is it.
-            for (size_t k = f.ahead.size(); k-- > 0;)
+            // A piece the thread hasn't come to: this read is it. (A bundle's
+            // is larger, and read whole before the read that wants it: run.)
+            for (size_t k = bundles_ ? 0 : f.ahead.size(); k-- > 0;)
                 if (const auto& p = *f.ahead[k]; !p.reading && at >= p.at && at < p.at + p.size) drop(f, k);
             auto job = std::make_shared<Job>();
             job->of = h.stream, job->memory = m, job->to = to, job->at = at, job->size = n, job->iosb = iosb;
@@ -2008,7 +2110,12 @@ public:
             ++f.untold;
             jobs_.push_back(std::move(job));
         }
-        if (in_order) read_ahead(h.stream, at + n, n);
+        if (in_order && !bundles_) {
+            read_ahead(h.stream, at + n, n);
+        } else if (in_order) {
+            uint64_t next = at + n;
+            for (int k = 0; k < 2; ++k) next = read_ahead(h.stream, next, std::min(n, kLargest / 8) * 8);
+        }
         if (!started_) std::thread([this] { run(); }).detach(), started_ = true;
         wake_.notify_one();
         return there;
@@ -2074,16 +2181,20 @@ private:
         }
         return false;
     }
-    void read_ahead(const std::shared_ptr<StreamFile>& f, uint64_t at, uint32_t n) {
-        if (at >= f->size || std::ranges::any_of(f->ahead, [&](const auto& p) { return at >= p->at && at < p->at + p->size; })) return;
+    // Where the piece from `at` on ends, asked for now if it wasn't yet.
+    uint64_t read_ahead(const std::shared_ptr<StreamFile>& f, uint64_t at, uint32_t n) {
+        if (at >= f->size) return at;
+        for (const auto& p : f->ahead)
+            if (at >= p->at && at < p->at + p->size) return p->at + p->size;
         n = uint32_t(std::min<uint64_t>(std::min(n, kLargest), f->size - at));
         while (f->ahead.size() >= kPieces) drop(*f);
-        if (ahead_bytes_ + n > kMostAhead) return;
+        if (ahead_bytes_ + n > kMostAhead) return at;
         auto piece = std::make_shared<StreamFile::Piece>();
         piece->at = at, piece->size = n;
         ahead_bytes_ += n;
         f->ahead.push_back(piece);
         wanted_.emplace_back(f, std::move(piece));
+        return at + n;
     }
     static bool read_file(StreamFile& f, uint64_t at, char* to, uint32_t n) {
         if (!f.file && !(f.file = open_disc_file(f.host, f.size))) return false;
@@ -2095,8 +2206,22 @@ private:
         f.file.reset();
         return false;
     }
+    // A piece read by the reader's thread, without the lock meanwhile.
+    void read_piece(std::unique_lock<std::mutex>& lock, const std::shared_ptr<StreamFile> file, const std::shared_ptr<StreamFile::Piece> piece) {
+        piece->reading = true;
+        lock.unlock();
+        std::vector<char> data(piece->size);
+        g_game_reads.fetch_add(1, std::memory_order_relaxed);
+        const auto began = std::chrono::steady_clock::now();
+        const bool whole = read_file(*file, piece->at, data.data(), piece->size);
+        game_read_done(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - began).count()), piece->size);
+        lock.lock();
+        // One that failed says nothing: the game's own read of it will, if it comes.
+        if (whole) piece->data = std::move(data), piece->ready = true;
+        else if (const auto it = std::ranges::find(file->ahead, piece); it != file->ahead.end()) drop(*file, size_t(it - file->ahead.begin()));
+    }
     void run() {
-        name_thread("stream reader");
+        name_thread(bundles_ ? "bundle reader" : "stream reader");
         std::unique_lock lock(mutex_);
         for (;;) {
             wake_.wait(lock, [&] { return !jobs_.empty() || !wanted_.empty() || !closing_.empty(); });
@@ -2105,6 +2230,8 @@ private:
                 jobs_.pop_front();
                 Job& job = *now_;
                 char* const to = reinterpret_cast<char*>(job.memory.base + job.to);
+                const auto within = std::ranges::find_if(job.of->ahead, [&](const auto& p) { return !p->ready && job.at >= p->at && job.at + job.size <= p->at + p->size; });
+                if (within != job.of->ahead.end()) read_piece(lock, job.of, *within);
                 if (!take(*job.of, job.at, job.size, to)) {
                     lock.unlock();
                     read_for_game(job, to);
@@ -2120,18 +2247,8 @@ private:
             } else if (!wanted_.empty()) {
                 const auto [file, piece] = std::move(wanted_.front());
                 wanted_.pop_front();
-                if (file->closed || std::ranges::find(file->ahead, piece) == file->ahead.end()) continue;
-                piece->reading = true;
-                lock.unlock();
-                std::vector<char> data(piece->size);
-                g_game_reads.fetch_add(1, std::memory_order_relaxed);
-                const auto began = std::chrono::steady_clock::now();
-                const bool whole = read_file(*file, piece->at, data.data(), piece->size);
-                game_read_done(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - began).count()), piece->size);
-                lock.lock();
-                // One that failed says nothing: the game's own read of it will, if it comes.
-                if (whole) piece->data = std::move(data), piece->ready = true;
-                else if (const auto it = std::ranges::find(file->ahead, piece); it != file->ahead.end()) drop(*file, size_t(it - file->ahead.begin()));
+                if (piece->ready || file->closed || std::ranges::find(file->ahead, piece) == file->ahead.end()) continue;
+                read_piece(lock, file, piece);
             } else {
                 const auto gone = std::move(closing_);
                 closing_.clear();
@@ -2153,7 +2270,7 @@ private:
         }
         const uint64_t ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - began).count());
         game_read_done(ns, job.size);
-        static uint32_t slow = 0;  // (this thread's alone)
+        static thread_local uint32_t slow = 0;
         if (ns > 20'000'000 + uint64_t(job.size) * 20 && slow++ < 100)
             std::fprintf(stderr, "qilin: reading %u bytes at %llu of %s took %.1f ms, while the game went on\n", job.size,
                          static_cast<unsigned long long>(job.at), utf8_path(f.host.filename()).c_str(), double(ns) / 1e6);
@@ -2165,19 +2282,22 @@ private:
     std::deque<std::pair<std::shared_ptr<StreamFile>, std::shared_ptr<StreamFile::Piece>>> wanted_;
     std::vector<std::shared_ptr<StreamFile>> closing_;
     size_t ahead_bytes_ = 0;
+    const bool bundles_;
     bool started_ = false;
 };
-StreamReader& stream_reader() {
-    static StreamReader* r = new StreamReader;  // never destroyed: its thread runs to the process's end
-    return *r;
+StreamReader& stream_reader(bool bundles) {
+    static StreamReader* const sounds = new StreamReader(false);  // never destroyed: their threads run to the process's end
+    static StreamReader* const scenes = new StreamReader(true);
+    return bundles ? *scenes : *sounds;
 }
 void end_stream(Handle& h) {
-    if (h.stream) stream_reader().close(std::move(h.stream));
+    if (h.stream) stream_reader(h.stream->bundle).close(std::move(h.stream));
 }
 
 void tell_finished_reads() {
     movie_reader().tell_all();
-    stream_reader().tell_all();
+    stream_reader(false).tell_all();
+    stream_reader(true).tell_all();
 }
 void settle(Handle& h) {
     if (h.reading) movie_reader().settle(h);
@@ -2191,6 +2311,113 @@ bool streamed(const Handle& h) {
     if (h.device->writable || (h.mode & 0x30) || !disc_ahead() || !quick_files()) return false;
     const std::string name = disc_name(h.host, h.device->root);
     return name.starts_with("xwavebank/") || name.starts_with("bundles/");
+}
+
+// The large files of \demand (kept_files.hpp) the scenes at hand can need, read
+// before the game asks: it reads them whole, 0.3 to 1.2 MB in pieces of 128 KB,
+// on the thread that draws, in the frame a screen between scenes comes up or
+// the pause menu opens. Which ones, the game's own tables say (scene_files.hpp),
+// for the last two bundles begun: the scene in play and the one after it, whose
+// bundle the game reads in play.
+//
+// The game's thread alone says what is wanted, as a bundle's first read is
+// asked for. A thread, there only while something is missing, reads each file
+// whole, after the scene's own reads but two seconds later at the latest, and
+// gives it to kept_files, under whose lock it lies from then on. A file that
+// comes too late, or can't be read, is read by the game as before, and only
+// that says anything of an error; one not wanted any more by then, or of an
+// earlier start's disc, is thrown away. The thread holds nothing of the
+// guest's, so the run may end while it reads.
+class SceneFiles {
+public:
+    void start(const fs::path& disc) {
+        stop();
+        {
+            const std::lock_guard lock(mutex_);
+            disc_ = disc;
+        }
+        on_ = true;
+        want();
+    }
+    void stop() {
+        on_ = false;
+        now_.clear(), files_.clear(), before_.clear();
+        kept_files::want_of_scene({});
+        const std::lock_guard lock(mutex_);
+        ++start_, queue_.clear(), reading_.clear();
+    }
+    void scene(const rt::Mem& m, const std::string& bundle) {
+        if (!on_ || !bundle.starts_with("bundles/aid_script/") || bundle == now_) return;
+        now_ = bundle;
+        before_ = std::exchange(files_, files_of_scene(m, bundle));
+        want();
+    }
+
+private:
+    void want() {
+        std::vector<std::string> names = files_of_any_scene();
+        for (const auto* more : {&files_, &before_})
+            for (const std::string& name : *more)
+                if (std::ranges::find(names, name) == names.end()) names.push_back(name);
+        kept_files::want_of_scene(names);
+        const std::lock_guard lock(mutex_);
+        queue_.clear();
+        for (std::string& name : names)
+            if (name != reading_ && !kept_files::has(name)) queue_.push_back(std::move(name));
+        if (queue_.empty() || running_) return;
+        std::thread([this] { run(); }).detach();
+        running_ = true;
+    }
+    void run() {
+        name_thread("scenes' files");
+        std::unique_lock lock(mutex_);
+        while (!queue_.empty()) {
+            const std::string name = std::move(queue_.front());
+            queue_.pop_front();
+            reading_ = name;
+            const uint32_t start = start_;
+            const fs::path disc = disc_;
+            lock.unlock();
+            const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            while (game_reading() && std::chrono::steady_clock::now() < until) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            std::string bytes = read(disc, name);
+            lock.lock();
+            if (start != start_) continue;
+            reading_.clear();
+            if (!bytes.empty()) kept_files::keep_of_scene(name, std::move(bytes));
+        }
+        running_ = false;
+    }
+    static std::string read(const fs::path& disc, const std::string& name) {
+        if (mods::has(name)) return {};  // (the game reads a mod's itself: it may be changed meanwhile)
+        const size_t folder = name.find('/');
+        const fs::path host = child(child(disc, name.substr(0, folder)), name.substr(folder + 1));
+        const uint64_t size = host_size(host);
+        std::string bytes;
+        if (!size || size > kept_files::kLargestOfScene) return bytes;
+        const auto file = open_disc_file(host, size);
+        if (!file) return bytes;
+        as_slow_disc(&SlowDisc::read);
+        bytes.resize(size_t(size));
+        file->seekg(0);  // (its size was asked for at its end)
+        file->read(bytes.data(), std::streamsize(size));
+        if (uint64_t(file->gcount()) != size) bytes.clear();
+        return bytes;
+    }
+    // The game's thread's alone.
+    bool on_ = false;
+    std::string now_;                          // the bundle begun last
+    std::vector<std::string> files_, before_;  // its files, and those of the one before it
+    std::mutex mutex_;                         // over the rest; kept_files' lock is taken within it
+    fs::path disc_;
+    std::deque<std::string> queue_;
+    std::string reading_;
+    uint32_t start_ = 0;
+    bool running_ = false;
+};
+SceneFiles& scene_files_ahead() {
+    static SceneFiles* const s = new SceneFiles;  // never destroyed: its thread may outlast the statics
+    return *s;
 }
 
 // NtReadFile / NtWriteFile(HANDLE, HANDLE Event, PIO_APC_ROUTINE, PVOID ApcContext,
@@ -2248,6 +2475,16 @@ void transfer(rt::Context& c, bool write, const char* fn) {
         ret(c, 0xC0000005, 32);
         return;
     }
+    // Into nothing: the game asked for memory for the file (0xF72D0) and got none.
+    // The console has nothing at address 0; here it is memory like any other,
+    // and the file went over what lies there.
+    if (!write && !buf && len) {
+        static uint32_t said = 0;
+        if (said++ < 20) std::fprintf(stderr, "qilin: the game has no memory left for %u bytes of %s\n", len, h->object.c_str());
+        io_status(c, iosb, 0xC0000005, 0);
+        ret(c, 0xC0000005, 32);
+        return;
+    }
     if (event_object) st(c, event_object + 4, 0);  // Record acceptance only after validating the file request.
     uint32_t done = 0, status = kSuccess;
     if (write) {
@@ -2298,7 +2535,9 @@ void transfer(rt::Context& c, bool write, const char* fn) {
         } else if (len >= StreamReader::kLeast && iosb && !event && !apc && streamed(*h)) {
             const IoTime measured;
             const uint32_t wanted = uint32_t(std::min<uint64_t>(len, size - off));
-            if (!stream_reader().read(*h, size, mem(c), buf, off, wanted, iosb)) {
+            const std::string name = disc_name(h->host, h->device->root);
+            if (!h->stream) scene_files_ahead().scene(mem(c), name);
+            if (!stream_reader(!name.starts_with("xwavebank/")).read(*h, size, mem(c), buf, off, wanted, iosb)) {
                 h->position = off + wanted;
                 ret(c, kPending, 32);
                 return;
@@ -2572,7 +2811,11 @@ void nt_query_full_attributes_file(rt::Context& c) {
     if (r && !facts.exists && r->device->partition == 1 && !folder_there(*r->device) &&
         std::ranges::any_of(progress_seen(), [&](const fs::path& p) { return same_host_path(p.parent_path(), r->host); }))
         facts.exists = facts.directory = true;
-    if (r && !r->device->writable && !r->host.empty() && !facts.exists && !folder_there(*r->device) &&
+    // A name the disc is known not to have (a scene asks for several in a frame: note_missing) is answered
+    // without the drive, as one it has is; if that is gone, the next read finds out.
+    const auto* const entry = r && !r->device->writable && !r->host.empty() ? known(r->host) : nullptr;
+    const bool known_missing = entry && !entry->facts.exists;
+    if (r && !r->device->writable && !r->host.empty() && !facts.exists && !known_missing && !folder_there(*r->device) &&
         when_disc_is_back(r->object, true, [&] { return folder_there(*r->device); }))
         return nt_query_full_attributes_file(c);
     const bool kept_back = r && !r->device->writable && demo_launcher_list(r->host);
@@ -2582,13 +2825,13 @@ void nt_query_full_attributes_file(rt::Context& c) {
         // is the path not found (XAPI's GetFileAttributes: ERROR_PATH_NOT_FOUND),
         // or not a folder; only a missing last name is the name not found.
         std::error_code parent_ec;
-        const auto parent = r->host.empty() ? fs::file_status{} : disc_image::status(r->host.parent_path(), parent_ec);
+        const auto parent = r->host.empty() ? fs::file_status{} : look(*r->device, r->host.parent_path(), parent_ec);
         status = r->host.empty()             ? kInvalidParameter
                  : !fs::exists(parent)       ? kPathNotFound
                  : !fs::is_directory(parent) ? kNotADirectory
                                              : kNameNotFound;
         // (With the folder gone, extracting the disc again isn't the answer; nor is it for what is there.)
-        if (!r->host.empty() && !kept_back && folder_there(*r->device)) note_missing(*r);
+        if (!r->host.empty() && !kept_back && (known_missing || folder_there(*r->device))) note_missing(*r);
     }
     if (r && !status && !facts.directory)
         if (const std::string* words = mended_words(*r->device, r->host)) facts.size = words->size();
@@ -2600,7 +2843,7 @@ void nt_query_full_attributes_file(rt::Context& c) {
 // the FATX header the last format wrote says (SectorsPerCluster, +8), or the
 // retail format's 16 KB.
 uint64_t cluster_bytes(const Device& d) {
-    if (d.partition < 0) return 2048;
+    if (d.partition < 0) return kDiscSector;
     uint32_t spc = 32;
     if (std::ifstream f{d.header, std::ios::binary}) {
         char hdr[12] = {};
@@ -2683,7 +2926,11 @@ void nt_query_volume_information_file(rt::Context& c) {
     const uint64_t cluster = cluster_bytes(d), sector = d.partition < 0 ? 2048 : 512;
     uint64_t total, avail = 0;
     if (d.partition < 0) {  // the disc: its files, in 2 KB sectors
-        if (!disc_bytes()) disc_bytes() = tree_bytes(d.root, cluster, false);
+        if (!disc_bytes()) {
+            const DiscKnown* const disc = g_disc_known.load(std::memory_order_acquire);
+            const uint64_t counted = disc ? disc->bytes.load(std::memory_order_relaxed) : 0;
+            disc_bytes() = counted ? counted : tree_bytes(d.root, cluster, false);
+        }
         total = (*disc_bytes() + cluster - 1) / cluster;
     } else {  // a partition: its size, less what its directory holds, within what the host has free
         total = kPartitions[d.partition].size / cluster;
@@ -3098,6 +3345,7 @@ void warm_disc(fs::path disc, fs::path order, uint64_t limit) {
             }
             if (it->is_regular_file(ec) && warm_disc_wanted(it->path().lexically_relative(disc))) files.push_back(it->path());
         }
+        if (mods::active()) std::erase_if(files, [&](const fs::path& f) { return mods::has(disc_name(f, disc)); });  // (never asked for)
         std::ranges::sort(files);
         std::map<std::string, size_t> rank;
         for (const std::string& name : read_disc_order(order)) rank.emplace(name, rank.size());
@@ -3179,13 +3427,18 @@ bool save_waits_for_disk() { return late_saves().waiting(); }
 std::optional<bool> wait_for_file(uint32_t handle, bool block) {
     Handle* h = find(handle);  // (a movie's read is waited for there)
     if (!h) return std::nullopt;
-    return !h->stream || stream_reader().wait(*h->stream, block);
+    return !h->stream || stream_reader(h->stream->bundle).wait(*h->stream, block);
 }
 void tell_finished_file_reads() { tell_finished_reads(); }
+void drop_movie_read(uint32_t handle) {
+    const auto it = handles().find(handle);  // (not find(): it waits for the read)
+    if (it != handles().end() && it->second.reading) movie_reader().drop(it->second);
+}
 bool disc_names_known() { return g_disc_known.load() != nullptr; }
 void finish_file_work() {
     movie_reader().wait_all();
-    stream_reader().wait_all();
+    stream_reader(false).wait_all();
+    stream_reader(true).wait_all();
     late_saves().finish();
     closer().wait_closed({});
     keep_disc_order();
@@ -3199,6 +3452,7 @@ void settle_file_work() {
 }
 
 void register_kernel_io(const IoConfig& cfg) {
+    movie_reader().wait_all();  // (one dropped may still be read, from a device that goes below)
     disc_order() = {};
     kept_files::clear();
     mended() = {};
@@ -3213,6 +3467,9 @@ void register_kernel_io(const IoConfig& cfg) {
     for (auto& [value, h] : handles()) settle(h), end_stream(h);
     handles().clear();
     know_disc(cfg.know_disc ? cfg.disc : fs::path());
+    // (Behind the line above, which forgets an earlier disc's names.)
+    if (cfg.warm_disc && disc_ahead() && quick_files()) scene_files_ahead().start(cfg.disc);
+    else scene_files_ahead().stop();
     disc_bytes().reset();
     g_disc_for_copies = d3d_config().settings && !clock::is_virtual_console();
     remove_disc_copies(cfg.disc, cfg.data);

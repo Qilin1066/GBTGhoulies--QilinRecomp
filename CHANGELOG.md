@@ -18,7 +18,16 @@ New options that change how the game looks or plays are off, or neutral, until y
 - Display page: shade in corners, glow around lights, smoother HUD and text, and soft colours beside the storybook's pages in place of black.
 - Controls page: the game's button pictures can show your own keys or your controller's buttons, a line under a message that names a button says which of yours it is, and the right stick can turn the camera. A button or key can fight the nearest ghoul for you.
 - Playing with keyboard and mouse only, by one button on the Controls page: the mouse turns the camera and works the game's menus, its left button hits where you look, and the wheel can be set like a key.
-- Comfort page: an arrow to what the scene waits for, the game's last messages to read again, a clock with best times for each scene, and the medal in reach in challenges; an arrow to the scene's bonus book, a list of the books found, and Cooper fighting by himself.
+- Comfort page: an arrow to what the scene waits for, and Cooper fighting by himself.
+- Extras, a page of the settings menu for the tools for playing: this scene again, photo mode, the game's last messages to read again, a clock with best times for each scene, the medal in reach in challenges, an arrow to the scene's bonus book, and a list of the books found.
+- Goals to reach (Extras page): 40 achievements, for the story, books, medals, skill, odd weapons and ghouls. They are kept on your device only, and what your save has already counts.
+- Mods: folders in the data folder's `mods` stand in for the disc's files, chosen and ordered on the Game page; damaged files are left out and named. `docs/mods.md` is for those who make them, and `tools/mod_files.py` takes the game's bundles and texts apart and puts them together again.
+- Holding Start plays the rooms' short cutscenes about eight times as fast (Comfort page, off by default). Nothing of them is left out.
+- Width of the view (Display page): see more of the room in play, on screens wider than 4:3.
+- Sharper textures (Display page): the game's own textures with crisper outlines and more of their detail.
+- A clock for a whole run through the story (Extras page), with how far ahead of or behind your best run you are after each scene, and the best run written for LiveSplit.
+- Play the story as Amber (Extras page), as the game's last challenge does.
+- Controllers: the light can show Cooper's health, the triggers can rumble (Xbox One and later) or resist (DualSense), the D-pad can walk, worn sticks can be measured, and five more buttons can be assigned.
 - This scene again (F6 twice, or the menu), and a photo mode (F8, or the menu).
 - For developers: `--virtual-time`, `--dump-scene`, `--log-sounds`, `--dump-heard`, and `--play SECONDS`, with which visited scenes play themselves.
 
@@ -28,6 +37,15 @@ New options that change how the game looks or plays are off, or neutral, until y
 - Sound: distance now lowers sounds in the world, films in stereo are no longer lopsided, and looping sounds no longer tick.
 - Wide screens: the pause menu, the room behind it, the HUD and long lines of text keep their shape and place, and "21:9" fills a 3440x1440 screen.
 - A short stop every ten seconds, and stops while sounds and films were read from the disc.
+- Scenes start sooner on slow or busy disks: their files no longer wait behind sounds. Opening the pause menu, asking for the next scene, and the screens between scenes, no longer stop the game for the disk, nor does leaving a page of the book as it opens.
+- A game that ends before its first picture says why in a box, where it closed without a word when started by a double click; that box and the others before the game's window are in your language.
+- The settings file: edited by hand with the menu open it is taken up, notes behind values are read everywhere, and a folder for the save backups on a network drive or pasted with quotes works. Your own keys come back after playing with keyboard and mouse, whatever was undone or changed in between.
+- A button set to repeat no longer skips the whole story from a story page.
+- Android: the drawn controls come back when a keyboard goes, a stick isn't pushed as the thumb lands on it, an arrangement of the controls is kept when you leave the app, and reading aloud keeps to the speed set in Android. "Back up" keeps the goals, best times, settings profiles and your own keys too, and reading aloud tries again when the speech engine didn't start.
+- Going back to version 0.54.0 and returning no longer loses the settings that version doesn't know.
+- With the mouse turning the camera, a controller's camera swings round by itself again, and "This page's defaults" on the Comfort page leaves the fight button working. On the Controls page it no longer takes away the fight button chosen on the Comfort page.
+- Controllers: the one you press a button on plays, where a second one, or one that came back on another port, did nothing (can be turned off; not at the original frame rate). One that falls asleep unused no longer pauses the game, buttons can be set on a Steam Deck with a thumb on a stick, and more controllers' buttons have their right names.
+- First start: the game takes the computer's language, names the keys when there is no controller, and says when it doesn't know the one there is. The launcher says at once when there is no Vulkan 1.3 driver, and explains a refusal by Smart App Control or an antivirus.
 - Full screen: a monitor that sleeps or drops out no longer leaves the game on another screen.
 - "Reaper's time" reaches every room he comes to, and "Damage taken" every kind of harm.
 - Plainly wrong words in the disc's German, French, Spanish and Italian texts (and a few English ones) are mended as they are read, but for `frame_rate = original`; the settings menu uses the game's own words.
@@ -38,6 +56,68 @@ New options that change how the game looks or plays are off, or neutral, until y
 - The garbage yard (chapter 3c) could stay shut for good when all its chairs were broken early. The challenge of all the challenges starts afresh when it is chosen again after it was finished.
 - A very quick mouse click or touchpad tap could be missed.
 - Linux and macOS: crash reports and copies of the saves no longer carry your account's name, and the launcher no longer says it is already open after a start with sudo.
+- A dark spike across the picture for a single frame, now and then, when something such as a curtain passed right beside the camera.
+- Find leads to the lists (last messages, books, goals, times) too.
+- With ambient occlusion or glow on, a room's first picture after the storybook had neither, a flicker of one frame.
+- Ambient occlusion shaded a thin frame around the picture's edges.
+- With ambient occlusion on, rooms with a mirroring floor, such as the freezer, were darker for single frames; and a message's page had the room's effects.
+- FSR 3: with upscaling, Cooper's upper half and ghouls' hearts vanished while an imp's end showed; a cut to another view could leave the last one's outlines on the picture; and rooms with a mirroring floor took their camera and movement from the reflection.
+- Android: a game waiting in the background is no longer lost by the app's "Play" shortcut or its "ready to play" note, a copy or build that failed while you were away says why when you come back, a double tap on "Build game" no longer stops the build, and full storage, a drive pulled out or a file that is only online are said in your language.
+- Less work for the graphics card in fights: the floor under each character's shadow is drawn again only where the shadow can fall (not with anisotropic filtering, unless shadows are softened).
+- With many characters' shadows in view, the picture is no longer stored and fetched again for each: less memory traffic, which counts most on phones and graphics built into the processor.
+- Ambient occlusion and glow no longer go off while the slime comes down between scenes, and 2.35:1 cutscenes have them on 32:9 screens. With FSR 3 upscaling, the lamps' halos were cut off while a button scene's panel showed.
+- The room in the storybook's pictures and behind the slime has its glow, and with FSR 3 upscaling its sharpness, so it no longer changes as they come and go.
+- Sounds that fade out fall as on the console, quickly at first and then slowly, where they stayed loud for most of the way. In mono, films are equally loud on both sides with surround speakers.
+- "Cooper fights by himself" leaves challenges alone that allow or count blows, and ghouls beside one that must not be hit.
+- The arrow shows the way out in rooms whose rules only forbid something or set a time.
+- A button that fights, changes the sticks over or keeps the push is its normal self where the game asks for buttons: in scary scenes, messages and menus.
+- A scene's best time made with help from the settings is marked so, and no longer takes the place of one made without.
+- Wide screens: in the scenes where buttons are pressed in time, the bat is on the button to press again, not beside it.
+- Above 30 frames a second, thrown bottles, pots and other things fly as fast and as high as on the console; they were too fast.
+- Controls: buttons that stay on or repeat work as plain ones in scary scenes and messages, photo mode looks round and is left with any layout, the mouse works the menu at a challenge's end, and with controller 1 gone another's stick is enough to play on.
+- Changing the picture's shape or turning FSR 3 off no longer shows one wrong frame.
+- On screens wider than 16:9 play was drawn too small (a quarter at 21:9, half at 32:9): the view opened up and down as well as to the sides. Everything has its size again. "Width of the view" on the Display page brings a wider view back; 133% is how 21:9 was.
+- Ambient occlusion and FSR 3 take in the whole room in the Basement (chapter 1), not only its first third.
+- The storybook skipped while a message is up no longer turns over a black page, and with "Keep the health on the screen" the heart no longer flashes over a message as it opens.
+- Above 30 frames a second, the camera comes round Cooper near walls as fast as on the console (at 60 it took twice as long).
+- A slower game speed (Comfort page) no longer slows the pause menu's book and the screens between scenes, and the arrows and marks of the helps are not drawn over the pause menu.
+- The Comfort page says what skipping with Start really covers: the book's story pages, not the short scenes in the rooms.
+- Pausing no longer sets the scene's clock back to 0, which could make a false best time, and no longer makes the goals forget the hits taken in a scene.
+- A goals file that can't be written no longer holds the game up between scenes, and a fight button of the newer kinds (misc2 to misc6) isn't lost by going back to 0.54.0 for a while.
+- With mouse play, a click works in the game's own menus too (saves, chapters, challenges, gallery, final score), and repeated buttons repeat there.
+- A slower game speed no longer slows the walk into a room.
+- On Windows, a settings file held open by another program for a moment as the game starts no longer means a whole run with the defaults. A save backup dated ahead of the clock no longer makes a new copy at every start, which pushed older backups out. On Android, a controller that connects while the phone rumbles rumbles too.
+- Too little graphics memory for ambient occlusion or glow turns the two off instead of ending the game. On Macs the renderer asks for the features it uses.
+- On Windows, a maximised window sent to another screen in full screen stays there as full screen ends. A disc image that is cut short is told as that, and a library's failure as the game closes isn't told as a crash.
+- Above 30 frames a second, Cooper's first two steps from standing no longer sound on top of each other.
+- The log names single missed pictures at 60 frames a second (it began at 42 ms), and pictures kept by a developer's run are no longer put down to the game's own work.
+- Above 30 frames a second, the blunderbuss no longer fires up to 10 % faster than on the console, and the right stick let go gently with a gun in hand is still a blow, not a shot.
+- Pipelines found while the disc copy lacked some files are looked for again once it is whole.
+- The launcher no longer deletes a disc image or extracted disc kept in the download's `kit` folder at its next start or with an update, nor one kept in `work` with "Remove the game": it leaves it alone, or says where it is and to move it first.
+- A pasted `file://server/share/...` is the network path it names.
+- On Windows, the launcher removes a link in a folder it deletes, not the files the link leads to. Its settings and the remembered disc are on the disk before they replace the old ones.
+- A save backup the player renamed or copied is never deleted to make room. A LiveSplit file with the player's own changes isn't written over (`ghoulies-2.lss` is written instead), and best times that can't be read at the start aren't either.
+- On Linux, the launcher builds the game when the program that started it ignores its children's ends, and copies the saves to the home folder where there is no Documents folder.
+- With the Japan/Asia disc the menu says which settings do nothing there and hides the Comfort page's, and two buttons that left Cooper unable to fight are gone. Several explanations in the menu, `ghoulies.ini` and the README say what is so: 30 save backups are the newest 20 and the last of each day before.
+- On Android, the game stays in landscape on a phone held upright, a backup that fails no longer costs the older one it was to replace, and leaving the app can't stop the game with "the window's surface was lost". There and on iPadOS, settings, goals and runs are written as the app is left.
+- Large texture packs: pictures are read within a limit set by the computer's memory (four of 16384x16384 took 10 GB), those that don't fit on the graphics card leave the game's own texture in place where the driver tells how much there is, and the game says on the screen when a picture is left out. Phones and iPads that run short of memory get some back.
+- Launcher: moving the disc folder or image no longer builds the game or unpacks the image again. An image is refused for want of room only if its files don't fit either. A power cut just after unpacking, building or an update no longer leaves empty files that count as whole (Android too). "Remove the game" says when the folder was a link and where the rest still is. A launcher you renamed leaves no `.old` file behind.
+- An older copy of a save that couldn't be put into the history at once is kept for the next time. On Linux and macOS, closing the terminal's reader no longer ends the game, and on Linux a speech server that doesn't answer no longer holds up closing.
+- At low frame rates, a button or key pressed and let go within one frame is no longer missed, the mouse wheel's steps in menus are counted right, and buttons set to repeat, "shortest press", the story's skip and the marks for sounds work as at 60. (Not with `frame_rate = original`; a controller read through Windows' XInput can still miss such a press.) The frame counter's lows cover 25 seconds at most.
+- Night mode, a volume above 100% and mono on more than two speakers come in without a click, and closing the window in play fades the sound out.
+- Texture packs: a picture made smaller by "Largest replacement" no longer keeps its full size's memory, and very long folder names no longer hide the textures after them. A file with a damaged name in the texture or mods folder no longer stops the game from starting (Windows).
+- With two monitors of the same model the game goes back to its own after it slept, and a window moved to a smaller screen keeps its title bar in reach.
+- With "shortest press" on, a step of the mouse wheel or a swipe in a menu is no longer lost at low frame rates.
+- Above 30 frames a second, characters who leap or are knocked down no longer rise a little too high.
+- Mods: more kinds of damaged files, and files too large for the game's memory, are left out instead of being used; files on very long paths are found on Windows.
+- Windows: a disc folder or image whose path is longer than 260 characters is found, unpacked and played, where the launcher said it wasn't there.
+- Android: a question on the screen is asked again after the device is turned or its theme changes, and "Stopping..." no longer waits for a cloud app that doesn't answer.
+- Clicks: a sound the game cuts off, or gives its place in the room while it plays, no longer ends or jumps in a step, nor does the sound where some of it is left out because the device fell behind (the first two stay with the frame rate set to "original").
+- "Default keys and buttons" left mouse play half on, or the right trigger both turning the camera and fighting. "Save as profile" asks again after another page before it replaces one, and measuring the sticks no longer writes over "This page's defaults" or "Undo".
+- The run clock leaves out the computer's sleep, and a phone's time in another app.
+- With a texture pack, moving the sharper textures' slider read the whole pack again, and a very large pack's unused pictures filled the memory kept for them.
+- Launcher: says what to do when a drive is taken out, damaged or full; closes at once while a disc is being read; no longer "already open" at every start on some network drives and RAM disks; `--setup` mends an update that was cut off; its file list shows folders of any size; on a Mac, "Not now" without Apple's compiler no longer leaves the window waiting.
+- "Play on iPad" on a Mac: it can be left while Apple's tools are asked, keeps the iPad and team you chose, and says what is wrong when the disk is full, the iPad was unplugged or Xcode was moved.
 - With `frame_rate = original`, nearly every effect was silent for the first half minute.
 
 ### Changed
@@ -47,7 +127,7 @@ New options that change how the game looks or plays are off, or neutral, until y
 
 ### Known
 
-- A scene's first frame can still take longer than the rest.
+- A scene's first frame can still take a little longer than the rest (about 22 ms on a fast PC, where a usual one has 16.7).
 - Not played on phones, Macs, or AMD and Intel graphics. The translations haven't been read by native speakers.
 
 ## [0.54.0] - 2026-12-23

@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <bit>
 #include <charconv>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -13,6 +14,8 @@
 #include <map>
 #include <sstream>
 #include <string_view>
+#include <system_error>
+#include <thread>
 #include <tuple>
 #include <utility>
 
@@ -76,12 +79,20 @@ size_t separator(std::string_view s, char delimiter) {
 bool read_string(const std::string& text, std::string& result);
 bool read_path(const std::string& text, std::string& result) {
     if (!text.starts_with('"')) return read_string(text, result);
+    // One alone anywhere: none is doubled, a network's first two neither
+    // ("\\nas\my saves" became \nas\my saves, a folder of the disk's).
+    bool plain = false;
+    for (size_t i = 0; i < text.size() && !plain; ++i) {
+        const size_t from = i;
+        while (i < text.size() && text[i] == '\\') ++i;
+        plain = (i - from) % 2 && i < text.size() && text[i] != '"';
+    }
     std::string escaped;
     for (size_t i = 0; i < text.size(); ++i) {
         escaped += text[i];
         if (text[i] != '\\') continue;
         // (Before the last quote a single one is the folder's end, "C:\Saves\".)
-        const bool pair = i + 1 < text.size() && (text[i + 1] == '\\' || (text[i + 1] == '"' && i + 2 < text.size()));
+        const bool pair = i + 1 < text.size() && ((text[i + 1] == '\\' && !plain) || (text[i + 1] == '"' && i + 2 < text.size()));
         escaped += pair ? text[++i] : '\\';
     }
     return read_string(escaped, result);
@@ -234,6 +245,20 @@ std::string write_keys(const std::vector<std::string>& keys) {
     for (const std::string& k : keys) text += (text.empty() ? "" : ", ") + write_string(k);
     return text;
 }
+// The mods that are on, as keys are written: each once.
+bool read_names(const std::string& v, std::vector<std::string>& result) {
+    std::vector<std::string> names;
+    for (size_t start = 0; start < v.size();) {
+        const size_t size = separator(std::string_view(v).substr(start), ',');
+        std::string name;
+        if (!read_string(trim(v.substr(start, size)), name)) return false;
+        if (!name.empty() && std::ranges::find(names, name) == names.end()) names.push_back(std::move(name));
+        if (size == std::string::npos) break;
+        start += size + 1;
+    }
+    result = std::move(names);
+    return true;
+}
 // The controls set to be held as `how` ([controls] toggled and repeated).
 std::string held_controls(const Settings& s, Hold how) {
     std::string text;
@@ -271,7 +296,7 @@ bool read_input(const std::string& name, Control* out) {
     return false;
 }
 bool known_section(std::string_view s) {
-    return !pad_section(s).empty() || s == "display" || s == "controls" || s == "controller" || s == "comfort" || s == "sound" || s == "console" || s == "saves";
+    return !pad_section(s).empty() || s == "display" || s == "controls" || s == "controller" || s == "comfort" || s == "sound" || s == "console" || s == "saves" || s == "mods";
 }
 // "auto" (0:0), or W:H with both 1-10000.
 bool read_aspect(const std::string& v, uint32_t* w, uint32_t* h) {
@@ -301,7 +326,8 @@ bool key_reserved(const std::string& name) {
 // The buttons only some controllers have, by ExtraInput.
 static constexpr std::pair<const char*, const char*> kExtraInputs[] = {
     {"paddle1", "Paddle 1"}, {"paddle2", "Paddle 2"}, {"paddle3", "Paddle 3"},
-    {"paddle4", "Paddle 4"}, {"touchpad", "Touchpad"}, {"misc", "Share button"}};
+    {"paddle4", "Paddle 4"}, {"touchpad", "Touchpad"}, {"misc", "Share button"},
+    {"misc2", "Extra button 2"}, {"misc3", "Extra button 3"}, {"misc4", "Extra button 4"}, {"misc5", "Extra button 5"}, {"misc6", "Extra button 6"}};
 static_assert(std::size(kExtraInputs) == kPadInputCount - kExtraPaddle1);
 
 const char* pad_input_label(Control input) {
@@ -347,6 +373,14 @@ float aspect_ratio(const Settings& s, float screen) {
     // a thin black strip stood at each side. 4:3 stays the console's.
     const bool console = s.aspect_w * 3 == s.aspect_h * 4;
     return !console && screen > 0 && std::fabs(screen / asked - 1) < 0.02f ? screen : asked;
+}
+
+uint32_t lines_shown(const Settings& s, float aspect, uint32_t width, uint32_t height) {
+    if (s.scaling == Settings::Scaling::Stretch || !std::isfinite(aspect) || aspect <= 0) return height;
+    const uint32_t lines = std::min(height, uint32_t(std::lround(double(width) / double(aspect))));
+    // Whole multiples: 1200 lines show it 960 high, and drawn for 1200 (three
+    // times the game's) each of its pixels was one and a half of the frame's.
+    return s.scaling == Settings::Scaling::Integer && lines >= 480 ? lines - lines % 480 : lines;
 }
 
 void resolution_scale(const Settings& s, float aspect, uint32_t shown_lines, uint32_t* x, uint32_t* y) {
@@ -414,9 +448,11 @@ static void console_picture(Settings& s) {
     s.brightness = s.contrast = s.gamma = s.saturation = 100;
     s.ambient_occlusion = s.glow = s.beside = 0;
     s.smooth_hud = false;
+    s.sharp_textures = 0;
     s.frame_rate = Settings::FrameRate::Original;
     s.anisotropy = 1;
     s.draw_distance = 1;
+    s.view_width = 100;
     console_shadows(s);
     s.texture_packs = false;
     s.aspect_w = 4;
@@ -447,9 +483,11 @@ void set_original_display(Settings& s, bool original) {
     s.glow = enhanced->glow;
     s.beside = enhanced->beside;
     s.smooth_hud = enhanced->smooth_hud;
+    s.sharp_textures = enhanced->sharp_textures;
     s.frame_rate = enhanced->frame_rate;
     s.anisotropy = enhanced->anisotropy;
     s.draw_distance = enhanced->draw_distance;
+    s.view_width = enhanced->view_width;
     shadow_settings(s) = shadow_settings(*enhanced);
     s.texture_packs = enhanced->texture_packs;
     s.aspect_w = enhanced->aspect_w;
@@ -470,7 +508,10 @@ static void keep_run(Settings& to, const Settings& from) {
     to.before_mouse = from.before_mouse;
 }
 
-// `text`, changed from settings_text(s), in place of `s`.
+// settings_text; without `for_older`, each value in its own line alone, whatever an older version makes of it.
+static std::string text_of(const Settings& s, bool for_older);
+
+// `text`, changed from text_of(s, false), in place of `s`.
 static void read_again(Settings& s, const std::string& text) {
     std::vector<std::string> ignored;
     Settings fresh = parse_settings(text, ignored);
@@ -483,8 +524,8 @@ static void read_again(Settings& s, const std::string& text) {
 // `s` with what `sections` hold back at the defaults, but for `keep`: read
 // again from its own text without their lines, so a setting added to the
 // file is reset with its section and none has to be named here.
-static void reset_sections(Settings& s, std::initializer_list<std::string_view> sections, std::initializer_list<std::string_view> keep) {
-    std::istringstream in(settings_text(s));
+static void reset_sections(Settings& s, std::initializer_list<std::string_view> sections, const std::vector<std::string_view>& keep) {
+    std::istringstream in(text_of(s, false));
     std::string rest, section;
     for (std::string line; std::getline(in, line);) {
         if (line.starts_with('[')) section = line.substr(1, line.find(']') - 1);
@@ -512,7 +553,7 @@ static std::string each_line(const std::string& text, Each each) {
 }
 SettingLines setting_lines(const Settings& s) {
     SettingLines lines;
-    each_line(settings_text(s), [&](const std::string& name, const std::string& value) { return lines[name] = value; });
+    each_line(text_of(s, false), [&](const std::string& name, const std::string& value) { return lines[name] = value; });
     return lines;
 }
 const SettingLines& default_lines() {
@@ -522,7 +563,7 @@ const SettingLines& default_lines() {
 // (Their values replaced, not their lines left out: without its own line the voices' volume is the effects'.)
 void reset_settings(Settings& s, const std::vector<std::string>& names) {
     const SettingLines& defaults = default_lines();
-    read_again(s, each_line(settings_text(s), [&](const std::string& name, const std::string& value) {
+    read_again(s, each_line(text_of(s, false), [&](const std::string& name, const std::string& value) {
         const auto it = std::ranges::find(names, name) != names.end() ? defaults.find(name) : defaults.end();
         return it != defaults.end() ? it->second : value;
     }));
@@ -530,16 +571,61 @@ void reset_settings(Settings& s, const std::vector<std::string>& names) {
 void default_display(Settings& s) {
     reset_sections(s, {"display"}, {"menu_text_size", "menu_language", "menu_contrast"});
 }
+static bool any_stick_turns_camera(const Settings& s) {
+    return stick_turns_camera(s.pad) || std::ranges::any_of(s.own_pads, [](const auto& own) { return stick_turns_camera(own.second); });
+}
+// The fighting button that turn_with_stick chose goes with the last layout that needs it: on a trigger
+// that turns the camera again it did both at once.
+static void settle_fight_button(Settings& s, bool turned) {
+    if (turned && !any_stick_turns_camera(s) && s.fight_button == kCtlRightTrigger) s.fight_button = kControlCount;
+}
+void turn_with_stick(Settings& s, PadMap& pad) {
+    const bool turned = any_stick_turns_camera(s);
+    Control button = s.fight_button;
+    turn_with_stick(pad, button);
+    if (stick_turns_camera(pad)) s.fight_button = button;
+    settle_fight_button(s, turned);
+}
+void forget_own_pad(Settings& s, const std::string& kind) {
+    const bool turned = any_stick_turns_camera(s);
+    s.own_pads.erase(kind);
+    settle_fight_button(s, turned);
+}
+void default_keys_and_buttons(Settings& s, const std::filesystem::path& folder) {
+    const bool turned = any_stick_turns_camera(s);
+    if (plays_with_mouse(s)) play_with_mouse(s, folder);
+    const bool stick = s.mouse_stick;
+    apply_key_layout(s, KeyLayout::Default);
+    s.mouse_stick = stick;
+    default_pad(s);
+    settle_fight_button(s, turned);
+}
+// (The fighting button is on the Comfort page, and stays as it was chosen there; but what this page's own
+// buttons for turning the camera with the mouse or the right stick made of it goes with them.)
 void default_controls(Settings& s) {
-    reset_sections(s, {"controls", "controller"}, {});
+    std::vector<std::string_view> keep;
+    if (!any_stick_turns_camera(s) || s.fight_button != kCtlRightTrigger) keep.push_back("fight_button");
+    if (!plays_with_mouse(s)) keep.push_back("fight_ahead");
+    reset_sections(s, {"controls", "controller"}, keep);
     s.own_pads.clear();
 }
 void default_sound(Settings& s) { reset_sections(s, {"sound"}, {}); }
+// The settings of [comfort] that are on the Extras page.
+static constexpr std::string_view kExtras[] = {"play_as_amber", "show_book", "goals", "scene_clock", "run_clock", "medal_in_reach"};
+void default_extras(Settings& s) {
+    std::vector<std::string> names;
+    for (const std::string_view name : kExtras) names.push_back("comfort." + std::string(name));
+    reset_settings(s, names);
+}
 // (Reading aloud stays: without it the player may not find the way back.)
-// (The fighting button is on that page, though the file has it among the controls.)
+// (The fighting button is on that page, though the file has it among the controls. Where the mouse or the
+// right stick turns the camera, the Controls page's buttons for that gave the fighting its place: it stays
+// theirs, or a click hit the nearest ghoul, and with a controller nothing hit at all.)
 void default_comfort(Settings& s) {
-    reset_sections(s, {"comfort"}, {"read_menu", "reading_speed"});
-    s.fight_button = kControlCount, s.fight_ahead = false;
+    std::vector<std::string_view> keep = {"read_menu", "reading_speed"};
+    keep.insert(keep.end(), std::begin(kExtras), std::end(kExtras));
+    reset_sections(s, {"comfort"}, keep);
+    s.fight_button = any_stick_turns_camera(s) ? Control(kCtlRightTrigger) : kControlCount, s.fight_ahead = plays_with_mouse(s);
 }
 
 void apply_ease(Settings& s, Ease e) {
@@ -644,12 +730,10 @@ void play_with_mouse(Settings& s, const std::filesystem::path& folder) {
         std::ranges::copy(was.keys, s.keys);
         s.walk_keys = was.walk_keys, s.fight_keys = was.fight_keys, s.fight_ahead = was.fight_ahead;
         s.mouse_stick = was.mouse_stick, s.mouse_camera = was.mouse_camera, s.mouse_menus = was.mouse_menus, s.own_buttons = was.own_buttons;
-        std::error_code ec;
-        if (!folder.empty()) std::filesystem::remove(before_mouse_file(folder), ec);
+        // (The file stays: "Undo this visit's changes" may bring the mouse back, and the keys are wanted again.)
         return;
     }
-    if (!folder.empty()) atomic_write(before_mouse_file(folder), settings_text(s));
-    s.before_mouse = std::make_shared<const Settings>(s);
+    const Settings now = s;
     default_keys(s);
     s.keys[kCtlA] = {"Space", "E", "Mouse Right"};
     s.keys[kCtlB] = {"F"};
@@ -662,6 +746,15 @@ void play_with_mouse(Settings& s, const std::filesystem::path& folder) {
     s.fight_keys = {"Mouse Left"};
     s.mouse_stick = false;
     s.fight_ahead = s.mouse_camera = s.mouse_menus = s.own_buttons = true;
+    // (Its keys already: only the camera or the fight key was changed since, and what is kept is still the player's own.)
+    if (std::ranges::equal(now.keys, s.keys)) return;
+    // (Nor are they the player's own with a key or two of them set otherwise, while older ones are kept.)
+    constexpr Control kIts[] = {kCtlA, kCtlB, kCtlX, kCtlY, kCtlBlack, kCtlWhite, kCtlLeftThumb};
+    const auto same = std::ranges::count_if(kIts, [&](Control c) { return now.keys[c] == s.keys[c]; });
+    std::error_code none;
+    if (same * 2 > std::ssize(kIts) && (now.before_mouse || (!folder.empty() && std::filesystem::exists(before_mouse_file(folder), none)))) return;
+    if (!folder.empty()) atomic_write(before_mouse_file(folder), settings_text(now));
+    s.before_mouse = std::make_shared<const Settings>(now);
 }
 
 void apply_key_layout(Settings& s, KeyLayout layout) {
@@ -720,13 +813,29 @@ void turn_with_stick(PadMap& pad, Control& fight_button) {
     if (fight_button == kControlCount) fight_button = kCtlRightTrigger;
 }
 
-std::string settings_text(const Settings& s) {
+// Values that versions up to 0.54.0 refuse: they took the default instead, and the next save there wrote
+// it down, so that a player who went back a version and came again had lost the setting. Its own line has
+// what comes nearest to it for them, and a second one, which they keep without knowing it, the value.
+static constexpr std::string_view kNewer = "_newer";
+static constexpr uint32_t kOlderDamage = 25, kOlderReaper = 400;  // the least and the most they take
+static bool newer_input(Control input) { return uint32_t(input) >= uint32_t(kExtraMisc2) && uint32_t(input) < uint32_t(kPadInputCount); }
+
+std::string settings_text(const Settings& s) { return text_of(s, true); }
+static std::string text_of(const Settings& s, bool for_older) {
     if (s.enhanced_display) {
         Settings saved = s;
         set_original_display(saved, false);
-        return settings_text(saved);
+        return text_of(saved, for_older);
     }
     std::ostringstream o;
+    const auto both = [&](const char* name, const auto& value, const auto& older) {
+        o << name << " = ";
+        if (!for_older || value == older) return void(o << value << "\n");
+        o << older << "\n# (The line above is for versions up to 0.54.0. While it is as it stands, this one counts.)\n" << name << kNewer << " = " << value << "\n";
+    };
+    const auto input = [&](const char* name, Control value, Control older) {
+        both(name, std::string_view(pad_input_name(value)), std::string_view(pad_input_name(newer_input(value) ? older : value)));
+    };
     // The lines kept from the file read (Settings::unknown) at their section's end.
     const auto kept = [&](std::string_view section) {
         for (const auto& [where, line] : s.unknown)
@@ -816,6 +925,9 @@ std::string settings_text(const Settings& s) {
          "anisotropy = " << s.anisotropy << "\n"
          "# draw_distance: 1 (original), 2, 4, 8 or 16.\n"
          "draw_distance = " << s.draw_distance << "\n"
+         "# view_width: how much of the room the camera shows in play, 100 (the game's\n"
+         "# own) to 150 percent; more makes the room smaller. Not at 4:3.\n"
+         "view_width = " << s.view_width << "\n"
          "# The characters' shadows on the floor. As the console drew them:\n"
          "# resolution 1, softness 0, strength 100, distance 1, fade off, limit 5,\n"
          "# waver on.\n"
@@ -849,6 +961,10 @@ std::string settings_text(const Settings& s) {
          "texture_packs = " << on(s.texture_packs) << "\n"
          "dump_textures = " << on(s.dump_textures) << "\n"
          "texture_pack_size = " << s.texture_pack_size << "\n"
+         "# sharp_textures: the game's own textures made larger, with sharp outlines and\n"
+         "# more of their detail, 0 (as they are) to 100 percent. For render resolutions\n"
+         "# of 2 and more; takes some graphics memory.\n"
+         "sharp_textures = " << s.sharp_textures << "\n"
          "# The picture's shape, width:height: auto (the screen's own), 4:3 (the\n"
          "# original), 16:10, 16:9, 64:27 (21:9), 32:9, or any other from 4:3 to 4:1.\n"
          "# One within 2% of the screen's own (64:27 on 3440x1440) is taken as that.\n"
@@ -938,15 +1054,28 @@ std::string settings_text(const Settings& s) {
          "stick_direct = " << on(s.stick_direct) << "\n"
          "# on: every controller plays as controller 1.\n"
          "shared_controllers = " << on(s.shared_controllers) << "\n"
+         "# on: of several controllers the one whose button is pressed plays, once the\n"
+         "# other has rested for a second or by pressing Start. Off, and with frame_rate =\n"
+         "# original: the game keeps the one that began, as on the Xbox.\n"
+         "any_controller = " << on(s.any_controller) << "\n"
+         "# on: the direction pad pushes the left stick too.\n"
+         "dpad_walks = " << on(s.dpad_walks) << "\n"
+         "# on: the light of a controller that has one shows Cooper's health.\n"
+         "light_bar = " << on(s.light_bar) << "\n"
+         "# The rumble in the triggers too (0-100 percent of what the game asks for;\n"
+         "# Xbox One controllers and later), and how hard a DualSense's triggers are to\n"
+         "# press (0-100 percent).\n"
+         "trigger_rumble = " << s.trigger_rumble << "\n"
+         "trigger_resistance = " << s.trigger_resistance << "\n"
          "# A controller's button that makes its left stick the right one while held,\n"
-         "# to play with one hand: named as the controller's section below has them, or none.\n"
-         "stick_shift = " << pad_input_name(s.stick_shift) << "\n"
-         "# on: one press of that button changes the stick over, the next changes it back.\n"
+         "# to play with one hand: named as the controller's section below has them, or none.\n";
+    input("stick_shift", s.stick_shift, kControlCount);
+    o << "# on: one press of that button changes the stick over, the next changes it back.\n"
          "stick_shift_stays = " << on(s.stick_shift_stays) << "\n"
          "# A controller's button that keeps the left stick's push after it's let go,\n"
-         "# until it's pressed again: named as above, or none.\n"
-         "stick_keep = " << pad_input_name(s.stick_keep) << "\n"
-         "# For hands that tremble. shortest_press: milliseconds a button must be held\n"
+         "# until it's pressed again: named as above, or none.\n";
+    input("stick_keep", s.stick_keep, kControlCount);
+    o << "# For hands that tremble. shortest_press: milliseconds a button must be held\n"
          "# to count, 0-500. ignore_repeats: milliseconds after a button is let go in\n"
          "# which it doesn't count again, 0-1000. steady_sticks: how much the sticks'\n"
          "# trembling is evened out, 0-100 percent (they answer later for it).\n"
@@ -961,9 +1090,9 @@ std::string settings_text(const Settings& s) {
          "# Turning a controller with a gyroscope pushes a stick: off, right or left;\n"
          "# how readily (10-400 percent); and the button to hold for it (none: always).\n"
          "gyro = " << (s.gyro == Settings::Gyro::Right ? "right" : s.gyro == Settings::Gyro::Left ? "left" : "off") << "\n"
-         "gyro_speed = " << s.gyro_speed << "\n"
-         "gyro_button = " << pad_input_name(s.gyro_button) << "\n"
-         "# Controls that stay on once pressed until pressed again, and controls\n"
+         "gyro_speed = " << s.gyro_speed << "\n";
+    input("gyro_button", s.gyro_button, kControlCount);
+    o << "# Controls that stay on once pressed until pressed again, and controls\n"
          "# pressed over and over while held: their names below, separated by commas\n"
          "# (not a stick's directions).\n"
          "toggled = " << held_controls(s, Hold::Toggle) << "\n"
@@ -972,9 +1101,9 @@ std::string settings_text(const Settings& s) {
          "walk = " << write_keys(s.walk_keys) << "\n"
          "# Keys, and a controller's input (named as further down, or none), that push the\n"
          "# right stick towards the nearest ghoul while held.\n"
-         "fight = " << write_keys(s.fight_keys) << "\n"
-         "fight_button = " << pad_input_name(s.fight_button) << "\n"
-         "# on: they hit where the camera looks, not at the nearest ghoul.\n"
+         "fight = " << write_keys(s.fight_keys) << "\n";
+    input("fight_button", s.fight_button, kControlCount);
+    o << "# on: they hit where the camera looks, not at the nearest ghoul.\n"
          "fight_ahead = " << on(s.fight_ahead) << "\n"
          "# The keyboard's keys for each of the Xbox controller's controls (SDL's\n"
          "# names, or Mouse Left, Mouse Middle, Mouse Right, Mouse Back, Mouse Forward,\n"
@@ -990,14 +1119,14 @@ std::string settings_text(const Settings& s) {
          "# shoulder button, white the left), or none; or a button only some\n"
          "# controllers have: paddle1 to paddle4, touchpad, misc (share).\n";
     for (uint32_t c = 0; c < kControlCount; ++c)
-        o << control_name(Control(c)) << " = " << pad_input_name(s.pad[c]) << "\n";
+        input(control_name(Control(c)), s.pad[c], Control(c));
     kept("controller");
     for (const auto& [kind, pad] : s.own_pads) {
         const std::string own = "controller " + kind;
         o << "\n[" << own << "]\n"
              "# In place of [controller] for this kind of controller (the numbers of its\n"
              "# maker and model).\n";
-        for (uint32_t c = 0; c < kControlCount; ++c) o << control_name(Control(c)) << " = " << pad_input_name(pad[c]) << "\n";
+        for (uint32_t c = 0; c < kControlCount; ++c) input(control_name(Control(c)), pad[c], Control(c));
         kept(own);
     }
     o << "\n[comfort]\n"
@@ -1006,13 +1135,13 @@ std::string settings_text(const Settings& s) {
          "# scare_flash and show_hud on, the rest off.\n"
          "# How fast the game goes while you're in control: 50-100 percent.\n"
          "game_speed = " << s.game_speed << "\n"
-         "# What hits take from you: 0-100 percent of the game's own.\n"
-         "damage_taken = " << s.damage_taken << "\n"
-         "# What a hit takes from a ghoul: 100-300 percent.\n"
+         "# What hits take from you: 0-100 percent of the game's own.\n";
+    both("damage_taken", s.damage_taken, std::max(s.damage_taken, kOlderDamage));
+    o << "# What a hit takes from a ghoul: 100-300 percent.\n"
          "damage_dealt = " << s.damage_dealt << "\n"
-         "# How long the Grim Reaper's countdown lasts: 100-1000 percent.\n"
-         "reaper_time = " << s.reaper_time << "\n"
-         "# How long messages stay that close by themselves: 100-400 percent.\n"
+         "# How long the Grim Reaper's countdown lasts: 100-1000 percent.\n";
+    both("reaper_time", s.reaper_time, std::min(s.reaper_time, kOlderReaper));
+    o << "# How long messages stay that close by themselves: 100-400 percent.\n"
          "message_time = " << s.message_time << "\n"
          "# The scary scenes where buttons are pressed in time. button_scene_time:\n"
          "# how long each beat lasts, 100-400 percent. button_scene_penalty: on, a\n"
@@ -1054,6 +1183,9 @@ std::string settings_text(const Settings& s) {
          "show_book = " << on(s.show_book) << "\n"
          "# on: Cooper hits the ghouls within reach by himself, where the room's rules let him.\n"
          "fight_auto = " << on(s.fight_auto) << "\n"
+         "# on: you play the story as Amber, from the next scene on. Not with\n"
+         "# frame_rate = original.\n"
+         "play_as_amber = " << on(s.play_as_amber) << "\n"
          "# on: an arrow at the screen's edge for each sound to the side or behind.\n"
          "show_sounds = " << on(s.show_sounds) << "\n"
          "# on: the name of who makes the sound beside each arrow.\n"
@@ -1061,12 +1193,15 @@ std::string settings_text(const Settings& s) {
          "# on: a foe heard to the side or behind gives a pulse on that side of the controller.\n"
          "rumble_sounds = " << on(s.rumble_sounds) << "\n"
          "# Read aloud by the system's own voice: this menu, the game's messages, and\n"
-         "# how fast, 50-300 percent. F2 switches the first on and off.\n"
+         "# how fast, 50-300 percent. F2 switches the first two on and off together.\n"
          "read_menu = " << on(s.read_menu) << "\n"
          "read_messages = " << on(s.read_messages) << "\n"
          "reading_speed = " << s.reading_speed << "\n"
-         "# on: Start skips a cutscene the first time it plays too.\n"
+         "# on: Start skips the book's story pages the first time they play too. The\n"
+         "# rooms' cutscenes always play (fast_cutscenes).\n"
          "skip_cutscenes = " << on(s.skip_cutscenes) << "\n"
+         "# on: holding Start in a cutscene of a room plays it some eight times as fast.\n"
+         "fast_cutscenes = " << on(s.fast_cutscenes) << "\n"
          "# on: the screens between scenes come and go three times as fast, and so do\n"
          "# the book's pages, the pause menu and the messages.\n"
          "quick_transitions = " << on(s.quick_transitions) << "\n"
@@ -1075,8 +1210,14 @@ std::string settings_text(const Settings& s) {
          "# on: the time you take for each scene of the story is shown, and the best\n"
          "# ones are kept in scene_times.txt beside this file.\n"
          "scene_clock = " << on(s.scene_clock) << "\n"
+         "# on: a run through the story is timed, from a new story's first page to the\n"
+         "# ending. The runs are kept in runs.txt beside this file.\n"
+         "run_clock = " << on(s.run_clock) << "\n"
          "# on: in a challenge the next medal is shown, and the number it takes.\n"
-         "medal_in_reach = " << on(s.medal_in_reach) << "\n";
+         "medal_in_reach = " << on(s.medal_in_reach) << "\n"
+         "# on: goals to reach, which the console didn't have: a line says when one is.\n"
+         "# They are kept in goals.txt beside this file.\n"
+         "goals = " << on(s.goals) << "\n";
     kept("comfort");
     o << "\n[sound]\n"
          "# 0-200: over 100 is louder than the console, the peaks held back.\n"
@@ -1109,17 +1250,24 @@ std::string settings_text(const Settings& s) {
     o << "\n[console]\n"
          "# The Xbox's language: 1 English, 2 Japanese, 3 German, 4 French,\n"
          "# 5 Spanish, 6 Italian, 7 Korean, 8 Chinese. Options depend on the disc.\n"
-         "# From the next start.\n"
+         "# At the first start the computer's, if the disc has it. From the next start.\n"
          "language = " << s.language << "\n";
     kept("console");
     o << "\n[saves]\n"
          "# As the game starts, a copy of all your saves in one .zip file, if they\n"
-         "# changed since the last (the newest 30 are kept): on or off.\n"
+         "# changed since the last: on or off. 30 are kept: the newest 20, then the last\n"
+         "# one of each day before those.\n"
          "backup = " << on(s.backup_saves) << "\n"
          "# The folder for them; empty: save-backups beside this file. A folder that an\n"
          "# online service syncs keeps them safe, and brings them to another computer.\n"
          "folder = " << write_string(s.backup_folder) << "\n";
     kept("saves");
+    o << "\n[mods]\n"
+         "# The mods that are on: names of folders in the folder mods beside this file,\n"
+         "# separated by commas, whose files stand in for the disc's. Where two have the\n"
+         "# same file, the one named first goes first. From the next start.\n"
+         "use = " << write_keys(s.mods) << "\n";
+    kept("mods");
     // Sections this version doesn't have, in the order the file had them.
     std::vector<std::string_view> others;
     for (const auto& [where, line] : s.unknown)
@@ -1164,6 +1312,32 @@ std::vector<std::string> shared_keys(const Settings& s) {
     return notes;
 }
 
+// Whether what an older version has left of `key` is what text_of wrote there for it (kNewer): the value beside it still counts.
+static bool newer_counts(const Settings& s, std::string_view section, std::string_view key) {
+    if (section == "comfort") return key == "damage_taken" ? s.damage_taken == kOlderDamage : key == "reaper_time" && s.reaper_time == kOlderReaper;
+    if (section == "controls") return (key == "stick_shift" ? s.stick_shift : key == "stick_keep" ? s.stick_keep : key == "fight_button" ? s.fight_button : s.gyro_button) == kControlCount;
+    const auto own = s.own_pads.find(std::string(pad_section(section)));
+    const PadMap& pad = own != s.own_pads.end() ? own->second : s.pad;
+    for (uint32_t c = 0; c < kControlCount; ++c)
+        if (key == control_name(Control(c))) return pad[c] == Control(c);
+    return false;
+}
+static bool has_newer(std::string_view section, std::string_view key) {
+    if (section == "comfort") return key == "damage_taken" || key == "reaper_time";
+    if (section == "controls") return key == "stick_shift" || key == "stick_keep" || key == "gyro_button" || key == "fight_button";
+    if (section != "controller" && pad_section(section).empty()) return false;
+    for (uint32_t c = 0; c < kControlCount; ++c)
+        if (key == control_name(Control(c))) return true;
+    return false;
+}
+
+// Whether the setting of [controls] is a list of keys.
+static bool takes_keys(std::string_view key) {
+    for (uint32_t c = 0; c < kControlCount; ++c)
+        if (key == control_name(Control(c))) return true;
+    return key == "walk" || key == "fight";
+}
+
 Settings parse_settings(const std::string& text, std::vector<std::string>& warnings) {
     Settings s = default_settings();
     std::istringstream in(normalized_text(text));
@@ -1194,12 +1368,26 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
         }
         // Names and words are read whatever their case ("VSync = On", as a
         // hand edit may have it); the keyboard keys and the sound device keep theirs.
-        const std::string key = lower(trim(line.substr(0, eq)));
+        std::string key = lower(trim(line.substr(0, eq)));
+        if (key.ends_with(kNewer) && has_newer(section, std::string_view(key).substr(0, key.size() - kNewer.size()))) {
+            key.resize(key.size() - kNewer.size());
+            if (!newer_counts(s, section, key)) continue;  // (set anew since, in an older version or by hand)
+        }
         std::string v = trim(line.substr(eq + 1));
+        // "D:\Saves\" # my note: the folder's end is taken for a quote within it, and the note for more of its name.
+        if (section == "saves" && key == "folder" && v.starts_with('"') && !v.ends_with('"'))
+            if (const size_t end = v.find("\\\" #"); end != std::string::npos) v.resize(end + 2);
         const std::string kind(pad_section(section));
         // "50 ; my note": a comment, where the value is a word or a number (a
         // key can be ';' itself, and a device's name can have one).
-        if (section == "display" || section == "console" || section == "controller" || !kind.empty() || section == "comfort" || (section == "sound" && key != "device") ||
+        // In a list of keys, only after a key: "Space, ;" names two.
+        if (section == "controls" && takes_keys(key)) {
+            for (size_t note = v.find(" ;"); note != std::string::npos; note = v.find(" ;", note + 1))
+                if (const std::string before = trim(v.substr(0, note)); before.back() != ',') {
+                    v = before;
+                    break;
+                }
+        } else if (section == "display" || section == "controls" || section == "console" || section == "controller" || !kind.empty() || section == "comfort" || (section == "sound" && key != "device") ||
             (section == "saves" && key != "folder"))
             if (const size_t note = v.find(" ;"); note != std::string::npos) v = trim(v.substr(0, note));
         const std::string lv = lower(v);
@@ -1283,6 +1471,7 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
                 ok = read_multiple(v, 16, &s.draw_distance);
                 expect = "1, 2, 4, 8 or 16";  // (3 was refused with "1-16 expected")
             }
+            else if (key == "view_width") ok = number(100, 150, &s.view_width);
             else if (key == "shadow_resolution") {
                 ok = lv == "auto" ? (s.shadow_resolution = 0, true) : read_multiple(v, 8, &s.shadow_resolution);
                 expect = "auto, 1, 2, 4 or 8";
@@ -1294,6 +1483,7 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
             } else if (key == "shadow_fade") ok = flag(&s.shadow_fade);
             else if (key == "shadow_limit") ok = number(5, 25, &s.shadow_limit);
             else if (key == "shadow_waver") ok = flag(&s.shadow_waver);
+            else if (key == "sharp_textures") ok = number(0, 100, &s.sharp_textures);
             else if (key == "texture_packs") ok = flag(&s.texture_packs);
             else if (key == "dump_textures") ok = flag(&s.dump_textures);
             else if (key == "texture_pack_size") {
@@ -1384,6 +1574,16 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
                 ok = flag(&s.stick_direct);
             } else if (key == "shared_controllers") {
                 ok = flag(&s.shared_controllers);
+            } else if (key == "any_controller") {
+                ok = flag(&s.any_controller);
+            } else if (key == "dpad_walks") {
+                ok = flag(&s.dpad_walks);
+            } else if (key == "light_bar") {
+                ok = flag(&s.light_bar);
+            } else if (key == "trigger_rumble") {
+                ok = number(0, 100, &s.trigger_rumble);
+            } else if (key == "trigger_resistance") {
+                ok = number(0, 100, &s.trigger_resistance);
             } else if (key == "stick_shift" || key == "gyro_button" || key == "stick_keep" || key == "fight_button") {
                 ok = read_input(lv, key == "stick_shift" ? &s.stick_shift : key == "stick_keep" ? &s.stick_keep : key == "fight_button" ? &s.fight_button : &s.gyro_button);
                 expect = "a controller's input as [controller] names it, or none";
@@ -1455,6 +1655,7 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
             }
             else if (key == "show_book") ok = flag(&s.show_book);
             else if (key == "fight_auto") ok = flag(&s.fight_auto);
+            else if (key == "play_as_amber") ok = flag(&s.play_as_amber);
             else if (key == "show_sounds") ok = flag(&s.show_sounds);
             else if (key == "name_sounds") ok = flag(&s.name_sounds);
             else if (key == "rumble_sounds") ok = flag(&s.rumble_sounds);
@@ -1462,10 +1663,13 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
             else if (key == "read_messages") ok = flag(&s.read_messages);
             else if (key == "reading_speed") ok = number(50, 300, &s.reading_speed);
             else if (key == "skip_cutscenes") ok = flag(&s.skip_cutscenes);
+            else if (key == "fast_cutscenes") ok = flag(&s.fast_cutscenes);
             else if (key == "quick_transitions") ok = flag(&s.quick_transitions);
             else if (key == "skip_intro") ok = flag(&s.skip_intro);
             else if (key == "scene_clock") ok = flag(&s.scene_clock);
+            else if (key == "run_clock") ok = flag(&s.run_clock);
             else if (key == "medal_in_reach") ok = flag(&s.medal_in_reach);
+            else if (key == "goals") ok = flag(&s.goals);
             else ok = known = false;
         } else if (section == "sound") {
             if (key == "volume") ok = number(0, 200, &s.volume);
@@ -1518,6 +1722,12 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
                 expect = "a folder, any quotes closed";
             }
             else ok = known = false;
+        } else if (section == "mods") {
+            if (key == "use") {
+                ok = read_names(v, s.mods);
+                expect = "names separated by commas, any quotes closed";
+            }
+            else ok = known = false;
         } else {
             ok = known = false;
         }
@@ -1556,10 +1766,27 @@ static bool damaged_text(const std::string& text) {
     return plain.find('\0') != std::string::npos || trim(plain).empty();
 }
 
+// The settings file read, once more and more for up to half a second while it
+// is there and can't be: on Windows a virus scanner or a sync client opens a
+// file for a moment without sharing it, and the whole run had the defaults.
+static bool read_when_free(const std::filesystem::path& path, std::string& text) {
+#if defined(_WIN32)
+    constexpr int kTries = 50;
+#else
+    constexpr int kTries = 1;  // (nothing holds a file from its readers)
+#endif
+    for (int tries = 1;; ++tries) {
+        if (read_file(path, text)) return true;
+        std::error_code ec;
+        if (tries >= kTries || !std::filesystem::is_regular_file(path, ec)) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+}
+
 Settings load_settings(const std::filesystem::path& folder) {
     const std::filesystem::path path = settings_file(folder);
     std::string text;
-    if (!read_file(path, text)) {
+    if (!read_when_free(path, text)) {
         const Settings defaults = default_settings();
         std::error_code ec;
         // Check the entry itself, including dangling links.
@@ -1691,7 +1918,7 @@ std::optional<Settings> load_profile(const std::filesystem::path& folder, uint32
         std::printf("qilin_run: %s, %s\n", qilin::utf8_path(profile_file(folder, profile).filename()).c_str(), w.c_str());
     keep_run(s, now);
     // This computer's own, not the profile's: another's folder may not be there.
-    s.backup_saves = now.backup_saves, s.backup_folder = now.backup_folder;
+    s.backup_saves = now.backup_saves, s.backup_folder = now.backup_folder, s.mods = now.mods;
     return s;
 }
 

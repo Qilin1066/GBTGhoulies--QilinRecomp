@@ -7,8 +7,8 @@
 // clip space by four more shared by the scene, the projection: the first
 // four instructions to write oPos, dp4 or dph of the eye position with
 // constants in a row (camera_matrix_of in d3d.cpp). The frame's projection
-// is the one most of its 3D draws use (the sky's or a close-up's can
-// differ): it gives the lens (the field of view and the planes), and, with
+// is the one most of its 3D draws use since the depth was last cleared
+// (camera_of_picture; the sky's or a close-up's can differ): it gives the lens (the field of view and the planes), and, with
 // the screen added (D3D's viewport, c-38 and c-37, and the depth's scale),
 // last frame's times the inverse of this frame's carries a point of this
 // frame's screen to last frame's, the reprojection of the depth buffer
@@ -184,6 +184,58 @@ inline Camera find_camera(const Mat& before, const Mat& now, const Mat& clip, do
     return cam;
 }
 
+// Whether the picture cut to another view: from the eye's place and turn in
+// the room (a world to eye matrix, z below 0 in front), last frame's and this
+// one's, which the projections above don't have. What lies ahead has jumped a
+// quarter of the picture's width, or was behind, or grew or shrank by half, or
+// was turned over by 45 degrees (find_camera's measures): at the distance
+// something is looked at from (the game's units), or as far as a room's wall,
+// for a cut to the same thing from another side leaves it in the middle.
+inline bool view_cut(const Mat& before, const Mat& now, double across, double down, double width) {
+    Mat inv;
+    if (!(across > 0) || !(down > 0) || !(width > 0) || !invert(now, &inv)) return false;
+    const Mat m = mul(before, inv);
+    for (const double ahead : {50.0, 200.0}) {
+        // Over the depth: `across` and `down` make pixels of it.
+        const auto seen = [&](double x, double* px, double* py) {
+            const double z = m[8] * x - m[10] * ahead + m[11];
+            *px = (m[0] * x - m[2] * ahead + m[3]) / -z, *py = (m[4] * x - m[6] * ahead + m[7]) / -z;
+            return z < -1;
+        };
+        constexpr double kSide = 0.25;
+        double cx = 0, cy = 0, sx = 0, sy = 0;
+        if (!seen(0, &cx, &cy) || !seen(kSide * ahead, &sx, &sy)) return true;
+        const double x = sx - cx, y = sy - cy, size = std::hypot(x, y);
+        if (std::hypot(cx * across, cy * down) > 0.25 * width || size > 1.5 * kSide || size < kSide / 1.5 || x < 0.7 * size) return true;  // (0.7: 45 degrees)
+    }
+    return false;
+}
+
+// Whether a draw into the back buffer after 3D ones is the HUD's first, and
+// the 3D scene over: a flat one (the game draws the HUD depth tested, but
+// flat), or one placed on the screen already and not depth tested. Not what a
+// ghoul's end is made of, in the middle of the room's draws: a picture that
+// tests the depth of the ghoul's own image against the room's (DOT_ZW, mode
+// 10) and one cut out by the stencil that leaves, not depth tested. The scene
+// ended there, and FSR 3 drew the rest of the room, Cooper with it, at
+// another size than the depth it was tested against. Nor one that `darkens`
+// what is there by a picture the game drew itself: the Basement's light, put
+// over the first part of the room before the rest of it is drawn.
+inline bool ends_scene(bool flat, bool on_screen, bool depth_test, bool stencil_test, uint32_t texture_modes, bool darkens = false) {
+    constexpr uint32_t kDotZw = 10;
+    if (darkens) return false;
+    if (stencil_test || (texture_modes >> 10 & 31) == kDotZw || (texture_modes >> 15 & 31) == kDotZw) return false;
+    return flat || (on_screen && !depth_test);
+}
+
+// Whether a viewport, `across` and `down` its shares of the frame's sides,
+// shows a room and not a page, in a frame of this aspect: a room has the
+// frame's whole width, or, as a cutscene (2.35:1) in a frame wider than that,
+// its whole height; a page has the whole height too, but is 4:3.
+inline bool shows_room(float across, float down, float aspect) {
+    return across >= 0.9f || (down >= 0.9f && across * aspect > 1.05f * 4 / 3 * down);
+}
+
 // The constants (bit n of word n / 64 for c-register n, 0-191) oPos
 // depends on: the program read backwards from its position, each operation
 // whose result reaches it marking what it reads (a temporary written in
@@ -213,6 +265,28 @@ inline std::array<uint64_t, 4> position_constants(const gfx::vsh::Program& p) {
         if (ilu) reads(in.c);
     }
     return used;
+}
+
+// The camera most draws used since the depth was last cleared (`draws` less
+// those `earlier`), the one the depth buffer is of; null: nothing came since.
+template <class Cameras>
+const typename Cameras::mapped_type* most_since_clear(const Cameras& cameras) {
+    const typename Cameras::mapped_type* most = nullptr;
+    for (const auto& [key, seen] : cameras)
+        if (seen.draws > seen.earlier && (!most || seen.draws - seen.earlier > most->draws - most->earlier)) most = &seen;
+    return most;
+}
+
+// The camera the whole picture's motion is taken from: the one most draws
+// used since the depth was last cleared (after a mirror's room, the room),
+// unless that is something small put over the picture, with less than a
+// quarter of the draws of the one most used in all; then that one.
+template <class Cameras>
+const typename Cameras::mapped_type* camera_of_picture(const Cameras& cameras) {
+    const typename Cameras::mapped_type *last = most_since_clear(cameras), *most = nullptr;
+    for (const auto& [key, seen] : cameras)
+        if (!most || seen.draws > most->draws) most = &seen;
+    return last && (last->draws - last->earlier) * 4 >= most->draws ? last : most;
 }
 
 }  // namespace qilin::host::scene_motion

@@ -49,6 +49,7 @@
 #include "host.hpp"
 #include "input.hpp"
 #include "room_path.hpp"
+#include "settings.hpp"
 #include "strf.hpp"
 
 namespace qilin::host {
@@ -222,6 +223,7 @@ bool moves_on(const rt::Mem& m, uint32_t condition) {
 struct Rules {
     bool on = false, key = false, weapons = false, bare = false, none = false, fight = false;
     bool contest = false, smash = false, careful = false, lasts = false, timed = false;  // a challenge; to break all, nothing; until he is beaten; for a time
+    bool counted = false;                                                                // ... in which each blow counts
     std::vector<uint32_t> wanted, spared;
 };
 
@@ -230,13 +232,14 @@ void contest_rules(const rt::Mem& m, Rules& r) {
     if (rt::ld32(m, kChallengeState, 0) != 3) return;
     r.contest = r.fight = true;
     const uint32_t counts = rt::ld32(m, kChallengeCounts, 0);
-    r.smash = counts == Damage, r.lasts = counts == Lasts, r.weapons = counts == BeatenWithOne;
+    r.smash = counts == Damage, r.lasts = counts == Lasts, r.weapons = counts == BeatenWithOne, r.counted = counts == FewBlows;
     each(m, kChallengeGoals, [&](uint32_t a) {
         const uint32_t tag = rt::ld16(m, a + 8, 0);
         switch (rt::ld32(m, a, 0)) {
             case Spared: r.spared.push_back(tag); break;
             case Kept: r.spared.push_back(tag), r.lasts = r.lasts && tag == 4; break;  // (4: Cooper)
             case KindGone: case NumberOfKind: if (tag > 1) r.wanted.push_back(tag); break;
+            case MostBlows: r.counted = true; break;
             case NothingBroken: r.careful = true; break;
             case TimeLeft: r.timed = true; break;
             case OnlyWeapons: r.weapons = true; break;
@@ -581,6 +584,7 @@ void self_play_ends(const char* how) {
     if (!g.on || g.scenes.empty() || !g.scenes.back().end.empty()) return;
     Scene& s = g.scenes.back();
     s.end = how;
+    g.pad = {};  // (nothing asks self_play_frame between two scenes: an A held then stayed held, and a chapter's page waits for one pressed anew)
     say("%s: %s after %.1f s, %.1f of them played; part %s; %u ghouls came, %u beaten with %u blows; %u health lost, %u defeats, %zu faults; last goal: %s", s.name.c_str(), how,
         double(s.seconds), double(s.played), s.part.c_str(), s.came, s.beaten, s.blows, s.lost, s.defeats, s.faults.size(), s.goal.c_str());
 }
@@ -778,7 +782,7 @@ SelfPlay self_play_frame(rt::Context& c) {
             rt::st16(m, body + kHealth, uint16_t(first), 0), g.health = uint32_t(first);
         if (!beaten && !(wish && (first > 0 || std::string_view(wish) == "own")) && !(rt::ld32(m, kChallengeState, 0) == 3 && rules(m).lasts))
             rt::st16(m, body + kHealth, rt::ld16(m, body + kFullHealth, 0), 0), g.health = rt::ld16(m, body + kFullHealth, 0);
-        watch(m, who, step);
+        if (rt::ld32(m, kLoaderState, 0) == 1) watch(m, who, step);  // (else they are forgotten above, and each frame's counted as new)
     }
     s.beaten = rt::ld32(m, kBeaten, 0);
     s.blows = rt::ld32(m, kBlows, 0) + rt::ld32(m, kBlowsToo, 0);
@@ -839,8 +843,10 @@ SelfPlay self_play_frame(rt::Context& c) {
         }
     }
     const bool close = far <= goal.near_by && std::abs(goal.at[1] - me[1]) < 25;
-    const bool hits = (goal.what == Goal::Do::Fight && far < 14) || (goal.what == Goal::Do::Break && far < 16) ||
-                      (r.contest && !r.careful && !r.lasts && goal.what == Goal::Do::Walk && far < 14);  // (ghouls hide in washing machines and the like)
+    // (With fight_auto the ghouls are left to it, for a look at that.)
+    const bool himself = d3d_config().settings && d3d_config().settings->fight_auto;
+    const bool hits = (goal.what == Goal::Do::Fight && far < 14 && !himself) || (goal.what == Goal::Do::Break && far < 16) ||
+                      (r.contest && !himself && !r.careful && !r.lasts && goal.what == Goal::Do::Walk && far < 14);  // (ghouls hide in washing machines and the like)
     if (hits && far > 3) push(m, g.pad, 2, goal.at[0] - me[0], goal.at[2] - me[2]);
     else if (hits) push(m, g.pad, 2, std::sin(s.seconds * 3), std::cos(s.seconds * 3));  // (right over it)
     if (!close) push(m, g.pad, 0, to[0] - me[0], to[2] - me[2]);
@@ -857,7 +863,7 @@ SelfPlay self_play_frame(rt::Context& c) {
         g.slip -= step;
         const float x = to[0] - me[0], z = to[2] - me[2], turn = std::fmod(s.seconds, 4.0f) < 2 ? 1.0f : -1.0f;
         if (g.slip > 0.45f) {
-            push(m, g.pad, 2, x, z);
+            if (!himself) push(m, g.pad, 2, x, z);
             const int16_t shake = now_and_then(0.133f, 0.066f) ? int16_t(32767) : int16_t(-32767);
             g.pad.thumbs[0] = shake, g.pad.thumbs[1] = 0;
         } else {
@@ -885,7 +891,8 @@ std::optional<std::array<float, 3>> scene_waits_for(const rt::Mem& m, bool stuck
     // (goals has each kind sorted by its distance: the first of the best kind.)
     int best = 100;
     std::optional<Point> at;
-    bool fight = r.on;
+    // (Rules that only forbid something, or set a time, shut no door: walking out is what they wait for.)
+    bool fight = r.on && (r.fight || r.key);
     for (const Goal& goal : goals(m, who, r)) {
         const std::string_view why = goal.why;
         const bool named = why == "a door" || why == "a region" || why == "a thing to take" || why == "a thing to break";
@@ -906,16 +913,35 @@ std::optional<std::array<float, 3>> scene_waits_for(const rt::Mem& m, bool stuck
 
 // ---- For the player's fight_auto (fight_nearest.cpp)
 
+// A blow at `at` would land on `other` too, or first: it is right beside him, or
+// about the same way and no farther than a swing goes. What he holds can be
+// thrown or fired, and goes on past the one it was meant for.
+static bool in_the_way(const Point& me, const Point& at, const Point& other, bool holds) {
+    constexpr float kBeside = 5, kSwing = 18, kThrow = 45;
+    const float far = across(other, me), to = across(at, me);
+    if (far < kBeside) return true;
+    const float same_way = ((at[0] - me[0]) * (other[0] - me[0]) + (at[2] - me[2]) * (other[2] - me[2])) / std::max(far * to, 0.01f);
+    return (far < kSwing && same_way > 0.5f) || (holds && far < kThrow && same_way > 0.85f);
+}
+
 uint32_t ghoul_to_hit(const rt::Mem& m, uint32_t who, float within) {
     const uint32_t body = rt::ld32(m, who + kBody, 0), holds = body ? rt::ld32(m, body + kHolds, 0) : 0;
     const Rules r = rules(m);
-    if (!body || r.none || r.careful || (r.weapons && !holds) || (r.bare && holds)) return 0;
+    if (!body || r.none || r.careful || r.counted || (r.weapons && !holds) || (r.bare && holds)) return 0;
     const Point me = place(m, who);
+    const auto spared = [&](uint32_t q) { return std::ranges::find(r.spared, rt::ld16(m, q + 6, 0)) != r.spared.end(); };
+    std::vector<Point> not_these;
+    if (!r.spared.empty())
+        each_node(m, kActors, kNode, [&](uint32_t q) {
+            if (rt::ld16(m, q + kKind, 0) == 1 && alive(m, q) && drawn(m, q) && spared(q)) not_these.push_back(place(m, q));
+        });
     uint32_t nearest = 0;
     each_node(m, kActors, kNode, [&](uint32_t q) {
-        if (rt::ld16(m, q + kKind, 0) != 1 || !alive(m, q) || !drawn(m, q) || std::ranges::find(r.spared, rt::ld16(m, q + 6, 0)) != r.spared.end()) return;
+        if (rt::ld16(m, q + kKind, 0) != 1 || !alive(m, q) || !drawn(m, q) || spared(q)) return;
         const Point at = place(m, q);
-        if (const float far = across(at, me); far <= within && std::abs(at[1] - me[1]) < 10) nearest = q, within = far;
+        const float far = across(at, me);
+        if (far > within || std::abs(at[1] - me[1]) >= 10 || std::ranges::any_of(not_these, [&](const Point& p) { return in_the_way(me, at, p, holds != 0); })) return;
+        nearest = q, within = far;
     });
     return nearest;
 }

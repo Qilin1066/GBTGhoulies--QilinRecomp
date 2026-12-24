@@ -9,6 +9,8 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 final class DeviceRecipe {
+    private static final String CHECK = "Disc check";
+
     private DeviceRecipe() {}
 
     static File input(Context context) { return LauncherActivity.gameFolder(context); }
@@ -17,7 +19,7 @@ final class DeviceRecipe {
 
     static void checkDisc(Context context, Path work, File disc) throws IOException, InterruptedException {
         try {
-            DeviceBuild.run(context, work, "Disc check", List.of(DeviceBuild.tool(context, "qilin_lift").getPath(),
+            DeviceBuild.run(context, work, CHECK, List.of(DeviceBuild.tool(context, "qilin_lift").getPath(),
                 "identify", disc.getPath(), "--json", "--build", "Grabbed by the Ghoulies"));
         } catch (IOException e) {
             String said = answer(context);
@@ -29,7 +31,7 @@ final class DeviceRecipe {
     // message of its JSON answer, the log's last; empty when it gave none.
     private static String answer(Context context) throws IOException {
         List<String> lines = DeviceBuild.readLog(context);
-        for (int i = lines.size() - 1; i >= 0; --i) {
+        for (int i = lines.size() - 1; i >= 0 && !lines.get(i).equals(CHECK); --i) {  // (not an earlier check's)
             if (!lines.get(i).startsWith("{")) continue;
             try {
                 return new JSONObject(lines.get(i)).optString("message");

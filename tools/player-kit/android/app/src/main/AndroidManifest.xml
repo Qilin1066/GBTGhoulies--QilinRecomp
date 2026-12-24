@@ -28,7 +28,7 @@
     <!-- hasFragileUserData: Android offers to keep the saves when the app is uninstalled. -->
     <application android:label="@string/app_name" android:icon="@mipmap/ic_launcher" android:banner="@drawable/banner" android:theme="@style/App"
         android:appCategory="game" android:localeConfig="@xml/languages" android:allowBackup="false" android:hasFragileUserData="true" android:hasCode="true">
-        <activity android:name=".LauncherActivity" android:exported="true" android:launchMode="singleTop"
+        <activity android:name=".LauncherActivity" android:exported="true" android:launchMode="singleTop" android:alwaysRetainTaskState="true"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
@@ -53,8 +53,9 @@
             android:theme="@android:style/Theme.NoTitleBar.Fullscreen"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation" />
         <!-- Every change of the device's set-up that SDL's own activity handles: one that isn't here
-             makes the activity again, which ends the game. -->
-        <activity android:name=".GameActivity" android:exported="false" android:screenOrientation="sensorLandscape" android:process=":game"
+             makes the activity again, which ends the game. singleTask: there is one game, and Play
+             brings back the one that is there (SDL ends the process that a second one starts in). -->
+        <activity android:name=".GameActivity" android:exported="false" android:launchMode="singleTask" android:screenOrientation="sensorLandscape" android:process=":game"
             android:configChanges="keyboard|keyboardHidden|orientation|screenLayout|screenSize|smallestScreenSize|uiMode|navigation|density|layoutDirection|locale|fontScale|fontWeightAdjustment|grammaticalGender|touchscreen|colorMode|mcc|mnc"
             android:preferMinimalPostProcessing="true"
             android:theme="@android:style/Theme.NoTitleBar.Fullscreen" />

@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <functional>
 #include <memory>
+#include <utility>
 
 #include "host.hpp"
 #include "settings.hpp"
@@ -272,6 +273,115 @@ void test_ripple(int rate) {
     CHECK(near(get(0x5462B0), 0.3f, 0.001f));
 }
 
+// The dust: three bones every second console frame, 45 in a second.
+void test_dust(int rate) {
+    clear();
+    rt::st32(mem(), g_c.esp + 4, kThing, 0), rt::st32(mem(), g_c.esp + 8, 0x20000, 0);
+    rt::st32(mem(), kThing + 0x98, 1, 0);
+    put(0x20000 + 0x92C, 1.0f);
+    int bones = 0;
+    frames(rate, rate, [&] {
+        run(0x76390, [&] {
+            if (get(kThing + 0xA0) > 0) add(kThing + 0xA0, -get(kStep));
+            else put(kThing + 0xA0, 0.01f), bones += 3;
+        });
+    });
+    CHECK(bones == 45);
+}
+
+// One frame of its flight as the original has it: the fall, the way, and its
+// radius (2) on top.
+void fly_thrown(float step) {
+    add(kThing + 0x40, get(kThing + 0xC30) * step);
+    std::array<float, 3> v{get(kThing + 0x3C), get(kThing + 0x40), get(kThing + 0x44)};
+    const float speed = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+    for (uint32_t k = 0; k < 3; ++k) add(kThing + 8 + 4 * k, v[k] * step + 2.0f * v[k] / speed);
+}
+
+// A thing thrown: where the console has it after each of its frames.
+void test_throw(int rate) {
+    clear();
+    g_c.ebx = kThing;
+    put(kThing + 0x92C, 1.0f);
+    rt::st32(mem(), g_c.esp + 4, kThing, 0);
+    // Where the console has it, with the same function at its step.
+    put(kThing + 0xC30, -250.0f), put(kThing + 0x3C, 90.0f), put(kThing + 0x40, 40.0f - 250.0f / 30.0f);
+    std::array<std::array<float, 2>, 15> console{};
+    for (auto& place : console) fly_thrown(1.0f / 30.0f), place = {get(kThing + 8), get(kThing + 0xC)};
+    for (uint32_t k = 0; k < 3; ++k) put(kThing + 8 + 4 * k, 0.0f);
+    int frame = 0;
+    frames(rate / 2, rate, [&] {
+        if (!frame) run(0xCBD90, [] { put(kThing + 0x40, 40.0f - 250.0f * get(kStep)); });
+        run(0x1488D0, [] { fly_thrown(get(kStep)); });
+        if (++frame % (rate / 30) == 0) {
+            const auto& place = console[size_t(frame / (rate / 30) - 1)];
+            CHECK(near(get(kThing + 8), place[0], 0.1f) && near(get(kThing + 0xC), place[1], 0.1f));
+        }
+    });
+    // Along a wall that lets a third of the way through: a third of the same.
+    put(kStep, 1.0f / float(rate));
+    const float x = get(kThing + 8), speed = std::hypot(get(kThing + 0x3C), get(kThing + 0x40));
+    run(0x1488D0, [&] { add(kThing + 8, (speed * get(kStep) + 2.0f) / 3); });
+    CHECK(near(get(kThing + 8) - x, (speed * get(kStep) + 60.0f * get(kStep)) / 3, 0.05f));
+    // Where it lands it stays.
+    run(0x1488D0, [] { put(kThing + 8, 500.0f), rt::st32(mem(), kThing + 0xC44, 1, 0); });
+    CHECK(get(kThing + 8) == 500.0f);
+    // One that flies straight is left alone.
+    run(0xCBD90, [] { put(kThing + 0xC30, 0.0f), put(kThing + 0x40, 7.0f); });
+    CHECK(get(kThing + 0x40) == 7.0f);
+}
+
+constexpr uint32_t kBody = 0x20000;
+
+void body() {
+    clear();
+    rt::st32(mem(), kBody + 8, kThing, 0);
+    put(kThing + 0x92C, 1.0f);
+}
+
+// A leap of one second, up at 100 and falling by 200 a second: the places are
+// the console's at every 1/30 s, for one at half its own pace too.
+void test_leap(int rate, uint32_t fn, float pace) {
+    body();
+    put(kThing + 0x92C, pace);
+    put(kThing + 0x40, 100.0f);
+    constexpr uint32_t kMove = 0x22000;
+    rt::st32(mem(), kMove + 8, kBody, 0);
+    rt::st32(mem(), g_c.esp + 4, kMove, 0);
+    g_c.eax = kBody;
+    float want = 0, speed = 100.0f;
+    for (int i = 0; i < 30; ++i) {
+        speed -= 200.0f * pace / 30.0f, want += speed * pace / 30.0f;
+        frames(rate / 30, rate, [&] {
+            const float dt = get(kStep) * pace;
+            run(fn, [&] { add(kThing + 0x40, -200.0f * dt); });
+            add(kBody + 0x1C, get(kThing + 0x40) * dt);
+        });
+        CHECK(near(get(kBody + 0x1C), want, 0.01f));
+    }
+}
+
+// The camera brought round 90 degrees: its goal is what this frame turns ahead,
+// and it goes there at four times the distance a second (0x78630, 0x13CE80).
+void test_round(int rate) {
+    clear();
+    constexpr uint32_t controller = kThing;
+    rt::st32(mem(), controller + 0xAC, 1, 0), put(controller + 0xD0, 640.0f);
+    float at = 0;
+    frames(rate / 6, rate, [&] {
+        host::camera_round_begin(mem(), controller);
+        const float ahead = get(controller + 0xD0) * get(kStep);
+        host::camera_round_end(mem());
+        CHECK(near(ahead, 640.0f / 30, 0.001f) && get(controller + 0xD0) == 640.0f);
+        at += 4 * ahead * get(kStep);
+    });
+    CHECK(near(at, 4 * 640.0f / 30 / 6, 0.01f));
+    rt::st32(mem(), controller + 0xAC, 0, 0);  // it stands where it is
+    host::camera_round_begin(mem(), controller);
+    CHECK(get(controller + 0xD0) == 640.0f);
+    host::camera_round_end(mem());
+}
+
 // Slowed to half by game_speed: what a second did takes two, at the original
 // frame rate as at any other.
 void test_slowed(int rate) {
@@ -284,6 +394,89 @@ void test_slowed(int rate) {
     rt::st32(mem(), g_c.esp + 4, kThing, 0);
     frames(2 * rate, rate, [] { run(0x6EA00, [] { add(kThing + 0x18, 0.06f), add(kThing + 0xC, 0.2f); }); });
     CHECK(near(get(kThing + 0xC), 6.0f, 0.001f));
+}
+
+// The blunderbuss's plan as 0x9FA80 goes through it, its trigger held: the
+// shot and the recoil in one frame, the animation's end found, a frame of
+// aiming. Memory: the plan, its body and actor, the actor's animation and aim.
+constexpr uint32_t kPlan = 0x23000, kGunner = 0x24000, kGunBody = 0x25000, kAnim = 0x26000, kAim = 0x27000;
+void gunner() {
+    const rt::Mem m = mem();
+    rt::st32(m, g_c.esp + 4, kPlan, 0);
+    rt::st32(m, kPlan + 8, kGunBody, 0), rt::st32(m, kGunBody + 8, kGunner, 0);
+    rt::st32(m, kPlan + 0x18, 1, 0), rt::st32(m, kPlan + 0x1C, 1, 0);
+    rt::st32(m, kGunner + 0x50, kAnim + 0x100, 0), rt::st32(m, kAnim + 0x158, kAnim + 0x200, 0);
+    rt::st32(m, kAnim + 0x200, kAnim, 0);
+    rt::st8(m, kAnim + 0x2A, 1, 0), put(kAnim + 0x1C, 1.0f);
+    // Another entry first, then the one for whom it aims at.
+    rt::st32(m, kGunner + 0x958, kAim, 0), rt::st32(m, kAim + 0x28, kAim + 0x100, 0);
+    rt::st32(m, kAim + 0x108, 1, 0), rt::st32(m, kAim + 0x104, kAim + 0x200, 0);
+    rt::st32(m, kAim + 0x208, 3, 0), rt::st32(m, kAim + 0x220, kThing, 0);
+}
+
+// The frame, from the first shot's, of the second one; or, with the aim lost
+// after the first, of the plan's end. `recoil` is the animation's length.
+int second_shot(int rate, float recoil, bool aim_lost = false) {
+    clear();
+    gunner();
+    int shot = 0, frame = 0;
+    frames(rate, rate, [&] {
+        ++frame;
+        run(0x9FA80, [&] {
+            if (rt::ld32(mem(), kPlan + 0x18, 0) == 1) {
+                if (frame > 1 && !shot) shot = frame - 1;
+                rt::st32(mem(), kPlan + 0x18, 2, 0), put(kAnim + 0x14, 0);
+                if (aim_lost) rt::st32(mem(), kAim + 0x220, 0, 0);
+            } else if (rt::ld8(mem(), kAnim + 0x2A, 0) == 1 && get(kAnim + 0x14) >= 1) {
+                rt::st32(mem(), kPlan + 0x18, 1, 0);
+                if (aim_lost && !shot) shot = frame - 1;
+            }
+        });
+        CHECK(rt::ld8(mem(), kAnim + 0x2A, 0) == 1);
+        add(kAnim + 0x14, get(kStep) / recoil);
+    });
+    return shot;
+}
+
+void test_blunderbuss(int rate) {
+    // The console's 13, 14, 14 and 15 frames.
+    for (const auto& [recoil, console] : {std::pair{0.39f, 13}, {0.4167f, 14}, {0.428f, 14}, {0.44f, 15}}) {
+        const int shot = second_shot(rate, recoil);
+        CHECK(shot * 30 >= console * rate && (shot - 1) * 30 < console * rate);
+    }
+    // The aim lost, the plan isn't kept.
+    CHECK(second_shot(rate, 0.428f, true) == int(std::ceil(0.428f * float(rate))));
+}
+
+// The stick pushed for 0.1 s and let go within `fall` seconds: when it counts
+// as let go, from there, or -1 for not within the 0.2 s.
+float let_go(int rate, float fall) {
+    clear();
+    constexpr uint32_t kStick = 0x22000;
+    g_c.eax = kStick;
+    float at = -1, time = 0;
+    frames(rate / 5, rate, [&] {
+        time += 1.0f / float(rate);
+        const float pushed = std::clamp(1.0f - (time - 0.1f) / fall, 0.0f, 1.0f);
+        run(0x7D5A0, [&] {
+            const uint32_t phase = rt::ld32(mem(), kStick + 0x1C, 0);
+            if (phase == 0 && pushed > 0.11f) rt::st32(mem(), kStick + 0x1C, 1, 0);
+            if (phase == 1 && pushed < get(kStick + 0x14) - 0.05f) {
+                rt::st32(mem(), kStick + 0x1C, 2, 0);
+                at = time - 0.1f;
+            }
+            put(kStick + 0x14, pushed);
+        });
+    });
+    return at;
+}
+
+void test_let_go(int rate) {
+    for (const float fall : {0.01f, 0.05f, 0.1f, 0.3f}) {
+        const float at = let_go(rate, fall);
+        CHECK(at >= 0 && at <= 0.051f);
+    }
+    CHECK(let_go(rate, 1.0f) == -1);  // as slow as this the console doesn't see it either
 }
 
 // At the console's step, and at any step with the original frame rate, the
@@ -306,6 +499,29 @@ void test_untouched(float step) {
     CHECK(get(kThing + 0xC) == 0.2f && get(kThing + 0x18) == 0.06f);
     run(0x5D710, [] { put(0x5462B0, 0.01f); });
     CHECK(get(0x5462B0) == 0.01f);
+    body();
+    put(kStep, step);
+    g_c.eax = kBody, put(kBody + 0x1C, 5.0f);
+    run(0x133E50, [] { add(kThing + 0x40, -3.0f); });
+    CHECK(get(kBody + 0x1C) == 5.0f);
+    rt::st32(mem(), kThing + 0xAC, 1, 0), put(kThing + 0xD0, 640.0f);
+    host::camera_round_begin(mem(), kThing);
+    CHECK(get(kThing + 0xD0) == 640.0f);
+    host::camera_round_end(mem());
+    CHECK(get(kThing + 0xD0) == 640.0f);
+    const uint32_t stack = rt::ld32(mem(), g_c.esp + 4, 0);
+    gunner();
+    run(0x9FA80, [] { rt::st32(mem(), kPlan + 0x18, 2, 0); });
+    put(kAnim + 0x14, 1.0f);  // its end, seen at once
+    run(0x9FA80, [] { CHECK(rt::ld8(mem(), kAnim + 0x2A, 0) == 1); });
+    rt::st32(mem(), g_c.esp + 4, stack, 0);
+    constexpr uint32_t kStick = 0x22000;
+    rt::st32(mem(), kStick + 0x1C, 1, 0), g_c.eax = kStick;
+    float was = 0;
+    for (const float pushed : {1.0f, 0.97f, 0.94f}) {
+        run(0x7D5A0, [&] { CHECK(get(kStick + 0x14) == was); put(kStick + 0x14, pushed); });
+        was = pushed;
+    }
     for (int i = 0; i < 3; ++i) {  // a tick every frame
         run(0x33C80, [] {});
         rt::st32(mem(), 0x4E60B8, 0, 0);
@@ -330,6 +546,12 @@ int main() {
         test_keys(rate);
         test_chances(rate);
         test_ripple(rate);
+        test_dust(rate);
+        test_throw(rate);
+        test_round(rate);
+        test_blunderbuss(rate);
+        test_let_go(rate);
+        for (const float pace : {1.0f, 0.5f}) test_leap(rate, 0x80200, pace), test_leap(rate, 0x133E50, pace);
         test_slowed(rate);
     }
     test_untouched(1.0f / 30.0f);

@@ -16,6 +16,7 @@
 
 #include "build.hpp"
 #include "desktop_text.hpp"
+#include "input.hpp"
 #include "kit_text.hpp"
 #include "platform.hpp"
 #include "shortcut.hpp"
@@ -64,7 +65,7 @@ bool within(const fs::path& path, const fs::path& folder) {
 
 void remove_all_of(const fs::path& path, std::string& problem) {
     std::error_code ec;
-    fs::remove_all(long_path(path), ec);
+    remove_tree(path, ec);
     if (ec && problem.empty()) problem = show(path) + ": " + ec.message();
 }
 
@@ -314,6 +315,12 @@ std::string room_note(const Kit& kit) {
            ". Free some space first, or close this window and move the folder to a drive with more.";
 }
 
+std::string refusal_note() {
+    if (!smart_app_control_on()) return {};
+    return "Windows' Smart App Control is on: it refuses programs it doesn't know, and will most likely refuse the game once it is built here. " +
+           std::string(kAboutSmartAppControl);
+}
+
 std::optional<std::int64_t> last_build_time(const Kit& kit) {
     const auto text = read_file(build_time_file(kit), 64);
     if (!text) return std::nullopt;
@@ -325,7 +332,7 @@ std::optional<std::int64_t> last_build_time(const Kit& kit) {
 Storage measure_storage(const std::vector<Kit>& kits) {
     Storage out;
     for (const Kit& kit : kits) {
-        out.cache += folder_size(kit.cache());
+        out.cache += folder_size(kit.cache()) + folder_size(kit.ios_cache());
         out.builds += folder_size(kit.work);
     }
     for (const fs::path& disc : unused_discs(kits)) out.unused_discs += folder_size(disc);
@@ -335,7 +342,8 @@ Storage measure_storage(const std::vector<Kit>& kits) {
 
 std::string clear_cache(const std::vector<Kit>& kits) {
     std::string problem;
-    for (const Kit& kit : kits) remove_all_of(kit.cache(), problem);
+    for (const Kit& kit : kits)
+        for (const fs::path& cache : {kit.cache(), kit.ios_cache()}) remove_all_of(cache, problem);
     return problem;
 }
 
@@ -349,22 +357,72 @@ std::string remove_unused_discs(const std::vector<Kit>& kits) {
     return problem;
 }
 
+std::optional<std::vector<fs::path>> discs_kept_in(const std::vector<Kit>& kits, const fs::path& folder, const std::function<bool(const fs::path&)>& own) {
+    const auto in_use = remembered_discs(kits);
+    if (!in_use) return std::nullopt;
+    std::vector<fs::path> out;
+    const auto add = [&out](const fs::path& disc) {
+        if (std::ranges::find(out, disc) == out.end()) out.push_back(disc);
+    };
+    std::error_code ec;
+    for (const fs::path& used : *in_use)
+        if (within(used, folder) && fs::exists(long_path(used), ec)) add(used);
+    const fs::path native = long_path(folder);
+    for (fs::recursive_directory_iterator it(native, fs::directory_options::skip_permission_denied, ec), end; !ec && it != end; it.increment(ec)) {
+        const fs::path path = folder / it->path().lexically_relative(native);
+        std::error_code status;
+        if (own(path)) {
+            if (it->is_directory(status)) it.disable_recursion_pending();
+            continue;
+        }
+        if (!it->is_regular_file(status)) continue;
+        for (const Kit& kit : kits) {
+            const std::string name = show(path.filename());
+            if (has_extension(name, kit.disc_images) || (kit.input != InputKind::Folder && has_extension(name, kit.input_extensions))) add(path);
+            else if (const auto disc = input_folder_for(kit, path)) add(*disc);
+        }
+    }
+    // A listing broken off may have missed one: that isn't "no disc here".
+    if (std::error_code gone; ec && fs::exists(fs::symlink_status(native, gone))) return std::nullopt;
+    return out;
+}
+
+bool part_of_disc(const fs::path& file, const fs::path& disc) {
+    std::error_code ec;
+    return within(file, disc) || (file.parent_path() == disc.parent_path() && !fs::is_directory(long_path(disc), ec));
+}
+
+fs::path build_behind_link(const Kit& kit) {
+    for (const fs::path& p : {kit.work, kit.cache(), kit.ios_cache()}) {
+        std::error_code ec, parent;
+        const fs::path real = fs::canonical(long_path(p), ec);
+        const fs::path folder = fs::canonical(long_path(p.parent_path()), parent);
+        if (ec || parent) continue;  // (not there)
+        if (ascii_lower(show(real)) != ascii_lower(show(folder / p.filename()))) return plain_path(real);
+    }
+    return {};
+}
+
 std::string remove_build(const Kit& kit, const std::vector<Kit>& kits) {
     std::string problem;
     const auto disc = find_remembered_disc(kit);
     // The player's own disc kept in a folder that goes with the build (the download's work folder looks like a place
     // for it): deleted with it, it would be gone for good. Another game's of the download too.
-    const auto in_use = remembered_discs(kits);
-    if (!in_use) return "it can't be read which disc a game uses: try again in a moment";
-    for (const fs::path& used : *in_use)
-        for (const fs::path& p : {kit.work, kit.cache()}) {
-            std::error_code ec;
-            if (within(used, p) && fs::exists(long_path(used), ec))
-                return "your " + kit.input_noun + " " + show(used) + " is inside " + show(p) + ", which would be deleted: move it somewhere else first";
-        }
+    // (What the build and the launcher make in work isn't looked at.)
+    const auto made_here = [&kit](const fs::path& path) {
+        const std::string name = show(path.filename());
+        return path == kit.game_exe() ||
+               (path.parent_path() == kit.work && (name == "gen" || name == "obj" || name == "logs" || name == "ios" || name == "crash-reports" || name.starts_with("shader-prep-")));
+    };
+    for (const fs::path& p : {kit.work, kit.cache(), kit.ios_cache()}) {
+        const auto discs = discs_kept_in(kits, p, made_here);
+        if (!discs) return "it can't be read which disc a game uses: try again in a moment";
+        if (!discs->empty())
+            return "your " + kit.input_noun + " " + show(discs->front()) + " is inside " + show(p) + ", which would be deleted: move it somewhere else first";
+    }
     const fs::path beside = disc ? unpacked_beside(*disc) : fs::path{};
     if (has_desktop_shortcut(kit)) remove_desktop_shortcut(kit);
-    for (const fs::path& p : {kit.work, kit.cache()}) remove_all_of(p, problem);
+    for (const fs::path& p : {kit.work, kit.cache(), kit.ios_cache()}) remove_all_of(p, problem);
     for (const char* name : {"launcher-disc.txt", "launcher-disc-nearby.txt", "launcher-build-time.txt", "file-hashes.txt", "input-hashes.txt"}) remove_all_of(kit.user / name, problem);
     {
         const std::lock_guard hold(g_unwritten_lock);
@@ -385,7 +443,7 @@ std::expected<fs::path, std::string> back_up_saves(const Kit& kit, const fs::pat
     std::error_code ec;
     if (into.empty() || !fs::is_directory(long_path(into), ec)) return std::unexpected(std::string("there is no folder to put it in"));
     // Not what the launcher and the build can make again, nor pictures and logs.
-    std::set<std::string> skip = {"build-cache", "discs", "work", "data", "file-hashes.txt", "input-hashes.txt", "tidy.log", "update.log", "update-cleanup.log"};
+    std::set<std::string> skip = {"build-cache", "build-cache-ios", "discs", "work", "data", "file-hashes.txt", "input-hashes.txt", "tidy.log", "update.log", "update-cleanup.log"};
     if (!kit.crash_captures.empty()) skip.insert(show(*from_utf8(kit.crash_captures).begin()));
     const auto wanted = [&](const fs::path& name) {
         const std::string text = show(name);
@@ -398,7 +456,7 @@ std::expected<fs::path, std::string> back_up_saves(const Kit& kit, const fs::pat
         const fs::path& path;
         ~Cleanup() {
             std::error_code ignored;
-            fs::remove_all(long_path(path), ignored);
+            remove_tree(path, ignored);
         }
     } const cleanup{stage};
     std::size_t copied = 0;

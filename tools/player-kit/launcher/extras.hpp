@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <expected>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <optional>
 #include <string>
@@ -54,6 +55,8 @@ std::string app_place_note(const Kit& kit);
 // "" or a sentence when there isn't room for a build (what an earlier one
 // left there is counted): said before a disc is chosen, or read for minutes.
 std::string room_note(const Kit& kit);
+// "" or a sentence when Windows will most likely refuse the game once it is built (Smart App Control).
+std::string refusal_note();
 
 // How long the last build that compiled (nearly) everything took here, in seconds.
 std::optional<std::int64_t> last_build_time(const Kit& kit);
@@ -76,6 +79,9 @@ std::string remove_unused_discs(const std::vector<Kit>& kits);
 // removed, or "". Nothing at all goes when the player's own disc is in one of
 // those folders: the answer says to move it first.
 std::string remove_build(const Kit& kit, const std::vector<Kit>& kits);
+// Where a folder remove_build takes really is, when it is itself a link (moved to
+// another drive that way): only the link goes, and what is there stays. Else "".
+std::filesystem::path build_behind_link(const Kit& kit);
 
 // The game's data folder (saves and settings; not the build, its cache,
 // unpacked discs, captures or logs) as `<title> saves <YYYY-MM-DD>.tar.gz` in `into`.
@@ -97,6 +103,15 @@ std::expected<void, std::string> remember_disc(const Kit& kit, const std::filesy
 // The remembered disc: where it was, else at its place beside the download if
 // there is something there, else where it was all the same (and gone).
 std::optional<std::filesystem::path> find_remembered_disc(const Kit& kit);
+
+// The player's own discs kept in `folder`, one the launcher removes files from (the download's kit
+// folder looks like a place for them): images by their name, extracted discs by what game.txt's
+// input_inside says is in one, and any disc a game is set up from. `own`: files and folders that are
+// the launcher's, not looked at. Nothing when it can't be read which disc a game uses, or not the whole folder.
+std::optional<std::vector<std::filesystem::path>> discs_kept_in(const std::vector<Kit>& kits, const std::filesystem::path& folder,
+                                                                const std::function<bool(const std::filesystem::path&)>& own);
+// Whether `file` is one of such a disc's: the image, a file beside it (its other parts, a sheet's tracks), or in the extracted folder.
+bool part_of_disc(const std::filesystem::path& file, const std::filesystem::path& disc);
 
 // The logs of a game that stopped with an error, kept as run-failed.log and
 // run-errors-failed.log: playing again starts the others afresh.

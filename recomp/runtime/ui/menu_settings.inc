@@ -10,6 +10,7 @@
 {"FSR 3 frame generation", "display.fsr3_frame_generation"},
 {"Anisotropic filtering", "display.anisotropy"},
 {"Draw distance", "display.draw_distance"},
+{"Width of the view", "display.view_width"},
 {"Frame rate", "display.frame_rate"},
 {"Frame rate limit", "display.frame_limit"},
 {"Limit in the background", "display.unfocused_limit"},
@@ -130,7 +131,8 @@
 {"... with the name of who makes them", "comfort.name_sounds"},
 {"Rumble for foes heard to the side or behind", "comfort.rumble_sounds"},
 {"Messages that close by themselves", "comfort.message_time"},
-{"Start skips every cutscene, new ones too", "comfort.skip_cutscenes"},
+{"Start skips the book's story pages, new ones too", "comfort.skip_cutscenes"},
+{"Holding Start plays the rooms' cutscenes fast", "comfort.fast_cutscenes"},
 {"Quicker screens between scenes", "comfort.quick_transitions"},
 {"Start at the book, without the opening", "comfort.skip_intro"},
 // Full screen
@@ -152,8 +154,23 @@
 // ---- what helps in the story
 {"Show the scene's bonus book", "comfort.show_book"},
 {"Cooper fights by himself", "comfort.fight_auto"},
+{"Play the story as Amber", "comfort.play_as_amber"},
 // ---- the mouse
 {"The mouse turns the camera", "controls.mouse_camera"},
 {"Turn it the other way", "controls.mouse_invert"},
 {"The mouse works the game's menus", "controls.mouse_menus"},
 {"It hits where the camera looks", "controls.fight_ahead"},
+// ---- controllers of every kind (area "pads")
+{"The controller in your hands plays", "controls.any_controller"},
+{"The D-pad walks too", "controls.dpad_walks"},
+{"The controller's light shows Cooper's health", "controls.light_bar"},
+{"Rumble in the triggers", "controls.trigger_rumble"},
+{"Resistance of the triggers", "controls.trigger_resistance"},
+// ---- goals
+{"Goals to reach", "comfort.goals"},
+// ---- mods
+{"Look for mods", "mods.use"},
+// ---- textures (host/sharp_textures.cpp)
+{"Sharper textures", "display.sharp_textures"},
+// ---- a whole run (host/run_clock.cpp)
+{"Clock for a whole run", "comfort.run_clock"},

@@ -15,6 +15,7 @@
 // that can't be read is said in the log and the game's own texture drawn.
 #pragma once
 
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -62,6 +63,7 @@ struct PackOptions {
     uint32_t max_size = 0;  // a larger one is halved until neither side is longer (0: any size)
     bool blocks = false;    // the GPU takes BC1-3 blocks (else a DDS file's are decoded)
     bool bc7 = false;       // and BC7 blocks
+    uint32_t sharpen = 0;   // percent: the game's own textures may be made larger, with so much more detail (TexturePacks::sharpen)
     bool operator==(const PackOptions&) const = default;
 };
 // A DDS file's picture: DXT1, DXT3, DXT5 or BC7 blocks, or 32-bit RGBA or BGRA, with
@@ -69,13 +71,44 @@ struct PackOptions {
 // asks for them). False, with the reason, for any other.
 bool load_dds(const std::string& bytes, bool mipmapped, const PackOptions& options, PackImage& out, std::string& error);
 
+// The most memory a picture takes while it is read and made ready, by its
+// file's first bytes (kPackHead of them) and size: the decoder's two copies,
+// then one of them beside the texels with their levels. 0 for what isn't one.
+inline constexpr size_t kPackHead = 32;
+uint64_t pack_needs(const uint8_t (&head)[kPackHead], uint64_t file_bytes, bool mipmapped, const PackOptions& options);
+// What the pictures being read may take, in bytes: all of them together (one
+// that needs more is read alone), and one of them, which isn't read past it.
+struct PackReading {
+    uint64_t together, one;
+};
+// By the computer's memory: a sixteenth of it, 256 to 768 MB (four 4096x4096
+// PNGs at once need some 650), and half. Of a phone's too: its system lends
+// more than it has and then ends the app, so no allocation fails first.
+PackReading pack_reading(uint64_t computer_mb);
+// Lets readers in, in the order they came, while there is room for what they need.
+class ReadingRoom {
+public:
+    explicit ReadingRoom(uint64_t most) : most_(most) {}
+    bool enter(uint64_t needs);  // waits; false once closed, and then not entered
+    void leave(uint64_t needs);
+    void close();
+
+private:
+    std::mutex m_;
+    std::condition_variable changed_;
+    const uint64_t most_;
+    uint64_t taken_ = 0, came_ = 0, next_ = 0;
+    bool closed_ = false;
+};
+
 class TexturePacks {
 public:
     // The replacements kept once drawn (decoded, for a texture that shows the
     // same picture elsewhere), in bytes: past it the ones drawn longest ago
     // are let go, and read again if they're asked for again.
     static constexpr size_t kKeepBytes = size_t{256} << 20;
-    explicit TexturePacks(size_t keep_bytes = kKeepBytes);
+    explicit TexturePacks(size_t keep_bytes = kKeepBytes);  // (reading by this computer's memory)
+    TexturePacks(size_t keep_bytes, PackReading reading);
     ~TexturePacks();
     TexturePacks(const TexturePacks&) = delete;
     TexturePacks& operator=(const TexturePacks&) = delete;
@@ -95,12 +128,14 @@ public:
     bool update();
     uint64_t generation() const { return generation_; }
     // The generation the replacements are of: one drawn since needs no other look.
+    // (A pack's files stay as they were read while only the sharper textures change.)
     uint64_t pictures() const { return pictures_; }
-    bool active() const { return !index_.empty() || !dump_.empty() || !own_.empty(); }
+    uint64_t pictures(const std::string& name) const { return index_.contains(name) ? files_ : pictures_; }
+    bool active() const { return !index_.empty() || !dump_.empty() || !own_.empty() || sharpening(); }
     bool dumping() const { return !dump_.empty(); }
     // Whether the load folder has a replacement for this name; the
     // replacement, once it has been read (else null, and it is asked for, once).
-    bool has(const std::string& name) const { return own_picture(name) || index_.contains(name); }
+    bool has(const std::string& name) const { return own_picture(name) || index_.contains(name) || sharp_.contains(name); }
     // (Read, drawn and let go before this was asked: read again.)
     bool ready(const std::string& name);
     // (Shared: its texels go to the renderer as they are, and may be let go here meanwhile.)
@@ -121,6 +156,21 @@ public:
     void set_own(std::unordered_map<std::string, std::shared_ptr<const PackImage>> pictures);
     bool own(const std::string& name) const { return own_.contains(name); }
     uint64_t own_generation() const { return own_generation_; }  // (0: none)
+    // Sharper textures (sharp_textures.hpp; the setting sharp_textures): one of
+    // the game's own, as the guest has it, made larger on a worker and from
+    // then on its own replacement. Only where the GPU takes BC1-3 blocks (four
+    // times as large they'd be too much memory without), and only for
+    // what neither a pack nor the player's buttons replace. False: it can't be.
+    bool sharpening() const { return options_.sharpen > 0 && options_.blocks; }
+    bool sharpens(const std::string& name) const { return sharpening() && !own_.contains(name) && !index_.contains(name) && !plain_.contains(name); }
+    bool sharpen(const std::string& name, const gfx::TextureShape& shape, const uint8_t* texels, bool wrap_x, bool wrap_y);
+    bool made_sharper(const std::string& name) const { return sharp_.contains(name); }  // (or being made so: the game's own may still be to save)
+    // Never this one, nor what was made of it: it holds light or shadow, not a surface's picture.
+    void keep_plain(const std::string& name, const char* why);
+    // True once for each look at the load folder, after a file of it that can't be used.
+    bool take_left_out() { return left_out_ == LeftOut::ToSay && (left_out_ = LeftOut::Said, true); }
+    // The system is short of memory: the replacements already drawn are let go (the GPU has them).
+    void low_memory() { let_go(0); }
     // Lines for the frame time counter's details: none while neither packs nor dumping are on.
     std::vector<std::string> status();
     // What the last look at the load folder found, in a sentence for the screen.
@@ -129,6 +179,7 @@ public:
     void wait_idle();
 
 private:
+    struct Job;
     const std::shared_ptr<const PackImage>* own_picture(const std::string& name) const {
         const auto at = own_.find(name);
         return at != own_.end() && at->second ? &at->second : nullptr;
@@ -138,7 +189,8 @@ private:
     void index_dump();
     void start_worker();
     void ask(const std::string& name, bool mipmapped);
-    void let_go();
+    void let_go(size_t most);
+    bool read(const Job& job, PackImage& image, std::string& error);
     void read_ahead();
 
     // Asked from any thread (configure, reload).
@@ -146,6 +198,9 @@ private:
     std::filesystem::path asked_load_, asked_dump_;
     PackOptions asked_options_;
     bool asked_ = false, dump_config_changed_ = false, reloaded_ = false;
+    // While the slider of the sharper textures is dragged, what it asks for waits
+    // until then: each step would make them all again, and read the packs' folder.
+    std::chrono::steady_clock::time_point rests_{};
     // Direct3D's thread's.
     std::filesystem::path load_, dump_;
     PackOptions options_;
@@ -154,15 +209,20 @@ private:
     struct Ready {
         std::shared_ptr<const PackImage> image;
         uint64_t drawn = 0;  // replaced_ when last taken, 0: not yet
+        uint64_t came = 0;   // looks_ as it was read or made
     };
     std::unordered_map<std::string, Ready> ready_;
     const size_t keep_bytes_;
     size_t ready_bytes_ = 0;
     std::unordered_map<std::string, bool> requested_, gone_;  // asked for; let go since (each: whether mipmapped)
     std::unordered_set<std::string> dumped_;  // in the dump folder, or on their way there
+    std::unordered_set<std::string> sharp_, plain_;  // asked to be made sharper; never to be (keep_plain)
     std::unordered_set<std::string> unreadable_;  // asked for, and not a picture that can be read
+    enum class LeftOut { No, ToSay, Said } left_out_ = LeftOut::No;  // (take_left_out)
     std::vector<std::string> ahead_;              // to be read before they're asked for (read_ahead)
     uint64_t generation_ = 0, pictures_ = 0;
+    uint64_t files_ = 0;  // pictures_ as the load folder was last indexed
+    uint64_t looks_ = 0;  // update()s so far
     std::unordered_map<std::string, std::shared_ptr<const PackImage>> own_;
     uint64_t own_generation_ = 0;
     uint32_t replaced_ = 0;
@@ -175,7 +235,13 @@ private:
         uint32_t width = 0, height = 0;
         std::vector<uint32_t> pixels;
         PackOptions options;
+        // To be made sharper: the texture as the guest has it.
+        gfx::TextureShape shape{};
+        std::vector<uint8_t> texels{};
+        bool wrap_x = false, wrap_y = false;
     };
+    const PackReading reading_;
+    ReadingRoom room_;
     std::mutex m_;
     std::condition_variable work_, idle_;
     std::deque<Job> queue_;  // replacements to read, then dumps to write

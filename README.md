@@ -8,7 +8,7 @@ A static recompilation of **Grabbed by the Ghoulies** (Rare / Microsoft Game Stu
 
 ## Your disc
 
-**Expanded support.** The launcher builds the USA, Europe/Australia (PAL), and Japan/Asia retail releases. Japan/Asia has its own runtime layout and language list.
+**Expanded support.** The launcher builds the USA, Europe/Australia (PAL), and Japan/Asia retail releases. Japan/Asia has its own runtime layout and language list, and the Comfort and Extras pages' settings don't work with it.
 
 **Releases** (`recomp/src/build.hpp`, `kBuilds`):
 
@@ -28,9 +28,9 @@ An unchecked release is recognised by its certificate (title ID and game regions
 
 **Make one from your own console:** dump your own disc (this repository has no dumping guide); [`docs/platforms.md`](docs/platforms.md#what-the-player-gives-it) says what the downloads take.
 
-**Languages.** The Japan/Asia disc offers English, Japanese, Korean and Chinese. The USA and PAL discs offer English, French, German, Italian and Spanish. The settings menu shows the languages on the release you built.
+**Languages.** The Japan/Asia disc offers English, Japanese, Korean and Chinese. The USA and PAL discs offer English, French, German, Italian and Spanish. The first start takes your computer's language if the disc has it, English otherwise; the settings menu (Game page) shows the languages on the release you built.
 
-**Comfort.** The settings menu's Comfort page can slow the game down, soften hits and the camera's shakes, steady flickering lights, give more time for the scary scenes' buttons (or press them), hold instead of shake, skip any cutscene and more. It can also read the menu and the game's messages aloud (F2; Windows, macOS, and Linux with speech-dispatcher), and show or rumble what would only be heard. The menu's How to play page explains the controls and the signs of a room's challenge. Until you change something there, the game plays as on the console. When something goes wrong: [troubleshooting](docs/troubleshooting.md).
+**Comfort.** The settings menu's Comfort page can slow the game down, soften hits and the camera's shakes, steady flickering lights, give more time for the scary scenes' buttons (or press them), hold instead of shake, skip the book's story pages, run the rooms' cutscenes fast while Start is held, and more. It can also read the menu and the game's messages aloud (F2; Windows, macOS, and Linux with speech-dispatcher), and show or rumble what would only be heard. The menu's How to play page explains the controls and the signs of a room's challenge. Until you change something there, the game plays as on the console. These settings, the Extras page and some of the others (the menu says which) work with the USA and PAL discs only, not with the Japan/Asia one. When something goes wrong: [troubleshooting](docs/troubleshooting.md).
 
 **Check your dump.** Run `qilin identify <folder> --json` to see its region, version and support status. The launcher runs the same check when you choose the disc. For an unrecognized revision, the output includes the executable's SHA-256 and certificate details.
 
@@ -50,6 +50,7 @@ In F1, tick **Original** to compare the original picture with your current displ
 - **Shadows** — the characters' shadows on the floor finer, softer, lighter, drawn farther away, faded out with distance or for more characters at once, and still beside candles if you like; one press in the menu sets them as the console drew them.
 - **CRT look** — optional scanlines and phosphor stripes, besides sharp whole-multiple scaling, fit or fill.
 - **Texture packs** — replacement textures (PNG or DDS) loaded from the data folder, and the game's own textures saved out to make them: [the guide](docs/texture-packs.md).
+- **Mods** — folders of files that stand in for the disc's (texts, sounds, movies, models, whole scenes), turned on and ordered in the menu; the disc itself is never changed: [the guide](docs/mods.md).
 
 ### Performance
 
@@ -60,7 +61,7 @@ In F1, tick **Original** to compare the original picture with your current displ
 
 - **Controllers** — any controller SDL3 knows (Xbox, PlayStation, Switch and others), up to four, with rumble (its strength set in the menu) and a stick dead zone of your choice, each control's button, trigger or stick direction chosen in the menu's Controls page (paddles and touchpads too), the sticks' and triggers' response shown live, buttons that stay on or repeat for hands that can't hold or hammer them, a layout of its own for a kind of controller, several controllers playing as one, one-handed play, and the gyroscope as a stick if you like; Windows' XInput is read directly when SDL sees none.
 - **Keyboard and mouse** — play controller 1, with keys and mouse buttons rebound in the menu, ready-made layouts (one without a number pad), and the mouse as the right stick if you like.
-- **While playing** — start the scene you are in again (F6 twice), stop the game to move the camera and take pictures (F8), or time each scene and keep your best; all at the top of the menu's Comfort page, and your saves stay as the game writes them.
+- **While playing** — start the scene you are in again (F6 twice), stop the game to move the camera and take pictures (F8), or time each scene and keep your best; all on the menu's Extras page, with goals to reach, the bonus books found and a clock for a whole run, and your saves stay as the game writes them.
 - **The settings menu** — in English, German, French, Spanish or Italian, with a search, an explanation of each setting and what it costs, text in the size you need, a high contrast look, profiles, and an undo.
 - **On-screen controls** — on Android, the sticks and buttons drawn over the game when no controller is connected: put each where your thumbs want it, as large and as clear as you like.
 - **Sound** — 5.1 surround or stereo, on the sound device you choose; muted while another window is in front, if you like.

@@ -42,6 +42,7 @@ void precise_wait_until(Clock::time_point t) {
     using namespace std::chrono;
     // Virtual time moves only as the guest does: nothing to wait for here.
     if (clock::is_virtual()) return;
+    t -= duration_cast<Clock::duration>(clock::ahead());  // (`t` is the runtime's clock's; from here on the host's)
 #if defined(_WIN32)
     // Most of it asleep (a high-resolution timer on Windows, whose ordinary
     // sleeps end on the system's timer tick), the last 2 ms spinning: the

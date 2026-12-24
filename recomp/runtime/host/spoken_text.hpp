@@ -161,6 +161,9 @@ public:
     // `turned`: which way the camera looks, in degrees, growing to the right.
     // `keep`: false on a page of the book: nothing past its end.
     std::vector<SoundHeard> next(const std::vector<SoundHeard>& now, float turned, bool keep, uint64_t now_ms) {
+        // (By the frame at 60 a second and faster; a slow one takes as much as those it stands for.)
+        const float lasts = std::pow(0.97f, std::max(1.0f, float(std::min<uint64_t>(now_ms - std::min(asked_, now_ms), 1000)) / 16.7f));
+        asked_ = now_ms;
         for (Kept& k : kept_) k.heard = false;
         for (const SoundHeard& s : now) {
             if (!s.of.marked) continue;
@@ -171,7 +174,7 @@ public:
             }
             // (Between a voice's words, and as it dies away: no smaller at once.)
             const float before = it->s.strength;
-            it->s = s, it->s.strength = std::max(s.strength, before * 0.97f), it->last = now_ms, it->turned = turned, it->heard = true;
+            it->s = s, it->s.strength = std::max(s.strength, before * lasts), it->last = now_ms, it->turned = turned, it->heard = true;
         }
         std::erase_if(kept_, [&](const Kept& k) { return !k.heard && (!keep || now_ms >= until(k)); });
         std::vector<SoundHeard> shown;
@@ -207,6 +210,7 @@ private:
     };
     static uint64_t until(const Kept& k) { return std::max(k.first + 1500, k.last + 500); }
     std::vector<Kept> kept_;
+    uint64_t asked_ = 0;
 };
 
 // Rumble in a sound's place: of the foes heard now, the loudest that is out

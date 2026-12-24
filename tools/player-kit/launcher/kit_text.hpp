@@ -298,6 +298,8 @@ inline std::string path_from_text(std::string_view text, std::string_view home =
         }
         // file:///C:/Games: the drive, without the slash before it.
         if (out.size() > 2 && out[0] == '/' && out[2] == ':') out.erase(0, 1);
+        // file://server/share/...: another computer's folder.
+        else if (!out.empty() && out[0] != '/' && !(out.size() > 1 && out[1] == ':')) out.insert(0, "//");
         return out;
     }
     if (!home.empty() && (text == "~" || text.starts_with("~/"))) return std::string(home) + std::string(text.substr(1));
@@ -445,6 +447,32 @@ inline std::string exit_advice(unsigned long code) {
     if (code == 0xC0000017ul || code == 0xC000012Dul || signal == 9)
         return "It was stopped, most likely because the computer ran out of memory: close other programs and play again.";
     if (code == 0xC0000142ul) return "Windows couldn't start it: restart the computer and play again.";
+    return {};
+}
+
+// Why Windows didn't start a program, for the reasons its own message leaves a
+// player alone with ("" for the others): an application control policy (Smart
+// App Control of Windows 11 refuses programs nobody signed or has seen, which
+// a game built here always is) and an antivirus. winerror.h's numbers.
+inline constexpr std::string_view kRefusedByPolicy = "Windows refuses it (Smart App Control, or a rule of whoever manages this computer)";
+inline constexpr std::string_view kRefusedByAntivirus = "Windows found a virus or unwanted software in it";
+inline std::string_view start_refusal(unsigned long error) {
+    if (error == 4551 || (error >= 4556 && error <= 4559) || (error >= 4580 && error <= 4582)) return kRefusedByPolicy;
+    if (error == 225 || error == 226) return kRefusedByAntivirus;
+    return {};
+}
+
+// What Smart App Control leaves to do.
+inline constexpr std::string_view kAboutSmartAppControl =
+    "It has no exception for a single program: it can only be turned off as a whole, in Windows Security, App & browser control. "
+    "It protects the whole computer, so that is for you to decide.";
+
+// What to add to a message that says so.
+inline std::string start_advice(std::string_view message) {
+    if (message.find(kRefusedByPolicy) != std::string_view::npos)
+        return " Smart App Control refuses programs it doesn't know, and a game built on this computer is new to it. " + std::string(kAboutSmartAppControl);
+    if (message.find(kRefusedByAntivirus) != std::string_view::npos)
+        return " A program made on this computer is new to every antivirus: in its settings, leave this folder alone, then try again.";
     return {};
 }
 

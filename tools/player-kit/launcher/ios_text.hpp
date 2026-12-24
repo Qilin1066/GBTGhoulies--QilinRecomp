@@ -42,6 +42,25 @@ namespace qilin::launcher::ios {
 
 using qilin::launcher::disc_files;
 
+// Whether `text` says `what`, case-blind: Apple's messages change their capitals between versions.
+inline bool says(std::string_view text, std::string_view what) {
+    const auto lower = [](char c) { return static_cast<char>(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c); };
+    return std::search(text.begin(), text.end(), what.begin(), what.end(), [&](char a, char b) { return lower(a) == lower(b); }) != text.end();
+}
+
+// The path a tool printed: its last line that is one. What it warns of comes on lines of its own
+// before it (both its streams are read as one text).
+inline std::string printed_path(std::string_view text) {
+    std::string_view found;
+    while (!text.empty()) {
+        const std::size_t nl = text.find('\n');
+        const std::string_view line = trim(text.substr(0, nl));
+        text = nl == std::string_view::npos ? std::string_view{} : text.substr(nl + 1);
+        if (line.starts_with('/')) found = line;
+    }
+    return std::string(found);
+}
+
 // ---- The iOS kit's layout (Contents/Resources/ios-kit) ----
 
 // Where the parts are, from ios-kit/build-flags.txt's optional keys (the
@@ -504,6 +523,13 @@ inline std::expected<std::vector<Device>, std::string> parse_devices(std::string
     return out;
 }
 
+// The device to install on: the first of `wanted` that is listed, else the first (parse_devices' order).
+inline std::string choose_device(const std::vector<Device>& devices, const std::vector<std::string>& wanted) {
+    for (const std::string& id : wanted)
+        if (std::any_of(devices.begin(), devices.end(), [&](const Device& d) { return d.identifier == id; })) return id;
+    return devices.empty() ? std::string() : devices[0].identifier;
+}
+
 // ---- Files already on the device (devicectl device info files) ----
 
 struct RemoteFile {
@@ -755,6 +781,13 @@ inline void add_team(std::vector<Team>& teams, Team t) {
     teams.push_back(std::move(t));
 }
 
+// The team to sign with: the first of `wanted` that is listed, else the only one there is.
+inline std::string choose_team(const std::vector<Team>& teams, const std::vector<std::string>& wanted) {
+    for (const std::string& id : wanted)
+        if (std::any_of(teams.begin(), teams.end(), [&](const Team& t) { return t.id == id; })) return id;
+    return teams.size() == 1 ? teams[0].id : std::string();
+}
+
 // Teams from Xcode's settings (`defaults export com.apple.dt.Xcode`, as XML).
 // Assumed format: Xcode keeps its accounts' teams under
 // IDEProvisioningTeams (older) or IDEProvisioningTeamByIdentifier (newer) as
@@ -874,6 +907,51 @@ inline bool entitlement_refused(std::string_view text, const std::vector<std::st
     return false;
 }
 
+// ---- Plain messages for what xcodebuild and devicectl say ----
+
+constexpr const char* kDiskFull = "No space left on device";  // the system's words for it (ENOSPC), of the Mac's disk too
+constexpr const char* kMacFull = "This Mac's disk is full. Free some space, then try again: what is compiled is kept.";
+
+inline std::string build_failure(std::string_view text, const std::string& team, const std::string& device) {
+    if (says(text, kDiskFull)) return kMacFull;
+    // Asked for by name: gone since the checks (the first build compiles for many minutes), or of an
+    // iOS this Xcode hasn't the platform for.
+    if (says(text, "Unable to find a destination") || says(text, "Timed out waiting for all destinations")) {
+        if (says(text, "is not installed"))
+            return "Xcode hasn't the iOS platform it needs for " + device + ". Open Xcode, install it in Settings > Components, then try again.";
+        return "Xcode can't reach " + device + ". Plug it into this Mac, unlock it and keep it unlocked, then try again: what is compiled is kept.";
+    }
+    if (says(text, "maximum App ID limit") || says(text, "maximum number of apps"))
+        return "Apple's limit for free Apple IDs has been reached (a few apps per device, and 10 new app identifiers a week). Delete "
+               "another app you installed from Xcode from the iPad, or wait a few days, then try again.";
+    if (says(text, "has no devices") || says(text, "register the device") || says(text, "device registration"))
+        return "Xcode couldn't register the iPad with your team. Keep it plugged in and unlocked, then try again.";
+    // The developer programme's own agreement, renewed now and then: not Xcode's, and not agreed to in Xcode.
+    if (says(text, "Program License Agreement"))
+        return "Apple has a new Program License Agreement for team " + team + ". Its owner signs in at developer.apple.com/account and agrees to "
+               "it; then try again.";
+    if (says(text, "No Account for Team") || says(text, "No signing certificate") || says(text, "requires a development team") ||
+        says(text, "not signed in") || says(text, "session has expired"))
+        return "Xcode couldn't sign with team " + team + ". Open Xcode > Settings > Accounts, check that your Apple ID is there and "
+               "signed in (sign in again if it asks), then try again.";
+    if (says(text, "Xcode license") || says(text, "Xcode/iOS license") || says(text, "xcodebuild -license"))
+        return "Xcode's licence hasn't been agreed to yet. Open Xcode once and agree to it, then try again.";
+    return "Building the iPad app failed.";
+}
+
+inline std::string install_failure(std::string_view text, const std::string& device) {
+    if (says(text, "Developer Mode"))
+        return "Developer Mode is off on " + device + ": Settings > Privacy & Security > Developer Mode, then try again.";
+    if (says(text, "locked")) return "Unlock " + device + " and keep it unlocked while the game installs, then try again.";
+    if (says(text, "not paired") || says(text, "pairing") || says(text, "trust"))
+        return "Unlock " + device + " and tap Trust when it asks whether to trust this computer, then try again.";
+    if (says(text, "not enough space") || says(text, "insufficient") || says(text, "storage") || says(text, kDiskFull))
+        return device + " hasn't enough free space for the game and its data. Free some, then try again.";
+    if (says(text, "unavailable") || says(text, "not connected") || says(text, "disconnected"))
+        return device + " isn't connected any more. Plug it in, unlock it, then try again.";
+    return "Installing on " + device + " failed.";
+}
+
 // ---- What is remembered ----
 
 // The bundle identifier made once per player and game: Apple's rules allow
@@ -919,6 +997,28 @@ inline bool same_transfer_target(const Install& before, std::string_view device,
 
 inline bool matches_transfer(const Install& before, std::string_view fingerprint) {
     return !fingerprint.empty() && before.transfer_fingerprint == fingerprint;
+}
+
+// The record of an install just made over `before`: the app opens until its new date whatever comes of
+// the copy after it, and what the same app on the same device had in Documents stays there.
+inline Install installed_over(Install now, const std::optional<Install>& before) {
+    if (before && before->device == now.device && before->bundle_id == now.bundle_id) {
+        now.disc = before->disc;
+        now.transfer_fingerprint = before->transfer_fingerprint;
+    }
+    return now;
+}
+
+// Whether something of `source` (a file or folder copied before, not here any more) is in Documents:
+// deleting the app from the device deletes that too.
+inline bool copy_still_there(const std::vector<RemoteFile>& files, std::string_view source) {
+    while (source.ends_with('/')) source.remove_suffix(1);
+    const std::string_view name = source.substr(source.rfind('/') + 1);
+    return !name.empty() && std::ranges::any_of(files, [&](const RemoteFile& file) {
+        std::string_view path = file.path;
+        if (path.starts_with("Documents/")) path.remove_prefix(10);
+        return path == name || (path.starts_with(name) && path.substr(name.size()).starts_with('/'));
+    });
 }
 
 inline std::string format_install(const Install& i) {

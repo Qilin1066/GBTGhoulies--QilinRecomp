@@ -61,12 +61,34 @@ final class DiscImport {
 
     static long megabytes(long bytes) { return (bytes + (1 << 20) - 1) >> 20; }
 
+    // A provider's own words (a path, a permission's name) say nothing to the player, and a card or
+    // drive pulled out is the likeliest reason.
+    private static Trouble.Told unreadable(Context context, DiscSource.Entry file, Exception why) {
+        return new Trouble.Told(context.getString(R.string.file_unreadable, file.path), why);
+    }
+
+    private static InputStream open(Context context, DiscSource source, DiscSource.Entry file) throws IOException {
+        try {
+            return source.open(file);
+        } catch (IOException | RuntimeException e) {
+            throw unreadable(context, file, e);
+        }
+    }
+
+    private static int read(Context context, InputStream input, DiscSource.Entry file, byte[] buffer) throws IOException {
+        try {
+            return input.read(buffer);
+        } catch (IOException e) {
+            throw unreadable(context, file, e);
+        }
+    }
+
     private static long copyFile(Context context, DiscSource source, DiscSource.Entry file, Path to, byte[] buffer,
             long copied, long total, Job.Progress progress) throws IOException, InterruptedException {
         long before = copied;
-        try (InputStream input = source.open(file);
+        try (InputStream input = open(context, source, file);
              OutputStream output = Files.newOutputStream(to, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
-            for (int size; (size = input.read(buffer)) != -1;) {
+            for (int size; (size = read(context, input, file, buffer)) != -1;) {
                 if (Thread.interrupted()) throw new InterruptedException();
                 output.write(buffer, 0, size);
                 long said = copied / STEP;

@@ -69,6 +69,10 @@ inline Command tool(std::filesystem::path exe, std::vector<std::string> args, st
     return c;
 }
 
+// The command for a program of the system's own (curl, tar, Dolphin's tool), without
+// the libraries and the overlay Steam gives what it starts. Unchanged but on Linux.
+Command for_system(Command command);
+
 // The command as one line for build.log, quoted as this system's shell would.
 std::string describe_command(const Command& command);
 
@@ -133,7 +137,8 @@ inline std::expected<unsigned long, std::string> run(const Command& command, con
 }
 
 // Ends every build tool still running (closing the launcher does the same).
-void stop_build_tools();
+// `for_good`: the launcher is closing, so none that is started after this runs either.
+void stop_build_tools(bool for_good = false);
 
 // "exit code 1"; a crash: "exit code 0xC0000005" (Windows), "signal 11"
 // (Linux, macOS).

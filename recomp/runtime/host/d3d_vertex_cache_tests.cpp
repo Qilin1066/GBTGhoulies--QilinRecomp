@@ -100,6 +100,107 @@ int main() {
                 REQUIRE(p->pixels.size() == (most ? 6u + 1u : 24u + 6u + 1u) && p->pixels.back() == 0x40404040u);
             }
         }
+        // One made smaller is kept in the memory it has then, not in its file's whole picture's.
+        {
+            gfx::Image large{256, 256, {}};
+            large.rgba.assign(256 * 256 * 4, 0x20);
+            const std::string name = host::pack_name(64, 64, 8);
+            REQUIRE(gfx::write_png(utf8_path(dir / name), large));
+            host::TexturePacks packs;
+            packs.configure(dir, {}, {.max_size = 32});
+            REQUIRE(packs.update() && !packs.replacement(name, true));
+            packs.wait_idle();
+            REQUIRE(!packs.update());
+            const auto p = packs.replacement(name, true);
+            REQUIRE(p && p->width == 32 && p->pixels.size() == 1365 && p->pixels.capacity() < 2000);
+        }
+        // What a picture needs while it is read, by its first bytes; one that
+        // needs more than may be taken is left out, and that is told once.
+        {
+            const auto needs = [](const std::string& file, uint64_t size, bool blocks) {
+                uint8_t head[host::kPackHead]{};
+                std::memcpy(head, file.data(), std::min(file.size(), sizeof head));
+                return host::pack_needs(head, size, true, {.blocks = blocks});
+            };
+            std::string large = bytes;
+            large[18] = large[22] = 0x40, large[19] = large[23] = 0;  // 16384x16384
+            REQUIRE(needs(large, 0, true) == uint64_t(16384) * 16384 * 4 * 7 / 3 && needs(huge, 0, true) == 0 && needs("x", 1, true) == 0);
+            std::string blocks("DDS \x7C\0\0\0\0\0\0\0\0\x10\0\0\0\x10\0\0\0\0\0\0\0\0\0\0\x0D\0\0\0", 32);  // 4096x4096, 13 levels
+            const uint64_t file = 22369776;
+            REQUIRE(needs(blocks, file, true) == file * 2 && needs(blocks, file, false) == file + uint64_t(4096) * 4096 * 4 * 7 / 3);
+            const auto pc = host::pack_reading(32768), phone = host::pack_reading(4096);
+            REQUIRE(pc.together == uint64_t(768) << 20 && pc.one == uint64_t(16) << 30 && phone.together == uint64_t(256) << 20 && phone.one == uint64_t(2) << 30);
+            const std::string name = host::pack_name(4, 2, 11);
+            fs::create_directories(dir / "few");
+            REQUIRE(gfx::write_png(utf8_path(dir / "few" / name), good));
+            host::TexturePacks packs(host::TexturePacks::kKeepBytes, {1, 64});  // (it needs 74 bytes and its file's)
+            packs.configure(dir / "few", {});
+            REQUIRE(packs.update() && !packs.replacement(name, true) && !packs.take_left_out());
+            packs.wait_idle();
+            REQUIRE(!packs.update() && packs.failed(name) && packs.take_left_out() && !packs.take_left_out());
+        }
+        // Four readers and room for two: never more in it, and one that needs more than all of it is let in alone.
+        {
+            host::ReadingRoom room(100);
+            std::atomic<uint64_t> inside{0}, most{0}, beside{0};
+            std::vector<std::thread> readers;
+            for (int r = 0; r < 4; ++r)
+                readers.emplace_back([&, r] {
+                    for (int k = 0; k < 200; ++k) {
+                        const uint64_t need = (k + r) % 50 ? 45 : 250;
+                        if (!room.enter(need)) return;
+                        const uint64_t now = inside += need;
+                        if (need > 100 && now != need) ++beside;
+                        if (need <= 100)
+                            for (uint64_t was = most; was < now && !most.compare_exchange_weak(was, now);) {}
+                        inside -= need;
+                        room.leave(need);
+                    }
+                });
+            for (std::thread& reader : readers) reader.join();
+            REQUIRE(most <= 100 && !beside && inside == 0);
+            REQUIRE(room.enter(100));
+            std::thread waits([&] { most = room.enter(1) ? 1 : 0; });
+            room.close();
+            waits.join();
+            REQUIRE(most == 0);
+        }
+        // The system short of memory: a replacement drawn is let go, one not drawn yet stays.
+        {
+            host::TexturePacks packs;
+            packs.configure(dir / "few", {});
+            const std::string name = host::pack_name(4, 2, 11);
+            REQUIRE(packs.update() && !packs.replacement(name, false));
+            packs.wait_idle();
+            packs.update(), packs.low_memory();
+            REQUIRE(packs.ready(name) && packs.replacement(name, false));
+            packs.low_memory();
+            REQUIRE(!packs.ready(name));
+            packs.wait_idle();
+        }
+#if defined(_WIN32)
+        // Names no text can be made of, and folders too deep for a plain path: the
+        // first ended the program, the second hid every file after them.
+        {
+            const fs::path odd = dir / "odd", whole = fs::path(L"\\\\?\\" + fs::path(odd).make_preferred().native());
+            fs::path deep = whole / "a";
+            for (int k = 0; k < 4; ++k) deep /= std::string(60, 'b');
+            fs::create_directories(deep);
+            const std::string name_deep = host::pack_name(4, 2, 9), name_after = host::pack_name(4, 2, 10);
+            std::ofstream(whole / (std::wstring(L"x") + wchar_t(0xD800) + L".png")) << "x";
+            fs::copy_file(dir / (name_wide.substr(0, name_wide.size() - 4) + "_stove.png"), deep / name_deep);
+            fs::copy_file(dir / (name_wide.substr(0, name_wide.size() - 4) + "_stove.png"), whole / name_after);
+            REQUIRE(utf8_path(fs::path(std::wstring(L"\u00e9\u20ac") + wchar_t(0xD83D) + wchar_t(0xDC7B) + wchar_t(0xDC00))) == "\xC3\xA9\xE2\x82\xAC\xF0\x9F\x91\xBB\xEF\xBF\xBD");
+            {
+                host::TexturePacks packs;
+                packs.configure(odd, {});
+                REQUIRE(packs.update() && packs.has(name_after) && packs.has(name_deep) && !packs.replacement(name_deep, false));
+                packs.wait_idle();
+                REQUIRE(!packs.update() && packs.replacement(name_deep, false));
+            }
+            fs::remove_all(whole, ec);
+        }
+#endif
         // Dumps: what the folder has isn't wanted again, a deleted file is
         // after a reload; too many waiting are refused, not lost.
         {
@@ -275,6 +376,131 @@ int main() {
         if (!std::getenv("QILIN_FLOOR_PROJECTIONS")) {
             gfx::DrawCmd shown = cmd;
             REQUIRE(host::show_floor_projection(shown) && shown.depth_test && shown.blend && shown.write_mask == 0xF && !shown.fs_code);
+        }
+    }
+    // A projected picture's floor cut to the triangles it can touch
+    // (floor_cut.hpp): none is left out that has a point in the picture,
+    // before the light or behind it, and those left are few and in order.
+    {
+        uint32_t seed = 1;
+        const auto random = [&](float lo, float hi) {
+            seed = seed * 1664525u + 1013904223u;
+            return lo + (hi - lo) * float(seed >> 8) / float(1u << 24);
+        };
+        constexpr uint32_t kTriangles = 1001, kStride = 28;  // (not a whole number of boxes, nor of fours of them)
+        std::vector<uint8_t> bytes(size_t(kTriangles) * 3 * kStride);
+        for (uint32_t n = 0; n < kTriangles; ++n) {
+            const float x = float(n % 40) * 10 - 200, z = float(n / 40) * 16 - 200;
+            for (uint32_t k = 0; k < 3; ++k) {
+                const float p[3] = {x + random(-8, 8), random(-2, 2), z + random(-8, 8)};
+                std::memcpy(&bytes[size_t(3 * n + k) * kStride], p, sizeof p);
+            }
+        }
+        host::floor_cut::Floor floor;
+        host::floor_cut::take_floor(bytes.data(), kStride, kTriangles * 3, floor);
+        std::vector<uint16_t> left;
+        for (uint32_t round = 0; round < 40; ++round) {
+            // From above the floor, or (every fourth) with the light's plane
+            // through it: q both signs, and by turns the whole matrix's sign.
+            const float size = random(0.01f, 0.05f), at_x = random(-150, 150), at_z = random(-150, 150), tilt = round % 4 ? 0.0f : random(0.01f, 0.03f);
+            const float sign = round % 2 ? -1.0f : 1.0f, reach = round % 3 ? 0.05f : 0.3f;
+            float m[16] = {size, 0, 0, 0.5f - size * at_x, 0, 0, size, 0.5f - size * at_z, 0, 0, 0, 0, tilt, 0, 0, 1};
+            for (float& f : m) f *= sign;
+            host::floor_cut::touched(floor, m, reach, left);
+            REQUIRE(left.size() % 3 == 0 && (tilt != 0 || (!left.empty() && left.size() < kTriangles * 3 / 2)));
+            std::vector<bool> kept(kTriangles);
+            for (size_t k = 0; k < left.size(); k += 3) {
+                REQUIRE(left[k] % 3 == 0 && left[k + 1] == left[k] + 1 && left[k + 2] == left[k] + 2 && (!k || left[k] > left[k - 3]));
+                kept[left[k] / 3] = true;
+            }
+            for (uint32_t n = 0; n < kTriangles; ++n) {
+                if (kept[n]) continue;
+                for (uint32_t i = 0; i <= 8; ++i)
+                    for (uint32_t j = 0; i + j <= 8; ++j) {
+                        const float w[3] = {float(i) / 8, float(j) / 8, float(8 - i - j) / 8};
+                        float t[4] = {};
+                        for (uint32_t k = 0; k < 3; ++k) {
+                            float p[3];
+                            std::memcpy(p, &bytes[size_t(3 * n + k) * kStride], sizeof p);
+                            for (uint32_t row = 0; row < 4; ++row) t[row] += w[k] * (p[0] * m[4 * row] + p[1] * m[4 * row + 1] + p[2] * m[4 * row + 2] + m[4 * row + 3]);
+                        }
+                        const float s = t[0] / t[3], u = t[1] / t[3];
+                        REQUIRE(!(s >= -reach && s <= 1 + reach && u >= -reach && u <= 1 + reach));
+                    }
+            }
+        }
+        // The matrix found in the program: 0x64820's four dp4 oT0 of v0.
+        gfx::vsh::Program p;
+        for (uint8_t k = 0; k < 4; ++k) {
+            gfx::vsh::Instruction in;
+            in.mac = gfx::vsh::Mac::Dp4, in.a.kind = gfx::vsh::Src::Input, in.b.kind = gfx::vsh::Src::Const;
+            in.constant = uint8_t(102 + k), in.out_mask = uint8_t(8 >> k), in.out_address = gfx::vsh::kT0;
+            p.code.push_back(in);
+        }
+        REQUIRE(host::picture_matrix_of(p) == 102);
+        std::swap(p.code[1], p.code[3]);
+        REQUIRE(host::picture_matrix_of(p) == 102);
+        for (int k = 0; k < 5; ++k) {
+            auto other = p;
+            if (k == 0) other.code[2].constant = 110;
+            if (k == 1) other.code[2].a.index = 1;
+            if (k == 2) other.code[2].a.swizzle[3] = 2;
+            if (k == 3) other.code.pop_back();
+            if (k == 4) other.code[2].relative = true;
+            REQUIRE(host::picture_matrix_of(other) == -1);
+        }
+        // How far past the picture a shader draws: known for the game's own
+        // with its empty border, and for the softened one.
+        gfx::DrawCmd cmd;
+        std::vector<float> uniforms(gfx::nv2a::kFsUniformVec4s * 4);
+        uniforms[gfx::nv2a::kFsAlphaRef * 4 + 2] = 0.05f;
+        cmd.floor_projection = true, cmd.fs_uniforms = uniforms.data();
+        cmd.samplers[0].u = cmd.samplers[0].v = gfx::Address::Border;
+        gfx::nv2a::CombinerSetup cs{};
+        cs.texture_dims[0] = 2, cs.combiner_count = 0x11101, cs.alpha_outputs[0] = 0xC0, cs.final_abcd = 0xC, cs.final_efgh = 0x1C80, cs.alpha_func = 0x204;
+        host::Device::CachedTexture texture;
+        texture.width = texture.height = 64;
+        host::StageBinding binding;
+        binding.t[0] = &texture;
+        REQUIRE(host::picture_reach(cmd, cs, binding, 1) > 0 && host::picture_reach(cmd, cs, binding, 16) < 0);
+        for (int k = 0; k < 7; ++k) {
+            auto other = cmd;
+            auto ocs = cs;
+            auto bound = binding;
+            if (k == 0) other.samplers[0].u = gfx::Address::Wrap;
+            if (k == 1) other.samplers[0].border = 0xFF000000;
+            if (k == 2) other.samplers[0].mipmaps = true;
+            if (k == 3) ocs.alpha_func = 0;
+            if (k == 4) other.floor_projection = false;
+            if (k == 5) bound.t[0] = nullptr;
+            if (k == 6) ocs.final_efgh = 0;
+            REQUIRE(host::picture_reach(other, ocs, bound, 1) < 0);
+        }
+        // A clamped one only while its edges are known to be empty.
+        auto clamped = cmd;
+        clamped.samplers[0].u = clamped.samplers[0].v = gfx::Address::Clamp;
+        REQUIRE(host::picture_reach(clamped, cs, binding, 1) < 0);
+        texture.empty_edges = true;
+        REQUIRE(host::picture_reach(clamped, cs, binding, 1) > 0 && host::picture_reach(clamped, cs, binding, 16) < 0);
+        clamped.samplers[0].v = gfx::Address::Wrap;
+        REQUIRE(host::picture_reach(clamped, cs, binding, 1) < 0);
+        cs.shadow = gfx::nv2a::kShadowSoft;
+        REQUIRE(host::picture_reach(cmd, cs, binding, 16) > 0.15f);
+        // Which it is while what is drawn stays off them, before the eye.
+        const float m[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0};  // w = z
+        const float half[2] = {320, -240}, middle[2] = {320, 240};
+        host::Floats at = {-1.9f, -1.9f, 2, 1, 1.9f, 0, 2, 1, 0, 1.9f, 2, 1};
+        REQUIRE(host::stays_inside(m, half, middle, at, 3, 640, 480) && !host::stays_inside(m, half, middle, at, 4, 640, 480));
+        for (const float x : {2.0f, -2.0f, 1.99f, 5.0f, NAN, INFINITY})
+            for (const size_t axis : {0, 1}) {
+                auto other = at;
+                other[8 + axis] = x;
+                REQUIRE(!host::stays_inside(m, half, middle, other, 3, 640, 480));
+            }
+        for (const float z : {0.0f, -2.0f}) {
+            auto other = at;
+            other[6] = z;
+            REQUIRE(!host::stays_inside(m, half, middle, other, 3, 640, 480));
         }
     }
     // A capture's first frames are left alone, the others' targets read.
@@ -523,6 +749,37 @@ int main() {
         for (int swap = 0; swap < 64; ++swap) host::sweep_textures(ram.get(), d);
         REQUIRE(d.textures.contains(1) && !d.textures.contains(2) && d.textures.contains(3) && !d.textures.contains(4));
         REQUIRE(d.textures_dropped > 0 && host::cached_texture(d, 2).id == 0);  // made anew, not found through the small cache
+    }
+    // A replacement the GPU has no room for: the game's own is drawn until
+    // there is, without its file being read again meanwhile.
+    {
+        namespace fs = std::filesystem;
+        const uint64_t was_full = d.pack_full;
+        const auto word = [&](uint32_t where, uint32_t v) { std::memcpy(ram.get() + where, &v, 4); };
+        const uint32_t texture = 0x900, data = 0xD40000;
+        word(texture + 4, data), word(texture + 12, 0x06u << 8 | 0x20u | 1u << 16 | 2u << 20 | 2u << 24 | 0x9), word(texture + 16, 0);  // 4x4, A8R8G8B8
+        std::memset(ram.get() + data, 0x33, 64);
+        const std::string name = host::pack_name(4, 4, host::pack_key(host::pack_bytes_hash(ram.get() + data, 64), 0x02210629u | 0x9, 0, 0));
+        const fs::path dir = fs::temp_directory_path() / ("qilin-pack-room-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        fs::create_directories(dir);
+        gfx::Image large{16, 16, std::vector<uint8_t>(16 * 16 * 4, 0x77)};
+        REQUIRE(gfx::write_png(utf8_path(dir / name), large));
+        d.packs.configure(dir, {});
+        REQUIRE(d.packs.update() && d.packs.has(name));
+        const auto draw = [&](uint64_t room) {
+            ++d.swaps, d.pack_bytes = 0, d.pack_room = room, d.pack_looked = d.swaps;
+            return host::stage_texture(c, d, "test", texture, 0);
+        };
+        REQUIRE(draw(UINT64_MAX)->width == 4);  // (asked for)
+        d.packs.wait_idle(), d.packs.update();
+        REQUIRE(draw(1000)->width == 4 && d.pack_full == d.packs.generation() && d.pack_full != was_full);
+        const uint32_t taken = d.packs.replaced();
+        REQUIRE(draw(1000)->width == 4 && draw(0)->width == 4 && d.packs.replaced() == taken);
+        REQUIRE(draw(2000)->width == 16 && d.pack_room == 2000 - 16 * 16 * 4 && draw(0)->width == 16);
+        REQUIRE(host::room_for_replacements(500, 2048) == uint64_t(1292) << 20 && host::room_for_replacements(1900, 2048) == 0);
+        d.packs.configure({}, {}), d.packs.update();
+        std::error_code ec;
+        fs::remove_all(dir, ec);
     }
     // A replacement larger than its texture ends at the same size as it.
     {

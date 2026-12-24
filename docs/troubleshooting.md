@@ -1,6 +1,6 @@
 # Troubleshooting
 
-What the launcher and the game say when something is wrong, and what helps. The words in quotes are the messages' own, in English; the launcher's window and the settings menu may show them in your language.
+What the launcher and the game say when something is wrong, and what helps. The words in quotes are the messages' own, in English; the launcher's window, the boxes shown before the game's window and the settings menu may show them in your language.
 
 The game's messages are in two files beside each other, `run.log` and `run-errors.log`: in the `work` folder, which is in the download's folder on Windows and Linux and in the data folder on a Mac. On Android, the app's **Save troubleshooting log** collects them. A build's are in `work/build.log`. After a failure copies are kept as `run-failed.log`, `run-errors-failed.log` and `build-failed.log`, so starting again doesn't lose them.
 
@@ -32,9 +32,12 @@ The game's messages are in two files beside each other, `run.log` and `run-error
 | Message | What to do |
 |---|---|
 | "The game needs a graphics driver with Vulkan 1.3" | Update the graphics driver from its maker (NVIDIA, AMD or Intel). On Linux the message names the packages for your distribution. On a Raspberry Pi: Raspberry Pi OS Trixie or later. |
+| "Windows refuses it (Smart App Control, …)", "Windows' Smart App Control is on" | Windows 11's Smart App Control refuses programs that nobody has signed or that it hasn't seen before, and the game is made on your computer. It has no exception for a single program: it can only be turned off as a whole (Windows Security, App & browser control, Smart App Control settings). It protects the whole computer, and some versions of Windows can't turn it on again without being reset, so that is for you to decide. On a computer somebody else manages, ask them. |
+| "Windows found a virus or unwanted software in it" | The game is made on your computer, so no antivirus has seen it before. Tell the antivirus to leave the download's folder alone, then start it again. |
 | "This account may not use the graphics card" (Linux) | Add the account to the groups `render` and `video` (`sudo usermod -aG render,video $USER`), then sign out and in again. |
 | "macOS runs this app from a read-only copy" | Quit it, drag the app onto Applications in the Finder and open it there. |
-| "can't open the game's window (…); check the graphics driver supports Vulkan 1.3" | The same. |
+| "can't open the game's window (…); check the graphics driver supports Vulkan 1.3", "The game can't show its picture" | The same. |
+| "The game's disc can't be used" (the game's program started by itself, without the launcher) | Connect the drive the disc's image or folder is on, or put it back where it was. |
 | "… draws on the processor, not a graphics card, which is slow", "The processor draws the game", "Vulkan finds no graphics card here" | The game runs without the graphics card. Install or update the card's driver. |
 | "this is not the build the game was made from" | The disc chosen now is another release than the game was built from. Choose the first one, or build again. |
 | "the disc folder … has no default.xbe" | The extracted disc was moved or partly deleted. Choose it again. |
@@ -56,6 +59,11 @@ Tick **Original** in the settings menu. If the fault goes, one of the display se
 - "FSR 3 is off: this device has …": this graphics card can't run it. SMAA and FSR 1 don't need what it lacks.
 - "Texture packs: no replacements in …": the files have to be in `textures/load`, unpacked, with their names unchanged: [the guide](texture-packs.md).
 
+## With mods
+
+- "A file of the mod … is damaged and was left out", "The mod … can't be used", "The game stopped at a file of the mod …": [the guide](mods.md) says what each means.
+- Anything odd with a mod on: turn it off (**Game** page, **Mods**), start the game again and see whether it is still there. The log and a crash report name the mods in use.
+
 ## There is no sound, or it crackles
 
 - "no sound …; still trying every second", "no sound device yet": the computer has no sound device just now. The game goes on by itself when one is there.
@@ -69,12 +77,12 @@ Tick **Original** in the settings menu. If the fault goes, one of the display se
 - "… isn't known to SDL as a gamepad": put a `gamecontrollerdb.txt` with its mapping into the data folder, then press **Read gamecontrollerdb.txt again** on the Controls page.
 - "… is connected, but this account may not read it" (Linux): install the distribution's `steam-devices` package (the udev rules for controllers), then connect the controller again.
 - "a fifth controller isn't used": the Xbox has four ports. Disconnect one.
-- It is there, but isn't player 1: **Make it controller 1** on the Controls page.
+- It is there, but does nothing: press a button on it once the other has been let go for a second, or Start. With **The controller in your hands plays** off, or the console's frame rate: **Make it controller 1** on the Controls page.
 - The camera or Cooper moves alone: raise the **Stick dead zone**, or press **Dead zone from the sticks at rest**.
 
 ## Saves
 
-- "the saves are backed up in …": all is well. The newest 30 copies are kept. **Game** page, **At the next start**, goes back to one.
+- "the saves are backed up in …": all is well. 30 copies are kept: the newest 20, then the last of each day before those. **Game** page, **At the next start**, goes back to one.
 - "no backup of the saves: …", "the hard disk's folder … can't be made", "the save history's copy of … couldn't be written": the disk is full, or the folder can't be written to. Make room, and check that no antivirus guards the data folder.
 - "opening for writing …progress.xsv failed" or "writing …progress.xsv failed": the disk is full, its drive is gone, or another program holds the file. The save is kept in memory and tried again while the game runs; "… is written now" says that it is on the disk. Don't end the game before that.
 - "… was left empty (the game was stopped as it saved): its last state is back": repaired. Nothing to do.

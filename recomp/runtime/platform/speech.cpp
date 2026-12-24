@@ -140,7 +140,13 @@ public:
 #ifndef __APPLE__
         // (The words are the speech server's by now, and go on without the program.)
         const char* const args[] = {program_.c_str(), "-C", nullptr};
-        if (SDL_Process* p = SDL_CreateProcess(args, false)) SDL_WaitProcess(p, true, nullptr), SDL_DestroyProcess(p);
+        if (SDL_Process* p = SDL_CreateProcess(args, false)) {
+            // (A speech server that doesn't answer would hold the game's end for good.)
+            bool ended = SDL_WaitProcess(p, false, nullptr);
+            for (int tries = 0; tries < 100 && !ended; ++tries) SDL_Delay(10), ended = SDL_WaitProcess(p, false, nullptr);
+            if (!ended) SDL_KillProcess(p, true), SDL_WaitProcess(p, true, nullptr);
+            SDL_DestroyProcess(p);
+        }
 #endif
     }
     bool busy() {

@@ -13,6 +13,7 @@
 #include <mutex>
 #include <set>
 #if defined(_WIN32)
+#include <io.h>
 #include <process.h>
 #else
 #include <unistd.h>
@@ -75,7 +76,7 @@ std::expected<std::vector<std::string>, std::string> expand_command(const Kit& k
     const auto lookup = [&](std::string_view name) -> std::optional<std::string> {
         if (name == "qilin") return show(kit.qilin());
         if (name == "kit") return show(kit.kit);
-        if (name == "input") return show(input);
+        if (name == "input") return show(path_for_tools(input));
         if (name == "gen") return show(kit.work / "gen");
         if (name == "work") return show(kit.work);
         if (name.starts_with("tool:")) {
@@ -478,6 +479,30 @@ std::optional<fs::path> read_remembered_disc(const Kit& kit) {
     return path;
 }
 
+void settle_on_disk(const fs::path& path, std::uintmax_t smallest, const std::atomic<bool>* cancel) {
+    const auto settle = [](const fs::path& at) {
+#if defined(_WIN32)
+        std::FILE* const file = _wfopen(at.c_str(), L"r+b");
+        if (!file) return;
+        (void)_commit(_fileno(file));
+#else
+        std::FILE* const file = std::fopen(at.c_str(), "rb");
+        if (!file) return;
+        (void)fsync(fileno(file));
+#endif
+        std::fclose(file);
+    };
+    const fs::path root = long_path(path);
+    std::error_code ec;
+    if (fs::is_regular_file(fs::symlink_status(root, ec))) return settle(root);
+    for (fs::recursive_directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
+        if (cancel && cancel->load()) return;
+        std::error_code entry;
+        if (!fs::is_regular_file(it->symlink_status(entry))) continue;
+        if (const auto size = it->file_size(entry); !entry && size > 0 && size >= smallest) settle(it->path());
+    }
+}
+
 std::expected<void, std::string> write_file(const fs::path& path, std::string_view text) {
     // Match the runtime file store's exclusive temporary-file creation.
     static std::atomic<unsigned> serial{0};
@@ -501,6 +526,14 @@ std::expected<void, std::string> write_file(const fs::path& path, std::string_vi
     }
     if (!file) return std::unexpected("can't open a temporary file for " + show(path));
     const bool written = text.empty() || std::fwrite(text.data(), 1, text.size(), file) == text.size();
+    // On the disk before it takes the old one's place, or a power cut can leave the name with nothing in it.
+    if (written && std::fflush(file) == 0) {
+#if defined(_WIN32)
+        (void)_commit(_fileno(file));  // (where a drive can't, it is as good as it was)
+#else
+        (void)fsync(fileno(file));
+#endif
+    }
     if (std::fclose(file) != 0 || !written) {
         std::error_code ec;
         fs::remove(temporary, ec);

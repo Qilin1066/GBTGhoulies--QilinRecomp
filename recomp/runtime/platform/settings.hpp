@@ -53,7 +53,8 @@ constexpr PadMap default_pad_map() {
 // paddles, a touchpad's click, the share or microphone button), which a
 // control can be given; after kControlCount, which stays "none".
 enum ExtraInput : uint32_t {
-    kExtraPaddle1 = kControlCount + 1, kExtraPaddle2, kExtraPaddle3, kExtraPaddle4, kExtraTouchpad, kExtraMisc, kPadInputCount
+    kExtraPaddle1 = kControlCount + 1, kExtraPaddle2, kExtraPaddle3, kExtraPaddle4, kExtraTouchpad, kExtraMisc,
+    kExtraMisc2, kExtraMisc3, kExtraMisc4, kExtraMisc5, kExtraMisc6, kPadInputCount  // (Flydigi's C and Z, a GameCube trigger's click)
 };
 const char* pad_input_label(Control input);  // as the menu shows it: "Right shoulder", "None"
 const char* pad_input_name(Control input);   // as the file names it: "black", "paddle1", "none"
@@ -88,6 +89,9 @@ struct Settings {
     // Effects the console's picture doesn't have, 0 (off) to 100: the shade
     // in corners and where things meet, and the glow around lights.
     uint32_t ambient_occlusion = 0, glow = 0;
+    // The game's own textures made larger, their outlines sharp and their detail
+    // brought out (host/sharp_textures.hpp): 0 (as they are) to 100 percent.
+    uint32_t sharp_textures = 0;
     // The picture's own colours, soft and darker, beside one narrower than the
     // window (the storybook's pages, a 4:3 picture on a wide screen): how
     // bright, 0 (black, as the console has it) to 100.
@@ -116,6 +120,7 @@ struct Settings {
     // 1% and 0.1% lows, the worst frame and a graph of the last four seconds.
     bool performance_overlay = false;
     uint32_t draw_distance = 1;  // camera far plane and frustum
+    uint32_t view_width = 100;   // percent of the game's own view in play, 100-150, on shapes other than 4:3 (host/aspect.cpp)
     uint32_t anisotropy = 1;           // texture filtering: 1 (the console's), 2, 4, 8 or 16
     // The characters' projected shadows. As the console drew them: softness 0,
     // strength 100, distance 1, no fade, limit 5.
@@ -193,6 +198,15 @@ struct Settings {
     // past at least 8% of their own: a small or slanting push counts as it is.
     bool stick_direct = false;
     bool shared_controllers = false;   // every controller plays as controller 1 (two people, or a hand on each)
+    // Of several controllers the one whose button is pressed becomes controller 1
+    // (who_plays.hpp), and the game sees that one alone. Off, or with frame_rate
+    // = original: the console's four ports, and the game keeps the one that began.
+    bool any_controller = true;
+    bool dpad_walks = false;           // the direction pad pushes the left stick too (an arcade stick has none)
+    // What only some controllers can do; as they are here, nothing.
+    bool light_bar = false;            // controller 1's light shows Cooper's health
+    uint32_t trigger_rumble = 0;       // 0-100 percent: the game's rumble in the triggers too (Xbox One and later)
+    uint32_t trigger_resistance = 0;   // 0-100 percent: how hard a DualSense's triggers are to press
     Control stick_shift = kControlCount;  // the controller's input that makes its left stick the right one while held; kControlCount: none
     bool stick_shift_stays = false;       // ... from one press to the next instead
     // Help for hands that tremble, tire or can't hold on (steady_hands.hpp).
@@ -245,16 +259,20 @@ struct Settings {
     enum class ShowWay : uint8_t { Off, Stuck, Always } show_way = ShowWay::Off;
     bool show_book = false;            // an arrow to the scene's bonus book while it isn't found (host/books.cpp)
     bool fight_auto = false;           // Cooper hits the ghouls in reach by himself (host/fight_nearest.cpp)
+    bool play_as_amber = false;        // the story played as Amber, from the next scene on (host/play_as.cpp)
     bool show_sounds = false;          // sounds out of view marked at the screen's edge
     bool name_sounds = false;          // ... with the name of who makes them
     bool rumble_sounds = false;        // a foe heard out of view gives a pulse on its side of the controller
     bool read_menu = false;            // the settings menu and its notes read aloud (platform/speech.hpp)
     bool read_messages = false;        // the game's messages read aloud
     uint32_t reading_speed = 100;      // 50-300 percent of the voice's own
-    bool skip_cutscenes = false;       // Start skips a cutscene the first time too
+    bool skip_cutscenes = false;       // Start skips the book's story pages the first time too
+    bool fast_cutscenes = false;       // Start held in a room's cutscene runs it some eight times as fast (host/fast_scene.cpp)
     bool quick_transitions = false;    // the screens between scenes, the book's pages, the pause menu and messages come and go three times as fast, and a room's start waits less
     bool skip_intro = false;           // the game starts at its book, without the opening
     bool medal_in_reach = false;       // in a challenge: the next medal, and at which number (host/play_tools.cpp)
+    bool goals = false;                // goals to reach, told as they are and listed in the menu (host/goals.cpp)
+    bool run_clock = false;            // the time of a run through the whole story, its best kept (host/run_clock.cpp)
     bool scene_clock = false;          // the time a scene of the story takes on the screen, its best kept (host/play_tools.cpp)
     // [sound]
     uint32_t volume = 100;             // 0-200: over 100 louder than the console's, the peaks held by a limiter
@@ -278,6 +296,10 @@ struct Settings {
     // they changed since the last (platform/saves.hpp).
     bool backup_saves = true;
     std::string backup_folder;         // where; empty: save-backups in the data folder
+    // [mods]: the folders in the data folder's mods that are on, the first
+    // going before the others where two have the same file (host/mods.hpp).
+    // Read as the game starts.
+    std::vector<std::string> mods;
     // Lines this version doesn't know (a setting a newer version wrote, or a
     // section of its own), by their section's name: written back as they
     // were, in their section, so saving here doesn't drop them.
@@ -300,10 +322,15 @@ float aspect_ratio(const Settings& s, float screen);
 // The render resolution's scale across and down, for a picture `aspect` wide
 // shown `shown_lines` high (auto rounds to the nearest whole multiple of 480).
 void resolution_scale(const Settings& s, float aspect, uint32_t shown_lines, uint32_t* x, uint32_t* y);
+// How many lines high a picture `aspect` wide is shown in a window of
+// width x height, as `scaling` has it (the renderer's fit).
+uint32_t lines_shown(const Settings& s, float aspect, uint32_t width, uint32_t height);
 
 Settings default_settings();
 void default_keys(Settings& s);  // the keyboard's controls back to the defaults (docs/input.md)
 void default_pad(Settings& s);   // the controllers' back to their own layout, and none kept for one kind
+// Both, and what turning the camera with the mouse or the right stick had set beside them (play_with_mouse, turn_with_stick).
+void default_keys_and_buttons(Settings& s, const std::filesystem::path& folder = {});
 
 // The projected shadows' settings (shadow_*) as the console drew them, or
 // back to the defaults; and whether they are the console's now.
@@ -318,6 +345,7 @@ void default_display(Settings& s);
 void default_controls(Settings& s);
 void default_sound(Settings& s);
 void default_comfort(Settings& s);
+void default_extras(Settings& s);  // (in the file they are in [comfort])
 
 // The file's lines as data: each setting by its section and name
 // ("display.gamma") with its value as the file has it. With default_lines, the
@@ -362,6 +390,7 @@ bool plays_with_mouse(const Settings& s);
 void play_with_mouse(Settings& s, const std::filesystem::path& folder = {});
 // The mouse is the camera's: not with the console's frame rate, which keeps the console's controls.
 inline bool mouse_turns_camera(const Settings& s) { return s.mouse_camera && s.frame_rate != Settings::FrameRate::Original; }
+inline bool one_controller_plays(const Settings& s) { return s.any_controller && !s.shared_controllers && s.frame_rate != Settings::FrameRate::Original; }
 inline bool mouse_works_menus(const Settings& s) { return s.mouse_menus && s.frame_rate != Settings::FrameRate::Original; }
 
 // The controller's layout changed in one step, whatever it is now: the two
@@ -374,6 +403,9 @@ void change_pad(PadMap& pad, PadChange change);
 // trigger where none is chosen); done again: as it was by default.
 bool stick_turns_camera(const PadMap& pad);
 void turn_with_stick(PadMap& pad, Control& fight_button);
+// For `pad`, one of the settings' own: the fighting button is all controllers', and stays while another's stick turns the camera.
+void turn_with_stick(Settings& s, PadMap& pad);
+void forget_own_pad(Settings& s, const std::string& kind);  // that kind of controller has the common layout again
 bool is_pad_kind(std::string_view kind);  // "054c:0ce6", as Settings::own_pads has them
 
 // Settings kept aside by the player, ghoulies-1.ini to ghoulies-3.ini beside
@@ -393,6 +425,14 @@ Settings load_settings(const std::filesystem::path& folder);
 // is written when the file already says the same; a file changed by hand
 // since it was last read or written here is kept as ghoulies.ini.edited first.
 bool save_settings(const std::filesystem::path& folder, const Settings& s);
+// XC_LANGUAGE's number for a language as systems name it ("de", "de_AT"); 0 for one the game has on no disc.
+constexpr uint32_t console_language(std::string_view code) {
+    constexpr std::string_view kCodes[] = {"en", "ja", "de", "fr", "es", "it", "ko", "zh"};
+    if (code.size() > 2 && code[2] != '_' && code[2] != '-') return 0;  // ("fil")
+    for (uint32_t i = 0; i < 8; ++i)
+        if (code.substr(0, 2) == kCodes[i]) return i + 1;
+    return 0;
+}
 // The file as someone else has changed it since it was last read or written
 // here (a player with an editor beside the game), to be used in place of
 // `now`; nothing where it is the same, or empty or damaged (half saved).

@@ -218,6 +218,7 @@ void test_kit() {
     CHECK(path_from_text("  \"C:\\Games\\a b.iso\"\r\n") == "C:\\Games\\a b.iso");
     CHECK(path_from_text("file:///home/x/My%20Disc.iso\nfile:///home/x/other") == "/home/x/My Disc.iso");
     CHECK(path_from_text("file:///C:/Games/50%25.iso") == "C:/Games/50%.iso" && path_from_text("file://localhost/a") == "/a");
+    CHECK(path_from_text("file://nas/My%20Games/a.iso") == "//nas/My Games/a.iso" && path_from_text("file://C:/a.iso") == "C:/a.iso");
     CHECK(path_from_text("~/disc", "/home/x") == "/home/x/disc" && path_from_text("~/disc") == "~/disc" && path_from_text("a%20b") == "a%20b");
     CHECK(path_from_text("file:///a%00b").empty() && path_from_text("\"").size() == 1 && path_from_text(" ").empty());
     CHECK(time_left_text(20) == "less than a minute left" && time_left_text(61) == "about 1 minute left" && time_left_text(3600) == "about 1 hour left");
@@ -248,6 +249,10 @@ void test_kit() {
         CHECK(backups.size() == 2 && backups[0].number == 1 && backups[0].when == "2026-12-22 14:25" && backups[1].number == 3);
     }
     CHECK(exit_advice(1).empty() && exit_advice(0xC000001Dul).find("from scratch") != std::string::npos && exit_advice(128 + 4) == exit_advice(0xC000001Dul));
+    // What Windows refuses to start: its own message is kept for the rest, and only these two get advice.
+    CHECK(start_refusal(2).empty() && start_refusal(5).empty() && start_refusal(4551) == kRefusedByPolicy && start_refusal(225) == kRefusedByAntivirus);
+    CHECK(start_advice("can't start a.exe: " + std::string(start_refusal(4551))).find("Windows Security") != std::string::npos);
+    CHECK(start_advice("can't start a.exe: Access is denied").empty());
     CHECK(!split_command(std::string("tool\0argument", 13)));
     CHECK(split_command("tool\r\nargument\nnext").value_or(std::vector<std::string>{}) == std::vector<std::string>({"tool", "argument", "next"}));
     CHECK(!expand_placeholders("{value}", [](std::string_view) { return std::optional<std::string>(std::string("x\0y", 3)); }));
@@ -460,6 +465,33 @@ void test_ios() {
         CHECK(phone.name == "Work iPhone" && phone.reachable() && !phone.paired() && phone.model == "iPhone15,2");
         const Device& away = (*list)[3];
         CHECK(away.name == "Away iPad" && !away.reachable() && !away.ready());
+    }
+    // The choice: what is wanted, in that order, if it's listed; else the first device, or the only team.
+    if (list) {
+        const std::string phone = (*list)[2].identifier, first = (*list)[0].identifier;
+        CHECK(choose_device(*list, {"", phone, first}) == phone && choose_device(*list, {"gone", ""}) == first && choose_device({}, {phone}).empty());
+        Team one, two;
+        one.id = "ONE1234567", two.id = "TWO1234567";
+        CHECK(choose_team({one, two}, {"", "TWO1234567"}) == "TWO1234567" && choose_team({one, two}, {"", "gone"}).empty());
+        CHECK(choose_team({one}, {"gone"}) == "ONE1234567" && choose_team({}, {"ONE1234567"}).empty());
+    }
+    // A path among a tool's warnings.
+    CHECK(printed_path("/Applications/Xcode.app/SDKs/iPhoneOS.sdk\n") == "/Applications/Xcode.app/SDKs/iPhoneOS.sdk");
+    CHECK(printed_path("objc[71]: Class A is implemented in both /usr/lib/a and /usr/lib/b.\n/Applications/My Xcode.app/iPhoneOS.sdk\r\n\n") ==
+          "/Applications/My Xcode.app/iPhoneOS.sdk");
+    CHECK(printed_path("xcrun: error: SDK \"iphoneos\" cannot be located\n").empty() && printed_path("").empty());
+    // What a failure says (assumed messages, as xcodebuild and devicectl are known to print them).
+    {
+        const auto built = [](std::string_view text) { return build_failure(text, "TEAM123456", "Player's iPad"); };
+        CHECK(built("xcodebuild: error: Unable to find a destination matching the provided destination specifier:\n\t{ id:0000 }").starts_with("Xcode can't reach Player's iPad"));
+        CHECK(built("error: Timed out waiting for all destinations matching the provided destination specifier").starts_with("Xcode can't reach"));
+        CHECK(built("Unable to find a destination\n{ name:Any iOS Device, error:iOS 18.2 is not installed. To use with Xcode").find("Components") != std::string::npos);
+        CHECK(built("error: PLA Update available: agree to the latest Program License Agreement").find("developer.apple.com") != std::string::npos);
+        CHECK(built("You have not agreed to the Xcode license agreements.").starts_with("Xcode's licence"));
+        CHECK(built("cp LICENSE.txt\nld: symbol not found") == "Building the iPad app failed.");
+        CHECK(built("ld: write() failed, No space left on device").starts_with("This Mac's disk is full"));
+        CHECK(install_failure("NSPOSIXErrorDomain error 28 - No space left on device", "iPad").starts_with("iPad hasn't enough free space"));
+        CHECK(install_failure("something else", "iPad") == "Installing on iPad failed.");
     }
     // An iPhone on iOS 15 has no Developer Mode to turn on.
     {
@@ -827,6 +859,21 @@ void test_ios() {
         CHECK(back && back->installed == i.installed && back->expires == i.expires && back->short_lived && back->team == i.team &&
               back->device == i.device && back->device_name == i.device_name && back->bundle_id == i.bundle_id && back->app == i.app &&
               back->disc == i.disc && back->without == i.without);
+        // Installed again: the new date counts at once, and what was copied to that app on that device is still known.
+        Install now = i;
+        now.expires = i.expires + 604800;
+        now.disc.clear();
+        Install before = i;
+        before.transfer_fingerprint = "copied";
+        const Install over = installed_over(now, before);
+        CHECK(over.expires == now.expires && over.disc == i.disc && over.transfer_fingerprint == "copied");
+        before.device = "another";
+        CHECK(installed_over(now, before).disc.empty() && installed_over(now, std::nullopt).expires == now.expires);
+        // The disc's own files among those in Documents: a file, a folder's, and what only starts like it.
+        CHECK(copy_still_there(parse_remote_files(R"({"result": [{"name": "Documents/My Disc/default.xbe", "size": 3}]})"), "/Volumes/USB/My Disc/"));
+        CHECK(copy_still_there({{"game.iso", 1}}, "/Volumes/USB/game.iso") && !copy_still_there({}, "/Volumes/USB/game.iso"));
+        CHECK(!copy_still_there({{"qilin/game.iso", 1}, {"game.iso.old", 1}, {"My Disc 2/a", 1}}, "/Volumes/USB/game.iso") &&
+              !copy_still_there({{"My Disc 2/a", 1}}, "/x/My Disc"));
         // A record from before launcher 6 has no `without`.
         CHECK(parse_install("installed=1796000000\nteam=T\n").value_or(Install{}).without.empty());
         CHECK(!parse_install("").has_value());
@@ -939,6 +986,12 @@ void test_words() {
     // Sentences by themselves, a value in the middle translated too, and what isn't known left as it is.
     CHECK(german("The game stopped with exit code 3. Windows couldn't start it: restart the computer and play again.") ==
           "Das Spiel endete mit Code 3. Windows konnte es nicht starten: den Computer neu starten und noch einmal spielen.");
+    for (const unsigned long error : {4551ul, 225ul}) {  // refused by Windows: no sentence of it left in English
+        const std::string why = "can't start Game.exe: " + std::string(start_refusal(error));
+        const std::string said = german("The game didn't start: " + why + "." + start_advice(why));
+        CHECK(said.starts_with("Das Spiel ist nicht gestartet: Game.exe l") && said.find("this computer") == std::string::npos &&
+              said.find("Windows Security") == std::string::npos && said.find("found") == std::string::npos);
+    }
     CHECK(german("Something nobody has translated. The update was stopped.") == "Something nobody has translated. Das Update wurde angehalten.");
     CHECK(german("A {0} in a name") == "A {0} in a name");
     CHECK(german("Choose your ROM set") == "Choose your ROM set");  // (another project's word: English, not half of each)
@@ -951,6 +1004,14 @@ void test_words() {
           "Europa von Grabbed by the Ghoulies (MS-083).");
     CHECK(german("Can't open this Xbox disc image: bundles/a.bdl (sector 5, 9 bytes) is outside the image. The image is damaged or cut short: make a new "
                  "copy of your disc.").find("The ") == std::string::npos);
+    for (const char* text : {"game.iso can't be read to its end (can't read E:\\game.iso). If its drive was taken out, connect it again; else copy the image to this "
+                             "computer's own drive. Then choose it again. If the copy fails too, make the image again from your disc.",
+                             "What comes out of game.iso couldn't all be written to D:: the drive is full, or was taken out. It needs about 4.7 GB free there: "
+                             "make room and choose the image again.",
+                             "Can't read the whole disc (can't open E:\\a.bdl). If its drive was taken out, connect it again and try again; else choose your disc again."}) {
+        const std::string said = german(text);
+        CHECK(said.find("drive") == std::string::npos && said.find("can't") == std::string::npos && said.find("again") == std::string::npos);
+    }
     CHECK(german("Extracting my.iso and building the game needs about 5.0 GB free on C:. Make room and choose it again.").find("Extracting") == std::string::npos);
 }
 

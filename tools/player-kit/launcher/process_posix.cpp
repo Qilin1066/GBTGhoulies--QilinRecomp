@@ -46,6 +46,7 @@ std::set<int> g_tools;
 // Counts stop_build_tools() calls: a tool forked while one ran (before it was in g_tools) is
 // stopped as soon as it is added, as Windows' generation check does.
 std::atomic<unsigned> g_stops{0};
+bool g_no_more_tools = false;  // stop_build_tools(true) (g_mutex)
 #if !defined(__linux__)
 std::mutex g_fork_mutex;  // pipe + its flags + fork, one worker at a time (start())
 #endif
@@ -153,6 +154,11 @@ std::expected<Process, std::string> Process::start(const Command& command) {
     fcntl(report[1], F_SETFD, FD_CLOEXEC);
 #endif
 
+    // A launcher started by a program that ignores SIGCHLD does so too, and the system then drops
+    // each child's exit code: every tool that ran well would look failed (255).
+    struct sigaction child_ends {};
+    if (sigaction(SIGCHLD, nullptr, &child_ends) == 0 && child_ends.sa_handler == SIG_IGN) signal(SIGCHLD, SIG_DFL);
+
     const pid_t parent = getpid();
     const unsigned stops = g_stops.load();
     const pid_t pid = fork();
@@ -196,7 +202,7 @@ std::expected<Process, std::string> Process::start(const Command& command) {
         setpgid(pid, pid);  // as the child does: whichever runs first
         const std::lock_guard lock(g_mutex);
         g_tools.insert(pid);
-        if (g_stops.load() != stops) kill(-pid, SIGKILL);  // stopped while it was being started
+        if (g_no_more_tools || g_stops.load() != stops) kill(-pid, SIGKILL);  // stopped while it was being started
     }
     int child_errno = 0;
     ssize_t got;
@@ -306,8 +312,9 @@ std::expected<unsigned long, std::string> run(const Command& command, std::uint6
     return code;
 }
 
-void stop_build_tools() {
+void stop_build_tools(bool for_good) {
     const std::lock_guard lock(g_mutex);
+    g_no_more_tools = g_no_more_tools || for_good;
     ++g_stops;
     for (const int pid : g_tools) kill(-pid, SIGKILL);
 }

@@ -1,5 +1,6 @@
 #include "kept_files.hpp"
 
+#include <algorithm>
 #include <mutex>
 #include <streambuf>
 #include <unordered_map>
@@ -13,6 +14,9 @@ struct Kept {
     std::mutex lock;
     std::unordered_map<std::string, Bytes> files;
     uint64_t bytes = 0;
+    std::vector<std::string> wanted;  // of the larger ones, which lie apart
+    std::unordered_map<std::string, Bytes> of_scenes;
+    uint64_t bytes_of_scenes = 0;
 };
 Kept& kept() {
     static Kept* const k = new Kept;  // never destroyed: the warm-up may outlast the statics
@@ -61,13 +65,41 @@ void keep(const std::string& name, std::string bytes) {
     k.files.emplace(name, std::make_shared<const std::string>(std::move(bytes)));
 }
 
+void want_of_scene(std::vector<std::string> names) {
+    Kept& k = kept();
+    const std::lock_guard<std::mutex> hold(k.lock);
+    k.wanted = std::move(names);
+    std::erase_if(k.of_scenes, [&](const auto& file) {
+        if (std::ranges::find(k.wanted, file.first) != k.wanted.end()) return false;
+        k.bytes_of_scenes -= file.second->size();
+        return true;
+    });
+}
+
+bool keep_of_scene(const std::string& name, std::string bytes) {
+    Kept& k = kept();
+    const std::lock_guard<std::mutex> hold(k.lock);
+    if (std::ranges::find(k.wanted, name) == k.wanted.end() || k.of_scenes.contains(name)) return true;  // (not wanted any more: done with)
+    if (bytes.size() > kLargestOfScene || k.bytes_of_scenes + bytes.size() > kMostOfScenes) return false;
+    k.bytes_of_scenes += bytes.size();
+    k.of_scenes.emplace(name, std::make_shared<const std::string>(std::move(bytes)));
+    return true;
+}
+
+bool has(const std::string& name) {
+    Kept& k = kept();
+    const std::lock_guard<std::mutex> hold(k.lock);
+    return k.files.contains(name) || k.of_scenes.contains(name);
+}
+
 std::unique_ptr<std::fstream> open(const std::string& name, std::optional<uint64_t> size) {
     Bytes bytes;
     {
         Kept& k = kept();
         const std::lock_guard<std::mutex> hold(k.lock);
-        const auto it = k.files.find(name);
-        if (it == k.files.end() || (size && it->second->size() != *size)) return nullptr;
+        auto it = k.files.find(name);
+        if (it == k.files.end() && (it = k.of_scenes.find(name)) == k.of_scenes.end()) return nullptr;
+        if (size && it->second->size() != *size) return nullptr;
         bytes = it->second;
     }
     return std::make_unique<MemoryStream>(std::move(bytes));
@@ -81,12 +113,19 @@ void clear() {
     Kept& k = kept();
     const std::lock_guard<std::mutex> hold(k.lock);
     k.files.clear(), k.bytes = 0;
+    k.wanted.clear(), k.of_scenes.clear(), k.bytes_of_scenes = 0;
 }
 
 uint64_t bytes_kept() {
     Kept& k = kept();
     const std::lock_guard<std::mutex> hold(k.lock);
     return k.bytes;
+}
+
+uint64_t bytes_of_scenes() {
+    Kept& k = kept();
+    const std::lock_guard<std::mutex> hold(k.lock);
+    return k.bytes_of_scenes;
 }
 
 }  // namespace qilin::host::kept_files

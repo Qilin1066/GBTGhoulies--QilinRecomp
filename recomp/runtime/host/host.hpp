@@ -23,6 +23,8 @@
 #include <vector>
 
 #include "../ui/bonus_books.hpp"
+#include "../ui/goals.hpp"
+#include "../ui/run_clock.hpp"
 #include "../ui/medal_reach.hpp"
 #include "guest.hpp"
 #include "spoken_text.hpp"
@@ -131,6 +133,13 @@ private:
     uint64_t committed_ = 0;  // bytes in committed pages, kept as they change: every contiguous allocation asks (physical_room)
     uint64_t reserved_ = 0;   // bytes in regions_, as well
     std::map<uint32_t, Region> regions_;
+    // Where the last searches from the top ended, by how many pages they were
+    // for: no free place of `bytes` or more, at `align` or coarser, below
+    // `limit`, begins higher than `start` (release raises it).
+    struct Searched {
+        uint64_t bytes = 0, align = 0, limit = 0, start = 0;  // bytes 0: none yet
+    };
+    std::array<Searched, 6> searched_{};
     const std::pair<const uint32_t, Region>* find(uint32_t addr) const;
 };
 // RAM: what the image, the main stack and the kernel leave, for the
@@ -161,6 +170,10 @@ bool time_world_end(rt::Context& c, uint32_t fn);
 // one of them.
 bool time_actors_begin(rt::Context& c, uint32_t fn);
 bool time_actors_end(rt::Context& c, uint32_t fn);
+// The camera brought round by the game as fast as on the console: around
+// 0x78840, which is comfort.cpp's (time_actors.cpp).
+void camera_round_begin(const rt::Mem& m, uint32_t controller);
+void camera_round_end(const rt::Mem& m);
 // Shaking free, flickering lights, impact sounds, the shimmer and the health
 // roulette made to go by time, beside the lifted functions (time_ui.cpp):
 // whether fn is one of them.
@@ -175,6 +188,12 @@ bool time_more_end(rt::Context& c, uint32_t fn);
 // the game's speed is set there: time_actors.cpp has it too.
 bool comfort_begin(rt::Context& c, uint32_t fn);
 bool comfort_end(rt::Context& c, uint32_t fn);
+// Whether keys and mouse are played with: the camera a mouse turns is left to it only then.
+void comfort_by_keys(bool keys);
+// Amber in Cooper's place through the story, beside the lifted functions that
+// ask who is played (play_as.cpp): whether fn is one of them.
+bool play_as_begin(rt::Context& c, uint32_t fn);
+bool play_as_end(rt::Context& c, uint32_t fn);
 // A scene's file read without waiting for frames, a movie that can't be opened
 // left out, and the opening skipped, beside the lifted functions
 // (loading.cpp): whether fn is one of them.
@@ -281,8 +300,11 @@ constexpr float kMaxGameAspect = 4.0f;
 void camera_distance_begin(rt::Context& c, unsigned multiplier);
 void camera_distance_end(rt::Context& c);
 float game_aspect_ratio(float requested);  // what set_game_aspect makes of it: 0 → 16:9, clamped to 4:3–4
-void set_game_aspect(const rt::Mem& m, float aspect, bool running);
+void set_game_aspect(const rt::Mem& m, float aspect, bool running, float view = 1.0f);  // `view`: 1 the game's own angle, more: a wider one
 bool on_pause_page(const rt::Context& c);  // the game's pause menu is up, its picture drawn for the page of its book
+bool screen_model_begin(rt::Context& c, uint32_t fn);  // the button scenes' bat, a model at a place on the screen (aspect.cpp)
+bool screen_model_end(rt::Context& c, uint32_t fn);
+bool drawing_screen_model();  // between the two: what is drawn goes with the flat pieces
 float pause_page_aspect(float camera, float screen);  // the shape of a camera on that page, `camera` on the whole screen
 float cinema_aspect(float aspect, float cinema);  // the cut scenes' shape on a screen of `aspect`, theirs being `cinema`
 float page_widening(float aspect, float wide_aspect, float widening);  // a grabbed comic page's stretch to the frame's width (aspect.cpp)
@@ -290,6 +312,8 @@ float page_widening(float aspect, float wide_aspect, float widening);  // a grab
 // (the settings menu): nothing is mixed and the audio clock stands still.
 void set_output_volume(float volume);
 void pause_audio(bool paused);
+void unheard_audio(bool on);  // mixed as ever, but not played (a cutscene that runs fast)
+bool film_heard();            // a film with sound plays
 // The sound settings changed while the game runs: the output opened again on
 // the device named (empty: the system's default), or with 2 or 6 channels
 // (0: the device's own). Nothing without sound output (--mute).
@@ -304,6 +328,7 @@ struct SoundOptions {
     bool mono = false, night = false, headphones = false;
     uint32_t cushion_ms = 60;                  // sound kept ahead of the device
     bool show = false;                         // sounds_heard: where the sounds in the world are
+    bool console = false;                      // a sound cut off ends where its wave is, as the console's voices are told to (frame_rate = original)
 };
 void set_sound_options(const SoundOptions& options);
 // A short tone from each speaker in turn, while the sound is paused (the menu).
@@ -320,8 +345,9 @@ SoundStatus sound_status();
 // from straight ahead (-180 to 180, positive to the right) and how loud, 0-1.
 std::vector<SoundHeard> sounds_heard();
 // Which way the game's camera looks, in degrees, growing to the right, and
-// whether there's a room and no pause menu over it, no page of the book either,
-// and the player is in control (comfort.cpp; Japan's build: these as they stand).
+// whether a scene is there (a storybook page and the game's menus are scenes
+// too) and no pause menu over it, no error dialog either, and the player is in
+// control (comfort.cpp; Japan's build: these as they stand).
 struct PlayerView {
     float turned = 0;
     bool in_room = true, goes_on = false, in_play = false;
@@ -358,6 +384,8 @@ uint64_t scene_standing(const rt::Mem& m);
 const std::vector<std::string>& last_messages();
 // The words of the message that is up, "" without one.
 std::string message_shown(const rt::Mem& m);
+// A message's page of its own is up: the room is wiped away under it.
+bool message_page_up(const rt::Mem& m);
 
 // DirectSound (dsound.cpp), over the software mixer; dump_wav non-empty
 // writes everything mixed there (--dump-audio).
@@ -395,6 +423,11 @@ bool game_clock_paused();
 // clocks kept elsewhere (the display's vblanks).
 void game_clock_look(std::chrono::steady_clock::time_point now);
 std::chrono::nanoseconds game_clock_slept(std::chrono::steady_clock::time_point now);
+// The time no one was at the game up to `now`, whether or not it stood still
+// under the menu then: the computer's sleep, and on a phone another app in
+// front (game_left, from true to false). For the clock of a whole run.
+void game_left(bool on);
+std::chrono::nanoseconds game_clock_away(std::chrono::steady_clock::time_point now);
 void add_idle_hook(void (*hook)(rt::Context&));
 
 // XInput (xinput.cpp): the controller ports, over `input` (null: nothing plugged in).
@@ -418,6 +451,16 @@ float scripted_turn();  // the camera's, by a mouse of the script's ("ml", "mr")
 // The same with the player's own mouse, since the last call (xinput.cpp).
 float take_mouse_turn();
 uint64_t scripted_connection_id(uint32_t port);
+// Controllers, keys and a mouse for platform::Input itself (qilin_run
+// --devices, device_script.cpp; docs/runtime.md has the script's form).
+bool set_device_script(std::string_view script, std::string* why);
+bool device_script_on();
+void device_script_only();  // SDL finds no real controllers (before Input::start)
+void device_script_frame(platform::Input& input);  // what the script does now, once a frame or so
+bool device_script_by_keys();                      // the last thing used was a key or the mouse
+void device_script_given(const rt::Mem& m, uint32_t port, const platform::PadState& s);  // for the log: what the game was given,
+void device_script_buttons(const rt::Mem& m, uint32_t scene);                            // ... and how a scary scene stands
+uint32_t scene_tour_number();  // which of --visit's scenes runs, from 1
 // Frames shown so far, for the script; the Direct3D layer counts each
 // with frame_shown().
 uint64_t frames_shown();
@@ -434,7 +477,15 @@ struct PlayAsk {
     bool again_key = false;  // F6: twice within three seconds
     bool photo = false;      // photo mode, or its end
 };
+// The script that runs, as the clocks see it.
+struct SceneLook {
+    std::string script;    // "ghoulies_chapter1_scene6_1playcam", "" while none runs
+    bool over = false;     // the game goes on from it
+    bool shown = false;    // it is played, and nothing of the game's is up over it
+    double seconds = 0;    // the frame's length, 0 while the player isn't in control
+};
 struct PlayNow {
+    SceneLook scene;
     bool photo = false;         // the game stands still for a picture:
     bool words = false;         // ... say how it works
     bool take_picture = false;  // ... this frame is wanted as one
@@ -449,6 +500,9 @@ bool photo_mode_on();  // (the HUD isn't drawn then: comfort.cpp)
 // Photo mode let the game go on for a frame: once that is worked out (after
 // 0x48F90, the last of it) the picture is drawn from the photo's camera again.
 void photo_moment_done(const rt::Mem& m);
+// The scene loader's state (0x510F5C) while a script is there: 1 as it runs, 6
+// as it stands under the pause menu. 3 to 5 from one asked for to its start.
+constexpr bool script_there(uint32_t loader_state) { return loader_state == 1 || loader_state == 6; }
 // The player is in control and nothing else is up; `standstill`: also while the game holds still for a moment, as a hit lands.
 bool walks_about(const rt::Mem& m, bool standstill = false);
 // A save not yet on the disk: its file open (save_being_written), or waiting
@@ -456,21 +510,61 @@ bool walks_about(const rt::Mem& m, bool standstill = false);
 // is let go at the game's next frame.
 bool save_unfinished(const rt::Mem& m);
 // The fighting button (PadState::fight): the right stick towards the nearest ghoul (fight_nearest.cpp).
-void fight_nearest(const rt::Mem& m, platform::PadState& s);
-// One of the game's own menus is up: the pause menu, a message, a page of the
-// book, or there is no level and no cutscene (comfort.cpp).
+void fight_nearest(const rt::Mem& m, platform::PadState& s, uint32_t port = 0);
+// One of the game's own menus is up: the pause menu, a message, its error
+// dialog, a challenge's end, or, with no cutscene, a scene that is a menu (the
+// saves, the book's pages) or none at all (comfort.cpp).
 bool game_menu_up(const rt::Mem& m);
 // Start pressed twice to skip a cutscene: the second press, once the first
 // has ended it, isn't the pause menu's too (xinput.cpp).
 void hold_back_start(const rt::Mem& m, uint32_t port, platform::PadState& s);
+// The rooms' cutscenes fast while Start is held (fast_scene.cpp,
+// comfort.fast_cutscenes). What the game is given of Start, before
+// hold_back_start; once a frame, whether the next is to follow at once
+// (fast_scene_on: as it said last); and a scary scene's buttons, each frame
+// they are looked at (comfort.cpp). cutscene_in_room: one that may run fast.
+void hold_for_fast(const rt::Mem& m, uint32_t port, platform::PadState& s);
+bool fast_scene_frame(const rt::Mem& m, bool menu_open);
+bool fast_scene_on();
+void fast_scene_buttons();
+bool cutscene_in_room(const rt::Mem& m);
 // The nearest ghoul to the actor `who` that he may hit by the rules of the room or the challenge, 0: none `within` (self_play.cpp).
 uint32_t ghoul_to_hit(const rt::Mem& m, uint32_t who, float within);
-std::vector<std::pair<std::string, uint32_t>> best_scene_times();  // "chapter1_scene2", milliseconds; in the story's order
+std::vector<std::pair<std::string, SceneTime>> best_scene_times();  // "chapter1_scene2"; in the story's order
 bool forget_scene_times();
+// The goals (goals.cpp, comfort.goals), once a frame after play_frame. For the
+// player: a goal's name (goals.hpp), or how many the save had reached already;
+// nothing while there is no `room` for it, another line being said.
+struct GoalSaid {
+    const char* name = nullptr;
+    uint32_t known = 0;
+};
+GoalSaid goals_frame(const rt::Mem& m, bool room);
+void goals_buttons_begin(uint32_t scene);  // around the game's look at a scene where buttons are pressed in time (comfort.cpp)
+void goals_buttons_end(const rt::Mem& m);
+void keep_goals();  // what isn't in their file yet, as the game is left
+std::vector<GoalShown> goals_shown();
+// The scripts that go one after another now (0x511B64): the story's, or those of what is played again (play_tools.cpp).
+std::vector<std::string> story_scripts(const rt::Mem& m);
+// The clock for a whole run (run_clock.cpp, comfort.run_clock), once a frame
+// after play_frame: what is said of it (menu_phrases.inc, with {0} to {2} in it) and shown.
+bool plays_with_help(const platform::Settings& s);  // what keeps a run from being the best one is on (run_clock.hpp's notes)
+struct RunNow {
+    const char* said = nullptr;
+    std::array<std::string, 3> values;
+    RunShown shown;
+};
+RunNow run_frame(const rt::Mem& m, const SceneLook& scene);
+void keep_runs();  // as keep_goals
+RunsShown runs_shown();
+bool give_up_run();  // the one that is played; false: the file couldn't be written, as for the next
+bool forget_runs();  // those that are over
+std::string write_livesplit(bool* written);  // the best run as a splits file: where
 // The storybook's skip (story_skip.cpp), once a frame: A three times within
 // a second on a story page shows the prompt, once more skips the story.
 // True while the prompt shows.
 bool story_skip_frame(rt::Context& c, bool a_held);
+bool story_skipping();  // its pages go by, skipped
 // Visiting scenes (scene_tour.cpp, --visit): the list, as "SCENE[/FRAMES],…"
 // (a scene's name or how it starts, or "all"), from the disc's folder; false
 // says why not. Then once a frame: false when the last one is done.
@@ -521,6 +615,10 @@ void register_kernel_io(const IoConfig& cfg);
 // last 50 ms: what the runtime reads in the background stands aside then.
 bool game_reading();
 bool disc_names_known();  // they are all there
+// The read of a movie under way for this handle (kernel_io.cpp's MovieReader)
+// is for nobody any more: told as done, its bytes never written. For the
+// game's thread, as it frees the movie; any other handle's is left alone.
+void drop_movie_read(uint32_t handle);
 // The status of the reads other threads have finished, written to guest memory
 // by the calling guest thread, which would come to it at its next preemption.
 void tell_finished_file_reads();

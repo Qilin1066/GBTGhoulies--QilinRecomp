@@ -242,46 +242,147 @@ void against_room(const rt::Mem& m, uint32_t esp, uint32_t cloth) {
     t_against.lend(m, cloth + 8, 0);
 }
 
-// ---- A cloth of rows and columns against the planes round it (0x114910)
+// ---- A cloth of rows and columns against people and the planes round it (0x114910)
 
 // [esp + 4] the cloth, its rows at +0x30 and columns at +0x32 (16 bits each);
-// the planes from [[cloth + 0x150] + 4] to [... + 8], 64 bytes each. Each
-// point is first kept out of whoever stands near, then out of each plane in
-// turn; no point has to do with another, so the planes can all come after.
-// Where nobody is near (it then returns 0) the products are added up in
-// another order.
-constexpr uint32_t kAgainstPlanes = 0x114910, kPlane = 64;
+// the planes from [[cloth + 0x150] + 4] to [... + 8], 64 bytes each. The
+// function first looks who stands near, the player and the nearest other, and
+// leaves a rounded line (two ends and how thick) for each; then each point is
+// kept out of the other's, the player's, a ball at the end of the player's
+// (0x1025E0, 0x102860), and out of each plane in turn. No point has to do with
+// another, so it finds a cloth of no rows and the points all come after, four
+// at once; the few that are moved by somebody one at a time.
+// Where nobody is near (it then returns 0) the products with the planes are
+// added up in another order.
+constexpr uint32_t kAgainstPlanes = 0x114910, kPlane = 64, kRowsColumns = 0x30;
+constexpr uint32_t kPlayersLine = 0x50E3B8, kOthersLine = 0x50E3F8;  // an end, the other, how thick
+constexpr uint32_t kMostPoints = 0x7FFF;                              // (counted in 16 bits there)
 thread_local Lent<1> t_planes;
 thread_local uint32_t t_planes_cloth = 0;
 
-void planes_begin(const rt::Mem& m, uint32_t cloth) {
-    if (t_planes.n) return;
-    const uint32_t planes = rt::ld32(m, cloth + 0x150, 0);
-    if (!planes) return;
-    const uint32_t from = rt::ld32(m, planes + 4, 0), to = rt::ld32(m, planes + 8, 0);
-    if (from >= to || !in_memory(m, from, to - from)) return;
-    t_planes_cloth = cloth;
-    t_planes.lend(m, planes + 8, from);
+float times_and(float a, float b, float c) {  // a * b + c, as mulss and addss
+    return std::bit_cast<float>(rt::addss(rt::mulss(std::bit_cast<uint32_t>(a), std::bit_cast<uint32_t>(b)), std::bit_cast<uint32_t>(c)));
 }
 
-void planes_end(const rt::Mem& m, bool someone_near) {
+// D3DX's normalize in place (0x184F99), on the x87: a length of one is left
+// as it is, and one of nearly nothing becomes nothing.
+void normalize(Vec& v, uint32_t cw) {
+    const uint32_t x = std::bit_cast<uint32_t>(v.x), y = std::bit_cast<uint32_t>(v.y), z = std::bit_cast<uint32_t>(v.z);
+    const double dx = rt::fld32(x), dy = rt::fld32(y), dz = rt::fld32(z);
+    const uint32_t squared = rt::fst32(cw, rt::fadd<3u>(cw, rt::fadd<3u>(cw, rt::fmul<3u>(cw, dx, dx), rt::fmul<3u>(cw, dy, dy)), rt::fmul<3u>(cw, dz, dz)));
+    const double over = rt::fsub_m32<1u>(cw, rt::fld32(squared), std::bit_cast<uint32_t>(1.0f));
+    if (over >= double(std::bit_cast<float>(0xB727C5ACu)) && over <= double(std::bit_cast<float>(0x3727C5ACu))) return;  // (1e-5)
+    if (!(std::bit_cast<float>(squared) > std::bit_cast<float>(0x2EDBE6FEu))) {  // (1e-10)
+        v = {0.0f, 0.0f, 0.0f};
+        return;
+    }
+    const uint32_t length = rt::fst32(cw, rt::fsqrt<1u>(cw, rt::fld32(squared)));
+    const double by = rt::fdiv_m32<1u>(cw, 1.0, length), by32 = rt::fld32(rt::fst32(cw, by));
+    v = {std::bit_cast<float>(rt::fst32(cw, rt::fmul_m32<1u>(cw, by32, x))), std::bit_cast<float>(rt::fst32(cw, rt::fmul_m32<1u>(cw, by32, y))),
+         std::bit_cast<float>(rt::fst32(cw, rt::fmul_m32<1u>(cw, by, z)))};
+}
+
+struct RoundedLine {
+    Vec a, b, d;  // d: from b to a
+    float thick, squared, length2, aa, ab, half;
+    RoundedLine(const rt::Mem& m, uint32_t at)
+        : a(vec(m, at)), b(vec(m, at + 12)), d{a.x - b.x, a.y - b.y, a.z - b.z}, thick(ldf(m, at + 24)), squared(thick * thick),
+          length2(d.z * d.z + d.x * d.x + d.y * d.y), aa(a.x * a.x + a.y * a.y + a.z * a.z), ab(a.x * b.x + b.z * a.z + b.y * a.y), half(ldf(m, kHalf)) {}
+
+    // Of four points, those inside it (0x1025E0 as far as its last test).
+    uint32_t inside(const Places& p, Four one) const {
+        if (length2 == 0) return 0;
+        const Four none = four(0.0f);
+        const Four along = (four(aa) - (p.z * four(d.z) + p.y * four(d.y) + p.x * four(d.x)) - four(ab)) / four(length2), back = none - along;
+        const Four x = four(a.x) + four(d.x) * back - p.x, y = four(a.y) + four(d.y) * back - p.y, z = four(d.z) * back + four(a.z) - p.z;
+        // (0 <= along <= 1; one that is no number is no distance either)
+        return bits(four(squared) > z * z + y * y + x * x) & ~bits((none > along) | (along > one));
+    }
+    // One of those: straight away from the line's nearest point to its
+    // surface, or by less past the end that is nearer.
+    void out_of(Vec& p, uint32_t cw) const {
+        const float along = (aa - (p.z * d.z + p.y * d.y + p.x * d.x) - ab) / length2, back = 0.0f - along;
+        const Vec at{a.x + d.x * back, a.y + d.y * back, d.z * back + a.z}, &end = along > half ? a : b;
+        const Vec to{end.x - at.x, end.y - at.y, end.z - at.z};
+        // How deep: 0x146CE0, on the x87.
+        const auto apart = [&](float c, float q) { return rt::fsub_m32<1u>(cw, rt::fld32(std::bit_cast<uint32_t>(c)), std::bit_cast<uint32_t>(q)); };
+        const double x = apart(at.x, p.x), y = apart(at.y, p.y), z = apart(at.z, p.z);
+        const double away = rt::fsqrt<1u>(cw, rt::fadd<3u>(cw, rt::fadd<3u>(cw, rt::fmul<3u>(cw, z, z), rt::fmul<3u>(cw, x, x)), rt::fmul<3u>(cw, y, y)));
+        const float deep = std::bit_cast<float>(rt::fst32(cw, rt::fsubr_m32<1u>(cw, away, std::bit_cast<uint32_t>(thick))));
+        if (deep * deep > to.z * to.z + to.y * to.y + to.x * to.x) {
+            p = {p.x + to.x, p.y + to.y, p.z + to.z};
+            return;
+        }
+        Vec n{p.x - at.x, p.y - at.y, p.z - at.z};
+        normalize(n, cw);
+        p = {times_and(n.x, thick, at.x), times_and(n.y, thick, at.y), times_and(n.z, thick, at.z)};
+    }
+    // The ball at b (0x102860). A point right in its middle ends up at
+    // nought, the game's own way.
+    uint32_t inside_ball(const Places& p) const {
+        const Four x = p.x - four(b.x), y = p.y - four(b.y), z = p.z - four(b.z);
+        return bits(four(squared) > x * x + y * y + z * z);
+    }
+    void out_of_ball(Vec& p, uint32_t cw) const {
+        p = {p.x - b.x, p.y - b.y, p.z - b.z};
+        if (p.x == 0 && p.y == 0 && p.z == 0) return;
+        normalize(p, cw);
+        p = {times_and(p.x, thick, b.x), times_and(p.y, thick, b.y), times_and(p.z, thick, b.z)};
+    }
+};
+
+void planes_begin(const rt::Mem& m, uint32_t cloth) {
+    if (t_planes.n) return;
+    const uint32_t planes = rt::ld32(m, cloth + 0x150, 0), count = uint32_t(rt::ld16(m, cloth + kRowsColumns, 0)) * rt::ld16(m, cloth + kRowsColumns + 2, 0);
+    if (!count || count > kMostPoints || !in_memory(m, rt::ld32(m, cloth + 4, 0), uint64_t(count) * kPoint)) return;
+    if (planes) {
+        const uint32_t from = rt::ld32(m, planes + 4, 0), to = rt::ld32(m, planes + 8, 0);
+        if (from < to && !in_memory(m, from, to - from)) return;
+    }
+    t_planes_cloth = cloth;
+    t_planes.lend(m, cloth + kRowsColumns, 0);  // no rows and no columns
+}
+
+void planes_end(const rt::Mem& m, const rt::Context& c) {
     if (!t_planes.n) return;
     t_planes.give_back(m);
+    // Who is near it leaves on its stack: the player in its argument's place,
+    // the other below.
+    const bool someone_near = c.eax != 0, player = someone_near && rt::ld32(m, c.esp, 0), other = someone_near && rt::ld32(m, c.esp - 0x20, 0);
     const uint32_t cloth = t_planes_cloth, planes = rt::ld32(m, cloth + 0x150, 0);
-    const uint32_t from = rt::ld32(m, planes + 4, 0), to = rt::ld32(m, planes + 8, 0);
-    const uint32_t count = uint32_t(rt::ld16(m, cloth + 0x30, 0)) * rt::ld16(m, cloth + 0x32, 0), points = rt::ld32(m, cloth + 4, 0);
-    const Four none = four(0.0f);
+    const uint32_t from = planes ? rt::ld32(m, planes + 4, 0) : 0, to = planes ? rt::ld32(m, planes + 8, 0) : 0;
+    if (!someone_near && from >= to) return;
+    const uint32_t count = uint32_t(rt::ld16(m, cloth + kRowsColumns, 0)) * rt::ld16(m, cloth + kRowsColumns + 2, 0), points = rt::ld32(m, cloth + 4, 0);
+    const RoundedLine players(m, kPlayersLine), others(m, kOthersLine);
+    const Four none = four(0.0f), one = four(ldf(m, kOne));
     for (uint32_t k = 0; k < count;) {
         // The next four that aren't held (fewer at the end: one of them again, not kept).
         uint32_t at[4], n = 0;
         for (; k < count && n < 4; ++k)
             if (const uint32_t p = points + k * kPoint; !rt::ld8(m, p + kHeld, 0)) at[n++] = p;
         if (!n) break;
+        const uint32_t kept = (1u << n) - 1;
         for (uint32_t i = n; i < 4; ++i) at[i] = at[0];
         float raw[4][4];
         for (uint32_t i = 0; i < 4; ++i) std::memcpy(raw[i], m.base + at[i], 16);
         Places p = places({raw[0], raw[1], raw[2], raw[3]});
         uint32_t moved = 0;
+        const auto out = [&](uint32_t which, auto&& move) {
+            if (!(which &= kept)) return;
+            moved |= which;
+            for (; which; which &= which - 1) {
+                float* const to_move = raw[std::countr_zero(which)];
+                Vec v{to_move[0], to_move[1], to_move[2]};
+                move(v);
+                to_move[0] = v.x, to_move[1] = v.y, to_move[2] = v.z;
+            }
+            p = places({raw[0], raw[1], raw[2], raw[3]});
+        };
+        if (other) out(others.inside(p, one), [&](Vec& v) { others.out_of(v, c.fpcw); });
+        if (player) {
+            out(players.inside(p, one), [&](Vec& v) { players.out_of(v, c.fpcw); });
+            out(players.inside_ball(p), [&](Vec& v) { players.out_of_ball(v, c.fpcw); });
+        }
         for (uint32_t plane = from; plane < to; plane += kPlane) {
             const Four nx = four(ldf(m, plane)), ny = four(ldf(m, plane + 4)), nz = four(ldf(m, plane + 8)), d = four(ldf(m, plane + 12));
             const Four x = p.x * nx, y = p.y * ny, z = p.z * nz;
@@ -310,7 +411,7 @@ void planes_end(const rt::Mem& m, bool someone_near) {
 // makes with the next one in its row and the one below, kept at [cloth +
 // 0x28] (12 bytes each), and a grey for how it faces the light (+0x3C), at
 // [cloth + 0x2C]. The last of a row and the last row have their neighbour's.
-constexpr uint32_t kNormals = 0x4B800, kRowsColumns = 0x30;
+constexpr uint32_t kNormals = 0x4B800;
 thread_local Lent<1> t_normals;
 
 uint32_t grey_of(float light, float full, bool single) {
@@ -389,7 +490,7 @@ bool cloth_end(rt::Context& c, uint32_t fn) {
             if (t_against.n) c.eax = t_met;
             t_against.give_back(m);
             return true;
-        case kAgainstPlanes: planes_end(m, c.eax != 0); return true;
+        case kAgainstPlanes: planes_end(m, c); return true;
         case kNormals: t_normals.give_back(m); return true;
         default: return false;
     }

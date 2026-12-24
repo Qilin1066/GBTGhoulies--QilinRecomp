@@ -30,6 +30,7 @@
 #include "game_words.hpp"
 #include "host.hpp"
 #include "kept_files.hpp"
+#include "scene_files.hpp"
 #include "sched.hpp"
 #include "settings.hpp"
 #include "strf.hpp"
@@ -115,7 +116,7 @@ void reads() {
     set(0x510F60, 5);
     parts_in_a_frame(1);
     set(0x510F60, 0);
-    CHECK(frame() >= std::chrono::milliseconds(4));
+    CHECK(frame() >= std::chrono::milliseconds(12));  // (parts_in_a_frame's screen is closed and waits: 2)
     set(0x54632C, 0);
     int looks = 0;  // (a count, not a time: a busy computer may stop the test anywhere)
     g_called = [&](uint32_t, uint32_t) {
@@ -269,6 +270,44 @@ void movie_reads(const fs::path& root) {
     CHECK(std::all_of(g_ram.get() + kBuffer, g_ram.get() + kBuffer + 300'000, [](uint8_t b) { return b == 0; }));
     CloseHandle(hold);
 #endif
+    // Two freed by the game while they are read, one of them perhaps not begun
+    // (0x1072B0, made-up objects): told as done and closed at once, and nothing
+    // is written to their memory any more. One whose memory stays is waited for.
+    write_text(disc / "movie" / "three", movie);
+    (void)start(platform::Settings::FrameRate::Sixty);
+    const uint32_t object = 0x60000, file = 0x60100, to[] = {0x100000, 0x180000, 0x200000};
+    uint32_t reading[3];
+#ifdef _WIN32
+    const HANDLE held = CreateFileW((disc / "movie" / "three").c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    CHECK(held != INVALID_HANDLE_VALUE && LockFile(held, 0, 0, 300'000, 0));  // (a second until the reader gives up)
+#endif
+    for (int k = 0; k < 3; ++k) {
+        CHECK(opened("\\Device\\CdRom0\\movie\\" + std::string(k ? "one" : "three")) == 0);
+        reading[k] = word(kHandle);
+        std::memset(g_ram.get() + to[k], 0xEE, 300'000);
+        CHECK(nt("NtReadFile", {reading[k], 0, 0, 0, kIosb + 8 * k, to[k], 300'000, 0}) == kPendingStatus);
+    }
+    const auto from = std::chrono::steady_clock::now();
+    std::string left[2];
+    for (int k = 0; k < 2; ++k) {
+        set(object + 0x2C, file), set(object + 0x34, 0), set(object + 0x38, 0), set(file + 0x110, 1), set(file + 8, reading[k]);
+        g_c.eax = object;
+        run(0x1072B0, [&] { CHECK(word(kIosb + 8 * k) == 0 && word(kIosb + 8 * k + 4) == 300'000 && nt("NtClose", {reading[k]}) == 0); });
+        left[k].assign(reinterpret_cast<const char*>(g_ram.get() + to[k]), 300'000);
+    }
+#ifdef _WIN32
+    CHECK(std::chrono::steady_clock::now() - from < std::chrono::milliseconds(700));
+    CHECK(left[0] == std::string(300'000, '\xEE') && left[1] == left[0] && word(kIosb + 16) == kPendingStatus);
+    CloseHandle(held);
+#else
+    (void)from;
+#endif
+    set(object + 0x38, 1), set(file + 0x110, 1), set(file + 8, reading[2]);
+    g_c.eax = object;
+    run(0x1072B0, [&] { CHECK(nt("NtClose", {reading[2]}) == 0); });
+    CHECK(word(kIosb + 16) == 0 && std::memcmp(g_ram.get() + to[2], movie.data(), movie.size()) == 0);
+    host::finish_file_work();
+    for (int k = 0; k < 2; ++k) CHECK(std::memcmp(g_ram.get() + to[k], left[k].data(), left[k].size()) == 0);
 }
 
 // A sound bank streamed from: pending, then there, in the order asked for; the
@@ -353,6 +392,33 @@ void streams(const fs::path& root) {
     CloseHandle(hold);
     CHECK(nt("NtClose", {h}) == 0);
 #endif
+    // A scene's file, by the bundles' own reader: larger pieces ahead, the same
+    // bytes to its end, whether the game waits for each read or asks at once.
+    for (const bool waits : {true, false}) {
+        start(platform::Settings::FrameRate::Sixty, true);
+        std::string scene(size_t(kPiece) * 21 + 7000, 0);
+        for (size_t k = 0; k < scene.size(); ++k) scene[k] = char(k * 13 + (k >> 11));
+        write_text(disc / "bundles" / "scene", scene);
+        host::register_kernel_io({disc, root / "hdd", false, UINT64_MAX, false});
+        CHECK(opened("\\Device\\CdRom0\\bundles\\scene") == 0);
+        const uint32_t file = word(kHandle);
+        for (uint32_t at = 0x28; at < scene.size(); at += kPiece) {
+            const uint32_t n = std::min<uint32_t>(kPiece, uint32_t(scene.size()) - at);
+            std::memset(g_ram.get() + one, 0xEE, kPiece);
+            const uint32_t status = read(file, at, one, kIosb);
+            CHECK(status == 0 || status == kPendingStatus);
+            if (waits) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            CHECK(nt("NtWaitForSingleObject", {file, 0, 0}) == 0);
+            CHECK(word(kIosb) == 0 && word(kIosb + 4) == n && std::memcmp(g_ram.get() + one, scene.data() + at, n) == 0);
+        }
+        // Back to a place given already, and closed with pieces ahead.
+        CHECK(read(file, 0x28, one, kIosb) == kPendingStatus && nt("NtClose", {file}) == 0);
+        CHECK(word(kIosb) == 0 && std::memcmp(g_ram.get() + one, scene.data() + 0x28, kPiece) == 0);
+        // Its reader lets go of it (Windows removes no open file).
+        std::error_code ec;
+        for (int k = 0; !fs::remove(disc / "bundles" / "scene", ec) && k < 5000; ++k) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        CHECK(!ec && !fs::exists(disc / "bundles" / "scene"));
+    }
     // The console's own pace: read as they are asked for.
     const uint32_t slow = start(platform::Settings::FrameRate::Original, true);
     CHECK(read(slow, 4096, one, kIosb) == 0 && there(4096, one, kPiece));
@@ -405,6 +471,15 @@ void kept(const fs::path& root) {
     // The drive gone with the names known: the first read waits for it to be back, those of other files don't.
     write_text(disc / "demand" / "small", "small");
     start(platform::Settings::FrameRate::Sixty, false);
+    const auto disc_sectors = [&] {
+        CHECK(opened(d, 0x100001, 0x800021) == 0);
+        CHECK(nt("NtQueryVolumeInformationFile", {word(kHandle), kIosb, kBuffer, 24, 3}) == 0 && word(kBuffer + 20) == 2048);
+        CHECK(nt("NtClose", {word(kHandle)}) == 0);
+        return word(kBuffer);
+    };
+    const uint32_t sectors = disc_sectors();
+    start(platform::Settings::FrameRate::Sixty, false);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));  // (its files counted, after its names)
     std::error_code ec;
     fs::rename(disc, root / "away", ec);
     CHECK(!ec);
@@ -414,8 +489,19 @@ void kept(const fs::path& root) {
         CHECK((std::chrono::steady_clock::now() - from > std::chrono::seconds(2)) == (name == std::string_view("demand\\large")));
         CHECK(nt("NtClose", {word(kHandle)}) == 0);
     }
+    // Opened for waiting, as a scene's bundles are only to compare their times: nothing is asked of the drive
+    // until the read. Nor for the size of its sectors, nor for how much there is on it.
+    constexpr uint32_t kWaiting = 0x68;
+    CHECK(opened(d + "demand\\large", kReading, kWaiting) == 0);
+    const uint32_t waiting = word(kHandle);
+    CHECK(nt("NtQueryInformationFile", {waiting, kIosb, kBuffer, 40, 4}) == 0 && word(kBuffer + 20) != 0);
+    CHECK(opened(d + "demand\\none", kReading, kWaiting) == 0xC0000034);
+    CHECK(sectors > 150 && disc_sectors() == sectors);
+    CHECK(nt("NtQueryFullAttributesFile", {named(d + "demand\\none"), kTimes}) == 0xC0000034);
+    CHECK(nt("NtQueryFullAttributesFile", {named(d + "none\\none"), kTimes}) == 0xC000003A);
     fs::rename(root / "away", disc, ec);
-    CHECK(!ec && opened(d + "demand\\small") == 0 && read_now(word(kHandle), 5) == "small" && nt("NtClose", {word(kHandle)}) == 0);
+    CHECK(!ec && read_now(waiting, 300'000) == large && nt("NtClose", {waiting}) == 0);
+    CHECK(opened(d + "demand\\small") == 0 && read_now(word(kHandle), 5) == "small" && nt("NtClose", {word(kHandle)}) == 0);
     // Another start has none of them.
     start(platform::Settings::FrameRate::Sixty, false);
     CHECK(host::kept_files::bytes_kept() == 0);
@@ -425,6 +511,77 @@ void kept(const fs::path& root) {
     host::kept_files::keep("demand/larger", std::string(host::kept_files::kLargest + 1, 'x'));
     CHECK(!host::kept_files::open("demand/larger", {}));
     host::kept_files::clear();
+}
+
+// The large files the scenes at hand can need, by tables made as the game's are.
+void scenes(const fs::path& root) {
+    const fs::path disc = root / "disc";
+    CHECK(host::demand_file("aid_model_ghoulies_misc_transitionbook") == "demand/0fad942b");
+    CHECK(host::demand_file("aid_texture_ghoulies_transition_chaptertitles_chapter2") == "demand/0c3e5762");
+    const auto name = [](uint32_t at, const std::string& text) { std::memcpy(g_ram.get() + at, text.c_str(), text.size() + 1); };
+    const auto map = [](int k) { return host::demand_file(strf("aid_model_map%d", k)); };
+    const std::string title = host::demand_file("aid_texture_title"), book = host::demand_file("aid_model_ghoulies_misc_transitionbook");
+    const auto bundle = [](int k) { return strf("bundles/aid_script/s%d.bnl", k); };
+    const std::string large(300'000, 'L');
+    for (int k = 0; k < 4; ++k) write_text(disc / fs::path(map(k)), large), write_text(disc / fs::path(bundle(k)), std::string(9000, 'b'));
+    write_text(disc / fs::path(title), large), write_text(disc / fs::path(book), large);
+    const auto start = [&](platform::Settings::FrameRate rate, bool warm) {
+        clear();
+        g_next = 0x10000;
+        g_s.frame_rate = rate;
+        // Four scenes, each with a map of its own; a title before the third.
+        for (uint32_t k = 0; k < 4; ++k) {
+            name(0x42AC80 + k * 0x90, strf("aid_script_s%u", k));
+            set(0x42AC80 + k * 0x90 + 0x80, k == 2 ? 3 : 1), set(0x42AC80 + k * 0x90 + 0x88, k);
+            name(0x422078 + k * 0x124 + 0x80, strf("aid_model_map%u", k));
+        }
+        name(0x43147C + 3 * 0x110, "aid_texture_title");
+        set(0x43147C + 0x110 + 0x104, 0xFFFFFFFF), set(0x43147C + 3 * 0x110 + 0x104, 3);
+        host::register_kernel_io({disc, root / "hdd", warm, UINT64_MAX, true});
+    };
+    const auto begin = [&](int k) {
+        CHECK(opened("\\Device\\CdRom0\\bundles\\aid_script\\" + strf("s%d.bnl", k)) == 0);
+        const uint32_t h = word(kHandle);
+        CHECK(nt("NtReadFile", {h, 0, 0, 0, kIosb, kBuffer, 4096, 0}) == kPendingStatus && nt("NtClose", {h}) == 0);
+    };
+    const auto kept_are = [&](const std::vector<std::string>& files) {
+        const uint64_t bytes = files.size() * large.size();
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+        while (host::kept_files::bytes_of_scenes() != bytes && std::chrono::steady_clock::now() < until) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        return host::kept_files::bytes_of_scenes() == bytes && std::ranges::all_of(files, host::kept_files::has);
+    };
+    start(platform::Settings::FrameRate::Sixty, true);
+    CHECK((host::files_of_scene(mem(), bundle(1)) == std::vector<std::string>{map(1), title, map(3)}));
+    CHECK((host::files_of_scene(mem(), bundle(3)) == std::vector<std::string>{map(3)}));
+    CHECK(host::files_of_scene(mem(), "bundles/aid_script/none.bnl").empty() && host::files_of_scene(mem(), "bundles/common.bnl").empty());
+    CHECK(host::files_of_scene({g_ram.get(), 0x42AD00}, bundle(0)).empty());  // no such table
+    CHECK(kept_are({book}));
+    begin(0);
+    CHECK(kept_are({book, map(0)}));
+    begin(1);
+    CHECK(kept_are({book, map(0), map(1), title, map(3)}));
+    // Read with the disc's own gone (on Windows once the reader has closed it).
+    std::error_code ec;
+    for (int k = 0; !fs::remove(disc / fs::path(map(1)), ec) && k < 5000; ++k) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    CHECK(opened("\\Device\\CdRom0\\" + map(1).replace(6, 1, "\\")) == 0);
+    const uint32_t h = word(kHandle);
+    CHECK(read_now(h, 300'000) == large);
+    // Two scenes on: let go of, but for the one the game still has open.
+    begin(2), begin(3);
+    CHECK(kept_are({book, map(2), title, map(3)}) && !host::kept_files::has(map(1)));
+    CHECK(nt("NtClose", {h}) == 0);
+    // Without the warm-up, and at the console's own pace: none.
+    start(platform::Settings::FrameRate::Sixty, false);
+    begin(0);
+    CHECK(kept_are({}));
+    start(platform::Settings::FrameRate::Original, true);
+    CHECK(kept_are({}));
+    // No more than there is room for.
+    host::kept_files::want_of_scene({"a", "b", "c", "d", "e"});
+    for (const char* one : {"a", "b", "c", "d"}) CHECK(host::kept_files::keep_of_scene(one, std::string(host::kept_files::kLargestOfScene, 'x')));
+    CHECK(!host::kept_files::keep_of_scene("e", "x") && host::kept_files::keep_of_scene("f", "x") && !host::kept_files::has("f"));
+    host::kept_files::clear();
+    CHECK(host::kept_files::bytes_of_scenes() == 0);
 }
 
 // The disc's wrong words mended as a file of texts is read (made-up ones here).
@@ -698,7 +855,7 @@ int main(int argc, char** argv) {
     std::random_device random;
     const fs::path root = fs::temp_directory_path() / strf("qilin_loading_tests-%08x%08x", unsigned(random()), unsigned(random()));
     if (all || part == "reads") copies(root, false), movie_reads(root), streams(root);
-    if (all || part == "kept") kept(root), words();
+    if (all || part == "kept") kept(root), scenes(root), words();
     if (all || part == "saves") failed_save(root), late_save(root, false), copies(root, true);
     if (all || part == "held") late_save(root, true);
     host::finish_file_work();

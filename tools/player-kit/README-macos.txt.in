@@ -16,7 +16,8 @@ Changes: CHANGELOG.md on the project's page.
 Playing
 -------
 1. Drag @TITLE@.app onto Applications (in this disk image's window).
-   Building the game needs about 2 GB free. (Opened from the disk image, or
+   Building the game needs about 2 GB free, and a disc image as much again as
+   its own size (it is unpacked). (Opened from the disk image, or
    where it was downloaded to, macOS runs a read-only copy of it that can't be
    updated; the app says so.)
 2. Open @TITLE@ from Applications. The first time, macOS stops it
@@ -38,6 +39,11 @@ Playing
 After that, the app remembers your disc folder, and Play starts the game
 straight away. After an update it builds the game again first, recompiling
 only what changed.
+
+"Play on iPad" builds the game for your iPad or iPhone and installs it there,
+your disc's files with it. It needs Xcode (free, from the App Store) and an
+Apple ID, and says what is missing. With a free Apple ID the game opens for
+seven days; then connect the device and install it again.
 
 The game's output is in run.log and run-errors.log, and the build's in
 build.log, all in ~/Library/Application Support/qilin/@GAME@/work (in
@@ -95,7 +101,8 @@ gamecontrollerdb.txt again" there.
 
 Saves and settings are kept in ~/Library/Application
 Support/qilin/@GAME@ (the settings in ghoulies.ini), with the disc folder
-you chose, the build (work) and its cache of compiled files (build-cache).
+you chose, the build (work) and its cache of compiled files (build-cache;
+"Play on iPad" has its own, build-cache-ios).
 
 
 What's in the app
@@ -130,7 +137,8 @@ The app can be moved: the disc, the saves and the compiled files are found
 again.
 
 "More" in the launcher has, among others:
-- Text size and high contrast (Ctrl and + or - change the text anywhere).
+- The language, text size and high contrast (Command and + or - change the
+  text anywhere).
 - "Read this window aloud" (F2 anywhere in the launcher): the system's voice
   reads what is new and the button you are on. The keyboard's arrows, Enter
   and Esc, or a controller's D-pad, A and B, reach everything the mouse does.

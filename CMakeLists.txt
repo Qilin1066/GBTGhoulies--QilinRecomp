@@ -458,7 +458,7 @@ if(MSVC)
 else()
     target_compile_options(qilin_imgui PRIVATE -w)
 endif()
-add_library(qilin_ui STATIC recomp/runtime/ui/menu.cpp recomp/runtime/ui/saves_section.cpp recomp/runtime/ui/touch_controls.cpp recomp/runtime/ui/button_pictures.cpp recomp/runtime/ui/system_letters.cpp)
+add_library(qilin_ui STATIC recomp/runtime/ui/menu.cpp recomp/runtime/ui/saves_section.cpp recomp/runtime/ui/run_section.cpp recomp/runtime/ui/mods_section.cpp recomp/runtime/ui/touch_controls.cpp recomp/runtime/ui/button_pictures.cpp recomp/runtime/ui/system_letters.cpp)
 target_include_directories(qilin_ui PUBLIC recomp/runtime/ui PRIVATE recomp/runtime)  # recomp/runtime: path.hpp
 target_link_libraries(qilin_ui PUBLIC qilin_gfx qilin_platform qilin_imgui PRIVATE qilin_warnings)
 target_compile_definitions(qilin_ui PRIVATE QILIN_VERSION="${PROJECT_VERSION}")
@@ -470,7 +470,7 @@ if(NOT QILIN_IOS)
     # Run for a few frames with the menu open, where there is a display and Vulkan (else skipped):
     # in a hidden window, drawn and presented as a shown one, so a test run never
     # puts a window on the desktop or takes the focus.
-    add_test(NAME qilin_menu_preview COMMAND qilin_menu_preview --data-dir ${CMAKE_BINARY_DIR}/preview-data --frames 40 --open-menu --hidden)
+    add_test(NAME qilin_menu_preview COMMAND qilin_menu_preview --data-dir ${CMAKE_BINARY_DIR}/preview-data --frames 64 --open-menu --hidden)
     set_tests_properties(qilin_menu_preview PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
 endif()
 
@@ -490,11 +490,11 @@ if(WIN32)
 endif()
 
 # ---- Runtime host side: native replacements (HLE) for code that isn't lifted ----
-add_library(qilin_host STATIC recomp/runtime/host/host.cpp recomp/runtime/host/ready_bytes.cpp recomp/runtime/host/disc_image.cpp recomp/runtime/host/xapi.cpp recomp/runtime/host/game_fixes.cpp recomp/runtime/host/time_world.cpp recomp/runtime/host/time_actors.cpp recomp/runtime/host/time_ui.cpp recomp/runtime/host/time_more.cpp recomp/runtime/host/comfort.cpp recomp/runtime/host/story_skip.cpp recomp/runtime/host/scene_tour.cpp recomp/runtime/host/self_play.cpp recomp/runtime/host/play_tools.cpp recomp/runtime/host/fight_nearest.cpp recomp/runtime/host/loading.cpp recomp/runtime/host/scene_start.cpp recomp/runtime/host/scene_setup.cpp recomp/runtime/host/cloth.cpp recomp/runtime/host/kept_files.cpp recomp/runtime/host/kernel.cpp recomp/runtime/host/kernel_crypto.cpp recomp/runtime/host/unpack.cpp recomp/runtime/host/game_words.cpp recomp/runtime/host/way.cpp recomp/runtime/host/books.cpp recomp/runtime/host/sched.cpp
+add_library(qilin_host STATIC recomp/runtime/host/host.cpp recomp/runtime/host/ready_bytes.cpp recomp/runtime/host/disc_image.cpp recomp/runtime/host/xapi.cpp recomp/runtime/host/game_fixes.cpp recomp/runtime/host/time_world.cpp recomp/runtime/host/time_actors.cpp recomp/runtime/host/time_ui.cpp recomp/runtime/host/time_more.cpp recomp/runtime/host/comfort.cpp recomp/runtime/host/play_as.cpp recomp/runtime/host/story_skip.cpp recomp/runtime/host/fast_scene.cpp recomp/runtime/host/scene_tour.cpp recomp/runtime/host/self_play.cpp recomp/runtime/host/play_tools.cpp recomp/runtime/host/fight_nearest.cpp recomp/runtime/host/loading.cpp recomp/runtime/host/scene_start.cpp recomp/runtime/host/scene_setup.cpp recomp/runtime/host/cloth.cpp recomp/runtime/host/kept_files.cpp recomp/runtime/host/scene_files.cpp recomp/runtime/host/kernel.cpp recomp/runtime/host/kernel_crypto.cpp recomp/runtime/host/unpack.cpp recomp/runtime/host/game_words.cpp recomp/runtime/host/way.cpp recomp/runtime/host/books.cpp recomp/runtime/host/goals.cpp recomp/runtime/host/run_clock.cpp recomp/runtime/host/mods.cpp recomp/runtime/host/sched.cpp
                               recomp/runtime/host/clock.cpp recomp/runtime/host/tsc.cpp
-                              recomp/runtime/host/kernel_io.cpp recomp/runtime/host/xinput.cpp recomp/runtime/host/input_script.cpp
+                              recomp/runtime/host/kernel_io.cpp recomp/runtime/host/xinput.cpp recomp/runtime/host/input_script.cpp recomp/runtime/host/device_script.cpp
                               recomp/runtime/host/call_guest.cpp recomp/runtime/host/d3d.cpp
-                              recomp/runtime/host/dsound.cpp recomp/runtime/host/sound_log.cpp recomp/runtime/host/guest_ram.cpp recomp/runtime/host/crash.cpp recomp/runtime/host/aspect.cpp recomp/runtime/host/texture_packs.cpp
+                              recomp/runtime/host/dsound.cpp recomp/runtime/host/sound_log.cpp recomp/runtime/host/guest_ram.cpp recomp/runtime/host/crash.cpp recomp/runtime/host/aspect.cpp recomp/runtime/host/texture_packs.cpp recomp/runtime/host/sharp_textures.cpp
                               recomp/runtime/host/profiler.cpp recomp/runtime/host/precise_wait.cpp
                               recomp/runtime/host/start_up.cpp recomp/runtime/host/threads.cpp recomp/runtime/host/trouble.cpp
                               recomp/runtime/host/ready_pipelines.cpp
@@ -536,7 +536,8 @@ foreach(ending order files exit terminate abort crash stop stuck)
 endforeach()
 add_test(NAME qilin_leaving_test COMMAND qilin_leaving_test)
 add_test(NAME qilin_leaving_exception_test COMMAND qilin_leaving_test exception)
-set_tests_properties(qilin_leaving_test qilin_leaving_exception_test PROPERTIES TIMEOUT 10)
+add_test(NAME qilin_leaving_abort_test COMMAND qilin_leaving_test abort)
+set_tests_properties(qilin_leaving_test qilin_leaving_exception_test qilin_leaving_abort_test PROPERTIES TIMEOUT 10)
 add_executable(qilin_precise_wait_test recomp/runtime/host/precise_wait_test.cpp
                recomp/runtime/host/precise_wait.cpp recomp/runtime/host/clock.cpp)
 target_include_directories(qilin_precise_wait_test PRIVATE recomp/runtime)
@@ -587,6 +588,11 @@ foreach(part reads kept saves held)  # each waits for real, as long as the game 
     add_test(NAME qilin_loading_tests_${part} COMMAND qilin_loading_tests ${part})
     set_tests_properties(qilin_loading_tests_${part} PROPERTIES TIMEOUT 10)
 endforeach()
+add_executable(qilin_mods_tests recomp/runtime/host/mods_tests.cpp
+    recomp/runtime/dispatch.cpp tools/player-kit/link_check.cpp)
+target_link_libraries(qilin_mods_tests PRIVATE qilin_host qilin_warnings)
+add_test(NAME qilin_mods_tests COMMAND qilin_mods_tests)
+set_tests_properties(qilin_mods_tests PROPERTIES TIMEOUT 10)
 add_executable(qilin_scene_start_tests recomp/runtime/host/scene_start_tests.cpp
     recomp/runtime/dispatch.cpp tools/player-kit/link_check.cpp)
 target_link_libraries(qilin_scene_start_tests PRIVATE qilin_host qilin_warnings)
@@ -682,6 +688,8 @@ if(Python3_Interpreter_FOUND)
     add_test(NAME qilin_hooks_check COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/hooks_check.py)
     add_test(NAME qilin_shell_syntax_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/shell_syntax_test.py)
     set_tests_properties(qilin_shell_syntax_test PROPERTIES SKIP_RETURN_CODE 77)
+    # The mod makers' script, on made-up files.
+    add_test(NAME qilin_mod_files_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/mod_files_test.py)
     # The Android app without Gradle: its texts, resources, manifest and Java, where there is an Android SDK and a JDK.
     add_test(NAME qilin_android_check COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/android_check.py
              --sdl "${sdl3_SOURCE_DIR}")

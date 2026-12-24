@@ -74,10 +74,14 @@ public:
     Input& operator=(const Input&) = delete;
     bool start();
     ~Input();
+    // Off for a run whose controllers are a script's (host/device_script.cpp): Windows' XInput is left alone too.
+    static inline bool real_ones = true;
 
     void on_event(const SDL_Event& e);  // connections, removals and the window's focus; the window forwards relevant events
 
-    PadState state(uint32_t port) const;  // as of the last events handled
+    // As of the last events handled. `glance`: not the game's own look at it
+    // (host/xinput.cpp), so what waits to be seen by that still waits.
+    PadState state(uint32_t port, bool glance = false) const;
     uint32_t connected_ports() const;     // bit n: port n has a controller (or the keyboard)
     // A stable identity for what's in the port until it leaves (a pad
     // unplugged, another taking its place: a new one), zero when empty.
@@ -166,6 +170,20 @@ public:
     // What is held as Menus begins or ends waits until it's let go.
     enum class MouseUse : uint8_t { Play, Camera, Menus };
     void mouse_use(MouseUse use);
+    // The controls the game waits for now, a bit each (1 << Control): all of
+    // them outside of play (its menus, messages, the scary scenes), 0 while the
+    // player walks about. A button that has a job of its own (stick_shift,
+    // stick_keep, fight_button) is, if it goes down then, the control it is by
+    // the layout; and with the left stick among them neither a push that is kept
+    // nor a stick that stays changed over is in its way. Those that stay on or
+    // repeat (Settings::hold) are pressed as they are there; in the game's menus
+    // they may repeat.
+    // Photo: the controls are photo mode's (photo_camera.hpp): both sticks as
+    // they are, but stick_shift, which a hand alone looks round with.
+    enum class Moment : uint8_t { Play, Menus, InTime, Photo };
+    void asks_for(uint32_t controls, Moment moment = Moment::InTime) {
+        asked_for_.store(controls, std::memory_order_relaxed), moment_.store(controls ? moment : Moment::Play, std::memory_order_relaxed);
+    }
     // How far to turn the camera to the right, in degrees, for what the mouse
     // moved since the last call; what it moved while nobody asked is dropped.
     float take_mouse_turn();
@@ -178,6 +196,19 @@ public:
     int battery(uint32_t port) const;
     // The controller in `port` plays as controller 1, and that one as `port`.
     void make_first(uint32_t port);
+    // The game sees controller 1 alone, whichever is in the player's hands (Settings::any_controller).
+    bool one_plays() const { return one_plays_; }
+    // Ports 2 to 4 are empty to the game: that, or all of them play as controller 1.
+    bool first_alone() const { return one_plays_ || shared_; }
+    // The controller `id`, gone now, was one the game was played with (the
+    // others can fall asleep where they lie).
+    bool was_playing(uint32_t id) const { return id && id == lost_id_; }
+    // Cooper's health, 0 to 1, or less than 0 with none: for the light of
+    // controller 1 (light_bar), which keep_rumbling sets.
+    void show_health(float part);
+    // `button` of `pad` is only a finger resting on a stick or a grip (Steam's
+    // controllers feel it): no press.
+    static bool only_touched(::SDL_Gamepad* pad, int button);
     // The largest distance from the centre at which any controller's sticks
     // rest now, in percent of their travel (0 with no controller).
     uint32_t sticks_rest_at() const;
@@ -190,10 +221,15 @@ private:
         uint16_t sent_left = 0, sent_right = 0;  // the motors as last set (SDL)
         uint64_t sent_at = 0;                    // when, in SDL's milliseconds (0: resting)
         std::string kind;                        // pad_kind
+        uint16_t sent_triggers[2] = {};          // the triggers' own motors as last set
+        uint32_t lit = 0;                        // its light as last set, 0xRRGGBB above 0x1000000 (0: SDL's own colour)
+        uint8_t stiff = 0;                       // its triggers' resistance as last set (0: none)
+        bool arcade = false;                     // an arcade stick: a direction pad and no sticks
         // Its gyroscope: how fast it turns right and up now (radians a
         // second, smoothed), and what it reads lying still.
         float turn[2] = {}, still[2] = {};
         uint64_t turned_at = 0;  // the last reading's time, in nanoseconds (0: none yet)
+        ReadingTimes readings;
     };
     std::array<Port, kPorts> ports_{};
     // Android's on-screen controls (TouchPad.java), a gamepad of SDL's too:
@@ -231,24 +267,59 @@ private:
     void detach(uint32_t id);
     // The controller's inputs as the devices have them (without the triggers' settings), or false.
     bool own_inputs(uint32_t port, PadInputs& in) const;
-    PadState respond(PadInputs in, uint16_t held, const PadMap& pad) const;  // those as the settings make them
-    const PadMap& layout(uint32_t port) const;             // its kind's own, or everyone's
-    PadState pad_state(uint32_t port) const;               // the port's controller alone (not connected: none)
+    PadState respond(uint32_t port, PadInputs in, uint16_t held, bool shifts = true) const;  // those as the settings and its layout make them; `shifts`: stick_shift does
+    PadMap layout(uint32_t port) const;                    // its kind's own, or everyone's; in photo mode with the right stick's ways its own
+    PadState pad_state(uint32_t port, bool glance) const;  // the port's controller alone (not connected: none)
     void add_turning(uint32_t port, bool wanted, PadState& s) const;
     void listen_to_gyro(::SDL_Gamepad* pad) const;         // its readings on or off, as the setting is
     void forget_buttons(uint32_t port) const;              // what was held or kept on there, as another controller takes it
-    PadState mouse_and_keys() const;
-    void keep_and_repeat(uint32_t port, PadState& s) const;
+    PadState mouse_and_keys(bool glance) const;
+    void keep_and_repeat(uint32_t port, PadState& s, bool glance) const;
+    void quick_press(uint32_t id, const SDL_Event& e);
+    void drop_quick();
     struct Response {
         uint32_t right_zone = 0, outer = 0, curve = 100, trigger_zone = 0, trigger_full = 100;
         bool own_right_zone = false, direct = false;
     } response_;
+    std::atomic<uint32_t> asked_for_{0};
+    std::atomic<Moment> moment_{Moment::Play};
+    bool photo() const { return moment_.load(std::memory_order_relaxed) == Moment::Photo; }
+    // Of the three buttons with a job (stick_shift, stick_keep, fight_button; a bit each): held at the last look, and what they are by the layout instead.
+    struct Jobs {
+        uint8_t down = 0, itself = 0;
+    };
+    mutable std::array<Jobs, kPorts> jobs_{};  // (under hands_mutex_)
+    bool is_itself(uint32_t port, Control button, uint8_t job, const PadInputs& in) const;
     bool shared_ = false;
+    bool one_plays_ = false, original_ = true, dpad_walks_ = false, light_bar_ = false;
+    uint32_t trigger_rumble_ = 0, trigger_resistance_ = 0;
+    std::atomic<int> health_{-1};  // in sixteenths
+    uint32_t lost_id_ = 0;
+    uint64_t first_used_ = 0;      // when controller 1 was last pressed or pushed (SDL's milliseconds)
+    uint64_t first_pressed_ = 0;   // ... and its last press,
+    int first_button_ = -1;        // of this button
+    void who_plays(const SDL_Event& e);
+    void light_and_triggers(uint32_t port, bool end = false);
+    // Windows' XInput: the slot read as port 1 (and slot 0 as that slot's port).
+    std::atomic<uint32_t> first_slot_{0};
+    uint32_t slot_of(uint32_t port) const {
+        const uint32_t first = first_slot_.load(std::memory_order_relaxed);
+        return port == 0 ? first : port == first ? 0 : port;
+    }
+#ifdef _WIN32
+    std::array<uint16_t, kPorts> slot_buttons_{};  // by slot, at the last look
+    void which_slot_plays(uint64_t now);
+#endif
     Control stick_shift_ = kControlCount, gyro_button_ = kControlCount, stick_keep_ = kControlCount, fight_button_ = kControlCount;
     bool shift_stays_ = false;
     uint32_t shortest_press_ = 0, ignore_repeats_ = 0, steady_sticks_ = 0;
     mutable std::mutex hands_mutex_;
     mutable std::array<SteadyHands, kPorts> hands_{};
+    // Presses let go before the game looked: the controllers' (by PadInputs'
+    // numbers; under hands_mutex_), and the keyboard's and the mouse's (mouse_mutex_).
+    mutable std::array<QuickPresses<kPadInputCount>, kPorts> quick_pads_{};
+    mutable QuickPresses<512> quick_keys_;  // (SDL_SCANCODE_COUNT)
+    mutable QuickPresses<32> quick_mouse_;
     uint16_t pulse_left_ = 0, pulse_right_ = 0;
     uint64_t pulse_until_ = 0;  // SDL's milliseconds (0: none)
     Settings::Gyro gyro_ = Settings::Gyro::Off;
@@ -266,16 +337,11 @@ private:
     mutable float mouse_x_ = 0, mouse_y_ = 0;  // -1 to 1, y up
     mutable uint64_t mouse_at_ = 0;            // SDL's milliseconds
     void settle_mouse(uint64_t now) const;     // (with the mutex held)
-    // Short presses made one after the other, each long enough for the game to
-    // see at 30 frames a second: the wheel's steps, a stroke's.
-    struct Taps {
-        uint64_t from = 0;
-        uint32_t count = 0;
-        void add(uint64_t now, uint32_t more);
-        bool down(uint64_t now) const;
-    };
+    // How long one is down (shortest_press asks for more, and no hand can hold them).
+    uint32_t tap_length() const { return shortest_press_ ? shortest_press_ + 100 : 50; }
+    bool tapped(Taps& t, uint64_t now, bool glance) const { return glance ? t.glance(now, tap_length(), shortest_press_) : t.look(now, tap_length(), shortest_press_); }
     // (These with the mutex held too.)
-    Taps wheel_[2], strokes_[4];               // up, down; and left, right
+    mutable Taps wheel_[2], strokes_[4];       // up, down; and left, right
     float wheel_rest_ = 0, stroke_x_ = 0, stroke_y_ = 0;
     uint64_t stroke_at_ = 0;
     std::array<uint64_t, 6> clicked_{};        // when each button went down (SDL's milliseconds), for one let go at once
@@ -284,7 +350,7 @@ private:
     bool mouse_invert_ = false;
     float turned_ = 0;                         // the camera's, in the mouse's counts
     uint64_t turn_taken_ = 0;
-    uint32_t mouse_down(uint64_t now) const;   // the buttons down, and the wheel's steps as kWheelUp and kWheelDown
+    uint32_t mouse_down(uint64_t now, bool glance) const;  // the buttons down, and the wheel's steps as kWheelUp and kWheelDown
     void drop_mouse();                         // what it did, all but the buttons still held
     bool any_sdl_pad() const;  // a gamepad is open through SDL (Windows' XInput is read directly only when none is)
 };

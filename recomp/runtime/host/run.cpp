@@ -30,7 +30,6 @@
 
 #include "build.hpp"
 #include "file_store.hpp"
-#include <SDL3/SDL_messagebox.h>
 #include <SDL3/SDL_cpuinfo.h>
 #include "clock.hpp"
 #include "disc_image.hpp"
@@ -38,6 +37,7 @@
 #include "fatal.hpp"
 #include "game_file.hpp"
 #include "host.hpp"
+#include "mods.hpp"
 #include "ready_pipelines.hpp"
 #include "settings.hpp"
 #include "sched.hpp"
@@ -94,7 +94,7 @@ std::filesystem::path default_data_dir() {
 
 using host::call_guest;
 
-constexpr const char* kValued[] = {"--ram-mb", "--game-dir", "--game-image-fd", "--data-dir", "--dump-frames", "--dump-every", "--dump-scene", "--virtual-rate", "--dump-audio", "--dump-heard", "--log-sounds", "--frames", "--visit", "--play", "--press",
+constexpr const char* kValued[] = {"--ram-mb", "--game-dir", "--game-image-fd", "--data-dir", "--dump-frames", "--dump-every", "--dump-scene", "--virtual-rate", "--dump-audio", "--dump-heard", "--log-sounds", "--frames", "--visit", "--play", "--press", "--devices",
                                    "--press-port", "--audio-channels", "--gpu", "--export-saves", "--import-saves", "--restore-saves"};
 constexpr const char* kSwitches[] = {"--headless", "--mute", "--fullscreen", "--windowed", "--virtual-time", "--any-build", "--reset-settings",
                                      "--list-saves", "--help", "--version"};
@@ -138,6 +138,8 @@ void usage(std::FILE* to) {
                  "  --press SCRIPT   controller presses on port 1 by frame: FRAME:BUTTONS[/FRAMES],... (e.g. 2100:start/8,2400:lu/60);\n"
                  "                   \"ms:\" before the script times it in milliseconds instead, \"scene:\" in frames of each scene of --visit\n"
                  "  --press-port N SCRIPT  the same for controller port N (1 to 4)\n"
+                 "  --devices SCRIPT without a window: controllers, keys and a mouse worked as real ones, through the settings that act on\n"
+                 "                   them (docs/runtime.md), e.g. scene:30:lu.50/60,90:key.W+mouse.left; the log says what the game was given\n"
                  "  --virtual-time   time moves as the game runs, not by the host's clock: a run goes the same way every\n"
                  "                   time, however fast the host (for --press scripts and frame comparisons; implies --mute)\n"
                  "  --virtual-rate N the same with N frames a second (30 to 480) in place of the console's 30\n"
@@ -412,6 +414,12 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "qilin_run: --press (port %u): %s\n", port + 1, why.c_str());
                 return 2;
             }
+        } else if (a == "--devices") {
+            std::string why;
+            if (!host::set_device_script(argv[++k], &why)) {
+                std::fprintf(stderr, "qilin_run: --devices: %s\n", why.c_str());
+                return 2;
+            }
         } else if (a == "--headless") {
             headless = true;
         } else if (a == "--mute") {
@@ -461,14 +469,25 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "qilin_run: --play goes with --visit\n");
         return 2;
     }
+    if (host::device_script_on() && !headless) {
+        std::fprintf(stderr, "qilin_run: --devices goes with --headless\n");
+        return 2;
+    }
     if (fullscreen && windowed) {
         std::fprintf(stderr, "qilin_run: --fullscreen or --windowed, not both\n");
         return 2;
     }
     if (saves_command.what != host::SavesCommand::What::None)
         return host::run_saves_command(saves_command, data_dir ? qilin::native_path(data_dir) : default_data_dir());
+    const std::filesystem::path data_folder = data_dir ? qilin::native_path(data_dir) : default_data_dir();
+    // What a player can act on is shown in a box too, but for a run nobody watches.
+    std::error_code selftest_ec;
+    const bool selftest = std::filesystem::exists(data_folder / "selftest.txt", selftest_ec);  // (it plays on a disk of its own, below)
+    const bool boxes = !headless && !d3d.max_frames && !selftest;
+    host::watch_start(data_folder, boxes);
     if (!path) {
         usage(stderr);
+        host::say_no_start(host::NoStart::NoGame, {});
         return 2;
     }
     // The graphics driver takes its time to load: meanwhile, on a thread.
@@ -482,6 +501,7 @@ int main(int argc, char** argv) {
     auto file = load_game_executable(path);
     if (!file) {
         std::fprintf(stderr, "qilin_run: %s\n", file.error().c_str());
+        host::say_no_start(host::NoStart::Disc, file.error());
         return 2;
     }
     // The lift records the SHA-256 of what it lifted (gen/build.cpp): the
@@ -495,6 +515,7 @@ int main(int argc, char** argv) {
                      "qilin_run: this is not the build the game was made from, %s: its SHA-256 is %s, not %s.\n"
                      "  Give that release's disc folder, build the game again from this one, or --any-build to try it all the same.\n",
                      lifted.c_str(), hash.c_str(), gen::kBuildSha256);
+        host::say_no_start(host::NoStart::Release, lifted);
         return 4;
     }
     // A --game-dir that isn't a folder would only show when the game first
@@ -502,6 +523,7 @@ int main(int argc, char** argv) {
     // screen): said here instead, before the window and the sound device open.
     if (std::error_code ec; game_dir && !std::filesystem::is_directory(qilin::native_path(game_dir), ec)) {
         std::fprintf(stderr, "qilin_run: the disc folder %s isn't a folder%s%s\n", game_dir, ec ? ": " : "", ec ? ec.message().c_str() : "");
+        host::say_no_start(host::NoStart::Disc, game_dir);
         return 2;
     }
     // A folder that isn't the extracted disc (its parent, or another game's)
@@ -509,7 +531,6 @@ int main(int argc, char** argv) {
     // its default.xbe at the top.
     if (std::error_code ec; game_dir && !std::filesystem::exists(qilin::existing_any_case(qilin::native_path(game_dir) / "default.xbe"), ec))
         std::fprintf(stderr, "qilin_run: the disc folder %s has no default.xbe: is it the extracted disc's own folder?\n", game_dir);
-    const std::filesystem::path data_folder = data_dir ? qilin::native_path(data_dir) : default_data_dir();
     // The data folder holds the saves, the settings and the game's caches.
     // One that can't be made (a file by that name, no permission) only showed
     // as the game failing to save: said here. A --data-dir given stops the
@@ -556,6 +577,7 @@ int main(int argc, char** argv) {
     auto loaded = Xbe::parse(*file);
     if (!loaded) {
         std::fprintf(stderr, "qilin_run: %s: %s\n", path, loaded.error().c_str());
+        host::say_no_start(host::NoStart::Disc, loaded.error());
         return 2;
     }
     const Xbe& xbe = *loaded;
@@ -637,6 +659,7 @@ int main(int argc, char** argv) {
         std::string why;
         if (!host::protect_guest_pages(s.va, s.vsize, &why)) {
             std::fprintf(stderr, "qilin_run: can't make %s read-only: %s\n", s.name.c_str(), why.c_str());
+            host::say_no_start(host::NoStart::Stopped, why);
             return 2;
         }
     }
@@ -670,12 +693,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (!locked) {
-        std::error_code note_ec;
-        const std::string text = "Grabbed by the Ghoulies is already running with the data folder " +
-                                 qilin::utf8_path(std::filesystem::absolute(data_folder, note_ec)) +
-                                 ". Close it first: two copies would write over each other's saves and settings.";
-        std::fprintf(stderr, "qilin_run: %s\n", text.c_str());
-        if (!headless) SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_WARNING, "Grabbed by the Ghoulies", text.c_str(), nullptr);
+        host::say_running_already(data_folder, !headless);
         return 5;
     } else if (!note.empty()) {
         std::printf("qilin_run: %s\n", note.c_str());
@@ -683,11 +701,10 @@ int main(int argc, char** argv) {
     // The settings (ghoulies.ini in the data folder): written with the defaults
     // the first time. Read once the folder is this run's: a copy still closing
     // writes them, and what was read before would be written back over it.
+    std::error_code first_ec;
+    bool first_start = std::filesystem::symlink_status(platform::settings_file(data_folder), first_ec).type() == std::filesystem::file_type::not_found;
     static platform::Settings settings = platform::load_settings(data_folder);
-    // What a player can act on is shown in a box too, but for a run nobody watches.
-    std::error_code selftest_ec;
-    const bool selftest = std::filesystem::exists(data_folder / "selftest.txt", selftest_ec);  // (it plays on a disk of its own, below)
-    const bool boxes = !headless && !d3d.max_frames && !selftest;
+    if (boxes) host::set_box_language(settings, first_start);
     host::log_computer();
     host::check_data_folder(data_folder, boxes);
     // What a crash or a power cut in the middle of a write left (the
@@ -700,7 +717,7 @@ int main(int argc, char** argv) {
 #if !defined(QILIN_IOS) && !defined(__ANDROID__)  // (there the system ends a start for reasons of its own)
     if (boxes && host::note_start(data_folder, !reset)) reset = true;
 #endif
-    if (reset) settings = platform::load_settings(data_folder);
+    if (reset) settings = platform::load_settings(data_folder), first_start = true;
     host::log_settings(settings);
     fullscreen = (fullscreen || settings.fullscreen) && !windowed;
 #if defined(__linux__) && !defined(__ANDROID__)
@@ -715,12 +732,22 @@ int main(int argc, char** argv) {
     if (!audio_channels) audio_channels = settings.channels;
     if (std::string_view(gen::kBuildName) == "Japan")
         settings.language_mask = (1u << 1) | (1u << 2) | (1u << 7) | (1u << 8);
+    // No settings yet: the computer's language, as an Xbox has its owner's. The launcher spoke it already,
+    // and the game and its menu then began in English.
+    if (first_start && boxes) {
+        const uint32_t spoken = host::computers_language(settings);
+        if (spoken && spoken != settings.language) {
+            settings.language = spoken;
+            platform::save_settings(data_folder, settings);
+            host::log_settings(settings);
+        }
+    }
     if (!settings.supports_language(settings.language)) settings.language = 1;
     host::set_console_language(settings.language);
     // The picture's shape (auto: the main screen's; headless, 16:9), which
     // the game reads as it starts: the window opens at it too.
     const float aspect = host::game_aspect_ratio(platform::aspect_ratio(settings, headless ? 0.0f : platform::Window::main_screen_aspect()));
-    host::set_game_aspect(m, aspect, false);
+    host::set_game_aspect(m, aspect, false, float(settings.view_width) / 100.0f);
     d3d.settings = &settings;
     d3d.settings_folder = qilin::utf8_path(data_folder);
     // The window: where there's no display, the game still runs and draws.
@@ -734,6 +761,7 @@ int main(int argc, char** argv) {
         // run that stops by itself (--frames) goes on as --headless does.
         if (!window && !d3d.max_frames) {
             std::fprintf(stderr, "qilin_run: can't open the game's window (%s); check the graphics driver supports Vulkan 1.3\n", why.c_str());
+            host::say_no_start(host::NoStart::Picture, why);
             return 3;
         }
         if (!window) std::printf("qilin_run: no window (%s); running without one\n", why.c_str());
@@ -747,6 +775,11 @@ int main(int argc, char** argv) {
         input->set_keys(settings.keys);
         input->set_pad(settings.pad);
         input->set_rumble(settings.rumble);
+    } else if (host::device_script_on()) {
+        host::device_script_only();
+        input = std::make_unique<platform::Input>();
+        input->start();
+        input->configure(settings);  // (the settings menu does it otherwise)
     }
     d3d.window = window.get();
     d3d.input = input.get();
@@ -809,14 +842,19 @@ int main(int argc, char** argv) {
         std::string why;
         if (!(image ? host::disc_image::mount(disc, disc, &why) : host::disc_image::mount_descriptor(image_fd, disc, &why))) {
             std::fprintf(stderr, "qilin_run: the disc image can't be read: %s\n", why.c_str());
+            host::say_no_start(host::NoStart::Disc, why);
             return 2;
         }
     }
     host::check_disc_folder(disc, boxes);
     host::start_log_thread();  // from here on no line keeps the game waiting for a disk
-    // The warm-up within a third of the computer's memory.
+    // (With --virtual-time the game makes its copies of the disc's files, which mods would get into.)
+    if (!settings.mods.empty() && host::clock::is_virtual_console()) std::printf("qilin_run: the mods are left out with --virtual-time\n");
+    host::mods::start(data_folder / "mods", host::clock::is_virtual_console() ? std::vector<std::string>() : settings.mods, disc);
+    // The warm-up within a third of the computer's memory. (QILIN_WARM_DISC, a developer's: in a
+    // headless run too, with all that is read ahead of the game as with a window.)
     const int memory_mb = SDL_GetSystemRAM();
-    host::register_kernel_io({disc, data, !headless, memory_mb > 0 ? uint64_t(memory_mb) * (1u << 20) / 3 : UINT64_MAX, true});
+    host::register_kernel_io({disc, data, !headless || std::getenv("QILIN_WARM_DISC"), memory_mb > 0 ? uint64_t(memory_mb) * (1u << 20) / 3 : UINT64_MAX, true});
     host::ready::set_folders(disc, data_folder / "ready_pipelines.bin");
     std::printf("qilin_run: disc %s, hard disk %s\n", host::log_path(disc).c_str(), host::log_path(data).c_str());
     host::log_run();

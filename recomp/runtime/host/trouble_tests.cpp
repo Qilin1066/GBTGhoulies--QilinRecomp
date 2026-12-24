@@ -75,17 +75,28 @@ int main() {
         const auto with = [&](auto change) {
             Frame g = f;
             change(g);
-            return cause(g, usual.frame());
+            return cause(g, usual);
         };
         CHECK(with([](Frame& g) { g.total = 60, g.game = 50, g.files = 40; }) == Cause::Files);
         CHECK(with([](Frame& g) { g.total = 60, g.pipelines = 30; }) == Cause::Pipelines);
         CHECK(with([](Frame& g) { g.total = 60, g.textures = 30; }) == Cause::Textures);
         CHECK(with([](Frame& g) { g.total = 60, g.gpu_wait = 40; }) == Cause::Gpu);
-        CHECK(with([](Frame& g) { g.total = 25, g.display_wait = 6, g.gpu_wait = 5; }) == Cause::Gpu);  // the display's wait is the usual one
+        CHECK(with([](Frame& g) { g.total = 20, g.display_wait = 6, g.gpu_wait = 5; }) == Cause::Gpu);  // the display's wait is the usual one
         CHECK(with([](Frame& g) { g.total = 40, g.display_wait = 30; }) == Cause::Display);
         CHECK(with([](Frame& g) { g.total = 80, g.game = 70, g.worked = 62; }) == Cause::Game);
         CHECK(with([](Frame& g) { g.total = 80, g.game = 70, g.worked = 10; }) == Cause::HeldUp);
         CHECK(with([](Frame& g) { g.total = 80, g.game = 70, g.worked = -1; }) == Cause::Game);  // not known
+        CHECK(with([](Frame& g) { g.total = 54, g.game = 54, g.pipelines = 37, g.worked = 0; }) == Cause::Pipelines);  // the thread waited for them
+        CHECK(with([](Frame& g) { g.total = 80, g.game = 70, g.pipelines = 20, g.worked = 10; }) == Cause::HeldUp);  // they aren't most of it
+        CHECK(with([](Frame& g) { g.total = 44, g.game = 4, g.textures = 2; }) == Cause::Presenting);  // (was put down to the textures)
+        CHECK(with([](Frame& g) { g.total = 60, g.game = 40; }) == Cause::Game);
+        CHECK(with([](Frame& g) { g.total = 34, g.game = 34, g.pictures = 25; }) == Cause::Pictures);  // (was the game's own work, every 60th frame of a run with --dump-every 60)
+        CHECK(with([](Frame& g) { g.total = 80, g.game = 72, g.pictures = 62, g.worked = 10; }) == Cause::Pictures);
+        // Which frames are long: a picture missed at 60 a second is, at the console's 30 none is before 50 ms.
+        CHECK(is_long(33.4, 16.7) && is_long(39.5, 16.7) && !is_long(24, 16.7) && !is_long(17.5, 16.7));
+        CHECK(!is_long(45, 33.4) && is_long(66.7, 33.4) && !is_long(66.7, 50));
+        CHECK(is_long(18, 6.9) && !is_long(9, 1) && is_long(11, 4) && !is_long(17, 7));
+        CHECK(!is_long(40, 0) && is_long(60, 0));
         // The log's lines: 40 a second, 2000 at first, more as the run goes on.
         Budget budget;
         int taken = 0;

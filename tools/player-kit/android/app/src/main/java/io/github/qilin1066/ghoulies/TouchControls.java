@@ -2,6 +2,7 @@ package io.github.qilin1066.ghoulies;
 
 import android.content.Context;
 import android.content.pm.PackageManager;
+import android.content.res.Configuration;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Insets;
@@ -69,6 +70,7 @@ final class TouchControls extends View implements InputManager.InputDeviceListen
     private Runnable editorChanged;  // TouchEditor's: another control chosen, or a drag begun or ended
     private int chosen = -1;
     private boolean dragging;
+    private int grabbed = -1;  // the finger that chose or drags it
     private float grabX, grabY;
 
     TouchControls(Context context, TouchPad pad, int choice, TouchLayout layout) {
@@ -145,6 +147,13 @@ final class TouchControls extends View implements InputManager.InputDeviceListen
     @Override public void onInputDeviceAdded(int id) { update(); }
     @Override public void onInputDeviceRemoved(int id) { update(); }
     @Override public void onInputDeviceChanged(int id) { update(); }
+
+    // Whether there is a keyboard to type on is the configuration's (TouchPad.realOne), which comes
+    // after the device's own news, and alone as a cover's is folded.
+    @Override protected void onConfigurationChanged(Configuration now) {
+        super.onConfigurationChanged(now);
+        if (pad != null) update();
+    }
 
     // ---- Where they are (TouchLayout)
 
@@ -240,6 +249,10 @@ final class TouchControls extends View implements InputManager.InputDeviceListen
                 nearest = away;
                 best = control;
             }
+        }
+        if (best != null && best.kind == STICK && pad != null && layout.floating) {  // on its picture too: not pushed as it is touched
+            best.x = x;
+            best.y = y;
         }
         if (best != null || pad == null || !layout.floating || y < getHeight() * 0.35f) return best;
         for (Control control : controls) {  // the stick on this side of the screen comes to the thumb
@@ -352,19 +365,22 @@ final class TouchControls extends View implements InputManager.InputDeviceListen
 
     boolean dragging() { return dragging; }
 
+    // One finger's: another that lands beside it, or stays as it lifts, moves nothing.
     private boolean arrange(MotionEvent event) {
-        float x = event.getX(), y = event.getY();
+        int at = event.getActionMasked() == MotionEvent.ACTION_DOWN ? 0 : event.findPointerIndex(grabbed);
+        float x = at < 0 ? 0 : event.getX(at), y = at < 0 ? 0 : event.getY(at);
         switch (event.getActionMasked()) {
         case MotionEvent.ACTION_DOWN:
             Control touched = at(x, y);
             chosen = touched == null ? -1 : touched.spot;
+            grabbed = event.getPointerId(0);
             if (touched != null) {
                 grabX = x - touched.x;
                 grabY = y - touched.y;
             }
             break;
         case MotionEvent.ACTION_MOVE:
-            if (chosen < 0) return true;
+            if (chosen < 0 || at < 0) return true;
             Control moved = null;
             for (Control control : controls) if (control.spot == chosen) moved = control;
             float slop = android.view.ViewConfiguration.get(getContext()).getScaledTouchSlop();
@@ -376,9 +392,13 @@ final class TouchControls extends View implements InputManager.InputDeviceListen
             spot.y = Math.max(0, Math.min(1, (y - grabY - kept.top) / Math.max(1, getHeight() - kept.top - kept.bottom)));
             place();
             break;
+        case MotionEvent.ACTION_POINTER_UP:
+            if (event.getActionIndex() != at) return true;
+            // falls through
         case MotionEvent.ACTION_UP:
         case MotionEvent.ACTION_CANCEL:
             dragging = false;
+            grabbed = -1;
             break;
         default:
             return true;

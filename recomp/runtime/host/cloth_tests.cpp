@@ -181,20 +181,90 @@ void make_triangles(uint32_t n) {
     for (uint32_t k = 0; k < word(kCloth + 8); ++k) g_ram[kChosen + k] = below(4) != 0;
 }
 
-// ---- 0x114910, its planes
+// ---- 0x114910: people and planes
 
-uint32_t against_planes(bool someone_near) {
+constexpr uint32_t kPlayersLine = 0x50E3B8, kOthersLine = 0x50E3F8;
+uint32_t g_moved[4] = {};  // how many points: pushed past an end, put on a line's surface, on the ball's, left in its middle
+
+uint32_t bits_of(float v) { return std::bit_cast<uint32_t>(v); }
+float stored(double v) { return std::bit_cast<float>(rt::fst32(g_c.fpcw, v)); }
+double x87(float v) { return rt::fld32(bits_of(v)); }
+double add(double a, double b) { return rt::fadd<>(g_c.fpcw, a, b); }
+double times(double a, double b) { return rt::fmul<>(g_c.fpcw, a, b); }
+void to_length_one(uint32_t at) {  // 0x184F99
+    const V v = vec(at);
+    const float squared = stored(add(add(times(x87(v[0]), x87(v[0])), times(x87(v[1]), x87(v[1]))), times(x87(v[2]), x87(v[2]))));
+    const double over = rt::fsub<>(g_c.fpcw, x87(squared), 1.0);
+    if (double(-1e-5f) <= over && over <= double(1e-5f)) return;
+    if (!(squared > 1e-10f)) return set(at, V{0, 0, 0});
+    const double by = rt::fdiv<>(g_c.fpcw, 1.0, x87(stored(rt::fsqrt<>(g_c.fpcw, x87(squared)))));
+    set(at, V{stored(times(x87(stored(by)), x87(v[0]))), stored(times(x87(stored(by)), x87(v[1]))), stored(times(by, x87(v[2])))});
+}
+void out_of_line(uint32_t p, uint32_t line) {  // 0x1025E0
+    const V a = vec(line), b = vec(line + 12), d = a - b, at = vec(p);
+    const float thick = number(line + 24), length2 = d[2] * d[2] + d[0] * d[0] + d[1] * d[1];
+    if (length2 == 0) return;
+    const float along = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2] - (at[2] * d[2] + at[1] * d[1] + at[0] * d[0]) - (a[0] * b[0] + b[2] * a[2] + b[1] * a[1])) / length2;
+    if (!(along >= 0) || !(1.0f >= along)) return;
+    const float back = 0.0f - along;
+    const V on{a[0] + d[0] * back, a[1] + d[1] * back, d[2] * back + a[2]}, off = on - at;
+    if (!(thick * thick > off[2] * off[2] + off[1] * off[1] + off[0] * off[0])) return;
+    const V to = (along > 0.5f ? a : b) - on;
+    const auto apart = [&](uint32_t k) { return rt::fsub<>(g_c.fpcw, x87(on[k]), x87(at[k])); };
+    const double away = rt::fsqrt<>(g_c.fpcw, add(add(times(apart(2), apart(2)), times(apart(0), apart(0))), times(apart(1), apart(1))));
+    const float deep = stored(rt::fsub<>(g_c.fpcw, x87(thick), away));
+    if (deep * deep > to[2] * to[2] + to[1] * to[1] + to[0] * to[0]) {
+        ++g_moved[0];
+        return set(p, V{at[0] + to[0], at[1] + to[1], at[2] + to[2]});
+    }
+    ++g_moved[1];
+    set(p, at - on), to_length_one(p);
+    for (uint32_t k = 0; k < 3; ++k) set(p + 4 * k, number(p + 4 * k) * thick + on[k]);
+}
+void out_of_ball(uint32_t p, uint32_t line) {  // 0x102860
+    const V b = vec(line + 12), d = vec(p) - b;
+    const float thick = number(line + 24);
+    if (!(thick * thick > d[0] * d[0] + d[1] * d[1] + d[2] * d[2])) return;
+    set(p, d);
+    if (d == V{0, 0, 0}) return void(++g_moved[3]);
+    ++g_moved[2], to_length_one(p);
+    for (uint32_t k = 0; k < 3; ++k) set(p + 4 * k, b[k] + number(p + 4 * k) * thick);
+}
+// What it leaves on its stack: who is near.
+void looked_round(bool player, bool other) { set(kStack + 4, uint32_t(player)), set(kStack + 4 - 0x20, other ? 0x4711u : 0u); }
+
+uint32_t against_people_and_planes(bool player, bool other) {
+    looked_round(player, other);
     for (uint32_t k = 0; k < word(kCloth); ++k) {
         const uint32_t p = kPoints + k * 48;
         if (g_ram[p + 0x28]) continue;
-        for (uint32_t plane = word(kHolder + 4); plane < word(kHolder + 8); plane += 64) {
+        if (other) out_of_line(p, kOthersLine);
+        if (player) out_of_line(p, kPlayersLine), out_of_ball(p, kPlayersLine);
+        for (uint32_t plane = word(kCloth + 0x150) ? word(kHolder + 4) : 0; plane && plane < word(kHolder + 8); plane += 64) {
             const V at = vec(p), n = vec(plane);
-            const float x = at[0] * n[0], y = at[1] * n[1], z = at[2] * n[2], above = (someone_near ? y + z + x : x + y + z) + number(plane + 12);
+            const float x = at[0] * n[0], y = at[1] * n[1], z = at[2] * n[2], above = (player || other ? y + z + x : x + y + z) + number(plane + 12);
             if (!(0.0f > above)) continue;
             for (uint32_t c = 0; c < 3; ++c) set(p + 4 * c, (0.0f - above) * n[c] + at[c]);
         }
     }
-    return someone_near;
+    return player || other;
+}
+
+// Somebody among the points: a line of some length and thickness, now and
+// then one without length, one through a point or one that is no number, and
+// a point or two in odd places.
+void make_people(uint32_t round) {
+    for (const uint32_t line : {kPlayersLine, kOthersLine}) {
+        const V a{any(-1, 8), any(-1, 7), any(-1, 1)};
+        set(line, a), set(line + 12, V{a[0] + any(-3, 3), a[1] + any(-3, 3), a[2] + any(-1, 1)}), set(line + 24, any(0.2f, 2.5f));
+        const uint32_t some = kPoints + below(word(kCloth)) * 48;
+        if (round % 7 == 3) set(line + 12, a);
+        if (round % 8 == 1) set(line, vec(some)), set(line + 12, vec(some));  // (in the middle of the ball)
+        if (round % 11 == 5) set(line + 4 * below(7), std::bit_cast<float>(below(2) ? 0x7FC01234u : 0xFF800000u));
+        if (round % 11 == 6) set(line + 24, any(-2.0f, 0.0f));
+        if (round % 11 == 7) set(some + 4 * below(3), std::bit_cast<float>(below(2) ? 0xFFC00001u : 0x7F7FFFFFu));
+        if (round % 11 == 8) set(line + 24, 1e30f);
+    }
 }
 
 // ---- 0x4B800
@@ -222,7 +292,7 @@ uint32_t normals() {
 }
 
 void all_of_them() {
-    for (uint32_t round = 0; round < 60; ++round) {
+    for (uint32_t round = 0; round < 200; ++round) {
         make_cloth(2 + below(7), 2 + below(9));  // (sizes that leave one, two and three over of four)
         g_c.edi = g_c.esi = g_c.ebx = kCloth, g_c.esp = kStack, g_c.eax = 0;
         CHECK(same(0x102280, springs, [] { CHECK(word(kCloth + 8) == 0 && !g_ram[kCloth + 0x19]); }));
@@ -234,24 +304,29 @@ void all_of_them() {
         g_c.eax = 0;
 
         const uint32_t planes = below(6);
-        set(kCloth + 0x150, kHolder), set(kHolder + 4, kPlanes), set(kHolder + 8, kPlanes + planes * 64);
+        set(kCloth + 0x150, round % 9 ? kHolder : 0u), set(kHolder + 4, kPlanes), set(kHolder + 8, kPlanes + planes * 64);
         for (uint32_t k = 0; k < planes; ++k) {
             const uint32_t at = kPlanes + k * 64;
             set(at, V{any(-1, 1), any(-1, 1), any(-1, 1)}), set(at + 12, any(-1, 3));
         }
-        set(kStack + 4, kCloth);
-        const bool someone_near = round & 1;
-        CHECK(same(0x114910, [&] { return against_planes(someone_near); }, [&] {
-            CHECK(word(kHolder + 8) == kPlanes);
-            g_c.eax = someone_near;
+        make_people(round);
+        const bool player = round & 1, other = round & 2;
+        g_c.fpcw = round & 4 ? 0x27F : 0x7F;  // (53 bits, as the game runs, and 24)
+        g_c.esp = kStack, set(kStack + 4, kCloth);
+        CHECK(same(0x114910, [&] { return against_people_and_planes(player, other); }, [&] {
+            CHECK(word(kCloth + 0x30) == 0);
+            looked_round(player, other);
+            g_c.eax = player || other, g_c.esp = kStack + 4;
         }));
-        g_c.eax = 0;
+        g_c.eax = 0, g_c.fpcw = 0x27F;
+        make_cloth(2 + below(7), 2 + below(9));  // (one without odd points)
 
         set(kCloth + 0x2C, kGreys);
         g_ram[kCloth + 0x1E9] = round >> 1 & 1;
         CHECK(same(0x4B800, normals, [] { CHECK(word(kCloth + 0x30) == 0); }));
     }
     CHECK(g_met > 100);  // (the triangles were in the way often enough to say something)
+    for (const uint32_t n : g_moved) CHECK(n >= 10);
 }
 
 // The console's frame rate: the lifted loops find the cloth as it was.
@@ -283,6 +358,6 @@ int main() {
     all_of_them();
     left_alone();
     if (failures) std::fprintf(stderr, "%d check(s) failed\n", failures);
-    else std::puts("cloth: springs, triangles, planes and normals as the game's own loops leave them");
+    else std::puts("cloth: springs, triangles, people, planes and normals as the game's own loops leave them");
     return failures != 0;
 }

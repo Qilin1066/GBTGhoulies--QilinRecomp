@@ -17,6 +17,7 @@
 #include <span>
 #include <sstream>
 #include <string>
+#include <vector>
 
 namespace qilin::platform {
 
@@ -61,6 +62,12 @@ inline PlaceRect centred(PlaceRect r, const PlaceRect& area) {
     r.w = std::max(1, int(r.w * fit)), r.h = std::max(1, int(r.h * fit));
     r.x = area.x + (area.w - r.w) / 2, r.y = area.y + (area.h - r.h) / 2;
     return r;
+}
+
+// ... with its title bar, `title` high, on it too.
+inline PlaceRect centred_below(PlaceRect r, const PlaceRect& area, int title) {
+    title = std::clamp(title, 0, area.h / 2);
+    return centred(r, {area.x, area.y + title, area.w, area.h - title});
 }
 
 // The area (of the screens' usable ones) a window is most on, or -1: none.
@@ -119,16 +126,21 @@ public:
         if (at == screens.end()) return -1;  // between two states: at the next look
         const auto settle = [&] {
             home_ = *at, away_on_ = 0;
+            others_.clear();
+            for (const Screen& s : screens)
+                if (s.id != on) others_.push_back(s.id);
             return -1;
         };
+        // Its own come back: of its name, and not another of the same model that was beside it all along.
+        const auto own = [&](const Screen& s) { return s.name == home_.name && std::ranges::find(others_, s.id) == others_.end(); };
         const auto there = [&](uint32_t id) { return std::ranges::find(screens, id, &Screen::id) != screens.end(); };
         // Never moved, or moved by the player: from a screen that is still there.
         if (!whole || !home_.id || on == home_.id || there(home_.id)) return settle();
         if (away_on_ && on != away_on_ && there(away_on_)) return settle();
         away_on_ = on;
         if (home_.name.empty()) return -1;
-        if (at->name == home_.name) return settle();  // back, and the window with it
-        const auto back = std::ranges::find(screens, home_.name, &Screen::name);
+        if (own(*at)) return settle();  // back, and the window with it
+        const auto back = std::ranges::find_if(screens, own);
         return back == screens.end() ? -1 : int(back - screens.begin());
     }
     bool away() const { return away_on_ != 0; }
@@ -136,6 +148,7 @@ public:
 
 private:
     Screen home_;
+    std::vector<uint32_t> others_;  // the screens beside it as the window was last there
     uint32_t away_on_ = 0;  // where the system put it meanwhile
 };
 

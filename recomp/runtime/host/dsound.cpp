@@ -126,6 +126,7 @@ struct Buffer {
     bool submix_played = false;
     int category = -1;       // XACT's, of the cue it plays (find_categories), or -1 while not known
     bool starving = false;   // a stream whose next packet is late (counted for the sound log)
+    std::unique_ptr<audio::Voice> before;  // a source as it stood before its routes changed (routes_change)
     float shown = 0.0f;      // how loud it was lately (sounds_heard)
     SoundOf of;              // ... and who makes it, by its sound bank (find_categories)
     bool logged = false;     // the sound log has it playing
@@ -159,6 +160,7 @@ struct DirectSound {
     uint8_t* mem = nullptr;  // guest RAM, for the mixer thread
     size_t mem_size = 0;
     audio::Bins bins;
+    audio::Endings endings;  // of voices cut off (let_go)
     audio::I3dl2Reverb reverb;
     // SetI3DL2Listener with DS3D_DEFERRED: applied at the next commit.
     std::optional<audio::I3dl2Params> pending_i3dl2;
@@ -168,6 +170,7 @@ struct DirectSound {
     audio::HeadphoneRoom room;
     audio::Finish finish;
     std::vector<float> speakers, stereo, eight;
+    uint32_t speakers_before = 0;  // the last block's
     // The speaker test (test_speakers): frames of it made, of how many.
     uint64_t test_at = 0, test_frames = 0;
     std::chrono::steady_clock::time_point test_started;
@@ -176,6 +179,8 @@ struct DirectSound {
     float volume = 1.0f;                                 // the settings' volume (0-2), on what goes to the device
     uint64_t starved = 0;                                // times a stream had to wait for its next packet
     float peak = 0;                                      // the mix's loudest sample since the sound log last looked
+    bool unheard = false;                                // a cutscene runs fast: mixed, and nothing of it played
+    uint32_t comes_back = 0;                             // frames left of the sound's way back after one
     bool paused = false;                                 // the settings menu is up: nothing mixed, the clock stopped
     std::chrono::steady_clock::time_point paused_at;
     std::condition_variable wake;
@@ -185,6 +190,9 @@ struct DirectSound {
             wake.notify_all();
             mixer.join();
         }
+        // (What is queued plays while the rest of the run is put away: the
+        // window closed in play, it ended in a click.)
+        if (out) out->settle();
         if (wav && !wav->close()) std::fprintf(stderr, "qilin: %s: %s\n", dump_path.c_str(), wav->error().c_str());
         wav.reset();
         if (heard && !heard->close()) std::fprintf(stderr, "qilin: %s: %s\n", heard_path.c_str(), heard->error().c_str());
@@ -396,7 +404,10 @@ void finish_options(DirectSound& d) {
 }
 
 // A block for the speakers (2, 4 or 6 of them), with the player's options on it, to the device.
+constexpr uint32_t kComesBack = audio::kOutputRate / 10;
 void play_out(DirectSound& d, std::vector<float>& block, uint32_t speakers, uint32_t n) {
+    for (uint32_t i = 0; i < n && d.comes_back; ++i, --d.comes_back)
+        for (uint32_t k = 0; k < speakers; ++k) block[size_t(i) * speakers + k] *= 1.0f - float(d.comes_back) / float(kComesBack);
     d.finish.process(block.data(), speakers, n);
     if (!d.out) {
         if (!d.heard->write(block.data(), n)) {
@@ -418,15 +429,42 @@ void play_out(DirectSound& d, std::vector<float>& block, uint32_t speakers, uint
 }
 // The speakers a block is made for: 7.1 is 5.1 as far as play_out.
 uint32_t speakers_of(const DirectSound& d) { return d.out ? std::min(d.out->channels(), 6u) : d.heard ? d.heard_channels : 2; }
+// ... and a movie's bins: in mono it's the front pair that plays, whatever is
+// there, so it's as on two speakers. All six of Bink's added up there: the left
+// 4.6 dB louder than the right on 5.1, and all of it 6 dB up on four speakers.
+uint32_t movie_speakers(const DirectSound& d) { return d.options.mono ? 2 : speakers_of(d); }
 
-// A voice into the bins; a movie's into those the speakers have use for.
-void mix_voice(DirectSound& d, Buffer& b, uint32_t n, uint32_t speakers) {
+// mix() with the voice's bins as they are; a movie's, those the speakers have use for.
+template <class Mix>
+void with_bins(Buffer& b, uint32_t speakers, const Mix& mix) {
     std::vector<audio::MixBinVolume>& bins = b.voice.mix_bins;
-    if (speakers == 6 || b.stream || b.flags != 0xA0 || b.voice.format().channels != 2 || bins.size() != 6)
-        return b.voice.mix(d.mem, d.mem_size, d.bins, n);
+    if (speakers == 6 || b.stream || b.flags != 0xA0 || b.voice.format().channels != 2 || bins.size() != 6) return mix();
     const std::vector<audio::MixBinVolume> all = std::exchange(bins, audio::movie_bins(bins, speakers));
-    b.voice.mix(d.mem, d.mem_size, d.bins, n);
+    mix();
     bins = all;
+}
+
+// The voice is about to be cut off (stopped without an envelope, flushed, let
+// go of, paused): its next 5 ms, brought down to silence, are kept to be mixed,
+// so that it doesn't end in a click. The original tells the voice to be off
+// (0x1CD122) or to be released with a release of no length (0x1CC34C) and
+// leaves it at that: so do we with frame_rate = original. (The lock held, the
+// mix up to now.)
+void let_go(Buffer& b) {
+    DirectSound& d = ds();
+    if (d.options.console || !b.voice.sounding()) return;
+    if (const auto to = d.buffers.find(b.output); b.output && to != d.buffers.end()) return d.endings.add(b.voice, d.mem, d.mem_size, &to->second->voice);
+    with_bins(b, movie_speakers(d), [&] { d.endings.add(b.voice, d.mem, d.mem_size); });
+}
+
+// The bins or the 3D processing of a source (a submix) may be about to change
+// while a sound plays into it: XACT gives a sound its place some time after
+// it began, with a camera's cut or a scene's start. How the source stood is
+// kept, so that the next block goes from the one to the other over 32 frames:
+// the new bins had their full gains and the head-related filter its place in
+// one sample. (The lock held.)
+void routes_change(Buffer& b) {
+    if (!ds().options.console && !b.before && b.voice.resounding()) b.before = std::make_unique<audio::Voice>(b.voice);
 }
 
 // One block of the mix: every voice into the bins (submixes' sources
@@ -454,7 +492,11 @@ void mix_block(DirectSound& d, uint32_t n) {
         if (b->output) b->voice.mix(d.mem, d.mem_size, d.bins, n, &d.buffers.at(b->output)->voice);
     const uint32_t speakers = speakers_of(d);
     for (auto& [addr, b] : d.buffers)
-        if (!b->output) mix_voice(d, *b, n, speakers);
+        if (!b->output) {
+            if (const auto before = std::exchange(b->before, nullptr); before && !b->voice.same_routes(*before)) b->voice.mix_changed(*before, d.bins, n);
+            else with_bins(*b, movie_speakers(d), [&] { b->voice.mix(d.mem, d.mem_size, d.bins, n); });
+        }
+    d.endings.mix(d.bins);
     for (uint32_t used = d.bins.used; used; used &= used - 1)
         audio::saturate(d.bins, uint32_t(std::countr_zero(used)), 1);  // the voice processor's 24-bit mix buffer (zeros stay as they are)
     d.reverb.process(d.bins);
@@ -515,9 +557,11 @@ void mix_block(DirectSound& d, uint32_t n) {
             o[0] = fl[i], o[1] = fr[i], o[2] = fc[i], o[3] = lfe[i], o[4] = bl[i], o[5] = br[i];
         }
     }
+    // (Another device's speakers: this layout's limiter has held its last frames since it was last used.)
+    if (const uint32_t before = std::exchange(d.speakers_before, speakers); before && before != speakers) d.finish.cut(speakers < 6 ? audio::Limiter::kLookahead : 0);
     std::vector<float>& played = speakers > 2 ? d.speakers : d.stereo;
     for (float x : played) d.peak = std::max(d.peak, std::fabs(x));
-    if (d.out || d.heard) play_out(d, played, speakers, n);
+    if ((d.out || d.heard) && !d.unheard) play_out(d, played, speakers, n);
 }
 
 // The speaker test, while the sound is paused: a tone of 0.4 s from each
@@ -645,7 +689,7 @@ void catch_up_locked() {
     if (!d.object) return;
     skip_sleep_locked();
     const uint64_t target = audio_now() & ~uint64_t(31);
-    if (d.out && target > d.mixed) d.out->prepare_catch_up(target - d.mixed);
+    if (d.out && !d.unheard && target > d.mixed) d.out->prepare_catch_up(target - d.mixed);
     while (d.mixed < target) {
         const uint32_t n = uint32_t(std::min<uint64_t>(target - d.mixed, 256));
         mix_block(d, n);
@@ -699,7 +743,7 @@ void mixer_thread() {
     Lock l(d.m);
     while (!d.quit) {
         catch_up_locked();
-        if (d.paused && d.out) d.out->look_after();  // (nothing's mixed meanwhile)
+        if ((d.paused || d.unheard) && d.out) d.out->look_after();  // (nothing's mixed meanwhile)
         test_block(d);
         d.wake.wait_for(l, std::chrono::milliseconds(4));
     }
@@ -920,6 +964,7 @@ void buffer_release(rt::Context& c) {
             if (other->refs == 0 && other->stream && !other->voice.playing()) other->output = 0;
             else unmodelled("IDirectSoundBuffer_Release", "releasing a submix buffer other buffers still feed");
         }
+        let_go(b);
         if (b.own) ds().spare_memory.emplace(b.own_bytes, b.own);
         log_end(a, b, "let go of");
         ds().buffers.erase(a);
@@ -947,6 +992,7 @@ void set_buffer_data(rt::Context& c) {
     catch_up(c);
     Buffer& b = buffer(c, arg(c, 0), "IDirectSoundBuffer_SetBufferData");
     if (b.voice.submix()) unmodelled("IDirectSoundBuffer_SetBufferData", "sample data for a submix buffer");
+    let_go(b);
     b.voice.stop();
     log_end(arg(c, 0), b, "given other data");
     notify_moved(b);
@@ -1017,6 +1063,7 @@ BUFFER_SETTER(set_pitch, 8, b.voice.pitch = int32_t(arg(c, 1)))
 BUFFER_SETTER(set_headroom, 8, b.voice.headroom = std::clamp(int32_t(arg(c, 1)), 0, 10000))
 BUFFER_SETTER(set_mix_bins, 8, {
     const uint32_t bins = arg(c, 1);
+    routes_change(b);
     b.voice.mix_bins = read_mix_bins(c, bins);
     b.voice.mix_bins_explicit = bins != 0;
 })
@@ -1052,6 +1099,7 @@ BUFFER_SETTER(set_filter, 8, {
     b.voice.set_filter(f);
 })
 BUFFER_SETTER(use_3d_voice_data, 8, {
+    routes_change(b);
     b.use_3d = arg(c, 1) != 0;
     apply_3d(b);
 })
@@ -1064,7 +1112,7 @@ BUFFER_SETTER(set_current_position, 8, {
 BUFFER_SETTER(stop, 4, {
     b.synchronized_loop.reset();
     if (b.voice.submix()) b.submix_played = false;
-    else b.voice.stop();
+    else let_go(b), b.voice.stop();
     log_end(arg(c, 0), b, "stopped");
     notify_moved(b);
 })
@@ -1130,6 +1178,7 @@ void set_3d_voice_data(rt::Context& c) {
     }
     if (hrtf) {
         audio::Voice3d& v = b.voice.three_d;
+        if (!v.hrtf || !v.active) routes_change(b);
         std::memcpy(v.taps, taps, sizeof taps);
         v.itd = itd;
         v.hrtf = true;
@@ -1255,9 +1304,11 @@ void stop_ex(rt::Context& c) {
     } else if (flags & 2) {
         if (b.voice.playing()) b.voice.play(false);  // leave the loop, finish the region
     } else if (flags & 1) {
+        if (!b.voice.enveloped()) let_go(b);
         b.voice.release();  // the envelope's release, then it stops
         if (!b.voice.playing()) log_end(arg(c, 0), b, "stopped (no envelope)");
     } else {
+        let_go(b);
         b.voice.stop();
         log_end(arg(c, 0), b, "stopped");
     }
@@ -1499,6 +1550,7 @@ void stream_process(rt::Context& c) {
     // A valid new packet cuts off a pending release and starts the new sound.
     if (b.flush_after_release) {
         b.flush_after_release = false;
+        let_go(b);
         for (const audio::Voice::Done& done : b.voice.flush()) d.completions.push_back({arg(c, 0), done.id, done.bytes, kPacketFlushed});
         log_end(arg(c, 0), b, "cut off by the next");
     }
@@ -1542,6 +1594,7 @@ void stream_discontinuity(rt::Context& c) {
 // of it played (the lock held; the caller delivers after).
 void flush_stream(uint32_t a, Buffer& b) {
     b.flush_after_release = b.hold_after_release = b.held = false;
+    let_go(b);
     for (const audio::Voice::Done& done : b.voice.flush()) ds().completions.push_back({a, done.id, done.bytes, kPacketFlushed});
     log_end(a, b, "flushed");
 }
@@ -1576,6 +1629,7 @@ void stream_flush_ex(rt::Context& c) {
         if (flags & ~7u) unmodelled(fn, strf("flags %#x", flags));
         Buffer& b = stream(c, a, fn);
         if ((flags & 6) && b.voice.playing()) {
+            if (!b.voice.enveloped()) let_go(b);
             b.voice.release();
             if (flags & 4) b.hold_after_release = true;
             else b.flush_after_release = true;
@@ -1613,8 +1667,15 @@ void stream_pause(rt::Context& c) {
     if (how > 3) unmodelled(fn, strf("pause mode %u", how));
     b.resume_on_start = false;
     b.synch_paused = how == 2;
-    if (how == 3 && !b.voice.playing()) b.resume_on_start = true;
-    else b.voice.pause(how == 1 || how == 2);
+    if (how == 3 && !b.voice.playing()) {
+        b.resume_on_start = true;
+    } else {
+        // (The room's music stands still for a ditty: out and in again without a step.)
+        const bool pause = how == 1 || how == 2;
+        if (pause) let_go(b);
+        else if (b.voice.paused() && !ds().options.console) b.voice.come_in();
+        b.voice.pause(pause);
+    }
     ret(c, kDsOk, 8);
 }
 
@@ -1837,6 +1898,7 @@ void test_speakers() {
     DirectSound& d = ds();
     if (!d.paused || !d.out || !d.mixer.joinable()) return;
     d.out->prime();
+    d.finish.cut();  // (the game's last frames aren't the test's first)
     d.test_started = host::clock::now();
     d.test_at = 0;
     d.test_frames = uint64_t(std::min(speakers_of(d), 5u)) * (audio::kOutputRate * 3 / 5);
@@ -1893,8 +1955,30 @@ void pause_audio(bool paused) {
             d.test_at = d.test_frames;
             if (d.out) d.out->settle();
         }
+        if (std::exchange(d.test_frames, 0)) d.test_at = 0, d.finish.cut();  // (nor the test's last the game's)
         if (d.out) d.out->prime();
     }
+}
+
+// A cutscene runs fast (fast_scene.cpp): the clock runs ahead of the speakers,
+// so what is mixed isn't played. The sounds go on and end as they would; after
+// it the speakers have what the scene has by then, brought up over a tenth of
+// a second.
+void unheard_audio(bool on) {
+    Lock lock_(ds().m);
+    DirectSound& d = ds();
+    if (on == d.unheard || !d.object) return;
+    if (!d.paused) catch_up_locked();
+    d.unheard = on;
+    if (!on) d.comes_back = kComesBack, d.finish.cut();
+    if (d.out && on) d.out->settle();
+    else if (d.out && !d.paused) d.out->prime();
+}
+
+// A film that has sound plays: Bink's buffer.
+bool film_heard() {
+    Lock lock_(ds().m);
+    return std::ranges::any_of(ds().buffers, [](const auto& b) { return !b.second->stream && b.second->flags == 0xA0 && b.second->voice.playing(); });
 }
 
 // (Under the mixer's lock: a block is mixed whole for one layout.)

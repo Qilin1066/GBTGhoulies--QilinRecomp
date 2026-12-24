@@ -302,6 +302,21 @@ void shoulder(Canvas& c, float y0, float y1, const std::string& words, uint32_t 
 
 }  // namespace
 
+// (SDL has a type for each since 3.4; the vendor and product numbers are its own list's.)
+bool steam_pad(SDL_Gamepad* pad) {
+#if SDL_VERSION_ATLEAST(3, 4, 0)
+    if (SDL_GetGamepadType(pad) == SDL_GAMEPAD_TYPE_STEAM) return true;
+#endif
+    const uint32_t product = SDL_GetGamepadProduct(pad);  // (0x11ff is Steam Input's, which has the Xbox's names)
+    return SDL_GetGamepadVendor(pad) == 0x28de && (product == 0x1205 || (product >= 0x1302 && product <= 0x1305));
+}
+bool gamecube_pad(SDL_Gamepad* pad) {
+#if SDL_VERSION_ATLEAST(3, 4, 0)
+    if (SDL_GetGamepadType(pad) == SDL_GAMEPAD_TYPE_GAMECUBE) return true;
+#endif
+    return SDL_GetGamepadVendor(pad) == 0x057e && (SDL_GetGamepadProduct(pad) == 0x0337 || SDL_GetGamepadProduct(pad) == 0x2073);
+}
+
 PadNames pad_names(SDL_Gamepad* pad) {
     PadNames n;
     if (!pad) return n;
@@ -310,10 +325,12 @@ PadNames pad_names(SDL_Gamepad* pad) {
     // (A Joy-Con by itself is held sideways: its shoulder buttons are SL and SR.)
     const bool half = type == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT || type == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT;
     const bool nintendo = half || type == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO || type == SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR;
-    n.xbox = !sony && !nintendo;
-    if (sony) n.shoulders = {"R1", "L1", "L2", "R2"}, n.sticks = {"L3", "R3"};
+    const bool valve = steam_pad(pad), cube = gamecube_pad(pad);
+    n.xbox = !sony && !nintendo && !valve && !cube;
+    if (sony || valve) n.shoulders = {"R1", "L1", "L2", "R2"}, n.sticks = {"L3", "R3"};
     else if (half) n.shoulders = {"SR", "SL", "ZL", "ZR"};
     else if (nintendo) n.shoulders = {"R", "L", "ZL", "ZR"};
+    else if (cube) n.shoulders = {"Z", "LB", "L", "R"};
     static constexpr SDL_GamepadButton kFaces[] = {SDL_GAMEPAD_BUTTON_SOUTH, SDL_GAMEPAD_BUTTON_EAST, SDL_GAMEPAD_BUTTON_WEST, SDL_GAMEPAD_BUTTON_NORTH};
     for (size_t k = 0; k < 4; ++k) switch (SDL_GetGamepadButtonLabel(pad, kFaces[k])) {
             case SDL_GAMEPAD_BUTTON_LABEL_A: n.faces[k] = 'A'; break;

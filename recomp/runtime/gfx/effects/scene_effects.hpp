@@ -34,7 +34,7 @@ public:
     void destroy();
 
     // What an effect's images are made for. The caller has the device idle
-    // when they must be made (again), or dropped.
+    // when they must be made (again), or dropped; where making them throws, it drops them.
     bool needs_occlusion_images(const Frame& f) const;
     bool needs_glow_images(const View& v, float shape) const;
     void make_occlusion_images(const Frame& f);
@@ -65,7 +65,7 @@ private:
         float area[4], lens[4], depths[4], own[4];
     };
     enum Pass : uint32_t { Depth, Occlusion, Blur, Shade, Bright, Down, Up, Glow, kPasses };
-    Image make(VkFormat format, uint32_t w, uint32_t h);
+    void make(Image& im, VkFormat format, uint32_t w, uint32_t h);
     void drop(Image& im);
     VkPipeline pipeline(Pass p);
     void to(VkCommandBuffer cmd, Image& im, VkImageLayout layout);

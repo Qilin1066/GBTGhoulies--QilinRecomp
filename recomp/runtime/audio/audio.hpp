@@ -77,9 +77,10 @@ float hrtf_tap(uint8_t t);
 // The amplitude envelope (DSENVELOPEDESC with DSEG_AMPLITUDE): delay,
 // attack, hold, decay and release in units of 512 frames (the APU's
 // envelope counter: 16 ticks of its 1500 Hz clock), sustain as 0-255. The
-// attack rises linearly, the decay falls exponentially to the sustain
-// level, the release linearly from where it is to silence. mode is where a
-// voice starts it: 0 off, 1 the delay, 2 the attack, 3 the hold.
+// attack rises linearly; the decay falls exponentially to the sustain level,
+// the release from where it is to silence, both as measured on a retail
+// console (Voice::envelope_step). mode is where a voice starts it: 0 off, 1
+// the delay, 2 the attack, 3 the hold.
 struct Envelope {
     uint32_t mode = 0, delay = 0, attack = 0, hold = 0, decay = 0, release = 0, sustain = 255;
 };
@@ -193,6 +194,15 @@ public:
     // submix's input, channel for channel, at its volume: its own bins
     // carry its effect sends (the reverb), the submix its dry signal.
     void mix(const uint8_t* mem, size_t mem_size, Bins& out, uint32_t frames, Voice* submix = nullptr);
+    // A submix with sound in it whose routes are others from this block on (a
+    // sound given a place: five speakers' bins become seven of a 3D voice,
+    // through its head-related filter). `was` is the submix as it stood: that
+    // goes out as this one comes in, over the first 32 frames.
+    void mix_changed(Voice& was, Bins& out, uint32_t frames);
+    // Whether both play into the same bins, both through the head-related filter or neither.
+    bool same_routes(const Voice& other) const;
+    // A submix with something still in it or its filters.
+    bool resounding() const { return submix_ && rest_ < kHrtfReach; }
 
     // Submixing (DirectSound's DSBCAPS_MIXIN): a submix voice has no sample
     // data; other voices mix into its input, one float per channel and
@@ -203,7 +213,8 @@ public:
     // sound on the console.
     void make_submix(uint32_t channels);
     bool submix() const { return submix_; }
-    void clear_input(uint32_t frames) { input_.assign(size_t(frames) * format_.channels, 0.0f); }
+    // ... but for what endings left for it (Endings).
+    void clear_input(uint32_t frames);
     // Mixes `frames` frames of this voice into a submix voice's input: channel
     // k into the submix's channel k (a mono submix takes the sum), at this
     // voice's volume.
@@ -228,6 +239,12 @@ public:
     void discontinuity() { discontinuity_ = true; }
     void pause(bool paused) { paused_ = paused; }
     bool paused() const { return paused_; }
+    // Something of it was in the last block: cut off now, it ends in a step.
+    bool sounding() const { return playing_ && !submix_ && !fresh_ && !paused_ && !starved(); }
+    // Whether release() has an envelope to play out, or stops it at once.
+    bool enveloped() const { return stage_ != Stage::Off; }
+    // Going on after a pause: in from silence, as at a start.
+    void come_in() { fresh_ = true; }
     bool starved() const { return stream_ && playing_ && packets_.empty(); }
     size_t packets_queued() const { return packets_.size(); }
 
@@ -240,6 +257,7 @@ private:
     bool process(const uint8_t* mem, size_t mem_size, uint32_t frames);
     void filter_source(const uint8_t* mem, size_t mem_size, uint32_t frames, bool hrtf3d);  // its parts
     void head_filter(uint32_t frames);
+    void keep_past(uint32_t frames);
     bool settle_filters(uint32_t frames, uint32_t ch);
     void feed(Voice* submix, uint32_t frames);  // the processed signal into a submix's input
     float envelope_step();  // the envelope's level for one frame, advancing it
@@ -251,7 +269,13 @@ private:
     Envelope eg_;
     enum class Stage : uint8_t { Off, Delay, Attack, Hold, Decay, Sustain, Release } stage_ = Stage::Off;
     uint64_t stage_frames_ = 0;  // frames into the stage
-    float level_ = 1.0f, release_from_ = 1.0f;
+    uint64_t release_frames() const { return eg_.release * (kEnvelopeUnit - 32); }  // 15/16 of its time: it's silent by then
+    float release_level(uint64_t block) const;
+    float level_ = 1.0f;
+    // The release: the level it began at and the one held first (in 2048ths),
+    // and where the gain goes from and to over these 32 frames.
+    uint32_t release_start_ = 0;
+    float release_from_ = 1.0f, release_to_ = 1.0f;
     Filter filter_;
     Svf dls2_[2], peq_[2];          // per channel
     // Frequency conversion is pure and expensive; retain it while FC is
@@ -288,7 +312,8 @@ private:
     std::vector<float> scratch_;     // process(): channel rows
     // A 3D voice's filter reaches 31 taps back, past a delay of up to 63 frames.
     static constexpr uint32_t kHrtfReach = 31 + 63;
-    std::vector<float> hrtf_history_;  // the last kHrtfReach - 1 frames of a 3D voice's signal, for its filter
+    std::vector<float> hrtf_history_;  // the last kHrtfReach - 1 frames of a 3D voice's signal, for its filter (and of a mono submix's: keep_past)
+    bool past_kept_ = false;           // the filter comes on with that history (mix_changed), not with silence before it
     // The filter last applied (none: not live), and while it fades from the
     // one before (hrtf_faded_ of kGainRampFrames), that one, its delay in it.
     bool hrtf_live_ = false;
@@ -334,6 +359,8 @@ private:
     bool playing_ = false, looping_ = false;
     bool submix_ = false;
     std::vector<float> input_;
+    friend class Endings;
+    std::vector<float> ending_;  // what voices cut off have yet to play into it, from the next block on
     // The ADPCM block last decoded, per channel.
     uint64_t cached_block_ = UINT64_MAX;
     std::array<std::array<int16_t, 64>, 2> block_{};
@@ -352,6 +379,24 @@ private:
     std::vector<Done> completed_;
     void render_stream(const uint8_t* mem, size_t mem_size, float* out, uint32_t dst, const float to[2][2], uint32_t frames);
     void retire_played();
+};
+
+// The last of voices that are cut off. Stopped in the middle of its wave, a
+// voice without an envelope ended in a step, a click as high as the wave stood
+// there (0.16 of full scale where a message cuts a ditty off). What it would
+// have played in the next 5 ms is worked out as it is stopped, while its data
+// is still there, brought down to silence, and mixed into the blocks after.
+class Endings {
+public:
+    static constexpr uint32_t kFrames = 240;
+    // `v` is about to stop: with a submix it feeds, into that one's input too, as Voice::mix.
+    void add(const Voice& v, const uint8_t* mem, size_t mem_size, Voice* submix = nullptr);
+    // The next block's part of them, into its bins.
+    void mix(Bins& out);
+
+private:
+    Bins rest_, last_;
+    uint32_t at_ = kFrames;  // how much of rest_ has been mixed
 };
 
 // The I3DL2 environmental reverb (the APU's DSP runs it from the game's
@@ -425,11 +470,11 @@ void saturate(Bins& bins, uint32_t first_bin, uint32_t count);
 // With more channels than two (Finish) one gain holds them all.
 class Limiter {
 public:
+    static constexpr uint32_t kLookahead = 72;  // 1.5 ms
     explicit Limiter(uint32_t channels = 2) : channels_(channels), delay_(size_t(channels) * kLookahead, 0.0f) {}
     void process(float* io, uint32_t frames);  // interleaved, in place
 
 private:
-    static constexpr uint32_t kLookahead = 72;  // 1.5 ms
     uint32_t channels_;
     std::vector<float> delay_;
     std::vector<float> need_ = std::vector<float>(kLookahead, 1.0f);  // the gain each delayed frame needs
@@ -448,10 +493,10 @@ private:
 // scale, before its level was known.
 class NightMode {
 public:
+    static constexpr uint32_t kHop = 32, kWait = 2 * kHop;
     void process(float* io, uint32_t channels, uint32_t frames);  // interleaved, in place
 
 private:
-    static constexpr uint32_t kHop = 32, kWait = 2 * kHop;
     std::vector<float> waiting_;  // kWait frames, interleaved
     uint32_t wait_at_ = 0;
     float peak_ = 0, level_ = 0;
@@ -495,10 +540,18 @@ public:
     // The volume and balance move to new ones over 10 ms: set at once they
     // were a click, a crackle as the slider was dragged.
     void process(float* io, uint32_t channels, uint32_t frames);
+    // The next frames don't go on from the last ones (they weren't played for a
+    // while, or are another sound), the first `late` of them still being of before.
+    void cut(uint32_t late = 0) { cut_ = true, late_ = late > late_ ? late : late_; }
 
 private:
-    static constexpr uint32_t kRamp = 480;
+    static constexpr uint32_t kRamp = 480, kFade = 240;
     FinishOptions want_;
+    // What a delay on the way (night mode's, a limiter's) still holds after a cut,
+    // or its zeros as it is put in, isn't heard, and the sound comes in from
+    // silence behind it: the queue's own way in (AudioOut::prime) begins too early for that.
+    bool cut_ = false;
+    uint32_t late_ = 0, hush_ = 0;  // hush_: frames of it left, kFade of them the way in
     bool first_ = true;
     float side_from_[2] = {1, 1}, side_to_[2] = {1, 1};  // the gain of the left and right sides
     uint32_t ramp_ = 0;        // frames of it left

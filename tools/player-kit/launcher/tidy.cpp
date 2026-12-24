@@ -3,9 +3,11 @@
 
 #include <algorithm>
 #include <cctype>
+#include <optional>
 #include <set>
 #include <system_error>
 
+#include "extras.hpp"
 #include "kit_text.hpp"
 #include "platform.hpp"
 
@@ -105,9 +107,44 @@ void remove_file(const fs::path& top, const fs::path& p, Tidied& out) {
     else if (ec) out.problems.push_back(show(p) + ": " + ec.message());
 }
 
-// Removes what files.txt doesn't name under top\<folder>, then the folders
-// left empty.
-void keep_listed(const fs::path& top, const fs::path& folder, const std::set<std::string>& listed, Tidied& out) {
+// The files this release holds (kit\files.txt), by key(). A list that doesn't
+// name the files the launcher is reading from is the wrong one (or damaged):
+// then none, and nothing is removed. Paths are the download's (macOS: the
+// app's), so the kit is Contents/Resources/kit there; LICENSES is beside the kit.
+std::set<std::string> release_files(const Kit& kit) {
+    std::set<std::string> listed;
+    const auto text = read_file(kit.kit / "files.txt");
+    if (!text) return listed;
+    std::string_view rest = *text;
+    if (rest.starts_with("\xEF\xBB\xBF")) rest.remove_prefix(3);
+    while (!rest.empty()) {
+        const size_t end = std::min(rest.find('\n'), rest.size());
+        auto line = rest.substr(0, end);
+        rest.remove_prefix(end < rest.size() ? end + 1 : end);
+        if (line.ends_with('\r')) line.remove_suffix(1);
+        if (line.empty()) continue;
+        const auto path = from_utf8(line);
+        if (line.contains('\0') || path.empty() || path.has_root_path() ||
+            std::ranges::any_of(path, [](const fs::path& part) { return part == ".."; }))
+            return {};
+        listed.insert(key(path.lexically_normal()));
+    }
+    const fs::path kit_rel = kit.kit.lexically_relative(kit.top);
+    for (const fs::path& needed : {fs::path("game.txt"), fs::path("files.txt"), from_utf8("qilin" + std::string(executable_suffix()))})
+        if (!listed.contains(key(kit_rel / needed))) return {};
+    return listed;
+}
+
+// A disc the player keeps in a folder of the release's.
+std::optional<std::vector<fs::path>> kept_discs(const std::vector<Kit>& kits, const fs::path& folder, const std::set<std::string>& listed) {
+    const fs::path& top = kits.front().top;
+    return discs_kept_in(kits, folder, [&](const fs::path& path) { return listed.contains(key(path.lexically_relative(top))); });
+}
+
+// Removes what files.txt doesn't name under top\<folder> and isn't part of the
+// player's discs, then the folders left empty.
+void keep_listed(const std::vector<Kit>& kits, const fs::path& folder, const std::set<std::string>& listed, Tidied& out) {
+    const fs::path& top = kits.front().top;
     std::error_code ec;
     if (!cleanup_path(top, folder) || !fs::is_directory(fs::symlink_status(long_path(folder), ec))) return;
     std::vector<fs::path> files, folders;
@@ -128,11 +165,17 @@ void keep_listed(const fs::path& top, const fs::path& folder, const std::set<std
         if (fs::is_directory(st)) folders.push_back(path);
         else if (fs::is_regular_file(st) && !listed.contains(key(path.lexically_relative(top)))) files.push_back(path);
     }
-    for (const fs::path& f : files) remove_file(top, f, out);
+    // (With nothing to remove, a disc there needn't be looked for.)
+    const auto discs = files.empty() ? std::optional(std::vector<fs::path>{}) : kept_discs(kits, folder, listed);
+    if (!discs) return;  // which disc is in use can't be read: at the next start
+    const auto of_a_disc = [&discs](const fs::path& p) { return std::ranges::any_of(*discs, [&p](const fs::path& disc) { return part_of_disc(p, disc); }); };
+    for (const fs::path& f : files)
+        if (!of_a_disc(f)) remove_file(top, f, out);
     // Deepest first, so a folder emptied by its children goes too.
     std::ranges::sort(folders, [](const fs::path& a, const fs::path& b) { return a.native().size() > b.native().size(); });
     for (const fs::path& d : folders) {
         std::error_code e;
+        if (of_a_disc(d / "any")) continue;  // an extracted disc's own empty folder
         if (cleanup_path(top, d) && fs::is_empty(long_path(d), e) && !e && fs::remove(long_path(d), e)) out.removed.push_back(d);
     }
 }
@@ -142,6 +185,13 @@ void tidy_game(const Kit& kit, const std::set<std::string>& listed, Tidied& out)
 
 }  // namespace
 
+std::string disc_in_kit(const Kit& kit) {
+    const auto discs = kept_discs({kit}, kit.kit, release_files(kit));
+    if (!discs) return "It can't be read which disc a game uses: try again in a moment.";
+    if (discs->empty()) return {};
+    return "Your " + kit.input_noun + " " + show(discs->front()) + " is inside " + show(kit.kit) + ", which an update replaces: move it somewhere else first.";
+}
+
 Tidied tidy_folder(const Kit& kit) { return tidy_folder(std::vector<Kit>{kit}); }
 
 Tidied tidy_folder(const std::vector<Kit>& kits) {
@@ -149,39 +199,11 @@ Tidied tidy_folder(const std::vector<Kit>& kits) {
     if (kits.empty()) return out;
     const Kit& kit = kits.front();  // the download's folder and kit, the same for every game
 
-    // kit\ and LICENSES\: exactly what this release holds.
-    std::set<std::string> listed;
-    if (const auto text = read_file(kit.kit / "files.txt")) {
-        bool valid = true;
-        std::string_view rest = *text;
-        if (rest.starts_with("\xEF\xBB\xBF")) rest.remove_prefix(3);
-        while (!rest.empty()) {
-            const size_t end = std::min(rest.find('\n'), rest.size());
-            auto line = rest.substr(0, end);
-            rest.remove_prefix(end < rest.size() ? end + 1 : end);
-            if (line.ends_with('\r')) line.remove_suffix(1);
-            if (line.empty()) continue;
-            const auto path = from_utf8(line);
-            if (line.contains('\0') || path.empty() || path.has_root_path() ||
-                std::ranges::any_of(path, [](const fs::path& part) { return part == ".."; })) {
-                valid = false;
-                break;
-            }
-            listed.insert(key(path.lexically_normal()));
-        }
-        // A list that doesn't name the files the launcher is reading from is
-        // the wrong one (or damaged): then nothing is removed. Paths are the
-        // download's (macOS: the app's), so the kit is Contents/Resources/kit
-        // there; LICENSES is beside the kit.
-        const fs::path kit_rel = kit.kit.lexically_relative(kit.top);
-        if (valid && listed.contains(key(kit_rel / "game.txt")) && listed.contains(key(kit_rel / "files.txt")) &&
-            listed.contains(key(kit_rel / from_utf8("qilin" + std::string(executable_suffix()))))) {
-            keep_listed(kit.top, kit.kit, listed, out);
-            keep_listed(kit.top, kit.kit.parent_path() / "LICENSES", listed, out);
-        } else {
-            listed.clear();
-        }
-    }
+    // kit\ and LICENSES\: exactly what this release holds, and a disc the player put there.
+    const std::set<std::string> listed = release_files(kit);
+    if (!listed.empty())
+        for (const fs::path& folder : {kit.kit, kit.kit.parent_path() / "LICENSES"})
+            keep_listed(kits, folder, listed, out);
 
     // Then each game's own.
     for (const Kit& game : kits) tidy_game(game, listed, out);

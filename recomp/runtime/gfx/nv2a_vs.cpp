@@ -21,6 +21,8 @@ using spv::Id;
 namespace op = spv::op;
 namespace glsl = spv::glsl;
 
+constexpr float kRccMost = 1.884467e+19f;  // RCC's largest result
+
 struct Vs {
     Builder b{spv::Stage::Vertex};
     Id f = b.t_float(), v4 = b.t_vec(4), i32 = b.t_int(), boolean = b.t_bool();
@@ -164,7 +166,15 @@ struct Vs {
         // scale, all times w, so the rasteriser divides them back.
         const Id pos = temps[12];
         const Id screen = b.uniform_vec4(block, b.c_int(kVsScreen));
-        const Id pw = w(pos);
+        // Where w is 0 (a corner exactly level with the camera) the program's
+        // RCC has multiplied by its largest number, not by 1 / w: w is the
+        // number that undoes that, or x, y and z were lost with it (0 0 0 0,
+        // which a GPU draws at the middle of the screen: for a frame, a spike
+        // from there to the rest of the thing).
+        const Id least = b.c_float(1 / kRccMost), over = reciprocal(w(pos));
+        const Id level = b.op(op::FOrdLessThan, boolean, {b.ext(glsl::FAbs, f, {w(pos)}), least});
+        const Id side = b.op(op::Select, f, {b.op(op::FOrdGreaterThan, boolean, {over, b.c_float(0)}), least, b.c_float(-1 / kRccMost)});
+        const Id pw = b.op(op::Select, f, {level, side, w(pos)});
         auto axis = [&](Id v, uint32_t k, bool centred) {
             Id t = b.op(op::FMul, f, {v, b.extract(f, screen, k)});
             if (centred) t = b.op(op::FSub, f, {t, b.c_float(1)});
@@ -209,8 +219,8 @@ struct Vs {
             case vsh::Ilu::Rcc: {
                 // The reciprocal, its magnitude clamped to [5.42101e-20, 1.884467e+19].
                 const Id r = reciprocal(s);
-                const Id pos = b.ext(glsl::FClamp, f, {r, b.c_float(5.42101e-20f), b.c_float(1.884467e+19f)});
-                const Id neg = b.ext(glsl::FClamp, f, {r, b.c_float(-1.884467e+19f), b.c_float(-5.42101e-20f)});
+                const Id pos = b.ext(glsl::FClamp, f, {r, b.c_float(5.42101e-20f), b.c_float(kRccMost)});
+                const Id neg = b.ext(glsl::FClamp, f, {r, b.c_float(-kRccMost), b.c_float(-5.42101e-20f)});
                 return b.splat(b.op(op::Select, f, {b.op(op::FOrdGreaterThan, boolean, {r, b.c_float(0)}), pos, neg}));
             }
             case vsh::Ilu::Rsq: return b.splat(finite(b.ext(glsl::InverseSqrt, f, {b.ext(glsl::FAbs, f, {s})})));

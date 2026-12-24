@@ -20,9 +20,8 @@ inline ImVec2 CalcTextSize(const char* text, const char* end = nullptr) {
     return end ? ::ImGui::CalcTextSize(text, end) : ::ImGui::CalcTextSize(tr(text).c_str());
 }
 
-// `label` translated, in lines no wider than the window (`padding`: the widget's own share of it).
-inline std::string label_in_lines(const char* label, float padding) {
-    std::string words = tr(label);
+// `words` in lines no wider than the window (`padding`: the widget's own share of it).
+inline std::string in_lines(std::string words, float padding) {
     const float room = ::ImGui::GetContentRegionAvail().x - padding;
     // Each space the text up to the next one doesn't fit after becomes a line's end.
     std::size_t line = 0;
@@ -30,8 +29,10 @@ inline std::string label_in_lines(const char* label, float padding) {
         const std::size_t end = std::min(words.find(' ', at + 1), words.size());
         if (at > line && ::ImGui::CalcTextSize(words.c_str() + line, words.c_str() + end).x > room) words[at] = '\n', line = at + 1;
     }
-    return words + "###" + label;
+    return words;
 }
+// `label` translated, in such lines.
+inline std::string label_in_lines(const char* label, float padding) { return in_lines(tr(label), padding) + "###" + label; }
 // The last item, for a voice (read_aloud.hpp) while the keyboard or controller is on it: `words` as they are shown.
 inline void read_item(const std::string& words, const std::string& value = {}) {
     if (g_reading.on() && ::ImGui::IsItemFocused()) g_reading.item(words, value);
@@ -55,6 +56,25 @@ inline bool Selectable(const char* label, bool selected = false) {  // (its word
     const bool pressed = ::ImGui::Selectable(label, selected);
     const std::string_view words(label);
     read_item(std::string(words.substr(0, words.find("##"))));
+    return pressed;
+}
+// A file's, folder's or drive's own name, shown whole: in a label ImGui takes a ## for the end of the words,
+// and names can have one. (The caller's PushID tells one from another.)
+inline bool NameRow(const std::string& name) {
+    const ImVec2 at = ::ImGui::GetCursorScreenPos();
+    const bool pressed = ::ImGui::Selectable("##name");
+    ::ImGui::GetWindowDrawList()->AddText(at, ::ImGui::GetColorU32(ImGuiCol_Text), name.c_str());
+    read_item(name);
+    return pressed;
+}
+inline bool NameButton(const std::string& name, bool small = false) {
+    const ImVec2 padding(::ImGui::GetStyle().FramePadding.x, small ? 0.0f : ::ImGui::GetStyle().FramePadding.y);
+    const std::string words = in_lines(name, padding.x * 2);
+    const ImVec2 size = ::ImGui::CalcTextSize(words.c_str());
+    const bool pressed = ::ImGui::Button("##name", ImVec2(size.x + padding.x * 2, size.y + padding.y * 2));
+    const ImVec2 at = ::ImGui::GetItemRectMin();
+    ::ImGui::GetWindowDrawList()->AddText(ImVec2(at.x + padding.x, at.y + padding.y), ::ImGui::GetColorU32(ImGuiCol_Text), words.c_str());
+    read_item(name);
     return pressed;
 }
 inline void SeparatorText(const char* label) {

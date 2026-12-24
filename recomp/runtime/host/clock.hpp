@@ -26,8 +26,17 @@ bool is_virtual();
 uint32_t virtual_rate();         // 0: the console's, or no virtual time
 bool is_virtual_console();       // virtual time at the console's rate, whatever frame_rate says
 
-// Now: the host's clock, or the virtual time (from where it began).
+// Now: the host's clock with what it was moved on by, or the virtual time
+// (from where it began).
 Clock::time_point now();
+
+// Moves the clock on by itself, for the whole machine to run faster than the
+// host (a cutscene while Start is held, fast_scene.cpp). By sched::leap_to
+// alone, which ends the waits that are over by then. ahead: by how much so
+// far, 0 in virtual time and in a run that never did: what waits on the host
+// takes it off, and what counts real time.
+void leap(std::chrono::nanoseconds d);
+std::chrono::nanoseconds ahead();
 
 // Virtual time only: moves on to `t` (never back), or by a span of work.
 void advance_to(Clock::time_point t);

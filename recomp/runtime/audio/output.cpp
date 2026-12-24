@@ -85,9 +85,10 @@ void Finish::process(float* io, uint32_t channels, uint32_t frames) {
     if (channels != channels_) {
         channels_ = channels;
         limiter_.reset(), limiting_ = false;
+        cut_ = true;
     }
     if (want_.night) {
-        if (!night_on_) night_ = NightMode{};
+        if (!night_on_) night_ = NightMode{}, cut_ = true;
         night_.process(io, channels, frames);
     }
     night_on_ = want_.night;
@@ -128,10 +129,16 @@ void Finish::process(float* io, uint32_t channels, uint32_t frames) {
     }
     // Louder than the console's, and more than two speakers in mono, can pass full scale.
     if (!limiting_ && (want_.boost > 1.0f || (want_.mono && channels > 2))) {
-        limiting_ = true;
+        limiting_ = cut_ = true;
         limiter_.emplace(channels);
     }
     if (limiting_) limiter_->process(io, frames);
+    if (std::exchange(cut_, false)) {
+        const uint32_t late = std::exchange(late_, 0) + (night_on_ ? NightMode::kWait : 0) + (limiting_ ? Limiter::kLookahead : 0);
+        if (late) hush_ = late + kFade;
+    }
+    for (uint32_t i = 0; i < frames && hush_; ++i, --hush_)
+        for (uint32_t c = 0; c < channels; ++c) io[size_t(i) * channels + c] *= hush_ > kFade ? 0.0f : 1.0f - float(hush_) / float(kFade);
 }
 
 }  // namespace qilin::audio

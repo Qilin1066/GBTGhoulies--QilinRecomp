@@ -52,6 +52,7 @@ struct State {
     // defaults. Neither: everything is shown.
     std::vector<std::string> words_wanted;
     bool changed_only = false;
+    bool folds_open = false;  // every fold (qilin_menu_preview --open-folds)
     bool finding() const { return changed_only || !words_wanted.empty(); }
     // The two while a popup asks something: what it holds isn't searched.
     std::vector<std::string> words_aside;
@@ -65,6 +66,7 @@ struct State {
     int go_page = 0;
     bool focus_next = false;
     const char* section = nullptr;  // the section's name, not drawn yet
+    const char* in_section = nullptr;  // the same, drawn or not
     bool section_matches = false;   // its name has what's wanted: all of it is shown
     bool shown = true;              // the last item was (the words after it belong to it)
     bool same_line = false;         // SameLine asked for, for the next item that is shown
@@ -285,7 +287,7 @@ inline bool gone_to(const char* label) {
 
 inline void find_section(const char* label) {
     State& g = g_state;
-    g.section = label;
+    g.section = g.in_section = label;
     g.section_matches = !g.changed_only && Searched({label, T(label)}).has_all(g.words_wanted);
     g.shown = g.same_line = false;
 }
@@ -304,13 +306,27 @@ inline bool Fold(const char* label, const char* names) {
         return true;
     }
     const bool here = gone_to(label);
-    if (here) ::ImGui::SetNextItemOpen(true);
+    if (here || g_state.folds_open) ::ImGui::SetNextItemOpen(true);
     std::string words = T(label);
     if (const int n = changed_among(names)) words += " " + fill(T("(changed: {0})"), {std::to_string(n)});
     const bool open = ::ImGui::CollapsingHeader((words + "###" + label).c_str());
     if (here) ::ImGui::SetScrollHereY(0.0f);
     aloud(words, T(open ? "Open" : "Folded"), label);
     return open;
+}
+// A list to read, folded away among a section's settings. Find has its name
+// alone, with the way there, and goes on with the section it is in.
+inline bool FoldedList(const char* label) {
+    State& g = g_state;
+    if (!g.finding()) return Fold(label, "");
+    const char* const section = g.section;
+    const char* const in_section = g.in_section;
+    const bool matches = g.section_matches;
+    find_section(label);
+    const bool found = g.section_matches;
+    if (found) ++g.matches, section_header("");
+    g.section = found ? in_section : section, g.in_section = in_section, g.section_matches = matches;
+    return false;
 }
 // A setting that is on its page only with another one: `now` it is. In Find it
 // is named all the same, with what it needs.
@@ -442,6 +458,13 @@ inline bool SmallButton(const char* label) {
     const bool pressed = low_button(named(label, beside_words()).c_str());
     aloud(T(label));
     return pressed;
+}
+// The room beside each of these tabs' words: the usual, or less where they wouldn't all fit in `room`
+// (large text, a small window: the longest one's words were cut off).
+inline float tab_padding(const std::vector<const char*>& labels, float room) {
+    const ImGuiStyle& style = ::ImGui::GetStyle();
+    for (const char* label : labels) room -= ::ImGui::CalcTextSize(T(label)).x + style.ItemInnerSpacing.x + 1.0f;
+    return std::clamp(std::floor(room / (2.0f * float(labels.size()))), std::floor(style.FramePadding.x * 0.4f), style.FramePadding.x);
 }
 inline bool BeginTabItem(const char* label, bool* open, ImGuiTabItemFlags flags) {
     const bool shown = ::ImGui::BeginTabItem(named(label).c_str(), open, flags);

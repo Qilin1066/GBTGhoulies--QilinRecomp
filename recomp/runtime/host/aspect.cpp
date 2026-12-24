@@ -2,16 +2,17 @@
 // console's widescreen flag), always into its 640×480 frame: a 16:9 TV
 // stretches the frame back out. Its cameras take their shape from a table of
 // three "film" formats at 0x42A460, each {aspect, film width, default focal
-// length}: 4:3, 16:9 and 2.35:1 (the letterboxed cut scenes). A camera's
-// horizontal field of view is 2·atan(film width / 2·focal length)
-// (0xF57F0), its viewport is the display format's frame cut to its own
+// length}: 4:3, 16:9 and 2.35:1 (the letterboxed cut scenes). 2·atan(film
+// width / 2·focal length) (0xF57F0) is a camera's field of view from top to
+// bottom, whatever the width's name says: the projection (0xF5FD0) takes it
+// for the height and divides by the aspect for the width. Its viewport is the display format's frame cut to its own
 // format (0xF56C0, 0xF5760: the 4:3 comic pages are pillarboxed that way),
 // and the format in use is [0x5077F8], 0 or 1 from the widescreen flag
 // [0x509703] (0x3321D, 0x58252).
 //
 // Any other shape is the 16:9 format made wider or narrower: its aspect set
-// to the new one and its film width scaled with it, so every camera keeps
-// 16:9's vertical view and sees more (or less) at the sides; the focal
+// to the new one and nothing else, so every camera keeps 16:9's vertical
+// view and sees more (or less) at the sides; the film widths, the focal
 // lengths, and the cut scenes' 2.35:1 framing, stay as they are, but for
 // screens a little wider than the cut scenes (the ones sold as 21:9: 2.37,
 // 2.39, 2.4), whose shape the cut scenes take too, for they'd have a thin
@@ -54,9 +55,9 @@ void stf(const rt::Mem& m, uint32_t a, float f) {
 }
 
 float g_wide_aspect = 0, g_wide_film = 0;  // the image's 16:9 format, read once
-float g_cinema_aspect = 0, g_cinema_film = 0;  // and its format for the cut scenes
+float g_cinema_aspect = 0;                 // and its cut scenes' format's
 float g_page_widening = 0;                 // and the comic pages' widening for it (0: not in this build)
-float g_applied = 0;                        // the shape the game was last given
+float g_applied = 0, g_applied_view = 0;    // the shape and the view the game was last given
 
 }  // namespace
 
@@ -73,7 +74,10 @@ float page_widening(float aspect, float wide_aspect, float widening) {
     return aspect == wide_aspect ? widening : aspect / k43;
 }
 
-void set_game_aspect(const rt::Mem& m, float aspect, bool running) {
+// `view`: how much more than the game's own is seen, all ways (the settings'
+// view_width): the wide format's film width made that much larger. Shots with
+// an angle of their own keep it, and 4:3, whose format the pages have too.
+void set_game_aspect(const rt::Mem& m, float aspect, bool running, float view) {
     aspect = game_aspect_ratio(aspect);
     const uint32_t wide_format = host::layout_address(kFormats) + kWide;
     const uint32_t cinema_format = host::layout_address(kFormats) + kCinema;
@@ -81,17 +85,14 @@ void set_game_aspect(const rt::Mem& m, float aspect, bool running) {
         g_wide_aspect = ldf(m, wide_format);
         g_wide_film = ldf(m, wide_format + 4);
         g_cinema_aspect = ldf(m, cinema_format);
-        g_cinema_film = ldf(m, cinema_format + 4);
         if (!japan_layout()) g_page_widening = ldf(m, kPageWidening);
     }
     const bool wide = std::fabs(aspect - k43) > 1e-3f;
-    if (running && g_applied == aspect) return;
+    if (running && g_applied == aspect && g_applied_view == view) return;
     const bool was_wide = running && rt::ld8(m, host::layout_address(kWidescreenFlag), 0) != 0;
     stf(m, wide_format, wide ? aspect : g_wide_aspect);
-    stf(m, wide_format + 4, wide ? g_wide_film * aspect / g_wide_aspect : g_wide_film);
-    const float cinema = cinema_aspect(aspect, g_cinema_aspect);
-    stf(m, cinema_format, cinema);
-    stf(m, cinema_format + 4, cinema == g_cinema_aspect ? g_cinema_film : g_cinema_film * cinema / g_cinema_aspect);
+    stf(m, wide_format + 4, wide ? g_wide_film * view : g_wide_film);
+    stf(m, cinema_format, cinema_aspect(aspect, g_cinema_aspect));
     if (g_page_widening > 0) stf(m, kPageWidening, wide ? page_widening(aspect, g_wide_aspect, g_page_widening) : g_page_widening);
     set_console_widescreen(wide);
     if (running) {
@@ -101,7 +102,7 @@ void set_game_aspect(const rt::Mem& m, float aspect, bool running) {
         rt::st8(m, host::layout_address(kWidescreenFlag), wide ? 1 : 0, 0);
         if (rt::ld32(m, host::layout_address(kFormatInUse), 0) == (was_wide ? 1u : 0u)) rt::st32(m, host::layout_address(kFormatInUse), wide ? 1 : 0, 0);
     }
-    g_applied = aspect;
+    g_applied = aspect, g_applied_view = view;
 }
 
 // The game draws its pause menu, and the room behind it, over the whole
@@ -161,6 +162,29 @@ struct CameraDistance {
 };
 thread_local std::vector<CameraDistance> g_draw_distance;
 }
+
+// The button scenes' bat (0x6D6C0): a model drawn at a place in the frame's
+// pixels, over the button to press. Its draws, and the clear of the depth
+// under it, are squeezed across with the buttons, which are flat (d3d.cpp).
+namespace {
+constexpr uint32_t kButtonBat = 0x6D6C0;
+thread_local bool g_screen_model = false;
+}  // namespace
+
+bool screen_model_begin(rt::Context& c, uint32_t fn) {
+    if (fn != kButtonBat) return false;
+    g_screen_model = !on_pause_page(c);  // (that page has its own shape already)
+    return true;
+}
+
+bool screen_model_end(rt::Context& c, uint32_t fn) {
+    (void)c;
+    if (fn != kButtonBat) return false;
+    g_screen_model = false;
+    return true;
+}
+
+bool drawing_screen_model() { return g_screen_model; }
 
 void camera_distance_begin(rt::Context& c, unsigned multiplier) {
     if (multiplier <= 1) {
@@ -232,6 +256,8 @@ void before_entry(Context& c, uint32_t fn) {
     if (host::scene_start_begin(c, fn)) return;
     if (host::cloth_begin(c, fn)) return;
     if (host::unpack_begin(c, fn)) return;
+    if (host::play_as_begin(c, fn)) return;
+    if (host::screen_model_begin(c, fn)) return;
     trap(fn, "unknown game entry hook");
 }
 
@@ -252,6 +278,8 @@ void after_return(Context& c, uint32_t fn) {
     if (host::scene_start_end(c, fn)) return;
     if (host::cloth_end(c, fn)) return;
     if (host::unpack_end(c, fn)) return;
+    if (host::play_as_end(c, fn)) return;
+    if (host::screen_model_end(c, fn)) return;
     trap(fn, "unknown game return hook");
 }
 

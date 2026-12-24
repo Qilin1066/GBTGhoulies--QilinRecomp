@@ -443,7 +443,17 @@ size_t remove_unfinished(const fs::path& data, const fs::path& backup_folder) {
 }
 
 fs::path backup_folder(const fs::path& data, const std::string& setting) {
-    return data / (setting.empty() ? fs::path("save-backups") : native_path(setting));  // (a whole path replaces it)
+    // (In quotes, as Explorer's "Copy as path" gives it: they were part of the name, and no copy was ever made.)
+    const bool quoted = setting.size() > 2 && setting.front() == '"' && setting.back() == '"';
+    const std::string name = quoted ? setting.substr(1, setting.size() - 2) : setting;
+    return data / (name.empty() ? fs::path("save-backups") : native_path(name));  // (a whole path replaces it)
+}
+
+// Whether back_up made that name itself. "… before the boss.zip" or "… - Copy.zip" is the player's: listed, never deleted.
+static bool made_here(const fs::path& file) {
+    const std::string name = utf8_path(file.filename());
+    const std::string after = name.substr(kPrefix.size() + 15, name.size() - kPrefix.size() - 15 - kSuffix.size());
+    return after.empty() || (after.size() == 3 && after[0] == '_' && after.find_first_not_of("0123456789", 1) == std::string::npos);
 }
 
 std::vector<Backup> backups(const fs::path& folder) {
@@ -465,16 +475,22 @@ bool back_up(const fs::path& folder, const std::vector<File>& files, size_t keep
     if (made) made->clear();
     if (list(files).empty()) return true;
     std::vector<Backup> before = backups(folder);
-    if (!before.empty()) {
-        std::string bytes;
-        if (read_file(before.front().file, bytes))
-            if (const auto newest = unpack(bytes, nullptr); newest && same(*newest, files)) return true;
-    }
-    std::error_code ec;
-    fs::create_directories(folder, ec);
     const std::tm t = local(std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count());
     char when[32];
     std::strftime(when, sizeof when, "%Y%m%d-%H%M%S", &t);
+    const auto has_these = [&](const Backup& b) {
+        std::string bytes;
+        if (!read_file(b.file, bytes)) return false;
+        const auto its = unpack(bytes, nullptr);
+        return its && same(*its, files);
+    };
+    if (!before.empty() && has_these(before.front())) return true;
+    // One made while the clock was ahead stays the first by name: every start
+    // made another copy of the same saves, until those of other days were gone.
+    const auto last = std::ranges::find_if(before, [&](const Backup& b) { return utf8_path(b.file.filename()).substr(kPrefix.size(), 15) <= when; });
+    if (last != before.end() && last != before.begin() && has_these(*last)) return true;
+    std::error_code ec;
+    fs::create_directories(folder, ec);
     const std::string archive = pack(files);
     fs::path file;
     bool ok = false;
@@ -494,6 +510,7 @@ bool back_up(const fs::path& folder, const std::vector<File>& files, size_t keep
         return false;
     }
     if (made) *made = file;
+    std::erase_if(before, [](const Backup& b) { return !made_here(b.file); });
     // `before` is newest first: `many` of them more than may stay. The last of
     // each day is the first of that day here.
     size_t many = before.size() + 1 > keep ? before.size() + 1 - keep : 0;

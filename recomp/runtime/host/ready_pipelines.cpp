@@ -480,8 +480,20 @@ void look() {
     std::vector<uint8_t> file, unpacked;
     const std::filesystem::path xbe = disc_image::covers(g.run.disc) ? disc_image::child(g.run.disc, "default.xbe") : existing_any_case(g.run.disc / "default.xbe");
     if (!read_file(xbe, file, size_t(32) << 20, g.stop)) return;
-    const uint64_t of = hash_bytes(file.data(), std::min<size_t>(file.size(), 4096), hash_text(g.run.list));
-    if (std::vector<gfx::PipelineRecipe> kept; read_kept(g.run.cache, of, kept)) {
+    uint64_t of = hash_bytes(file.data(), std::min<size_t>(file.size(), 4096), hash_text(g.run.list));
+    std::vector<gfx::PipelineRecipe> kept;
+    bool known = read_kept(g.run.cache, of, kept);
+    std::unordered_map<uint64_t, std::filesystem::path> at;
+    if (!known) {
+        // What was found without some of the files (another edition's, or a
+        // copy that lacks them) is good only for as long as they are missing.
+        at = bundles(g.run.disc);
+        const uint64_t whole = of;
+        for (const uint64_t name : list->files)
+            if (!at.contains(name)) of = hash_bytes(reinterpret_cast<const uint8_t*>(&name), sizeof name, of);
+        known = of != whole && read_kept(g.run.cache, of, kept);
+    }
+    if (known) {
         if (trace) std::fprintf(stderr, "qilin: %zu of the game's pipelines known from an earlier start\n", kept.size());
         if (!kept.empty() && !g.stop) g.run.give(std::move(kept));
         return;
@@ -511,7 +523,6 @@ void look() {
     finder.look_in(file, true, &g.stop);
     assembled(false);
     give();
-    const auto at = bundles(g.run.disc);
     size_t looked = 0;
     bool readable = true;
     for (const uint64_t name : list->files) {

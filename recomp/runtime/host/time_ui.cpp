@@ -211,6 +211,48 @@ void lamps_end(const rt::Mem& m) {
 // 60 frames, 24 at 144. It is given the tick's number instead.
 constexpr uint32_t kLandingSound = 0xEE560;
 
+// ---- The first step
+
+// 0x19B40 (eax the character's body) plays a step's sound as its walk's
+// animation comes to a footfall. From standing the walk starts in its slowest
+// gear and changes to the fast one, from its beginning, once the body is quick
+// enough (0x915D0). On the console that comes before the slow one's first
+// footfall; in shorter steps after it, and two steps sounded 0.07 to 0.08 s
+// apart, the second cutting off the first. The second is now left out: with 0
+// for the ground's kind 0x1A020 names no sound. The player's alone, who has
+// those gears and never steps that fast; a ghoul that scurries may.
+constexpr uint32_t kFootstep = 0x19B40;
+constexpr uint32_t kGround = 0x874, kGroundSet = 0x880, kGroundGiven = 0x87E;  // 0x87E's counts if 0x880 isn't 0
+constexpr uint32_t kActor = 8, kPlayers = 0x511B40, kPlayerNode = 0x93C;  // (as in play_tools.cpp)
+constexpr double kStepsApart = 0.1;
+struct Footstep {
+    uint32_t body = 0;
+    double time = 0;
+};
+thread_local Footstep t_footstep;                   // the player's last
+thread_local uint32_t t_ground = 0;                 // where the ground's kind was taken away, 0 if it wasn't
+thread_local uint8_t t_ground_kind = 0;
+
+void footstep_begin(const rt::Mem& m, uint32_t body) {
+    t_ground = 0;
+    const uint32_t player = rt::ld32(m, kPlayers, 0);
+    if (!player || rt::ld32(m, body + kActor, 0) != player - kPlayerNode) return;
+    const Ticks& t = ticks(m);
+    const double now = double(t.count) * double(kConsoleStep) + double(t.time);
+    const float step = ldf(m, kTimeStep);
+    const double since = now - t_footstep.time;
+    if (t_footstep.body == body && step >= 0 && step < 0.033f && since >= 0 && since < kStepsApart) {
+        t_ground = body + (rt::ld16(m, body + kGroundSet, 0) ? kGroundGiven : kGround);
+        t_ground_kind = rt::ld8(m, t_ground, 0);
+        return rt::st8(m, t_ground, 0, 0);
+    }
+    t_footstep = {body, now};
+}
+
+void footstep_end(const rt::Mem& m) {
+    if (const uint32_t at = std::exchange(t_ground, 0)) rt::st8(m, at, t_ground_kind, 0);
+}
+
 // ---- The shimmer
 
 // 0x11E7F0 adds 0.002 a frame to the offsets of the noise that bends the
@@ -266,6 +308,7 @@ bool time_ui_begin(rt::Context& c, uint32_t fn) {
             return true;
         case kLamps: if (on || steady) lamps_begin(m, steady); return true;
         case kLandingSound: if (on) frames_begin(m); return true;
+        case kFootstep: if (on) footstep_begin(m, c.eax); return true;
         case kShimmer: if (on) shimmer_begin(m, c.esp); return true;
         case kRoulette: if (on) roulette_begin(m); return true;
         default: return false;
@@ -278,6 +321,7 @@ bool time_ui_end(rt::Context& c, uint32_t fn) {
         case kShaking: shaking_end(m); return true;
         case kLamps: lamps_end(m); return true;
         case kLandingSound: frames_end(m); return true;
+        case kFootstep: footstep_end(m); return true;
         case kRoulette: roulette_end(m); return true;
         case kLevelLight: {
             const auto* settings = host::d3d_config().settings;

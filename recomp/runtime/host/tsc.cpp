@@ -1,5 +1,6 @@
 // The Xbox's time-stamp counter, from the host's clock: what lifted `rdtsc`
 // reads (XAPI's QueryPerformanceCounter, the engine's timers).
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <mutex>
@@ -29,6 +30,8 @@ constexpr int64_t kAsleep = 5'000'000'000;
 constexpr int64_t kKept = 50'000'000;
 std::atomic<int64_t> g_looked{0};  // the last look, ns on the clock; 0: none yet (or virtual time)
 std::atomic<int64_t> g_slept{0};   // ns left out for sleep (in g_skipped too)
+int64_t g_away = 0;                // ns asleep or left (game_left), in a pause too (under the lock, as the next)
+int64_t g_left_since = 0;          // another app in front since then, ns on the clock; 0: none
 
 int64_t ns_of(clock::Clock::time_point t) {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count();
@@ -45,6 +48,7 @@ void close_gap_locked(int64_t now) {
     int64_t last = g_looked.load(std::memory_order_relaxed);
     while (last && now - last > kAsleep) {
         if (!g_looked.compare_exchange_weak(last, now, std::memory_order_acq_rel)) continue;
+        if (!g_left_since) g_away += now - last - kKept;  // (else in the time it was left)
         if (!g_paused.load(std::memory_order_relaxed)) {
             g_slept.fetch_add(now - last - kKept, std::memory_order_relaxed);
             g_skipped.fetch_add(now - last - kKept, std::memory_order_relaxed);
@@ -100,6 +104,21 @@ void game_clock_look(clock::Clock::time_point now) {
 std::chrono::nanoseconds game_clock_slept(clock::Clock::time_point now) {
     close_gap(now);
     return std::chrono::nanoseconds(g_slept.load(std::memory_order_relaxed));
+}
+
+void game_left(bool on) {
+    const std::lock_guard lock(g_lock);
+    if (on == (g_left_since != 0)) return;
+    const int64_t now = ns_of(clock::now());
+    close_gap_locked(now);
+    if (!on) g_away += now - g_left_since;
+    g_left_since = on ? now : 0;
+}
+
+std::chrono::nanoseconds game_clock_away(clock::Clock::time_point now) {
+    const std::lock_guard lock(g_lock);
+    close_gap_locked(ns_of(now));
+    return std::chrono::nanoseconds(g_away + (g_left_since ? std::max<int64_t>(ns_of(now) - g_left_since, 0) : 0));
 }
 
 std::chrono::nanoseconds game_clock_stopped(clock::Clock::time_point now) {

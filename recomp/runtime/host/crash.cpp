@@ -225,8 +225,16 @@ void crashed(int sig, siginfo_t* info, void* context) {
 }
 
 // std::abort, or a library's: the log's last lines first (the thread that
-// writes them ends with the process). abort() ends it after this returns.
-void aborted(int) { qilin::finish_log(true); }
+// writes them ends with the process). abort() ends it after this returns,
+// but for a game that is closing: a driver's or the C library's own check
+// failing in the tear-down loses nothing either (as crashed() has it).
+void aborted(int) {
+    qilin::finish_log(true);
+    if (const int leaving = g_leaving.load(); leaving >= 0) {
+        [[maybe_unused]] const ssize_t closing = write(2, kClosing, std::char_traits<char>::length(kClosing));
+        end_process(leaving);
+    }
+}
 #endif
 
 // An exception nobody caught (a std::filesystem error, no memory): what it
@@ -271,6 +279,11 @@ void aborted(int) {
     if (std::current_exception()) terminated();
 #endif
     qilin::finish_log();
+    if (const int leaving = g_leaving.load(); leaving >= 0) {  // (as crashed() has it)
+        std::fputs(kClosing, stderr);
+        std::fflush(stderr);
+        end_process(leaving);
+    }
 }
 #endif
 
@@ -345,6 +358,9 @@ void report_crashes() {
     action.sa_flags = SA_SIGINFO | SA_RESETHAND | SA_ONSTACK;
     sigemptyset(&action.sa_mask);
     for (const int sig : {SIGSEGV, SIGBUS, SIGILL, SIGFPE}) sigaction(sig, &action, nullptr);
+    // Whoever read the output gone (a terminal's `| tee`): the line is lost, not the
+    // game with its unsaved progress. libdbus sees to that only where it is connected.
+    std::signal(SIGPIPE, SIG_IGN);
 #endif
     guard_thread_stack();
 }

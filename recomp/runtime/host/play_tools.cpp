@@ -55,6 +55,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -73,7 +74,7 @@ namespace qilin::host {
 namespace {
 
 // The scene loader: the name of the script that runs, the one asked for (its
-// first byte 0 once it is taken), its state (1: a script runs).
+// first byte 0 once it is taken), its state (1: a script runs; script_there).
 constexpr uint32_t kLoader = 0x510E58, kAskedFor = 0x510ED8, kLoaderState = 0x510F5C;
 constexpr uint32_t kAskForScript = 0x11EB30, kAgain = 0x430D0C;
 constexpr uint32_t kChallengeAgain = 0x4A310, kReaperAway = 0xF2780;
@@ -86,7 +87,7 @@ constexpr uint32_t kStandstill = 0x4312DC;  // seconds for which the game itself
 constexpr uint32_t kPauseMenu = 0x510CE8, kTimeStep = 0x5096C0;
 // As in comfort.cpp:
 constexpr uint32_t kSceneMode = 0x51248C, kModeInPlay = 0x30F144, kHeld = 0x50E768, kMessage = 0x4EE1EC;
-constexpr uint32_t kLevelOn = 0x5493E0, kCutscene = 0x4E1C34, kBookPage = 0x4DE9AC, kRoulette = 0x433BE8;
+constexpr uint32_t kLevelOn = 0x5493E0, kCutscene = 0x4E1C34, kErrorDialog = 0x4DE9AC, kRoulette = 0x433BE8;
 constexpr uint32_t kPlayers = 0x511B40, kPlayerNode = 0x93C, kBody = 0x95C;  // the actors that are played
 constexpr uint32_t kCamera = 0x4E16A0;  // the first view's: +8 its place, +0x14 its turn (a quaternion, or three angles: +0x54), +0x24 the focal length,
                                         // +0x30 its lens (3: the picture's)
@@ -144,6 +145,7 @@ struct State {
     SceneClock timer;
     std::vector<std::string> story;
     std::optional<SceneTimes> times;     // read as they are first needed
+    bool times_locked_out = false;       // their file is there and can't be read: it isn't written over
     uint8_t unlocked = 0;                // the medals' marks at the last frame
     bool unlocked_waits = false;         // new ones aren't in the save yet
     bool run_over = false;               // the run of every challenge has ended
@@ -169,11 +171,11 @@ uint32_t player(const rt::Mem& m) {
     return node ? node - kPlayerNode : 0;
 }
 
-// The player walks about: in control (comfort.cpp's in_play), in a level, with
-// no cutscene, message, page of the book or pause menu up, not beaten, and the
+// The player walks about: in control (comfort.cpp's in_play), in a scene, with
+// no cutscene, message, error dialog or pause menu up, not beaten, and the
 // scene not over.
 bool walking_about(const rt::Mem& m, bool standstill = false) {
-    if (!script_runs(m) || !rt::ld32(m, kLevelOn, 0) || rt::ld32(m, kCutscene, 0) != ~0u || rt::ld32(m, kBookPage, 0) ||
+    if (!script_runs(m) || !rt::ld32(m, kLevelOn, 0) || rt::ld32(m, kCutscene, 0) != ~0u || rt::ld32(m, kErrorDialog, 0) ||
         rt::ld32(m, kPauseMenu, 0) || rt::ld32(m, kHeld, 0) || rt::ld32(m, kMessage, 0) || rt::ld32(m, kScriptDone, 0) ||
         rt::ld32(m, kGoesOn, 0) || (!standstill && ldf(m, kStandstill) > 0) || !rt::ld8(m, kModeInPlay + rt::ld32(m, kSceneMode, 0), 0))
         return false;
@@ -344,48 +346,57 @@ const SceneTimes& times() {
     if (!g.times) {
         std::string text;
         g.times.emplace();
-        if (const auto file = times_file(); !file.empty() && platform::read_file(file, text)) *g.times = read_scene_times(text);
+        const auto file = times_file();
+        std::error_code ec;
+        if (file.empty()) return *g.times;
+        if (platform::read_file(file, text)) *g.times = read_scene_times(text);
+        else if (std::filesystem::exists(file, ec)) {
+            g.times_locked_out = true;
+            std::printf("qilin_run: scene_times.txt can't be read; the best times of this start aren't kept\n");
+        }
     }
     return *g.times;
 }
 bool keep_times() {
     const auto file = times_file();
-    return !file.empty() && platform::atomic_write(file, scene_times_text(*g.times));
+    return !file.empty() && !g.times_locked_out && platform::atomic_write(file, scene_times_text(*g.times));
+}
+
+SceneLook scene_look(const rt::Mem& m) {
+    SceneLook scene;
+    // (As a scene is over the game asks for the next in the same frame: it is still the one that ran.)
+    scene.over = rt::ld32(m, kLoaderState, 0) == 1 && rt::ld32(m, kGoesOn, 0);
+    // (Paused, it is the same script still: taken for one that began anew, its clock went back to its beginning.)
+    scene.script = scene.over || (script_there(rt::ld32(m, kLoaderState, 0)) && !rt::ld8(m, kAskedFor, 0)) ? name_at(m, kLoader) : std::string();
+    scene.seconds = walking_about(m) ? double(ldf(m, kTimeStep)) : 0;
+    scene.shown = played_part(scene.script) && rt::ld32(m, kCutscene, 0) == ~0u && !rt::ld32(m, kErrorDialog, 0) && !rt::ld32(m, kPauseMenu, 0) && rt::ld32(m, kLevelOn, 0);
+    return scene;
 }
 
 void clock_frame(const rt::Mem& m, PlayNow& now) {
-    // (As a scene is over the game asks for the next in the same frame: it is still the one that ran.)
-    const bool over = rt::ld32(m, kLoaderState, 0) == 1 && rt::ld32(m, kGoesOn, 0);
-    const std::string script = over ? name_at(m, kLoader) : running_script(m);
-    if (played_part(script) && std::ranges::find(g.story, script) == g.story.end()) {
-        g.story.clear();
-        uint32_t at = rt::ld32(m, kStory, 0);
-        for (uint32_t k = 0; at && k < 512; ++k, at += 0x80) {
-            std::string name = name_at(m, at);
-            if (name.empty()) break;
-            g.story.push_back(std::move(name));
-        }
-    }
-    const bool free = walking_about(m);
-    const auto done = g.timer.frame(script, g.story, free ? double(ldf(m, kTimeStep)) : 0, over);
-    if (g.timer.running() && rt::ld32(m, kCutscene, 0) == ~0u && !rt::ld32(m, kBookPage, 0) && !rt::ld32(m, kPauseMenu, 0) && rt::ld32(m, kLevelOn, 0)) {
+    const SceneLook scene = scene_look(m);
+    if (played_part(scene.script) && std::ranges::find(g.story, scene.script) == g.story.end()) g.story = story_scripts(m);
+    const auto done = g.timer.frame(scene.script, g.story, scene.seconds, scene.over, d3d_config().settings && plays_with_help(*d3d_config().settings));
+    if (g.timer.running() && scene.shown) {
         now.clock = clock_words(g.timer.ms());
         const auto best = times().find(g.timer.scene());
         if (!g.timer.whole()) now.part_only = true;
-        else if (best != times().end()) now.best = clock_words(best->second);
+        else if (best != times().end()) now.best = clock_words(best->second.ms);
     }
     if (!done) return;
     (void)times();
-    uint32_t& best = (*g.times)[done->scene];
-    const uint32_t before = best;
-    const bool better = !before || done->ms < before;
-    now.said = !before  ? "This scene took {0}: its first time."
+    SceneTime& best = (*g.times)[done->scene];
+    const SceneTime before = best, time(done->ms, done->helped);
+    const bool better = time.better_than(before);
+    now.said = !before.ms ? "This scene took {0}: its first time."
+               : time.helped && !before.helped ? "This scene took {0}, with help from the settings. The best time without it is {1}."
+               : !time.helped && before.helped ? "This scene took {0}: its first time without help from the settings."
                : better ? "This scene took {0}, a new best time. The best before was {1}."
                         : "This scene took {0}. The best time is {1}.";
-    now.values = {clock_words(done->ms), clock_words(before)};
-    std::printf("qilin_run: %s took %s (best before: %s)\n", done->scene.c_str(), now.values[0].c_str(), before ? now.values[1].c_str() : "none");
+    now.values = {clock_words(time.ms), clock_words(before.ms)};
+    std::printf("qilin_run: %s took %s %s(best before: %s)\n", done->scene.c_str(), now.values[0].c_str(), time.helped ? "with help " : "", before.ms ? now.values[1].c_str() : "none");
     if (!better) return;
-    best = done->ms;
+    best = time;
     if (!keep_times()) std::printf("qilin_run: the best times can't be written to %s\n", utf8_path(times_file()).c_str());
 }
 
@@ -549,6 +560,16 @@ bool photo_mode_on() { return g.photo; }
 void photo_moment_done(const rt::Mem& m) {
     if (g.photo) moment_ends(m);
 }
+std::vector<std::string> story_scripts(const rt::Mem& m) {
+    std::vector<std::string> list;
+    uint32_t at = rt::ld32(m, kStory, 0);
+    for (uint32_t k = 0; at && k < 512; ++k, at += 0x80) {
+        std::string name = name_at(m, at);
+        if (name.empty()) break;
+        list.push_back(std::move(name));
+    }
+    return list;
+}
 bool walks_about(const rt::Mem& m, bool standstill) { return walking_about(m, standstill); }
 
 bool save_unfinished(const rt::Mem& m) {
@@ -564,6 +585,9 @@ PlayNow play_frame(rt::Context& c, PlayAsk ask) {
     if (japan_layout()) return now;
     const rt::Mem m{c.mem, c.mem_size};
     asked_by_developer(m, ask);
+    now.scene = scene_look(m);  // (for the run's clock; photo mode's standstill isn't played)
+    if (g.photo && !(g.moment_left > 0)) now.scene.seconds = 0;
+    now.scene.shown &= !g.photo;
     if (g.photo) {
         if (ask.photo) photo_ends(m);
         else {
@@ -593,19 +617,20 @@ PlayNow play_frame(rt::Context& c, PlayAsk ask) {
     }
     if (const auto* s = d3d_config().settings; s && !g.photo) {
         if (s->scene_clock) clock_frame(m, now);
-        else g.timer.missed(running_script(m));
+        else g.timer.missed(now.scene.script);
         if (s->medal_in_reach) medal_frame(m, now);
     }
     now.photo = g.photo, now.words = g.photo && g.words;
     return now;
 }
 
-std::vector<std::pair<std::string, uint32_t>> best_scene_times() { return in_story_order(times()); }
+std::vector<std::pair<std::string, SceneTime>> best_scene_times() { return in_story_order(times()); }
 
 bool forget_scene_times() {
     g.times.emplace();
     std::error_code ec;
     std::filesystem::remove(times_file(), ec);
+    if (!ec) g.times_locked_out = false;
     return !ec;
 }
 

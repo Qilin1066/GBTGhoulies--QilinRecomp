@@ -21,6 +21,7 @@
 #include <iterator>
 #include <string>
 #include <unordered_map>
+#include <utility>
 
 #include "clock.hpp"
 #include "host.hpp"
@@ -28,6 +29,7 @@
 #include "sched.hpp"
 #include "settings.hpp"
 #include "strf.hpp"
+#include "who_plays.hpp"
 
 namespace qilin::host {
 namespace {
@@ -61,6 +63,23 @@ uint32_t g_next_handle = kHandleBase;
 
 rt::Mem mem(const rt::Context& c) { return rt::Mem{c.mem, c.mem_size}; }
 void st(const rt::Context& c, uint32_t a, uint32_t v) { rt::st32(mem(c), a, v, 0); }
+
+// What the game last found pressed on each port, for held_anywhere's glance at a
+// frame's end: a press of a slow frame that only the game's look saw, gone since.
+struct Found {
+    platform::PadState state;
+    clock::Clock::time_point at{};
+};
+std::array<Found, platform::Input::kPorts> g_found;
+
+platform::PadState glance_at(uint32_t port) {
+    platform::PadState s = with_script(port, g_input ? g_input->state(port, true) : platform::PadState{});
+    const Found found = std::exchange(g_found[port], {});
+    if (!s.connected || !found.state.connected || clock::now() - found.at < std::chrono::milliseconds(platform::kSlowLook)) return s;
+    s.buttons |= found.state.buttons;
+    for (size_t k = 0; k < std::size(s.analog); ++k) s.analog[k] = std::max(s.analog[k], found.state.analog[k]);
+    return s;
+}
 
 // The port's connection generation now (0: empty), stepped when what's in
 // it changed. A scripted port (--press) is a device of its own.
@@ -193,6 +212,45 @@ platform::Input::MouseUse mouse_for(const rt::Mem& m) {
     return mouse_turns_camera(*set) ? Use::Camera : Use::Play;
 }
 
+// The controls the game waits for (Input::asks_for). With X as the button that
+// fights, a scary scene that asked for X couldn't be done; with A, no message
+// be closed. In play A is asked for too: it stops the health roulette (1: it spins).
+// Photo mode waits for all but the left stick, which may be the right one's for one hand.
+void ask_for_controls(const rt::Mem& m, platform::Input& input) {
+    using Moment = platform::Input::Moment;
+    constexpr uint32_t kRoulette = 0x433BE8;  // (comfort.cpp)
+    constexpr uint32_t kAll = (1u << platform::kControlCount) - 1;
+    constexpr uint32_t kLeftStick = 0xFu << platform::kCtlLeftStickUp;  // (up, down, left, right)
+    if (japan_layout()) return input.asks_for(0);
+    if (photo_mode_on()) return input.asks_for(kAll & ~kLeftStick, Moment::Photo);
+    if (!walks_about(m, true)) return input.asks_for(kAll, game_menu_up(m) ? Moment::Menus : Moment::InTime);
+    input.asks_for(rt::ld32(m, kRoulette, 0) == 1 ? 1u << platform::kCtlA : 0, Moment::Play);
+}
+
+// Cooper's health, 0 to 1, for the controller's light (light_bar), or -1
+// outside a level: the player's node, his body and its two counts as fight_nearest.cpp has them.
+float health(const rt::Mem& m) {
+    const platform::Settings* const set = d3d_config().settings;
+    if (!set || !set->light_bar || japan_layout() || !rt::ld32(m, 0x5493E0, 0)) return -1;
+    const uint32_t node = rt::ld32(m, 0x511B40, 0), body = node ? rt::ld32(m, node - 0x93C + 0x95C, 0) : 0;
+    const uint32_t most = body ? rt::ld16(m, body + 0x96, 0) : 0;
+    return most ? float(rt::ld16(m, body + 0x94, 0)) / float(most) : -1;
+}
+
+// The game follows the port that pressed in its menus, to the end of the
+// session. With a setting changed since that leaves port 1 alone, it went on
+// listening to one with nothing there: neither controller nor keyboard played.
+void listen_to_first(const rt::Mem& m) {
+    constexpr uint32_t kChosenPort = 0x50E0F8;  // the first player's, as its bit (written by 0x109780)
+    if (!g_input || !g_input->first_alone() || japan_layout()) return;
+    const uint32_t chosen = rt::ld32(m, kChosenPort, 0);
+    if (chosen <= 1) return;
+    uint32_t there = 0;
+    for (uint32_t port = 0; port < platform::Input::kPorts; ++port)
+        if (connection_id(port)) there |= 1u << port;
+    if (const uint32_t now = platform::listens_to(chosen, true, there); now != chosen) rt::st32(m, kChosenPort, now, 0);
+}
+
 // DWORD XInputGetState(HANDLE hDevice, PXINPUT_STATE pState): the
 // controller's state as XINPUT_STATE { dwPacketNumber; XINPUT_GAMEPAD
 // { wButtons; bAnalogButtons[8]; sThumbLX, sThumbLY, sThumbRX, sThumbRY } },
@@ -203,12 +261,14 @@ void x_input_get_state(rt::Context& c) {
     const uint32_t out = arg(c, 1);
     if (!out) return ret(c, kErrorInvalidParameter, 8);
     if (pad->connection != connection_id(pad->port)) return ret(c, kErrorDeviceNotConnected, 8);
-    if (g_input && !pad->port) g_input->mouse_use(mouse_for(mem(c)));
+    if (g_input && !pad->port) g_input->mouse_use(mouse_for(mem(c))), ask_for_controls(mem(c), *g_input), g_input->show_health(health(mem(c))), listen_to_first(mem(c));
     platform::PadState s = with_script(pad->port, g_input ? g_input->state(pad->port) : platform::PadState{});
     if (!s.connected) return ret(c, kErrorDeviceNotConnected, 8);
+    g_found[pad->port] = {s, clock::now()};
     // Photo mode's presses are its own: a moment let pass there must not have Cooper act on them.
     if (photo_mode_on()) s = {}, s.connected = true;
-    fight_nearest(mem(c), s);
+    fight_nearest(mem(c), s, pad->port);
+    hold_for_fast(mem(c), pad->port, s);
     hold_back_start(mem(c), pad->port, s);
     if (s != pad->last) {
         ++pad->packet;
@@ -219,6 +279,7 @@ void x_input_get_state(rt::Context& c) {
     rt::st16(m, out + 4, s.buttons, 0);
     for (uint32_t i = 0; i < 8; ++i) rt::st8(m, out + 6 + i, s.analog[i], 0);
     for (uint32_t i = 0; i < 4; ++i) rt::st16(m, out + 14 + 2 * i, uint16_t(s.thumbs[i]), 0);
+    device_script_given(m, pad->port, s);
     ret(c, kErrorSuccess, 8);
 }
 
@@ -288,7 +349,7 @@ float take_mouse_turn() { return scripted_turn() + (g_input ? g_input->take_mous
 platform::PadState held_anywhere() {
     platform::PadState all;
     for (uint32_t port = 0; port < platform::Input::kPorts; ++port) {
-        const platform::PadState s = with_script(port, g_input ? g_input->state(port) : platform::PadState{});
+        const platform::PadState s = glance_at(port);
         if (!s.connected) continue;
         all.connected = true, all.buttons |= s.buttons;
         for (size_t k = 0; k < std::size(all.analog); ++k) all.analog[k] = std::max(all.analog[k], s.analog[k]);
@@ -299,11 +360,22 @@ platform::PadState held_anywhere() {
 }
 
 bool a_held_anywhere() {
+    // A set to repeat goes up and down ten times a second under one finger: a
+    // third of a second on a story page was the three presses and the one more
+    // that skip the whole story (story_skip.cpp). It is one press here, for a
+    // tenth of a second and, where a frame takes as long, one look without it.
+    static clock::Clock::time_point last{};
+    static uint32_t without = 0;
+    const platform::Settings* const set = d3d_config().settings;
+    const auto now = clock::now();
+    bool held = false;
     for (uint32_t port = 0; port < platform::Input::kPorts; ++port) {
-        const platform::PadState s = with_script(port, g_input ? g_input->state(port) : platform::PadState{});
-        if (s.connected && s.analog[platform::kPadA] > 0x40) return true;
+        const platform::PadState s = glance_at(port);
+        held = held || (s.connected && s.analog[platform::kPadA] > 0x40);
     }
-    return false;
+    if (held) return last = now, without = 0, true;
+    ++without;
+    return set && set->hold[platform::kCtlA] == platform::Hold::Repeat && (now - last < std::chrono::milliseconds(100) || (without < 2 && now - last < std::chrono::milliseconds(platform::kAway)));
 }
 
 void register_xinput(platform::Input* input) {

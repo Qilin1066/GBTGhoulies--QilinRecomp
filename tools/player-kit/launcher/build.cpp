@@ -150,12 +150,14 @@ std::expected<std::string, std::string> build_input_identity(const fs::path& inp
                                                              std::atomic<std::uint64_t>* read) {
     if (input.empty()) return std::unexpected("No build input was specified.");
     std::error_code ec;
-    const auto root = fs::weakly_canonical(long_path(input), ec);
+    // (A folder or image is known by what is in it, not by where it is: moved, nothing is made again.)
+    auto root = fs::weakly_canonical(long_path(input), ec);
+    // (A drive that can't say a file's final path, as some RAM disks and network drives: its path as it was given.)
+    if (std::error_code there; ec && fs::exists(long_path(input), there)) root = long_path(fs::absolute(input, ec).lexically_normal());
     if (ec) return std::unexpected("Can't resolve " + show(input) + ": " + ec.message() + ".");
     const auto status = fs::status(long_path(root), ec);
     if (ec) return std::unexpected("Can't inspect " + show(input) + ": " + ec.message() + ".");
     Sha256 fingerprint;
-    fingerprint.add(hash_text(show(root)));
     const auto add_digest = [&](std::string_view name, std::string_view digest) {
         fingerprint.add(hash_text(name));
         fingerprint.add(digest);
@@ -169,6 +171,7 @@ std::expected<std::string, std::string> build_input_identity(const fs::path& inp
     if (fs::is_regular_file(status)) {
         const auto extension = lower(show(input.extension()));
         if (extension == ".cue" || extension == ".gdi") {
+            fingerprint.add(hash_text(show(root)));  // (its tracks are found from where it is)
             const auto descriptor = read_file(root, 1 << 20);
             if (!descriptor) return std::unexpected("Can't read " + show(input) + ": " + descriptor.error() + ".");
             const auto files = disc_files(show(input.filename()), *descriptor, DiscFileMode::local_paths);
@@ -510,7 +513,14 @@ bool crashed(unsigned long code) {
 #endif
 }
 
-std::expected<std::string, std::string> build_identity(const Kit& kit) {
+// The disc can't be read (any more) while the game is built from it: why, and what to do.
+std::string unreadable_input(const Kit& kit, std::string_view why) {
+    while (why.ends_with('.')) why.remove_suffix(1);
+    return "Can't read the whole " + kit.input_noun + " (" + std::string(why) + "). If its drive was taken out, connect it again and try again; else choose your " +
+           kit.input_noun + " again.";
+}
+
+std::expected<std::string, std::string> build_identity(const Kit& kit, const std::atomic<bool>* cancel) {
     // What the link reads (the library, the flags), what decides the lifted
     // code (qilin.exe), the compiler and headers, game.txt and this launcher.
     std::vector<std::pair<std::string, fs::path>> parts = {
@@ -581,7 +591,8 @@ std::expected<std::string, std::string> build_identity(const Kit& kit) {
         if (const auto it = known.find(key); it != known.end()) {
             hash = it->second;
         } else {
-            const auto h = sha256_file(path);
+            const auto h = sha256_file(path, cancel);
+            if (!h && cancel && *cancel) return h;
             if (!h) return std::unexpected("This download is incomplete: " + h.error() + ". Unpack it again.");
             hash = *h;
             changed = true;
@@ -600,17 +611,17 @@ std::optional<std::string> built_with(const Kit& kit) {
     return std::string(stamp.kit);
 }
 
-bool up_to_date(const Kit& kit, const std::string& identity, const fs::path& input) {
+bool up_to_date(const Kit& kit, const std::string& identity, const fs::path& input, const std::atomic<bool>* cancel) {
     const auto recorded = read_file(kit.work / "built-with.txt", 8192);
     if (!recorded) return false;
     const auto stamp = parse_build_stamp(*recorded);
     if (stamp.kit != identity || stamp.executable.size() != 64) return false;
     // At every start and every Play: remembered digests, not gigabytes read again.
     FileDigests digests(kit.user / "input-hashes.txt");
-    const auto executable = digests.digest(kit.game_exe());
+    const auto executable = digests.digest(kit.game_exe(), cancel);
     bool current = executable && *executable == stamp.executable;
     if (current && !input.empty()) {
-        const auto input_identity = build_input_identity(input, nullptr, &digests);
+        const auto input_identity = build_input_identity(input, cancel, &digests);
         current = input_identity && *input_identity == stamp.input;
     }
     digests.save();
@@ -1024,7 +1035,7 @@ ShaderPreparation prepare_shaders(const Kit& kit, const fs::path& input, const B
     const auto disk = scratch / "disk";
     if (!fs::create_directory(long_path(disk), ec)) {
         const std::string why = ec ? ec.message() : "directory already exists";
-        fs::remove_all(long_path(scratch), ec);
+        remove_tree(scratch, ec);
         return skipped("couldn't make a scratch disk: " + why);
     }
     command->args.insert(command->args.begin(), {"--prepare-shaders", show(disk)});
@@ -1052,7 +1063,7 @@ ShaderPreparation prepare_shaders(const Kit& kit, const fs::path& input, const B
         result = process.error();
     }
     log.tool(*command, command->out, result);
-    fs::remove_all(long_path(scratch), ec);  // only the folder claimed above, after the game exited
+    remove_tree(scratch, ec);  // only the folder claimed above, after the game exited
     if (ec) log.line("Couldn't remove shader preparation scratch files: " + ec.message());
     if (!ready) return skipped(result);
     log.line("Shader preparation finished.");
@@ -1115,7 +1126,7 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
     FileDigests digests(kit.user / "input-hashes.txt", false);
     const auto input_identity = build_input_identity(input, &cancel, &digests);
     if (cancel) return stopped();
-    if (!input_identity) return failed(input_identity.error());
+    if (!input_identity) return failed(unreadable_input(kit, input_identity.error()));
 
     // Room for gen/, obj/ and the game (less what an earlier build left there).
     const fs::space_info space = fs::space(work, ec);
@@ -1256,7 +1267,7 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
     // (what hasn't changed since it was read above, by its stamp, isn't read again)
     const auto final_input_identity = build_input_identity(input, &cancel, &digests);
     if (cancel) return stopped();
-    if (!final_input_identity) return failed(final_input_identity.error());
+    if (!final_input_identity) return failed(unreadable_input(kit, final_input_identity.error()));
     if (*final_input_identity != *input_identity)
         return failed("The build input changed during the build. Choose it again and rebuild.");
     const auto executable_identity = sha256_file(linked, &cancel);
@@ -1264,6 +1275,7 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
     if (!executable_identity) return failed(executable_identity.error());
 
     // Stage beside the old one and swap: a failure leaves the old game working.
+    settle_on_disk(linked);  // (before built-with.txt vouches for it)
     const fs::path game = kit.game_exe();
     const bool had_game = fs::exists(long_path(game), ec);
     if (ec) return failed("Can't check " + show(game) + ": " + ec.message() + ".");
@@ -1312,7 +1324,7 @@ std::expected<void, std::string> build_game(const Kit& kit, const fs::path& inpu
     digests.save();  // the next start needn't read the disc again
     trim_cache(kit.cache(), options.cache_bytes.value_or(kit.cache_mb << 20));
     // The objects are in the cache, which the next build takes them from: a second copy of them all only takes room.
-    fs::remove_all(long_path(work / "obj"), ec);
+    remove_tree(work / "obj", ec);
     log.line("Built " + kit.exe + " in " + took(build_start) + ": " + std::to_string(progress.cached.load()) + " of " +
              std::to_string(progress.total.load()) + " files from the cache.");
     progress.seconds = std::max<std::int64_t>((awake_ms() - build_start + 500) / 1000, 1);

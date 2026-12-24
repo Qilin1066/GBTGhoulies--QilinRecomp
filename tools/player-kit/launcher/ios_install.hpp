@@ -51,15 +51,14 @@ public:
 
     // Whether this app has an iOS kit.
     static bool available(const Kit& kit);
-    // Shows the panel for `disc` and starts the checks.
+    // Shows the panel for `disc`; draw() starts the checks.
     void open(const Kit& kit, const std::filesystem::path& disc);
     // Draws the panel (Dear ImGui, in the current window) in place of the
-    // launcher's screen while it's open; false if it isn't.
-    bool draw(const Kit& kit);
+    // launcher's screen while it's open; false if it isn't. `disc`: the game's now.
+    bool draw(const Kit& kit, const std::filesystem::path& disc);
     // A check, build or install is running.
     bool busy() const { return task_ != Task::None; }
-    // The window is closing: stop what runs (the build tools are ended by
-    // stop_build_tools()) and wait for it.
+    // The window is closing: stop what runs, Apple's tools with it, and wait for it.
     void stop();
 
     // The parts of the result the panel shows.
@@ -87,6 +86,7 @@ private:
     enum class Step { Idle, Compiling, Archiving, Signing, Installing, CheckingFiles, Copying, VerifyingFiles, Done };
 
     bool open_ = false;
+    bool check_due_ = false;  // opened: everything is to be checked as soon as nothing runs
     std::filesystem::path disc_;
     std::atomic<Task> task_{Task::None};
     std::atomic<bool> cancel_{false};

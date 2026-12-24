@@ -27,6 +27,13 @@ public:
         shape_ = value(0x40), focal_ = value(0x44);
     }
     bool known() const { return camera_ && wide_ > 0 && high_ > 0; }
+    // The view matrix whole, by rows: a place in the room to the eye's.
+    std::array<double, 16> view() const {
+        std::array<double, 16> v{};
+        for (uint32_t k = 0; k < 12; ++k) v[k] = double(value(0x68 + 4 * k));
+        v[15] = 1;
+        return v;
+    }
     ScreenPlace of(const std::array<float, 3>& at) const {
         std::array<float, 3> seen{};
         for (uint32_t k = 0; k < 3; ++k) {

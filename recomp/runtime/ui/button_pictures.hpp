@@ -36,6 +36,8 @@ struct PadNames {
     std::array<const char*, 2> sticks{"LS", "RS"};
     bool xbox = true;
 };
+bool steam_pad(::SDL_Gamepad* pad);     // Valve's own (L1, R4, View): not Steam Input's, which is an Xbox controller
+bool gamecube_pad(::SDL_Gamepad* pad);  // Nintendo's GameCube controller (L, R, Z)
 PadNames pad_names(SDL_Gamepad* pad);  // null: an Xbox controller's
 
 struct ButtonFace {

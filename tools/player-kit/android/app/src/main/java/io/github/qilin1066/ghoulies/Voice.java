@@ -2,6 +2,8 @@ package io.github.qilin1066.ghoulies;
 
 import android.content.Context;
 import android.content.Intent;
+import android.os.SystemClock;
+import android.provider.Settings;
 import android.speech.tts.TextToSpeech;
 import android.view.accessibility.AccessibilityManager;
 import java.util.ArrayDeque;
@@ -22,8 +24,12 @@ final class Voice {
     }
 
     private final Context context;
+    private static final long PAUSE = 10_000;  // milliseconds from one that failed to the next try
+
     private TextToSpeech engine;
     private boolean ready, closed;
+    private int start;                    // which start of an engine: one given up says nothing any more
+    private long notBefore = Long.MIN_VALUE;
     private final ArrayDeque<Words> waiting = new ArrayDeque<>();  // until the engine is there
 
     Voice(Context context) { this.context = context; }
@@ -53,25 +59,42 @@ final class Voice {
 
     // `rate` in percent of the player's own speed, which Android's settings have.
     synchronized void say(String text, int language, int rate) {
-        if (closed) return;
+        if (closed || (engine == null && SystemClock.elapsedRealtime() < notBefore)) return;
         waiting.add(new Words(text, language, rate));
-        if (engine == null) engine = new TextToSpeech(context, this::started);
-        else if (ready) speakWaiting();
+        if (engine == null) {
+            int mine = ++start;
+            TextToSpeech made = new TextToSpeech(context, status -> started(mine, status));
+            if (mine == start) engine = made;
+            else made.shutdown();  // (it said so before it was made: no engine to bind to)
+        } else if (ready) {
+            speakWaiting();
+        }
     }
 
-    private synchronized void started(int status) {
-        if (closed) return;
+    // An engine that fails (it is being updated, or the phone has just started) is let go of, with the
+    // words that waited, which are old by then: the first words after PAUSE start another.
+    private synchronized void started(int which, int status) {
+        if (closed || which != start) return;
         ready = status == TextToSpeech.SUCCESS;
-        if (ready) speakWaiting();
-        else waiting.clear();  // (nothing to read with after all)
+        if (ready) {
+            speakWaiting();
+            return;
+        }
+        ++start;
+        waiting.clear();
+        notBefore = SystemClock.elapsedRealtime() + PAUSE;
+        if (engine != null) engine.shutdown();
+        engine = null;
     }
 
     private void speakWaiting() {
+        // What an app asks for takes the place of the speed set in Android's settings: it is counted in.
+        int own = Settings.Secure.getInt(context.getContentResolver(), Settings.Secure.TTS_DEFAULT_RATE, 100);
         for (Words words; (words = waiting.poll()) != null;) {
             Locale wanted = locale(words.language);
             // Without a voice for it the player's own reads: better than silence.
             if (engine.isLanguageAvailable(wanted) >= TextToSpeech.LANG_AVAILABLE) engine.setLanguage(wanted);
-            engine.setSpeechRate(words.rate / 100f);
+            engine.setSpeechRate(words.rate / 100f * own / 100f);
             engine.speak(words.text, TextToSpeech.QUEUE_ADD, null, "qilin");
         }
     }

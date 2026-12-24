@@ -58,6 +58,8 @@ private:
         State first, now;
         uint64_t from = 0, played = 0, waited = 0, stood = 0;  // frames
         uint32_t waits = 0;
+        std::string stands;        // when it stood, paused or out of data: "1.5000-1.7000,...", the first eight times
+        uint32_t stood_times = 0;
         int32_t volume[2] = {}, pitch[2] = {}, away[2] = {};
         float loudest = 0;
     };

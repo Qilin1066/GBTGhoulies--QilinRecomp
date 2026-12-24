@@ -1,3 +1,6 @@
+#include <SDL3/SDL.h>
+
+#include "audio_out.hpp"
 #include "sched.hpp"
 #include "start_up.hpp"
 #include "clock.hpp"
@@ -39,6 +42,7 @@
 #include "sound_log.hpp"
 #include "surface_memory.hpp"
 #include "input.hpp"
+#include "sharp_textures.hpp"
 #include "texture_packs.hpp"
 #include "ui/frame_times.hpp"
 #include <functional>
@@ -424,6 +428,11 @@ int main() {
         CHECK(s.connected && s.analog[platform::kPadA] == 0 && host::scene_tour_frame_number() == UINT64_MAX);
         CHECK(!host::set_input_script("scene:start", &why));
         CHECK(host::set_input_script("", &why));
+        // --devices: what a real controller, keys and a mouse would do, over platform::Input.
+        for (const char* bad : {"", "a", "5:", "5:a,", "5:a+/2", "5:a/0", "5:a.50", "5:lu.0", "5:lu.101", "5:5.a", "5:key.Nokey", "5:mouse.top", "5:move.3", "5:wheel.left", "2@5:a", "scene:0@5:a", "ms:"})
+            CHECK(!host::set_device_script(bad, &why) && !why.empty() && !host::device_script_on());
+        CHECK(host::set_device_script("scene:30:lu.50+2.lt.40/60,2@90:key.Left Shift+mouse.left,95:move.-30.5+wheel.up,99:2.gone/9,120:asked+other", &why) && host::device_script_on());
+        CHECK(!host::set_device_script("jump", &why) && !host::device_script_on());
         // --visit's list, from the scripts of an extracted disc.
         const std::filesystem::path disc = scratch() / "visit-disc";
         std::filesystem::create_directories(disc / "bundles" / "aid_script");
@@ -527,7 +536,7 @@ int main() {
                 taken.erase(it);
                 continue;
             }
-            const uint32_t size = (next() % 12 + 1) << 12, align = 0x1000u << (next() % 5), low = (next() % 64) << 12, high = 0x80000 + (next() % 160 << 12) - 1;
+            const uint32_t size = (next() % 12 + 1) << 12, align = 0x1000u << (next() % 5), low = (next() % 64) << 12, high = next() % 2 ? 0xFFFFF : 0x80000 + (next() % 160 << 12) - 1;
             const bool down = next() % 2;
             const uint32_t from = std::max(0x10000u, low), to = std::min(0x100000u, high + 1);
             std::vector<uint32_t> candidates;
@@ -583,6 +592,23 @@ int main() {
     }
 
 #if !defined(_WIN32)
+    // A line said to nobody (the reader of the output gone) doesn't end the game.
+    {
+        const pid_t child = fork();
+        CHECK(child >= 0);
+        if (child == 0) {
+            int ends[2];
+            std::signal(SIGPIPE, SIG_DFL);
+            host::report_crashes();
+            if (pipe(ends) != 0 || close(ends[0]) != 0) std::_Exit(10);
+            std::_Exit(write(ends[1], "x", 1) < 0 ? 42 : 11);
+        }
+        if (child > 0) {
+            int status = 0;
+            CHECK(waitpid(child, &status, 0) == child);
+            CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 42);
+        }
+    }
     // Run before the parent's first mapping: retain a pre-existing handler
     // across two maps. A self-chained handler recurses instead of reaching it.
     for (const int sig : {SIGSEGV, SIGBUS}) {
@@ -1078,15 +1104,21 @@ int main() {
         CHECK(g.call("NtClose", {unkept}) == 0);
         host::finish_file_work();
         CHECK(fs::is_directory(history / "1.bin" / "blocked"));  // the history there was, untouched
+        // An unfinished copy of an earlier run that can't be published either stays for the next time.
+        const fs::path unfinished = history / ".history-1-0";
+        fs::create_directories(unfinished);
+        std::ofstream(unfinished / "incoming.bin", std::ios::binary) << "earlier";
         CHECK(g.call("NtOpenFile", {handle, 0xC0100000, save_name, iosb, 0, 0x60}) == 0);
         const uint32_t refused = g.u32(handle);
         CHECK(g.call("NtWriteFile", {refused, 0, 0, 0, iosb, text, 1, 0}) == 0xC0000022 && g.u32(iosb + 4) == 0);
         CHECK(g.call("NtClose", {refused}) == 0);
+        CHECK(fs::is_regular_file(unfinished / "incoming.bin"));
         fs::remove_all(history / "1.bin");
         CHECK(g.call("NtOpenFile", {handle, 0xC0100000, save_name, iosb, 0, 0x60}) == 0);
         const uint32_t kept_first = g.u32(handle);
         CHECK(g.call("NtWriteFile", {kept_first, 0, 0, 0, iosb, text, 1, 0}) == 0);
         CHECK(fs::is_regular_file(history / "1.bin") && fs::file_size(history / "1.bin") == 2);  // before the write returned
+        CHECK(fs::is_regular_file(history / "2.bin") && fs::file_size(history / "2.bin") == 7 && !fs::exists(unfinished));
         CHECK(g.call("NtClose", {kept_first}) == 0);
         host::finish_file_work();
         CHECK(fs::file_size(root / "hdd" / "partition1" / "save.dat") == 2);
@@ -1338,16 +1370,20 @@ int main() {
             log.block(0x100, 24000, s);
             s.waiting = true, s.volume = -600;
             log.block(0x100, 4800, s), log.block(0x100, 4800, s);
-            log.end(81600, 0x100, "stopped");
-            log.end(81600, 0x100, "stopped");  // (it isn't playing any more)
+            s.waiting = false;
+            log.block(0x100, 4800, s);
+            s.paused = true;
+            log.block(0x100, 4800, s);
+            log.end(91200, 0x100, "stopped");
+            log.end(91200, 0x100, "stopped");  // (it isn't playing any more)
             log.start(96000, {0x200, "buffer", "Gbank:3/4", 2, 1, 22050, 0x6000, 32, "0:0"}, {});
             log.close(144000);
         }
         std::ifstream in(path);
         std::string head, first, second, more;
         std::getline(in, head), std::getline(in, first), std::getline(in, second);
-        CHECK(first.starts_with("sound\t1.0000\t1.7000\t00000100\tstream\tGbank:1/2\t4\t2\t44100\t") && first.find("\t-600..0\t") != std::string::npos);
-        CHECK(first.ends_with("\t-6.0\t0.5000\t0.2000\t1\t0.0000\tstopped\t-20.0"));
+        CHECK(first.starts_with("sound\t1.0000\t1.9000\t00000100\tstream\tGbank:1/2\t4\t2\t44100\t") && first.find("\t-600..0\t") != std::string::npos);
+        CHECK(first.ends_with("\t-6.0\t0.6000\t0.2000\t1\t0.1000\tstopped\t-20.0\t1.5000-1.7000,1.8000-"));
         CHECK(second.starts_with("sound\t2.0000\t3.0000\t00000200\t") && second.find("\tstill playing\t") != std::string::npos);
         CHECK(!std::getline(in, more));
         in.close();
@@ -1361,6 +1397,24 @@ int main() {
         Guest guest;
         host::vm().init(guest.ram.get(), 0x10000, 0x80000);
         const auto log_path = scratch() / "ghoulies-sounds.tsv", heard_path = scratch() / "ghoulies-heard.wav";
+        {
+            // The run ends while the sound plays: its last frame is brought down
+            // to silence behind the queue. (Told by a second settle, which then
+            // adds nothing; the device takes next to nothing meanwhile.)
+            SDL_SetHint(SDL_HINT_AUDIO_DRIVER, "dummy");
+            SDL_SetHint(SDL_HINT_AUDIO_DUMMY_TIMESCALE, "20");
+            platform::AudioOut speakers;
+            CHECK(speakers.start(48000, 2));
+            host::register_dsound({}, &speakers);
+            const std::vector<float> loud(480 * 2, 0.5f);
+            speakers.push(loud.data(), 480);
+            host::shutdown_dsound();
+            const int queued = speakers.queued_frames();
+            speakers.settle();
+            CHECK(queued >= 0 && speakers.queued_frames() <= queued);
+            SDL_ResetHint(SDL_HINT_AUDIO_DUMMY_TIMESCALE);
+            SDL_ResetHint(SDL_HINT_AUDIO_DRIVER);
+        }
         host::register_dsound(utf8_path(wav_path), nullptr);
         host::follow_sounds(utf8_path(log_path), utf8_path(heard_path), 6);
         const auto* create = host::xdk_symbol("DirectSoundCreate");
@@ -1416,6 +1470,55 @@ int main() {
                 CHECK(guest.u32(props + 0x44) == 32767);
                 CHECK(guest.call_xdk("IDirectSoundBuffer_Release", {handle}) == 0);
             }
+            {
+                // A steady level through a source: its bins changed while it
+                // plays, then stopped. No speaker takes either in one step
+                // (looked for in the capture below).
+                guest.put32(desc + 8, 4096);
+                CHECK(guest.call_xdk("IDirectSound_CreateSoundBuffer", {device, desc, result, 0}) == 0);
+                const uint32_t sound = guest.u32(result);
+                CHECK(guest.call_xdk("IDirectSoundBuffer_Lock", {sound, 0, 0, ptr1, len1, ptr2, len2, 2}) == 0);
+                std::memset(guest.ram.get() + guest.u32(ptr1), 0xC0, 4096);
+                guest.put32(desc + 4, 0x2000), guest.put32(desc + 8, 0);
+                CHECK(guest.call_xdk("IDirectSound_CreateSoundBuffer", {device, desc, result, 0}) == 0);
+                const uint32_t source = guest.u32(result), bins = guest.alloc(8), pairs = guest.alloc(16);
+                guest.put32(bins, 1), guest.put32(bins + 4, pairs), guest.put32(pairs, 0), guest.put32(pairs + 4, 0);
+                CHECK(guest.call_xdk("IDirectSoundBuffer_SetMixBins", {source, bins}) == 0);
+                guest.put32(bins, 0);
+                CHECK(guest.call_xdk("IDirectSoundBuffer_SetMixBins", {sound, bins}) == 0);
+                CHECK(guest.call_xdk("IDirectSoundBuffer_SetOutputBuffer", {sound, source}) == 0);
+                CHECK(guest.call_xdk("IDirectSoundBuffer_Play", {sound, 0, 0, 1}) == 0);
+                std::this_thread::sleep_for(std::chrono::milliseconds(15));
+                guest.put32(bins, 2), guest.put32(pairs, 2), guest.put32(pairs + 8, 5), guest.put32(pairs + 12, 0);
+                CHECK(guest.call_xdk("IDirectSoundBuffer_SetMixBins", {source, bins}) == 0);
+                std::this_thread::sleep_for(std::chrono::milliseconds(15));
+                CHECK(guest.call_xdk("IDirectSoundBuffer_Stop", {sound}) == 0);
+                CHECK(guest.call_xdk("IDirectSoundBuffer_Release", {sound}) == 0);
+            }
+            {
+                // A cutscene that runs fast: a sound of 1.5 s, the clock moved
+                // on by 1.6. It is over then, as it would be, and was unheard.
+                constexpr uint32_t kLong = 33075;
+                std::this_thread::sleep_for(std::chrono::milliseconds(15));  // (the last sound's end is heard)
+                guest.put32(desc + 4, 0), guest.put32(desc + 8, kLong);
+                CHECK(guest.call_xdk("IDirectSound_CreateSoundBuffer", {device, desc, result, 0}) == 0);
+                const uint32_t line = guest.u32(result), status = guest.alloc(4);
+                CHECK(guest.call_xdk("IDirectSoundBuffer_Lock", {line, 0, 0, ptr1, len1, ptr2, len2, 2}) == 0);
+                std::memset(guest.ram.get() + guest.u32(ptr1), 0xFF, kLong);
+                const auto from = std::chrono::steady_clock::now();
+                host::unheard_audio(true);
+                CHECK(!host::film_heard() && guest.call_xdk("IDirectSoundBuffer_Play", {line, 0, 0, 0}) == 0);
+                CHECK(guest.call_xdk("IDirectSoundBuffer_GetStatus", {line, status}) == 0 && (guest.u32(status) & 1));
+                for (int k = 0; k < 200; ++k) {
+                    host::clock::leap(std::chrono::milliseconds(8));
+                    host::pump_audio(guest.c);
+                    if (k == 170) CHECK(guest.call_xdk("IDirectSoundBuffer_GetStatus", {line, status}) == 0 && (guest.u32(status) & 1));
+                }
+                CHECK(guest.call_xdk("IDirectSoundBuffer_GetStatus", {line, status}) == 0 && !(guest.u32(status) & 1));
+                CHECK(std::chrono::steady_clock::now() - from < std::chrono::milliseconds(1000));
+                host::unheard_audio(false);
+                CHECK(guest.call_xdk("IDirectSoundBuffer_Release", {line}) == 0);
+            }
             std::this_thread::sleep_for(std::chrono::milliseconds(15));
             host::pump_audio(guest.c);
         }
@@ -1435,14 +1538,23 @@ int main() {
                 if (line.starts_with("sound\t")) {
                     ++sounds;
                     CHECK(line.find("\tbuffer\t?\t") != std::string::npos && line.find("\t22050\t") != std::string::npos);
-                    CHECK(line.find("\tstopped\t") != std::string::npos);
+                    CHECK(line.find("\tstopped\t") != std::string::npos || (sounds == 3 && line.find("\tplayed out\t") != std::string::npos));
                 }
-            CHECK(sounds == 1);
+            CHECK(sounds == 3);
             lines.close();
             std::ifstream heard(heard_path, std::ios::binary);
             char head[44]{};
             heard.read(head, 44);
             CHECK(std::memcmp(head, "RIFF", 4) == 0 && head[22] == 6 && head[32] == 12);
+            int loudest[6] = {}, step[6] = {};
+            int16_t now[6], last[6] = {};
+            while (heard.read(reinterpret_cast<char*>(now), sizeof now))
+                for (int k = 0; k < 6; ++k) {
+                    loudest[k] = std::max(loudest[k], std::abs(int(now[k])));
+                    step[k] = std::max(step[k], std::abs(now[k] - last[k]));
+                    last[k] = now[k];
+                }
+            for (const int k : {0, 2, 5}) CHECK(loudest[k] > 8000 && step[k] < 600 && last[k] == 0);  // (8,208 in one frame before)
             heard.close();
             CHECK((std::filesystem::file_size(heard_path) - 44) % 12 == 0 && std::filesystem::file_size(heard_path) > 44);
             std::filesystem::remove(log_path);
@@ -1626,6 +1738,134 @@ int main() {
             CHECK(ui::draw_button({ButtonFace::Key, {"Q"}}, 128) != ui::draw_button({ButtonFace::Key, {"W"}}, 128));
         }
 
+        {  // Sharper textures (sharp_textures.hpp).
+            CHECK(host::sharp_scale(128, 256) == 4 && host::sharp_scale(512, 64) == 2 && host::sharp_scale(1024, 32) == 1 && host::sharp_scale(256, 2) == 1);
+            // One colour stays that colour, to the bit, see-through or not.
+            const std::vector<uint32_t> plain(16 * 16, 0x80C04020u);
+            CHECK(host::enlarge_sharply(plain, 16, 16, 4, true, false) == std::vector<uint32_t>(64 * 64, 0x80C04020u));
+            // An outline: narrower than the graphics card's (whose ramp is a
+            // whole texel, four of the new), in its place, never brighter or
+            // darker than its two sides, and alike across and down.
+            std::vector<uint32_t> across(16 * 16), down(16 * 16);
+            for (size_t i = 0; i < across.size(); ++i) across[i] = i % 16 < 8 ? 0xFF282828u : 0xFFC8C8C8u, down[i] = i / 16 < 8 ? 0xFF282828u : 0xFFC8C8C8u;
+            const std::vector<uint32_t> wide = host::enlarge_sharply(across, 16, 16, 4, false, false), high = host::enlarge_sharply(down, 16, 16, 4, false, false);
+            CHECK(wide.size() == 64 * 64 && high.size() == wide.size());
+            size_t between = 0;
+            bool held = true, alike = true, middle = true;
+            for (size_t y = 0; y < 64; ++y)
+                for (size_t x = 0; x < 64; ++x) {
+                    const uint32_t one = wide[y * 64 + x] & 255, two = high[x * 64 + y] & 255;
+                    held = held && one >= 0x28 && one <= 0xC8 && wide[y * 64 + x] >> 24 == 255;
+                    alike = alike && (one > two ? one - two : two - one) <= 1;
+                    middle = middle && (x < 32 ? one < 0x78 : one > 0x78);
+                    between += y == 32 && one > 0x38 && one < 0xB8;
+                }
+            CHECK(held && alike && middle && between <= 2);
+            // Repeated, its first column's neighbour is its last; else its own.
+            CHECK((wide[32 * 64] & 255) == 0x28 && (host::enlarge_sharply(across, 16, 16, 4, true, false)[32 * 64] & 255) > 0x30);
+            // Detail: a line darker than its wall more so, by an eighth at
+            // most, its colour's kind and what shows through as they were;
+            // nothing at 0, nor on a plain wall.
+            {
+                std::vector<uint32_t> wall(32 * 32, 0x90804020u);
+                for (size_t y = 0; y < 32; ++y) wall[y * 32 + 16] = 0x90603018u;
+                std::vector<uint32_t> more = wall, none = wall;
+                host::bring_out(more, 32, 32, 1, true, true), host::bring_out(none, 32, 32, 0, true, true);
+                const uint32_t line = more[10 * 32 + 16];
+                CHECK(none == wall && more[10 * 32 + 2] == wall[10 * 32 + 2] && line >> 24 == 0x90);
+                CHECK((line >> 16 & 255) < 0x58 && (line >> 16 & 255) > 0x60 - 0x30 && (line >> 16 & 255) / 2 - (line >> 8 & 255) + 1 <= 2);
+            }
+            // As blocks and back: a grey ramp and what shows through it within a few levels.
+            std::vector<uint32_t> ramp(16 * 16);
+            for (size_t i = 0; i < ramp.size(); ++i) ramp[i] = uint32_t(i % 16 * 8 + 60) * 0x010101u | uint32_t(i / 16 * 17) << 24;
+            for (const bool alpha : {false, true}) {
+                gfx::TextureShape shape;
+                shape.width = shape.height = 16, shape.compressed = true, shape.color_format = alpha ? 0x0F : 0x0C, shape.bits_per_texel = alpha ? 8 : 4;
+                std::vector<uint8_t> blocks;
+                host::make_blocks(ramp.data(), 16, 16, alpha, blocks);
+                shape.bytes = blocks.size();
+                CHECK(blocks.size() == (alpha ? 256u : 128u));
+                const gfx::TextureData back = gfx::decode_texture(shape, blocks.data());
+                int off = 0;
+                CHECK(back.rgba.size() == ramp.size() * 4);
+                for (size_t i = 0; i < back.rgba.size(); ++i)
+                    off = std::max(off, std::abs(int(back.rgba[i]) - (i % 4 == 3 && !alpha ? 255 : int(ramp[i / 4] >> (8 * (i % 4)) & 255))));
+                CHECK(off <= 8);
+                // The whole: two levels more, the game's own under them as they were.
+                shape.levels = 3;
+                blocks.resize(alpha ? 256 + 64 + 16 : 128 + 32 + 8, 0x5A);
+                shape.bytes = blocks.size();
+                host::PackImage sharp;
+                CHECK(host::sharper_texture(shape, blocks.data(), true, true, 0, sharp));
+                CHECK(sharp.width == 64 && sharp.levels == 5 && sharp.blocks == (alpha ? gfx::Blocks::Bc3 : gfx::Blocks::Bc1));
+                CHECK(sharp.block_data.size() == (4096 + 1024) / (alpha ? 1 : 2) + blocks.size() && std::equal(blocks.rbegin(), blocks.rend(), sharp.block_data.rbegin()));
+                // With detail, only the fourth of the game's levels and those below stay.
+                shape.levels = 4;
+                blocks.insert(blocks.end(), alpha ? 16 : 8, 0x5A);
+                CHECK(host::sharper_texture(shape, blocks.data(), true, true, 1, sharp) && std::equal(blocks.rbegin(), blocks.rbegin() + 8, sharp.block_data.rbegin()));
+                shape.levels = 1;
+                CHECK(!host::sharper_texture(shape, blocks.data(), true, true, 0, sharp));  // (without levels it would shimmer far away)
+                // By the packs: asked for, made, drawn; never once it was light or shadow; gone with the setting.
+                shape.levels = 3;
+                host::TexturePacks packs;
+                const std::string mine = host::pack_name(16, 16, 7);
+                packs.configure({}, {}, {.blocks = false, .sharpen = 60});
+                CHECK(packs.update() && !packs.sharpening() && !packs.active());
+                packs.configure({}, {}, {.blocks = true, .sharpen = 60});
+                CHECK(packs.update() && packs.active() && packs.sharpens(mine) && !packs.has(mine));
+                CHECK(packs.sharpen(mine, shape, blocks.data(), true, true) && packs.has(mine));
+                packs.wait_idle();
+                CHECK(!packs.update() && packs.ready(mine) && packs.replacement(mine, true)->width == 64);
+                packs.keep_plain(mine, "in a test");
+                CHECK(!packs.has(mine) && !packs.ready(mine) && !packs.sharpens(mine) && !packs.sharpen(mine, shape, blocks.data(), true, true));
+                // (The slider's steps wait until it rests.)
+                packs.configure({}, {}, {.blocks = true, .sharpen = 61});
+                CHECK(!packs.update());
+                std::this_thread::sleep_for(std::chrono::milliseconds(320));
+                CHECK(packs.update() && packs.sharpening());
+                packs.configure({}, {}, {.blocks = true});
+                CHECK(packs.update() && !packs.active());
+                // One kept as it is, and then a pack with a file for it: that one is drawn. The game's own is still to save where it is made sharper.
+                const std::filesystem::path of_pack = scratch() / "qilin_texture_kept_plain_test";
+                const std::string other = host::pack_name(16, 16, 8);
+                std::error_code gone;
+                std::filesystem::remove_all(of_pack, gone);
+                packs.configure({}, of_pack, {.blocks = true, .sharpen = 60});
+                CHECK(packs.update() && packs.sharpen(other, shape, blocks.data(), true, true));
+                CHECK(packs.has(other) && packs.made_sharper(other) && !packs.made_sharper(mine) && packs.want_dump(other));
+                CHECK(packs.dump(mine, 16, 16, ramp));
+                packs.wait_idle();
+                packs.configure(of_pack, {}, {.blocks = true, .sharpen = 60});
+                CHECK(packs.update() && packs.has(mine) && !packs.replacement(mine, true));
+                packs.wait_idle();
+                CHECK(!packs.update() && packs.ready(mine) && packs.replacement(mine, true) && packs.replacement(mine, true)->width == 16);
+                // The slider moved: only what was made sharper is made again. The pack's file isn't read again (it is gone here), nor one lost that is being read.
+                CHECK(packs.sharpen(other, shape, blocks.data(), true, true));
+                packs.wait_idle();
+                CHECK(!packs.update() && packs.ready(other));
+                const uint64_t of_file = packs.pictures(mine), of_sharp = packs.pictures(other);
+                std::filesystem::remove(of_pack / mine, gone);
+                packs.configure(of_pack, {}, {.blocks = true, .sharpen = 30});
+                std::this_thread::sleep_for(std::chrono::milliseconds(320));
+                CHECK(packs.update() && packs.ready(mine) && packs.pictures(mine) == of_file && !packs.has(other) && packs.pictures(other) != of_sharp);
+                CHECK(packs.sharpen(other, shape, blocks.data(), true, true));
+                packs.wait_idle();
+                CHECK(!packs.update() && packs.ready(other) && packs.ready(mine));
+                packs.reload();
+                CHECK(packs.update() && !packs.has(mine));
+                CHECK(packs.dump(mine, 16, 16, ramp));  // (no dump folder: nothing is written)
+                // Too much for what is kept, and never drawn, as its room was left: it goes after a while, and is made again when it is asked for.
+                host::TexturePacks small(1);
+                small.configure({}, {}, {.blocks = true, .sharpen = 60});
+                CHECK(small.update() && small.sharpen(other, shape, blocks.data(), true, true));
+                small.wait_idle();
+                CHECK(!small.update() && small.ready(other));
+                for (int k = 0; k < 700; ++k) small.update();
+                CHECK(!small.ready(other) && !small.has(other) && small.sharpen(other, shape, blocks.data(), true, true));
+                std::filesystem::remove_all(of_pack, gone);
+            }
+        }
+
         const std::filesystem::path dir = scratch() / "qilin_texture_packs_test";
         std::error_code ec;
         std::filesystem::remove_all(dir, ec);
@@ -1736,6 +1976,76 @@ int main() {
         CHECK(cut_to(sm::mul(before, sm::Mat{0, 1, 0, 0, -1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1})));
     }
 
+    // The occlusion's lens is that of the draws since the depth was cleared:
+    // a mirror's room turned over has a draw more or less than the room itself.
+    {
+        struct Seen {
+            uint32_t draws = 0, earlier = 0;
+        };
+        std::map<uint64_t, Seen> cameras{{1, {889, 0}}};
+        const auto lens = [&] { return host::scene_motion::most_since_clear(cameras); };
+        CHECK(lens() == &cameras[1]);
+        cameras[1].earlier = 889;
+        CHECK(!lens());
+        for (const uint32_t draws : {888u, 889u, 890u}) {
+            cameras[2] = {draws, 0};
+            CHECK(lens() == &cameras[2]);
+        }
+        // FSR 3's camera is the room's too; but something small put over the
+        // picture after a clear isn't what the picture is of.
+        const auto camera = [&] { return host::scene_motion::camera_of_picture(cameras); };
+        for (const uint32_t draws : {888u, 890u, 535u}) {
+            cameras[2] = {draws, 0};
+            CHECK(camera() == &cameras[2]);
+        }
+        cameras[2].earlier = cameras[2].draws;
+        cameras[3] = {38, 0};
+        CHECK(lens() == &cameras[3] && camera() == &cameras[1]);
+        cameras.clear();
+        CHECK(!camera());
+        cameras[3] = {38, 0};
+        CHECK(camera() == &cameras[3]);
+    }
+    // A cut the lens doesn't show, by the game's camera. Of a run at 60 a
+    // second: play turned it by 2.2 degrees a frame at most and moved it by
+    // 0.9, a hit shook it by 14; the cuts were of 56 degrees and more.
+    {
+        namespace sm = host::scene_motion;
+        const auto eye = [](double degrees, double x, double z) {  // turned about the upright, at (x, 0, z)
+            const double a = degrees / 57.29578, cs = std::cos(a), sn = std::sin(a);
+            return sm::Mat{cs, 0, sn, -(cs * x + sn * z), 0, 1, 0, 0, -sn, 0, cs, sn * x - cs * z, 0, 0, 0, 1};
+        };
+        const auto cut = [&](const sm::Mat& to) { return sm::view_cut(eye(30, 100, -40), to, 345.78, 461.03, 640); };
+        CHECK(!cut(eye(30, 100, -40)) && !cut(eye(32.2, 100.9, -40)) && !cut(eye(44, 100, -40)) && !cut(eye(16, 100, -40)));
+        CHECK(cut(eye(86, 100, -40)) && cut(eye(-26, 100, -40)) && cut(eye(210, 100, -40)));
+        CHECK(cut(eye(30, 180, -40)) && cut(eye(30, 100, 60)) && cut(eye(30, 40, -130)));
+        // About what stands 50 ahead: a step of 3 degrees is none, another side of it is a cut.
+        const auto about = [&](double degrees) {
+            const double was = 30 / 57.29578, is = (30 + degrees) / 57.29578;
+            return eye(30 + degrees, 100 + 50 * (std::sin(was) - std::sin(is)), -40 - 50 * (std::cos(was) - std::cos(is)));
+        };
+        CHECK(!cut(about(3)) && cut(about(40)) && cut(about(-40)));
+        CHECK(!sm::view_cut(sm::Mat{}, sm::Mat{}, 345.78, 461.03, 640));  // (no camera)
+    }
+    // What ends the 3D scene, by the draws of a run: the HUD's flat pictures
+    // (depth tested or not); not the two a ghoul's end is made of.
+    {
+        const auto ends = [](bool flat, bool on_screen, bool depth, bool stencil, uint32_t modes, bool darkens = false) {
+            return host::scene_motion::ends_scene(flat, on_screen, depth, stencil, modes, darkens);
+        };
+        CHECK(ends(true, false, true, false, 0x1) && ends(true, false, false, false, 0x21) && ends(false, true, false, false, 0x1));
+        CHECK(!ends(false, false, true, true, 0x54420) && !ends(false, false, false, true, 0x21));
+        CHECK(!ends(true, false, true, false, 0x54420) && !ends(true, false, false, true, 0x21));  // (were they flat)
+        CHECK(!ends(true, false, false, false, 0x1, true));  // a room's light, over what is drawn of it so far
+    }
+    // A room from a page, by the viewport: a cutscene's 2.35:1 is a room's in
+    // any frame, a 4:3 page is none in a wide one, nor is a small picture.
+    {
+        const auto room = host::scene_motion::shows_room;
+        CHECK(room(1, 1, 4.0f / 3) && room(1, 1, 32.0f / 9) && room(1, 0.757f, 16.0f / 9) && room(2.35f * 9 / 32, 1, 32.0f / 9));
+        for (const float aspect : {16.0f / 9, 21.0f / 9, 32.0f / 9}) CHECK(!room(4.0f / 3 / aspect, 1, aspect));
+        CHECK(!room(0.4f, 0.4f, 32.0f / 9));
+    }
     // What a program's position depends on (scene_motion.hpp): the world's
     // row and the camera's, not a constant only a colour reads; all of them
     // through a0.
@@ -1842,6 +2152,27 @@ int main() {
         CHECK(std::fabs(host::page_widening(1.6f, 1.7778f, 1.3333f) - 1.2f) < 1e-5f);
         CHECK(std::fabs(host::page_widening(32.0f / 9, 1.7778f, 1.3333f) - 8.0f / 3) < 1e-5f);
     }
+    // A wider screen changes the film formats' shapes alone: film width over
+    // focal length is how much a camera sees from top to bottom.
+    {
+        constexpr uint32_t formats = 0x42A460;
+        auto table = std::make_unique<uint8_t[]>(0x560000);
+        const rt::Mem m{table.get(), 0x560000};
+        const std::array<float, 9> image{4.0f / 3, 15.5448f, 14.9306f, 16.0f / 9, 24.003f, 23.0547f, 2.35f, 24.003f, 23.0547f};
+        for (uint32_t i = 0; i < image.size(); ++i) rt::st32(m, formats + 4 * i, std::bit_cast<uint32_t>(image[i]), 0);
+        const auto at = [&](uint32_t i) { return std::bit_cast<float>(rt::ld32(m, formats + 4 * i, 0)); };
+        for (const float a : {32.0f / 9, 64.0f / 27, 1.6f, 4.0f / 3, 16.0f / 9}) {
+            host::set_game_aspect(m, a, false);
+            CHECK(at(3) == (a == 4.0f / 3 ? 16.0f / 9 : a) && at(6) == host::cinema_aspect(a, 2.35f));
+            for (const uint32_t i : {0u, 1u, 2u, 4u, 5u, 7u, 8u}) CHECK(at(i) == image[i]);
+            // A wider view (view_width) while it runs, and back: the wide format's film alone, not at 4:3.
+            host::set_game_aspect(m, a, true, 1.25f);
+            for (const uint32_t i : {0u, 1u, 2u, 5u, 7u, 8u}) CHECK(at(i) == image[i]);
+            CHECK(at(4) == (a == 4.0f / 3 ? image[4] : image[4] * 1.25f));
+            host::set_game_aspect(m, a, true);
+            CHECK(at(4) == image[4]);
+        }
+    }
 
     // The HUD's custom placement (hud_placement.hpp): a corner group squeezed
     // about its own side, all its pieces moved alike to the insets; nothing
@@ -1941,6 +2272,11 @@ int main() {
             CHECK(s.frames == w.size() && s.worst_ms == w[0]);
             CHECK(std::fabs(s.low1_fps - low(10)) < 1e-9 && std::fabs(s.low01_fps - low(1)) < 1e-9);
         }
+        // At 15 a second the window is 80 s: 26 s after a setting made it 20, it says 20.
+        ui::FrameTimes slow;
+        for (int k = 0; k < 1200; ++k) slow.add(66.7);
+        for (int k = 0; k < 520; ++k) slow.add(50);
+        CHECK(std::fabs(slow.summary().fps - 20) < 1e-6);
     }
 
     // The save signatures' hashes (XcSHAInit/Update/Final, XcHMAC), read in

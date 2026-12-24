@@ -64,7 +64,8 @@ cmake --install "$build" --component player --prefix "$contents/Resources"
 ios_kit=${IOS_KIT:-}
 if [ -z "$ios_kit" ]; then
     ios_kit="$stage/ios-kit"
-    "$here/package-ios-kit.sh" "$version" "$ios_kit" device
+    # (A build folder of its own: CMake can't have two systems in one.)
+    BUILD_DIR="${BUILD_DIR:+$BUILD_DIR-ios}" "$here/package-ios-kit.sh" "$version" "$ios_kit" device
 fi
 [ -f "$ios_kit/lib/lib${game}_ios_kit.a" ] || { echo "no iOS kit in $ios_kit" >&2; exit 1; }
 cp -R "$ios_kit" "$contents/Resources/ios-kit"

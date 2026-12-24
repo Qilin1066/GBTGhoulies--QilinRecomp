@@ -44,14 +44,22 @@ final class PlayedImage {
     }
 
     static ParcelFileDescriptor open(Context context, Uri uri) throws IOException {
+        ParcelFileDescriptor file = openAny(context, uri);
+        if (file.getStatSize() > 0) return file;
+        file.close();
+        throw new IOException(context.getString(R.string.image_unreadable));
+    }
+
+    // Also what turns out to be a stream.
+    static ParcelFileDescriptor openAny(Context context, Uri uri) throws IOException {
+        Exception why = null;
         try {
             ParcelFileDescriptor file = context.getContentResolver().openFileDescriptor(uri, "r");
-            if (file != null && file.getStatSize() > 0) return file;
-            if (file != null) file.close();
-        } catch (RuntimeException e) {  // the permission taken back, a provider that fell over
-            throw new IOException(e);
+            if (file != null) return file;
+        } catch (IOException | RuntimeException e) {  // gone, the permission taken back, a provider that fell over
+            why = e;
         }
-        throw new IOException(context.getString(R.string.image_unreadable));
+        throw new Trouble.Told(context.getString(R.string.image_unreadable), why);
     }
 
     // Whether that image is gone: deleted, renamed, or on a drive that isn't there.
@@ -65,20 +73,25 @@ final class PlayedImage {
         }
     }
 
+    // The disc in an open image, within outside.source.
+    static DiscSource disc(Outside outside, ParcelFileDescriptor image) throws IOException {
+        outside.keep(image);
+        return new XboxDisc(outside.keep(new FileInputStream(image.getFileDescriptor())).getChannel());
+    }
+
     // DiscImport.copy's counterpart: default.xbe and the empty folders.
     static void link(Context context, Uri uri, File target, Job.Progress progress) throws IOException, InterruptedException {
         progress.show(context.getString(R.string.reading_disc), -1);
-        try (ParcelFileDescriptor file = open(context, uri);
-             FileInputStream input = new FileInputStream(file.getFileDescriptor())) {
-            DiscSource disc = new XboxDisc(input.getChannel());
-            DiscImport.bootOnly(context, disc, target, progress);
+        try (Outside outside = new Outside()) {
+            DiscImport.bootOnly(context, outside.source(() -> disc(outside, open(context, uri))), target, progress);
         }
         Files.write(target.toPath().resolve(NAME), uri.toString().getBytes(StandardCharsets.UTF_8), StandardOpenOption.CREATE_NEW);
     }
 
     // The right to read a document again after a restart is kept for the one played from and no
-    // other: Android keeps a limited number of them. Not while a copy reads another.
-    static void dropOthers(Context context) {
+    // other: Android keeps a limited number of them. Not while a copy reads another. `asked`: one the
+    // player is being asked about, or null.
+    static void dropOthers(Context context, Uri asked) {
         File folder = LauncherActivity.gameFolder(context);
         // The card the disc's folder is on isn't there (it is found some seconds after a restart): which
         // image it is played from isn't known now, and a right let go never comes back by itself.
@@ -87,7 +100,7 @@ final class PlayedImage {
         if (Uri.EMPTY.equals(used)) return;  // (nor when it can't be read)
         ContentResolver resolver = context.getContentResolver();
         for (UriPermission kept : resolver.getPersistedUriPermissions()) {
-            if (kept.getUri().equals(used)) continue;
+            if (kept.getUri().equals(used) || kept.getUri().equals(asked)) continue;
             try {
                 resolver.releasePersistableUriPermission(kept.getUri(), Intent.FLAG_GRANT_READ_URI_PERMISSION);
             } catch (SecurityException e) {

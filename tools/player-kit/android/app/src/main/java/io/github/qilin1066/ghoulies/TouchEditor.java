@@ -155,8 +155,14 @@ final class TouchEditor extends FrameLayout {
     // None of it is the game's.
     @Override public boolean onTouchEvent(MotionEvent event) { return true; }
 
-    // Kept as a whole or not at all.
     void finish() {
+        keep();
+        done.run();
+    }
+
+    // Kept as a whole or not at all. Also as the player goes to another app or Android makes the
+    // screen again (its dark theme, its language), after which this one doesn't come back.
+    void keep() {
         File file = file(getContext()), fresh = new File(file.getPath() + ".new");
         try {
             Files.write(fresh.toPath(), layout.format().getBytes(StandardCharsets.UTF_8));
@@ -164,6 +170,5 @@ final class TouchEditor extends FrameLayout {
         } catch (IOException e) {
             android.widget.Toast.makeText(getContext(), R.string.storage_full, android.widget.Toast.LENGTH_LONG).show();
         }
-        done.run();
     }
 }

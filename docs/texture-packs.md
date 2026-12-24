@@ -10,7 +10,7 @@ A texture pack draws your own pictures in place of the game's textures. Nothing 
 
 To switch part of a pack off, add `.off` to its folder's name (`kitchen.off`) and Reload.
 
-If the graphics card runs short of memory, "Largest replacement" on the same page (`texture_pack_size`) makes the larger pictures smaller as they are read. The files aren't touched.
+If the graphics card runs short of memory, "Largest replacement" on the same page (`texture_pack_size`) makes the larger pictures smaller as they are read. The files aren't touched. A replacement the card has no room for is left out, and the game's own texture drawn until there is; the screen says so once.
 
 ## Making one
 
@@ -19,7 +19,7 @@ If the graphics card runs short of memory, "Largest replacement" on the same pag
 3. Keep each name's beginning: `<width>x<height>_<16 digits>`. It is the game's texture's size and what the texture is known by, not your picture's size. A label may follow, after a space, `_`, `-` or `.`: `128x128_0123456789abcdef_front door.png`.
 4. Press Reload to see the change without leaving the game.
 
-Your picture may be any size up to 16384 pixels a side. Keep the original's proportions (twice as wide and twice as high, say), or it is drawn stretched. Its smaller levels, for the distance, are made for you.
+Your picture may be any size up to 16384 pixels a side. Keep the original's proportions (twice as wide and twice as high, say), or it is drawn stretched. Its smaller levels, for the distance, are made for you. Reading a PNG takes about nine bytes a pixel for a moment (2.5 GB for 16384x16384), a DDS with its mipmaps twice its file; a picture that would take more than half of the computer's memory isn't read.
 
 | File | When |
 |---|---|
@@ -32,7 +32,7 @@ Other DDS formats, cube maps and volumes aren't read.
 
 ## When it doesn't work
 
-F3's counter has a line for packs: how many replacements there are, how many have been read, and how many can't be. The game's log names the files at fault and says why.
+F3's counter has a line for packs: how many replacements there are, how many have been read, and how many can't be. The screen says once that a picture can't be used, and the game's log names the files at fault and says why.
 
 | What you see | Why |
 |---|---|
@@ -40,6 +40,7 @@ F3's counter has a line for packs: how many replacements there are, how many hav
 | "… isn't named as a texture" | The name's beginning was changed. |
 | "using … ignoring …" | Two files are for one texture. The first by name is used. |
 | "… can't be read" | The file is damaged, or another kind of picture under a `.png` or `.dds` name. |
+| "… more than half of what this computer has" | The picture is too large to read on this computer or phone: make it smaller, or a DDS with its mipmaps. |
 | "… another shape than the game's …" | The picture's proportions aren't the original's: it is drawn stretched. |
 | One picture changes, its twin doesn't | The game has it at two sizes, or with two palettes: each is a texture of its own. |
 | Videos, or a picture the game draws itself (a reflection, a page showing the screen), don't change | Those aren't replaced; nor are the kinds of texture listed in `graphics.md`. |

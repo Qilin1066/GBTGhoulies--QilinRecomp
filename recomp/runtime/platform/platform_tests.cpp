@@ -3,6 +3,7 @@
 #include "settings.hpp"
 #include "file_store.hpp"
 #include "input.hpp"
+#include "who_plays.hpp"
 #include "audio_out.hpp"
 #include "window_place.hpp"
 #include "window_sight.hpp"
@@ -143,6 +144,9 @@ int main() {
         const PlaceRect shrunk = fit_place({200, 200, 1600, 900}, small);                     // larger than the screen is now
         CHECK(shrunk.w <= 1280 && shrunk.h <= 648 && shrunk.x >= 0 && shrunk.y >= 32 && shrunk.x + shrunk.w <= 1280 && shrunk.y + shrunk.h <= 680);
         CHECK(std::abs(shrunk.w * 900 - shrunk.h * 1600) <= 1600);  // its shape kept
+        const PlaceRect moved = centred_below({0, 0, 1600, 1200}, small[0], 31);  // to a screen it is higher than
+        CHECK(moved.y == 31 && moved.y + moved.h == 680 && std::abs(moved.w * 3 - moved.h * 4) <= 4);
+        CHECK((centred_below({0, 0, 800, 600}, main, 0) == centred({0, 0, 800, 600}, main)));
     }
     // Full screen, its monitor gone and back (with another id): back to it, but
     // not when the player moved the window, then or before.
@@ -159,6 +163,11 @@ int main() {
         HomeScreen moved;  // to a third screen while its own was gone
         (void)moved.look(two, 1, true), (void)moved.look(three, 2, true);
         CHECK(moved.away() && moved.look(three, 4, true) == -1 && !moved.away() && moved.name() == "Wall");
+        // Two of the same model: the one beside it isn't its own come back.
+        const Screens same{{1, "Desk"}, {2, "Desk"}}, left{{2, "Desk"}}, both{{2, "Desk"}, {3, "Desk"}};
+        HomeScreen twin;
+        CHECK(twin.look(same, 1, true) == -1 && twin.look(left, 2, true) == -1 && twin.away());
+        CHECK(twin.look(both, 2, true) == 1 && twin.look(both, 3, true) == -1 && !twin.away());
         HomeScreen window;  // not in full screen: left to the system
         (void)window.look(two, 1, false);
         CHECK(window.look(one, 2, false) == -1 && !window.away());
@@ -396,6 +405,99 @@ int main() {
         CHECK(!input.look(0, nullptr, nullptr));
         CHECK(press(true) == 32767 && press(false) == 32767);
         CHECK(press(true) == 0 && press(false) == 0);
+        // What the game waits for (asks_for): in its menus the push that is kept isn't given, nor turned, and is there again after.
+        constexpr uint32_t all = (1u << kControlCount) - 1;
+        CHECK(press(true) == 32767 && press(false) == 32767);
+        input.asks_for(all);
+        CHECK(press(false) == 0 && press(true) == 0 && input.state(0).analog[kPadWhite] == 255);
+        PadInputs right{};
+        right[kCtlLeftStickRight] = 32767;
+        input.touch(right);
+        CHECK(input.state(0).thumbs[0] == 32767 && press(false) == 0);
+        input.asks_for(0);
+        CHECK(press(false) == 32767 && input.state(0).thumbs[0] == 0);
+        // The button that fights is X again in a scary scene; held as that begins or ends it stays what it was.
+        set = default_settings(), set.fight_button = kCtlX;
+        input.configure(set);
+        const auto x = [&](bool down) {
+            PadInputs now{};
+            if (down) now[kCtlX] = 32767;
+            input.touch(now);
+            const PadState got = input.state(0);
+            return int(got.fight) + 2 * int(got.analog[kPadX] == 255);
+        };
+        CHECK(x(false) == 0 && x(true) == 1);
+        input.asks_for(all);
+        CHECK(x(true) == 1 && x(false) == 0 && x(true) == 2);
+        input.asks_for(0);
+        CHECK(x(true) == 2 && x(false) == 0 && x(true) == 1 && x(false) == 0);
+        input.asks_for(1u << kCtlA);
+        CHECK(x(true) == 1 && x(false) == 0);
+        // A stick that stays changed over is itself in the menus, and its button too.
+        input.asks_for(0);
+        set = default_settings(), set.stick_shift = kCtlWhite, set.stick_shift_stays = true;
+        input.configure(set);
+        const auto pushed = [&](bool down) {
+            PadInputs now{};
+            now[kCtlLeftStickRight] = 32767;
+            if (down) now[kCtlWhite] = 32767;
+            input.touch(now);
+            const PadState got = input.state(0);
+            return std::array<int, 3>{got.thumbs[0], got.thumbs[2], got.analog[kPadWhite]};
+        };
+        CHECK((pushed(true) == std::array<int, 3>{0, 32767, 0} && pushed(false) == std::array<int, 3>{0, 32767, 0}));
+        input.asks_for(all);
+        CHECK((pushed(false) == std::array<int, 3>{32767, 0, 0} && pushed(true) == std::array<int, 3>{32767, 0, 255} && pushed(false)[0] == 32767));
+        input.asks_for(0);
+        CHECK((pushed(false) == std::array<int, 3>{0, 32767, 0}));
+        // In photo mode one hand looks round with it all the same, and the button that fights is itself.
+        using Moment = Input::Moment;
+        constexpr uint32_t photo = all & ~(0xFu << kCtlLeftStickUp);
+        input.asks_for(photo, Moment::Photo);
+        CHECK((pushed(false) == std::array<int, 3>{0, 32767, 0}));
+        input.asks_for(0), (void)pushed(true), (void)pushed(false);
+        // The right stick turning the camera is photo mode's right stick, and the trigger that fights a trigger.
+        set = default_settings();
+        turn_with_stick(set, set.pad);
+        input.set_pad(set.pad), input.configure(set);
+        const auto photo_pad = [&] {
+            PadInputs now{};
+            now[kCtlRightStickRight] = now[kCtlRightTrigger] = 32767;
+            input.touch(now);
+            const PadState got = input.state(0);
+            input.touch({}), (void)input.state(0);
+            return std::array<int, 3>{got.thumbs[2], got.analog[kPadRightTrigger], got.fight};
+        };
+        CHECK((photo_pad() == std::array<int, 3>{0, 255, 1}));
+        input.asks_for(photo, Moment::Photo);
+        CHECK((photo_pad() == std::array<int, 3>{32767, 255, 0}));
+        input.asks_for(0);
+        // X that stays on: in a scary scene each press is one, and in play again it is on as before.
+        set = default_settings(), set.hold[kCtlX] = Hold::Toggle, set.hold[kCtlY] = Hold::Repeat;
+        input.set_pad(set.pad), input.configure(set);
+        const auto held = [&](Control c, bool down) {
+            PadInputs now{};
+            if (down) now[c] = 32767;
+            input.touch(now);
+            return input.state(0).analog[c == kCtlX ? kPadX : kPadY] == 255;
+        };
+        CHECK(held(kCtlX, true) && held(kCtlX, false));
+        input.asks_for(all, Moment::InTime);
+        CHECK(!held(kCtlX, false) && held(kCtlX, true) && !held(kCtlX, false) && held(kCtlX, true) && !held(kCtlX, false));
+        input.asks_for(0);
+        CHECK(held(kCtlX, false) && !held(kCtlX, true) && !held(kCtlX, false));
+        // Y that repeats: held once there, over and over in play and in the menus.
+        const auto lets_go = [&] {
+            bool gone = false;
+            for (int k = 0; k < 13; ++k) gone = !held(kCtlY, true) || gone, SDL_Delay(10);
+            return gone;
+        };
+        CHECK(lets_go());
+        input.asks_for(all, Moment::InTime);
+        CHECK(!lets_go());
+        input.asks_for(all, Moment::Menus);
+        CHECK(lets_go());
+        input.asks_for(0);
     }
     // A pad ignored at the four-port limit is promoted when a port opens.
     {
@@ -518,6 +620,35 @@ int main() {
                 input.configure(default_settings());
                 CHECK(input.state(0).analog[kPadA] == 255);
             }
+            // Pressed and let go between two of the game's looks, 30 ms apart or more: seen at the
+            // next, once, by a glance before it too; not with the console's frame rate.
+            // (A computer that stopped for longer than a slow frame says nothing here.)
+            {
+                CHECK(SDL_SetJoystickVirtualButton(fifth, SDL_GAMEPAD_BUTTON_SOUTH, false));
+                SDL_UpdateJoysticks(); pump();
+                Settings quick = default_settings();
+                const auto tap = [&](Settings::FrameRate rate) {
+                    quick.frame_rate = rate, input.configure(quick);
+                    const uint64_t from = SDL_GetTicks();
+                    (void)input.state(0);
+                    SDL_Delay(30);
+                    CHECK(SDL_SetJoystickVirtualButton(fifth, SDL_GAMEPAD_BUTTON_SOUTH, true));
+                    SDL_UpdateJoysticks();
+                    CHECK(SDL_SetJoystickVirtualButton(fifth, SDL_GAMEPAD_BUTTON_SOUTH, false));
+                    SDL_UpdateJoysticks(); pump();
+                    SDL_Event key{};
+                    key.type = SDL_EVENT_KEY_DOWN, key.key.scancode = SDL_GetScancodeFromName(quick.keys[kCtlB].front().c_str());
+                    input.on_event(key);
+                    const PadState glance = input.state(0, true), look = input.state(0), after = input.state(0);
+                    const bool seen = glance.analog[kPadA] == 255 && look.analog[kPadA] == 255 && look.analog[kPadB] == 255;
+                    CHECK(!after.analog[kPadA] && !after.analog[kPadB]);
+                    return SDL_GetTicks() - from > 600 ? rate != Settings::FrameRate::Original : seen;
+                };
+                CHECK(tap(Settings::FrameRate::Display) && !tap(Settings::FrameRate::Original));
+                input.configure(default_settings());
+                CHECK(SDL_SetJoystickVirtualButton(fifth, SDL_GAMEPAD_BUTTON_SOUTH, true));
+                SDL_UpdateJoysticks(); pump();
+            }
             // The settings menu closed with A still down (on its Close
             // button): the game doesn't see it until it's let go and
             // pressed again; the sticks read as they are meanwhile.
@@ -631,6 +762,7 @@ int main() {
         for (int k = 0; k < 2; ++k)  // (a virtual trigger rests half way otherwise)
             axis(k, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, -32768), axis(k, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, -32768);
         Settings set = default_settings();
+        set.any_controller = false;
         set.own_pads["1209:7702"] = default_pad_map();
         change_pad(set.own_pads["1209:7702"], PadChange::SwapFaces);
         input.configure(set);
@@ -756,6 +888,165 @@ int main() {
         events();
     }
     {
+        // Who plays, and the sums beside it, without a controller.
+        CHECK(takes_over({}));  // (nobody there)
+        CHECK(!takes_over({true, 5000, 4500, false, false}) && takes_over({true, 5000, 4500, true, false}) && takes_over({true, 5000, 4000, false, false}));
+        CHECK(!takes_over({true, 5000, 100, true, true}) && takes_over({true, 5000, 0, false, false}));
+        CHECK(listens_to(2, true, 1) == 1 && listens_to(8, true, 1) == 1 && listens_to(1, true, 1) == 1);
+        CHECK(listens_to(2, false, 1) == 2 && listens_to(2, true, 3) == 2);  // (only unplugged; a script's)
+        StickReach round, half;
+        for (int k = 0; k < 360; ++k) {
+            const float a = float(k) * 0.0174533f, far = k > 80 && k < 100 ? 0.85f : 0.93f;
+            round.look(std::cos(a) * far, std::sin(a) * far);
+            if (k < 180) half.look(std::cos(a), std::sin(a));
+        }
+        CHECK(half.least() == 0 && round.least() > 0.84f && round.least() < 0.94f);
+        CHECK(outer_for(1.0f) == 0 && outer_for(1.2f) == 0 && outer_for(0.9f) == 11 && outer_for(0.4f) == 30);
+        CHECK(health_colour(16) == 0x004000 && health_colour(8) == 0x404000 && health_colour(0) == 0x400000 && health_colour(99) == 0x004000);
+    }
+    {
+        // The one in the player's hands is controller 1, and the game sees no
+        // other; a DualSense's light and triggers. (Virtual ones: what they
+        // are told, not what a hand feels.)
+        struct Told : Motors {
+            int lit = -1;
+            Uint16 triggers[2] = {};
+            std::vector<Uint8> effect;
+        } told[2];
+        SDL_VirtualJoystickDesc kinds[2] = {desc, desc};
+        for (int k = 0; k < 2; ++k) {
+            kinds[k].userdata = static_cast<Motors*>(&told[k]);
+            kinds[k].vendor_id = k ? 0x054c : 0x1209, kinds[k].product_id = k ? 0x0ce6 : 0x7703;
+            kinds[k].button_mask = 0, kinds[k].nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
+        }
+        kinds[1].SetLED = [](void* user, Uint8 r, Uint8 g, Uint8 b) {
+            static_cast<Told*>(static_cast<Motors*>(user))->lit = r << 16 | g << 8 | b;
+            return true;
+        };
+        kinds[1].RumbleTriggers = [](void* user, Uint16 left, Uint16 right) {
+            Told& t = *static_cast<Told*>(static_cast<Motors*>(user));
+            t.triggers[0] = left, t.triggers[1] = right;
+            return true;
+        };
+        kinds[1].SendEffect = [](void* user, const void* data, int size) {
+            const Uint8* const at = static_cast<const Uint8*>(data);
+            static_cast<Told*>(static_cast<Motors*>(user))->effect.assign(at, at + size);
+            return true;
+        };
+        // (Any still there from before would have the first port.)
+        const SDL_JoystickID first = SDL_AttachVirtualJoystick(&kinds[0]);
+        Input input;
+        Settings set = default_settings();
+        set.frame_rate = Settings::FrameRate::Display;
+        CHECK(input.start());
+        input.configure(set);
+        const auto events = [&] {
+            SDL_UpdateJoysticks();
+            for (SDL_Event e; SDL_PollEvent(&e);) input.on_event(e);
+        };
+        const SDL_JoystickID second = SDL_AttachVirtualJoystick(&kinds[1]);
+        events();
+        SDL_Joystick* const sticks[2] = {SDL_OpenJoystick(first), SDL_OpenJoystick(second)};
+        CHECK(sticks[0] && sticks[1]);
+        const auto press = [&](int k, SDL_GamepadButton b, bool down) { CHECK(SDL_SetJoystickVirtualButton(sticks[k], b, down)); events(); };
+        const auto push = [&](int k, SDL_GamepadAxis a, int v) { CHECK(SDL_SetJoystickVirtualAxis(sticks[k], a, Sint16(v))); events(); };
+        for (int k = 0; k < 2; ++k) push(k, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, -32768), push(k, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, -32768);
+        const auto plays = [&] { return input.pad_kind(0); };
+        press(0, SDL_GAMEPAD_BUTTON_EAST, true), press(0, SDL_GAMEPAD_BUTTON_EAST, false);
+        CHECK(plays() == "1209:7703" && input.connected_ports() == 1);
+        press(1, SDL_GAMEPAD_BUTTON_SOUTH, true);  // the first was used just now
+        CHECK(plays() == "1209:7703" && input.state(0).analog[kPadA] == 0);
+        press(1, SDL_GAMEPAD_BUTTON_SOUTH, false);
+        press(1, SDL_GAMEPAD_BUTTON_START, true);
+        CHECK(plays() == "054c:0ce6" && input.state(0).buttons == kPadStart && input.connected_ports() == 1 && !input.state(1).connected);
+        press(1, SDL_GAMEPAD_BUTTON_START, false);
+        // The same press on both, as when one is listed twice: no change.
+        press(1, SDL_GAMEPAD_BUTTON_START, true), press(0, SDL_GAMEPAD_BUTTON_START, true);
+        CHECK(plays() == "054c:0ce6");
+        press(1, SDL_GAMEPAD_BUTTON_START, false), press(0, SDL_GAMEPAD_BUTTON_START, false);
+        // The rumble goes with the place; the triggers' only once it's set.
+        input.rumble(0, 400, 600);
+        CHECK(told[1].left == 400 && told[1].right == 600 && !told[1].triggers[0] && told[0].left == 0);
+        set.trigger_rumble = 50;
+        input.configure(set);
+        CHECK(told[1].triggers[0] == 200 && told[1].triggers[1] == 300);
+        input.pause_rumble(true);
+        CHECK(!told[1].triggers[0] && !told[1].triggers[1] && !told[1].left);
+        input.pause_rumble(false);
+        CHECK(told[1].triggers[1] == 300);
+        input.rumble(0, 0, 0);
+        CHECK(!told[1].triggers[0] && !told[1].triggers[1]);
+        // The light and the resistance: nothing is sent until they are set.
+        input.show_health(0.5f), input.keep_rumbling();
+        const int own_light = told[1].lit;
+        CHECK(own_light != 0x404000 && told[1].effect.empty());
+        set.light_bar = true, set.trigger_resistance = 50;
+        input.configure(set), input.keep_rumbling();
+        CHECK(told[1].lit == 0x404000);
+        CHECK(told[1].effect.size() == 47);
+        if (told[1].effect.size() == 47) {
+            const std::vector<Uint8>& e = told[1].effect;
+            CHECK(e[0] == 0x0C && e[10] == 1 && e[11] == 0 && e[12] == 110 && e[21] == 1 && e[23] == 110);
+            CHECK(std::count_if(e.begin(), e.end(), [](Uint8 b) { return b != 0; }) == 5);
+        }
+        input.show_health(-1), set.trigger_resistance = 0;
+        input.configure(set), input.keep_rumbling();
+        CHECK(told[1].lit == 0x000040 && told[1].effect.size() == 47 && told[1].effect[10] == 5 && told[1].effect[12] == 0);
+        // The direction pad walks when it's set to, and is the direction pad still.
+        press(1, SDL_GAMEPAD_BUTTON_DPAD_UP, true);
+        CHECK(input.state(0).thumbs[1] == 0);
+        set.dpad_walks = true, input.configure(set);
+        CHECK(input.state(0).thumbs[1] == 32767 && input.state(0).thumbs[0] == 0 && input.state(0).buttons == kPadUp);
+        press(1, SDL_GAMEPAD_BUTTON_DPAD_UP, false);
+        // Its cable pulled in a fight: that one was playing, the other goes on
+        // with a press, and falling asleep on the table is no loss.
+        SDL_CloseJoystick(sticks[1]);
+        CHECK(SDL_DetachVirtualJoystick(second));
+        events();
+        CHECK(input.was_playing(second) && !input.was_playing(first) && plays().empty());
+        push(0, SDL_GAMEPAD_AXIS_LEFTX, 32767);  // (or a push: nobody else has the place)
+        CHECK(plays() == "1209:7703" && input.state(0).thumbs[0] == 32767);
+        push(0, SDL_GAMEPAD_AXIS_LEFTX, 0);
+        press(0, SDL_GAMEPAD_BUTTON_SOUTH, true);
+        CHECK(plays() == "1209:7703" && input.state(0).analog[kPadA] == 255);
+        press(0, SDL_GAMEPAD_BUTTON_SOUTH, false);
+        const SDL_JoystickID third = SDL_AttachVirtualJoystick(&kinds[1]);
+        events();
+        CHECK(plays() == "1209:7703" && SDL_DetachVirtualJoystick(third));
+        events();
+        CHECK(!input.was_playing(third));
+        // With the console's frame rate: its four ports.
+        set.frame_rate = Settings::FrameRate::Original;
+        input.configure(set);
+        CHECK(!input.one_plays());
+        SDL_CloseJoystick(sticks[0]);
+        CHECK(SDL_DetachVirtualJoystick(first));
+        events();
+        CHECK(input.was_playing(first));
+    }
+#if !defined(_WIN32)
+    // The controller comes while the phone rumbles: the same rumble, asked for
+    // again, is the controller's. (Windows, which has no such controls, reads its XInput here.)
+    {
+        Motors phone, late;
+        SDL_VirtualJoystickDesc screen = desc, pad = desc;
+        screen.name = "On-screen controls";
+        screen.userdata = &phone, pad.userdata = &late;
+        const auto touch = SDL_AttachVirtualJoystick(&screen);
+        Input input;
+        CHECK(input.start() && !input.first_pad() && input.has_on_screen());
+        input.rumble(0, 100, 200);
+        CHECK(phone.left == 100 && phone.right == 200);
+        const auto added = SDL_AttachVirtualJoystick(&pad);
+        for (SDL_Event e; SDL_PollEvent(&e);) input.on_event(e);
+        CHECK(input.uses(uint32_t(added)) && !phone.left && !phone.right);
+        input.rumble(0, 100, 200);
+        CHECK(late.left == 100 && late.right == 200 && !phone.left);
+        CHECK(SDL_DetachVirtualJoystick(touch) && SDL_DetachVirtualJoystick(added));
+        for (SDL_Event e; SDL_PollEvent(&e);) input.on_event(e);
+    }
+#endif
+    {
         // The mouse: its buttons as keys, its movement as the right stick's
         // push, which falls back; neither without the focus. The walk key.
         Input mouse;
@@ -844,6 +1135,26 @@ int main() {
         wheel.wheel.y = -1, mouse.on_event(wheel);
         CHECK(mouse.state(0).buttons == kPadDown);
         SDL_Delay(120);
+        // With presses that count from 80 ms on, a step of the wheel still is one.
+        with.shortest_press = 80, mouse.configure(with), mouse.on_event(wheel);
+        CHECK(!mouse.state(0).buttons);
+        bool counted = false;  // (looked for, not slept for: on a busy computer a sleep of 95 ms outlasted it)
+        for (int k = 0; k < 100 && !counted; ++k) SDL_Delay(5), counted = mouse.state(0).buttons == kPadDown;
+        CHECK(counted);
+        SDL_Delay(200);
+        CHECK(!mouse.state(0).buttons);
+        // So it is at 20 frames a second, where the first look at it comes late.
+        SDL_Delay(120);
+        const uint64_t stepped = SDL_GetTicks();
+        mouse.on_event(wheel);
+        SDL_Delay(45);
+        CHECK(!mouse.state(0).buttons);
+        SDL_Delay(50), (void)mouse.state(0), SDL_Delay(50);
+        const bool late = mouse.state(0).buttons == kPadDown;
+        CHECK(late || SDL_GetTicks() - stepped > 170);  // (a busy computer slept longer than asked: it says nothing then)
+        SDL_Delay(200);
+        CHECK(!mouse.state(0).buttons);
+        with.shortest_press = 0, mouse.configure(with);
         mouse.on_event(move);
         CHECK(!mouse.state(0).buttons);
         mouse.on_event(move);
@@ -865,6 +1176,22 @@ int main() {
         CHECK(keyboard_only.focused());
     }
     SDL_Quit();
+
+    {
+        // Frames left out where the device's queue is full: the wave goes on
+        // without a step (0.8 of full scale here), and is itself again 5 ms on.
+        qilin::platform::Splice splice;
+        std::vector<float> on(2 * 400, -0.4f);
+        const std::vector<float> last = {0.4f, -0.4f};
+        splice.apply(on.data(), 400, 2, last);
+        CHECK(on[0] == -0.4f && !splice.working());
+        splice.cut();
+        splice.apply(on.data(), 100, 2, last);
+        splice.apply(on.data() + 200, 300, 2, {on[198], on[199]});
+        float most = std::abs(on[0] - last[0]);
+        for (size_t i = 1; i < 400; ++i) most = std::max(most, std::abs(on[2 * i] - on[2 * i - 2]));
+        CHECK(most < 0.004f && on[2 * 240] == -0.4f && on[2 * 20 + 1] == -0.4f && !splice.working());
+    }
 
     SDL_SetHint(SDL_HINT_AUDIO_DRIVER, "not-a-real-driver");
     {
@@ -916,6 +1243,13 @@ int main() {
         CHECK(output.channels() == layout && output.queued_frames() >= 0);
         output.select_channels(2);
         CHECK(output.channels() == 2 && !output.surround() && output.queued_frames() >= 0);
+        // The one before it plays what it still had, and is closed after that.
+        CHECK(output.leaving());
+        output.look_after();
+        CHECK(output.leaving());
+        SDL_Delay(500);
+        output.look_after();
+        CHECK(!output.leaving() && output.queued_frames() >= 0);
         // The sound stopping while it's loud leaves a short way down to
         // silence behind it, once, and the queue running out after that isn't a fault.
         const std::vector<float> loud(480 * 2, 0.5f);
