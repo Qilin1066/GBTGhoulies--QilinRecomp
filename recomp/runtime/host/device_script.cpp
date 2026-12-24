@@ -137,7 +137,10 @@ bool read_what(std::string_view what, Push& p) {
     }
     g.wanted[pad] = true;
     if (whole.ends_with("gone") && name == "gone") return p.gone[pad] = true;
-    if (whole.ends_with("asked") || whole.ends_with("other")) return p.asked[pad] = name == "asked" ? 1 : name == "other" ? 2 : 0;
+    if (whole.ends_with("asked") || whole.ends_with("other")) {
+        p.asked[pad] = name == "asked" ? 1 : name == "other" ? 2 : 0;
+        return p.asked[pad] != 0;
+    }
     const auto it = std::ranges::find(kNames, name, &Name::name);
     if (it == std::end(kNames)) return false;
     int percent = 100;
