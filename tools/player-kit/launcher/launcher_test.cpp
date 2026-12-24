@@ -920,6 +920,7 @@ void test_words() {
         std::ifstream in(path, std::ios::binary);
         std::string text((std::istreambuf_iterator<char>(in)), {});
         std::erase(text, '\r');
+        for (std::size_t at = 0; !comments && (at = text.find("'\"'", at)) != std::string::npos;) text[at + 1] = ' ';  // (no text begins there)
         for (std::size_t at = 0; !comments && (at = text.find("//", at)) != std::string::npos;)  // (not an address's)
             if (at == 0 || text[at - 1] == ' ' || text[at - 1] == '\n') text.erase(at, text.find('\n', at) - at);
             else at += 2;
@@ -1020,7 +1021,7 @@ void test_words() {
         table += english + "\n";
     }
     const std::set<std::string_view> not_shown = {"No space left on device", "Extended Virtual Addressing", "Increased Memory Limit",
-                                                  "Increased Debugging Memory Limit"};
+                                                  "Increased Debugging Memory Limit", "Apple Development:", "(Personal Team)"};
     texts = 0;
     for (std::size_t at = panel.find('"'); at != std::string::npos; at = panel.find('"', at)) {
         std::size_t end = at + 1;

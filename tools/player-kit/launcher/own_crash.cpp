@@ -38,6 +38,7 @@ namespace {
 namespace fs = std::filesystem;
 
 constexpr const char* kNew = "launcher-crash-new.txt";
+constexpr const char* kAborted = "the program or a library in it gave up (abort)\n";
 
 fs::path::value_type g_file[2048];  // where the report goes, "" for nowhere
 char g_about[512];
@@ -139,14 +140,14 @@ void aborted(int) {
     // (Microsoft's runtime keeps std::set_terminate's handler for each thread by itself.)
     if (std::current_exception()) terminated();
 #endif
-    if (begin()) put("the program or a library in it gave up (abort)\n"), finish();
+    if (begin()) put(kAborted), finish();
 }
 #else
 void crashed(int sig) {
     if (!begin()) return;  // (the signal's own way is back: the fault comes again and ends the program)
     char line[] = "signal 00\n";
     line[7] = static_cast<char>('0' + sig / 10 % 10), line[8] = static_cast<char>('0' + sig % 10);
-    put(line);
+    put(sig == SIGABRT ? kAborted : line);
     finish();
 }
 #endif
