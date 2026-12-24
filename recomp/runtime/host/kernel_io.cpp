@@ -1993,7 +1993,9 @@ public:
     void drop(Handle& h) {
         std::unique_lock lock(mutex_);
         read_.wait(lock, [&] { return !h.reading->copying; });
-        if (h.reading->read) return;  // there already: as ever
+        // Done meanwhile, or as this waited for its copy: after tell_all looked, so its status may not be told, which
+        // the game would go round and round for until a guest thread had its turn.
+        if (h.reading->read) return tell(*h.reading);
         h.reading->dropped = true;
         std::erase(queue_, h.reading);
         tell(*h.reading);

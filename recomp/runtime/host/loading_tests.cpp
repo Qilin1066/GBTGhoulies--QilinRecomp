@@ -308,6 +308,15 @@ void movie_reads(const fs::path& root) {
     CHECK(word(kIosb + 16) == 0 && std::memcmp(g_ram.get() + to[2], movie.data(), movie.size()) == 0);
     host::finish_file_work();
     for (int k = 0; k < 2; ++k) CHECK(std::memcmp(g_ram.get() + to[k], left[k].data(), left[k].size()) == 0);
+    // One freed as its bytes come, its status not told yet: told then, however far the reader is.
+    h = start(platform::Settings::FrameRate::Sixty);
+    std::memset(g_ram.get() + kBuffer, 0xEE, 300'000);
+    CHECK(nt("NtReadFile", {h, 0, 0, 0, kIosb, kBuffer, 300'000, 0}) == kPendingStatus);
+    for (int k = 0; k < 1'000'000 && !there(); ++k) std::this_thread::yield();
+    CHECK(there());
+    set(object + 0x38, 0), set(file + 0x110, 1), set(file + 8, h);
+    g_c.eax = object;
+    run(0x1072B0, [&] { CHECK(word(kIosb) == 0 && word(kIosb + 4) == 300'000 && nt("NtClose", {h}) == 0); });
 }
 
 // A sound bank streamed from: pending, then there, in the order asked for; the
