@@ -16,22 +16,22 @@ Changes: CHANGELOG.md on the project's page.
 Playing
 -------
 1. Drag @TITLE@.app onto Applications (in this disk image's window).
-   Building the game needs about 2 GB free, and a disc image as much again as
-   its own size (it is unpacked). (Opened from the disk image, or
-   where it was downloaded to, macOS runs a read-only copy of it that can't be
-   updated; the app says so.)
+   Building the game needs about 2 GB free, and a disc image about 3 GB more
+   (it is unpacked). (Opened from the disk image, or where it was downloaded
+   to, macOS runs a read-only copy of it that can't be updated; the app says
+   so.)
 2. Open @TITLE@ from Applications. The first time, macOS stops it
-   (the app isn't signed by an Apple developer account, see below): open
-   System Settings, Privacy & Security, scroll down to "@TITLE@ was
-   blocked", click Open Anyway and confirm with your password. macOS asks
-   only once.
-3. The game is compiled with Apple's own compiler, free from Apple (its
+   (the app isn't signed by an Apple developer account, see below): click
+   Done, not Move to Trash, open System Settings, Privacy & Security, scroll
+   down to "@TITLE@ was blocked", click Open Anyway and confirm with your
+   password. macOS asks only once.
+3. Click "Choose your disc" and select the Xbox image, or "Choose an
+   extracted disc's folder". You can also drag either onto the window. The
+   launcher checks which game and release you selected.
+4. The game is compiled with Apple's own compiler, free from Apple (its
    licence doesn't let it come with this download). If your Mac doesn't have
    it yet, the app says so: click "Install Apple's command line tools",
    follow Apple's installer (a few minutes), then click "Check again".
-4. Click "Choose your disc" and select the Xbox image or the extracted
-   disc folder. You can also drag either onto the window. The launcher
-   checks which game and release you selected.
 5. Wait for the first build: a few minutes. Your game files never leave your
    Mac.
 6. Click Play. The window hides while the game runs.
@@ -40,10 +40,10 @@ After that, the app remembers your disc folder, and Play starts the game
 straight away. After an update it builds the game again first, recompiling
 only what changed.
 
-"Play on iPad" builds the game for your iPad or iPhone and installs it there,
-your disc's files with it. It needs Xcode (free, from the App Store) and an
-Apple ID, and says what is missing. With a free Apple ID the game opens for
-seven days; then connect the device and install it again.
+"Play on iPad" builds the game for your iPad or iPhone (iOS 16 or newer) and
+installs it there, your disc's files with it. It needs Xcode (free, from the
+App Store) and an Apple ID, and says what is missing. With a free Apple ID the
+game opens for seven days; then connect the device and install it again.
 
 The game's output is in run.log and run-errors.log, and the build's in
 build.log, all in ~/Library/Application Support/qilin/@GAME@/work (in
@@ -81,9 +81,10 @@ Xbox controller, or the keyboard as controller 1:
   Start, Back          Return, Delete or Tab
   stick clicks         F, H
 
-A MacBook has no numeric keypad: in the settings menu, Controls, "Keys
-without a number pad" puts the right stick on the arrow keys. Command+Q ends
-the game; Command+W doesn't, as W walks and Command is beside Space.
+The right stick fights. A MacBook has no numeric keypad: in the settings
+menu, Controls, "Keys without a number pad" puts it on the arrow keys.
+Command+Q ends the game; Command+W doesn't, as W walks and Command is beside
+Space.
 
 F1 or Esc, or Back and Start together on a controller: the settings menu
 (the game pauses), in English, German, French, Spanish or Italian: the

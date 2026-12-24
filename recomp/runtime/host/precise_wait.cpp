@@ -47,8 +47,9 @@ void precise_wait_until(Clock::time_point t) {
     // Most of it asleep (a high-resolution timer on Windows, whose ordinary
     // sleeps end on the system's timer tick), the last 2 ms spinning: the
     // timer's short waits still ended up to 1.7 ms late in the self test.
-    // (Following its lateness, when the processor is to be spared: it starts
-    // from the 2 ms again each time that begins.)
+    // Following its lateness instead, when the processor is to be spared: on
+    // a computer busy with other programs that was half as long, and frames
+    // ended as punctually. (It starts from the 2 ms each time that begins.)
     constexpr microseconds kSpin{2000};
     static thread_local microseconds spared = kSpin;
     const bool spare = g_spare.load(std::memory_order_relaxed);

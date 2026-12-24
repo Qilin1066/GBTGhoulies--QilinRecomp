@@ -105,6 +105,7 @@
     <string name="sticks_float">Les sticks partent d\'où le pouce se pose</string>
     <string name="touch_buzz">Vibrer au toucher</string>
     <string name="usual_places">Réinitialiser</string>
+    <string name="undo_reset">Annuler la réinitialisation</string>
     <string name="done">Terminé</string>
     <string name="place">Disque conservé sur : %1$s</string>
     <string name="place_title">Où conserver le disque</string>

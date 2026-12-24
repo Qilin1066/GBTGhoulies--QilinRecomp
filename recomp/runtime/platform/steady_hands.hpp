@@ -83,19 +83,35 @@ private:
     bool down_ = false, done_ = false;
 };
 
-// Ten presses a second of a button that is held (Hold::Repeat): 50 ms down, 50
-// up, by the clock. Where the looks are as far apart as that, by turns: at 10 a
-// second each found it the same, down for good or never.
+// Ten presses a second of the buttons that are held (Hold::Repeat), a bit each:
+// 50 ms down, 50 up, from the look that finds one pressed (by the clock alone,
+// a short tap could fall into the 50 up and be lost). Where the looks are as far
+// apart as that, by turns: at 10 a second each found it the same, down for good
+// or never.
 class Repeats {
 public:
-    bool up(uint64_t now) const {
+    // Of the buttons `held`, those the game sees down.
+    uint32_t down(uint64_t now, uint32_t held) const {
         const uint64_t apart = now - std::min(looked_at_, now);
-        return looked_at_ && apart >= 50 && apart <= kAway ? !up_ : (now / 50 & 1) != 0;
+        const uint32_t known = looked_at_ && apart <= kAway ? held_ : 0;
+        if (apart >= 50) return held & ~(known & down_);
+        uint32_t down = held;
+        for (size_t k = 0; k < from_.size(); ++k)
+            if ((held & known) >> k & 1 && ((now - from_[k]) / 50 & 1)) down &= ~(1u << k);
+        return down;
     }
-    bool look(uint64_t now) { return up_ = up(now), looked_at_ = std::max<uint64_t>(now, 1), up_; }
+    uint32_t look(uint64_t now, uint32_t held) {
+        const uint32_t seen = down(now, held);
+        const uint32_t known = looked_at_ && now - std::min(looked_at_, now) <= kAway ? held_ : 0;
+        for (size_t k = 0; k < from_.size(); ++k)
+            if ((held & ~known) >> k & 1) from_[k] = now;
+        held_ = held, down_ = seen, looked_at_ = std::max<uint64_t>(now, 1);
+        return seen;
+    }
 
 private:
-    bool up_ = false;
+    uint32_t held_ = 0, down_ = 0;      // at the last look
+    std::array<uint64_t, 32> from_{};   // when each was pressed
     uint64_t looked_at_ = 0;
 };
 

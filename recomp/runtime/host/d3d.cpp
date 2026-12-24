@@ -45,6 +45,7 @@
 #include <utility>
 #include <vector>
 
+#include "device_lost.hpp"
 #include "driver_ahead.hpp"
 #include "flash_watch.hpp"
 #include "gfx.hpp"
@@ -54,6 +55,7 @@
 #include "vsh.hpp"
 #include "clock.hpp"
 #include "host.hpp"
+#include "kept_report.hpp"
 #include "fixed_function.hpp"
 #include "floor_cut.hpp"
 #include "hash_bytes.hpp"
@@ -188,6 +190,9 @@ struct Device {
     rt::Mem guest{};                 // the game's memory, for what has no context (pump_window)
     std::unique_ptr<ui::Menu> menu;  // the settings menu, once the window has shown a frame
     gfx::Picture picture;            // how frames are shown (the settings)
+    gfx::LossWatch losses;           // of the graphics device (graphics_anew)
+    enum class CardBack : uint8_t { No, Same, Another } card_back = CardBack::No;  // one made up for, to be told: from this swap on
+    uint32_t card_back_from = 0;
     bool settings_changed = false;   // by the menu, since the last frame
     bool on_battery = false;         // and there is a limit for it (pump_window)
     struct Sound {
@@ -215,6 +220,7 @@ struct Device {
     uint32_t rate_from_swap = 0;
     float swaps_a_second = 30;
     std::chrono::nanoseconds slept{0};  // of the computer's sleep, what these clocks have left out (leave_out_sleep)
+    uint32_t sleeps = 0;                // times_slept, as the menu was last told
     uint32_t still = 0;                 // how many reasons the game stands still for (stand_still)
     std::chrono::steady_clock::time_point still_from{};
     bool fast = false;                  // a cutscene runs fast (fast_scene.cpp): since the last frame,
@@ -478,6 +484,12 @@ struct Device {
         std::string sharp_name;  // it may be made sharper (sharp_textures.hpp), once a surface of the scene is seen to show it
         uint32_t sharp_format = 0, sharp_size = 0;  // its header's words, for that
         uint64_t pack_needs = 0;     // the replacement waits for so much of the GPU's memory (replacement_room; 0: only to be read)
+        // On the GPU: its replacement's bytes there, how many of the picture's
+        // largest levels were left out for want of room, how many could be,
+        // and what the smallest that is still larger than the game's own takes.
+        // (The last two of the picture pack_name, also while it waits.)
+        uint64_t pack_held = 0, pack_least = 0;
+        uint32_t pack_cut = 0, pack_most_cut = 0;
         bool pack_undumped = false;  // not saved yet: too many waited to be written (TexturePacks::dump)
         int32_t level_shift = 0;  // how many levels more than the game's texture its replacement has above the same size
         // Its texels' changes within half a second of the one before, in a
@@ -744,7 +756,20 @@ struct Device {
     // last asked in (replacement_room); and the packs' generation that a
     // replacement was left out of for it, and that was said.
     uint64_t pack_room = 0, pack_full = 0, pack_full_said = 0;
+    std::pair<uint32_t, uint32_t> scale_asked{1, 1};  // the render resolution last asked of the renderer
     std::optional<uint32_t> pack_looked;
+    // The card short of memory (keep_room): replacements on it, in bytes, and
+    // the most there may be since it refused some, where the driver tells no
+    // budget (0: not yet); the largest that waits for room, and whether one of a
+    // pack's does and that is still to be said.
+    uint64_t pack_held = 0, pack_most = 0, pack_wanted = 0;
+    bool pack_left = false;
+    // No more of them until this swap (0: never yet), and how long that is.
+    uint32_t pack_open = 0, pack_rest = 0;
+    // What the renderer had no memory for (gfx::g_short), and how often in a row pictures gave way for it.
+    uint32_t pack_short = 0, pack_round = 0, pack_round_at = 0;
+    bool pack_low = false;     // the system said that it is short of memory
+    bool scale_again = false;  // the render resolution is asked for again
 };
 Device* g_device = nullptr;
 #if defined(QILIN_IOS)
@@ -1051,7 +1076,10 @@ float clock_rate(platform::Settings::FrameRate rate, bool by_display, float hz, 
     return limit && float(limit) < most ? float(limit) : kept;
 }
 // The settings' limit on frames a second now, the smallest that holds; 0: none.
-uint32_t limit_now(const platform::Settings& s, bool focused, bool on_battery) {
+// Paused, 60 whatever is set: the game draws the whole room behind its pause
+// menu, at 144 for nearly twice the processor's work, and little moves there.
+constexpr uint32_t kPausedLimit = 60;
+uint32_t limit_now(const platform::Settings& s, bool focused, bool on_battery, bool paused) {
     using Rate = platform::Settings::FrameRate;
     uint32_t limit = 0;
     const auto hold = [&](uint32_t most) { limit = limit && most ? std::min(limit, most) : std::max(limit, most); };
@@ -1059,6 +1087,7 @@ uint32_t limit_now(const platform::Settings& s, bool focused, bool on_battery) {
     if (s.frame_rate != Rate::Sixty) hold(s.frame_limit);
     if (!focused) hold(s.unfocused_limit);
     if (on_battery) hold(s.battery_limit);
+    if (paused) hold(kPausedLimit);
     return limit;
 }
 // A cutscene that runs fast (fast_scene.cpp): the next frame at once, eight
@@ -1104,18 +1133,18 @@ void frame_pacing(rt::Context& c, Device& d) {
         run_vblanks(c, d, target, true);
         return;
     }
+    host::sched::spare_processor(true);
     float hz = d.config.window ? d.config.window->refresh_rate() : 0.0f;
     if (hz < 24.0f || hz > 1000.0f) hz = float(kVblankHz);
     uint32_t limit = 0;
     if (const platform::Settings* s = d.config.settings; s && !host::clock::is_virtual()) {
         const bool focused = !d.config.window || !d.config.input || d.config.input->focused();
         const bool minimized = d.config.window && d.config.window->minimized();
-        limit = limit_now(*s, focused, d.on_battery);
+        limit = limit_now(*s, focused, d.on_battery, on_pause_page(c) && !photo_mode_on());
         // Minimised nothing is shown, so no display holds the frames back:
         // unlimited, they came as fast as the computer could draw them.
         if (minimized) limit = limit ? std::min(limit, 30u) : 30;
         if (s->cool_when_hot && platform::phone_hot()) limit = limit ? std::min(limit, 30u) : 30u;
-        host::sched::spare_processor(minimized || (d.on_battery && s->battery_limit) || (!focused && s->unfocused_limit));
     }
     const bool display_paces = d.picture.vsync && d.config.window && d.frame_rate != Rate::Sixty;
     const float kept = host::clock::is_virtual() ? float(host::clock::virtual_rate()) : clock_rate(d.frame_rate, display_paces, hz, limit);
@@ -1216,7 +1245,7 @@ struct KeepsPictures {
     ~KeepsPictures() { g_pictures_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - from).count(); }
 };
 
-void deliver_frame(Device& d) {
+void deliver_frame(rt::Context& c, Device& d) {
     host::frame_shown();  // (--press counts them)
     const uint64_t n = d.renderer->frames_presented();
     if (flash_dir()) {
@@ -1258,14 +1287,16 @@ void deliver_frame(Device& d) {
         // Without a window there's no menu to draw mark_ghouls' marks: where they would be, for a look at a scene (--visit).
         if (!d.menu && host::scene_tour_frame_number() != UINT64_MAX)
             for (const GhoulMark& mark : take_ghoul_marks())
-                std::printf("qilin_run: visit: frame %llu has a mark at %.3f %.3f%s\n", (unsigned long long)n, double(mark.x), double(mark.y),
-                            mark.reaper ? " (the Reaper)" : "");
+                std::printf("qilin_run: visit: frame %llu has a mark at %.3f %.3f%s%s\n", (unsigned long long)n, double(mark.x), double(mark.y),
+                            mark.reaper ? " (the Reaper)" : "", mark.health < 0 ? "" : strf(" (health %.2f)", double(mark.health)).c_str());
         if (!d.menu && host::scene_tour_frame_number() != UINT64_MAX)
             if (const auto way = take_way_mark())
                 std::printf("qilin_run: visit: frame %llu shows the way at %.3f %.3f%s\n", (unsigned long long)n, double(way->x), double(way->y), way->outside ? " (outside)" : "");
         if (!d.menu && host::scene_tour_frame_number() != UINT64_MAX)
             if (const auto book = take_book_mark())
                 std::printf("qilin_run: visit: frame %llu shows the book at %.3f %.3f%s\n", (unsigned long long)n, double(book->x), double(book->y), book->outside ? " (outside)" : "");
+        if (!d.menu && host::scene_tour_frame_number() != UINT64_MAX && !take_room_rules().empty())
+            std::printf("qilin_run: visit: frame %llu, the room asks %s\n", (unsigned long long)n, room_rules_log(mem(c)).c_str());
         // ... and the sounds' (qilin_menu_preview --marks draws them).
         if (!d.menu && !d.sounds_shown.empty()) {
             std::string line = strf("picture frame_%05llu.png", (unsigned long long)n);
@@ -1366,6 +1397,7 @@ void create_device(rt::Context& c) {
     gc.back_buffers = count;
     gc.depth_stencil = auto_depth != 0;
     gc.gpu = d->config.gpu;
+    if (d->config.settings) gc.card = d->config.settings->graphics_card;
     gc.pipeline_cache = d->config.pipeline_cache;
     gc.background_thread = [] {
         host::name_thread("pipelines ahead");
@@ -1391,6 +1423,7 @@ void create_device(rt::Context& c) {
         host::shutdown_player(3);
         std::exit(3);
     }
+    host::kept_report::fact(host::kept_report::Fact::Card, gfx::g_devices_line);
     // Its work on a thread of its own (gfx::make_threaded): this thread
     // translates the game's calls and goes on with the game. Off on Apple's
     // systems for now (the window's calls belong on the main thread there),
@@ -1414,7 +1447,8 @@ void create_device(rt::Context& c) {
     if (platform::Window* w = d->config.window) w->set_on_held([dp = d.get()](bool on) {
 #if defined(__ANDROID__)
         host::game_left(on);
-        if (on) keep_all(*dp);
+        // (SDL's events don't come until the app is back, the system's call for memory neither.)
+        if (on) keep_all(*dp), dp->packs.rest();
 #endif
         stand_still(*dp, on);
     });
@@ -1670,6 +1704,7 @@ void age_vertex_runs(Device& d, uint32_t idle, uint32_t parts);
 uint32_t swaps_for(const Device& d, uint32_t console_swaps);
 void measure_swap_rate(Device& d);
 void sweep_textures(const uint8_t* guest, Device& d);
+void keep_room(Device& d);
 void flush_cpu_frames(rt::Context& c, Device& d);
 void hand_back_target(rt::Context& c, Device& d, uint32_t data);
 void drop_freed_target(Device& d, uint32_t data);
@@ -2042,6 +2077,29 @@ void give_buttons(Device& d) {
     d.packs.set_own(std::move(pictures));
 }
 
+// What the graphics card couldn't do and the renderer goes on without: the
+// player's settings stay as they are, and what to change is said, one at a time.
+// (The last run's end before that, once.)
+void tell_refused(Device& d) {
+    if (d.menu && !d.menu->banner_up())
+        if (std::string ended = host::take_last_end(); !ended.empty()) return d.menu->banner(std::move(ended));
+    const uint32_t refused = gfx::g_refused.load();
+    if (!refused || !d.menu || d.menu->banner_up()) return;
+    const uint32_t one = refused & (~refused + 1);
+    gfx::g_refused &= ~one;
+    switch (one) {
+        case gfx::kRefusedCard: d.menu->banner("The best graphics card couldn't be started, so another one draws the game. Update the first one's driver, then restart the computer."); break;
+        case gfx::kRefusedChosen: d.menu->banner("The graphics card chosen on the menu's Display page isn't there or couldn't be started, so the best one draws the game."); break;
+        case gfx::kRefusedScale: d.menu->banner("The graphics card has no memory for this render resolution, so a lower one is drawn. Choose a lower one on the menu's Display page."); break;
+        case gfx::kRefusedSmaa: d.menu->turned_off("SMAA"); break;
+        case gfx::kRefusedFsr1: d.menu->turned_off("AMD FSR 1 upscaling"); break;
+        case gfx::kRefusedFsr3: d.menu->turned_off("AMD FSR 3"); break;
+        case gfx::kRefusedBetween: d.menu->turned_off("FSR 3 frame generation"); break;
+        case gfx::kRefusedEffects: d.menu->turned_off(d.picture.occlusion > 0 ? "Shade in corners (ambient occlusion)" : "Glow around lights"); break;
+        default: break;
+    }
+}
+
 // What went wrong outside the picture since the last frame, said over it:
 // the game shows a save it couldn't write or a disc it can't read in its own
 // words at best, and an image that couldn't be written not at all. And the
@@ -2100,6 +2158,9 @@ void apply_settings(Device& d, const platform::Settings& s) {
     d.frame_rate = !host::clock::is_virtual()     ? s.frame_rate
                    : host::clock::virtual_rate() ? platform::Settings::FrameRate::Unlimited
                                                  : platform::Settings::FrameRate::Original;
+    // Not with the console's 30, which has a refresh to spare, nor in virtual time.
+    p.shortest = s.shortest_delay && d.frame_rate != platform::Settings::FrameRate::Original && !host::clock::is_virtual();
+    p.low_latency |= p.shortest;
     p.aspect = d.aspect ? d.aspect : 16.0f / 9.0f;  // a new shape comes with the game's next frame (update_aspect)
     d.renderer->set_picture(p);
     d.renderer->set_anisotropy(s.anisotropy);
@@ -2158,8 +2219,9 @@ void update_aspect(rt::Context& c, Device& d, bool settings_changed) {
     }
     uint32_t sx = 1, sy = 1;
     platform::resolution_scale(*s, aspect, shown, &sx, &sy);
-    const auto& current = d.renderer->config();
-    if (sx != current.scale_x || sy != current.scale_y) {
+    // (Compared with what was asked for last: one the graphics card has no
+    // room for is drawn lower, and isn't tried again until it changes.)
+    if (const std::pair<uint32_t, uint32_t> asked{sx, sy}; std::exchange(d.scale_asked, asked) != asked) {
         d.renderer->set_resolution_scale(sx, sy);
         for (auto& [data, target] : d.targets) target.guest_current = false;
     }
@@ -2206,8 +2268,21 @@ void pump_window(Device& d) {
 #if defined(QILIN_IOS)
     g_pumping = true;
 #endif
+#if !defined(QILIN_IOS) && !defined(__ANDROID__)
+    // Awake again (or the screen gone dark, which on many laptops comes long before the sleep): nobody plays just now.
+    if (d.menu) {
+        const bool dark = w->take_screen_dark();
+        const uint32_t sleeps = host::times_slept(host::clock::now());
+        if (std::exchange(d.sleeps, sleeps) != sleeps || dark) d.menu->computer_slept();
+    }
+#endif
     if (ui::Menu* m = d.menu.get()) w->pump(d.config.input, [m](const SDL_Event& e) { return m->handle(e); });
     else w->pump(d.config.input);
+    // (Here, so that it is heard under the menu and in the background too; what the GPU has is let go at the next Swap.)
+    if (w->take_low_memory()) {
+        d.packs.low_memory(), d.pack_low = true;
+        host::note_event("the system is short of memory");
+    }
     if (const platform::Settings* s = d.config.settings) {
         const bool battery = s->battery_limit && platform::Window::on_battery();
         if (battery != std::exchange(d.on_battery, battery) && s->battery_limit)
@@ -2672,6 +2747,84 @@ void look_for_book(const rt::Context& c, Device& d) {
     d.scene.book = !ld(c, kLevelOn) || ld(c, kErrorDialog) || host::message_page_up(mem(c));
 }
 
+// ------------------------------------------------- the graphics device lost
+// Its driver updated or reset under the game, or the card pulled out
+// (docs/graphics.md, "A lost device"): the game stands still, here between two
+// frames, until there is a renderer again. What the lost one had of the
+// game's is made from the console's memory as it's drawn next: its textures
+// and vertices are forgotten here. What the game drew into textures is gone;
+// those keep their places, black, until it draws them again.
+void forget_vertex_run(Device& d, Device::VertexRun& r);  // (with vertex_arrays)
+void forget_whole_buffer(Device& d, Device::WholeBuffer& w);
+void forget_graphics(Device& d) {
+    for (auto& [key, r] : d.vertex_runs) forget_vertex_run(d, r);
+    d.vertex_runs.clear();
+    for (auto& [key, w] : d.whole_buffers) forget_whole_buffer(d, w);
+    d.whole_buffers.clear();
+    d.last_run = nullptr, d.run_index.rebuild(d.vertex_runs);
+    d.joinable = {};
+    for (auto& [key, t] : d.textures)
+        if (t.pack_held = 0; t.id) d.renderer->destroy_texture(std::exchange(t.id, 0));
+    ++d.textures_dropped;  // (the draws translated with their ids)
+    for (auto it = d.targets.begin(); it != d.targets.end();) {
+        // One whose texels the memory has too starts from those.
+        if (it->second.guest_current) d.renderer->destroy_texture(it->second.texture.id), it = d.targets.erase(it);
+        else it->second.texture.empty_edges = false, ++it;
+    }
+    for (auto& [data, t] : d.depth_targets) t.packed_drawn = ~0ull;
+    d.pack_looked.reset();
+    d.pack_held = d.pack_most = 0, d.pack_open = d.pack_short = d.pack_round = 0;
+}
+void graphics_anew(rt::Context& c, Device& d) {
+    if (!d.renderer->lost()) return;
+    const std::string why = d.renderer->lost_why(), card = d.renderer->device_name();
+    std::fprintf(stderr, "qilin: %s\n", why.c_str());
+    if (!d.losses.goes_on(std::chrono::steady_clock::now())) {
+        std::fprintf(stderr, "qilin: the third time in ten minutes: the run ends\n");
+        gfx::stop_run(why);
+    }
+    std::fprintf(stderr, "qilin: the graphics device was lost: the game stands still until there is one again\n");
+    host::note_event("the graphics device was lost");
+    stand_still(d, true);
+    const auto from = std::chrono::steady_clock::now();
+    if (d.menu) d.menu->let_go();
+    forget_graphics(d);
+    // A driver being installed takes its card away for up to a minute, and
+    // another one is there meanwhile: the same one is waited for first.
+    constexpr int kSameCard = 10, kTries = 90;
+    std::string error;
+    int tries = 1;
+    while (!d.renderer->renew(tries > kSameCard, &error)) {
+        if (tries == 1 || tries == kSameCard) std::fprintf(stderr, "qilin: not yet: %s\n", error.c_str());
+        if (++tries > kTries) {
+            std::fprintf(stderr, "qilin: no graphics device for %d tries: %s\n", kTries, error.c_str());
+            gfx::stop_run(why);
+        }
+        for (int k = 0; k < 20; ++k) {  // (the window answers meanwhile, and can be closed)
+            pump_window(d);
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+    }
+    const bool another = d.renderer->device_name() != card;
+    std::fprintf(stderr, "qilin: drawing goes on with %s after %.1f s (tries: %d)\n", d.renderer->device_name().c_str(),
+                 std::chrono::duration<double>(std::chrono::steady_clock::now() - from).count(), tries);
+    host::kept_report::fact(host::kept_report::Fact::Card, gfx::g_devices_line);
+    // What another card takes may differ (texture packs), and what was set meanwhile.
+    if (d.config.settings) apply_settings(d, *d.config.settings);
+    d.scene.fsr3 = false;  // (this frame is begun without it, as after a change in the menu)
+    d.scene.copies.clear();
+    mirror_device(c, d);
+    // Told once a whole frame is there again to show it over.
+    d.card_back = another ? Device::CardBack::Another : Device::CardBack::Same, d.card_back_from = d.swaps + 2;
+    stand_still(d, false);
+}
+// The menu's own part, once the window has images again.
+void menu_anew(Device& d) {
+    if (d.menu && d.menu->let_go_of()) (void)d.menu->take_up();
+    if (d.card_back == Device::CardBack::No || !d.menu || d.menu->let_go_of() || (d.swaps < d.card_back_from && !d.menu->open())) return;
+    d.menu->card_back(std::exchange(d.card_back, Device::CardBack::No) == Device::CardBack::Another);
+}
+
 void swap(rt::Context& c) {
     Device& d = device("D3DDevice_Swap");
     const uint32_t flags = arg(c, 0) ? arg(c, 0) : 5u;
@@ -2693,7 +2846,7 @@ void swap(rt::Context& c) {
             d.menu->skip_prompt(prompt);
             std::vector<ui::Menu::GhoulMark> ghouls;
             const hud::Share share = window_share(d);
-            for (const GhoulMark& m : take_ghoul_marks()) ghouls.push_back({0.5f + (m.x - 0.5f) * share.x, 0.5f + (m.y - 0.5f) * share.y, m.reaper});
+            for (const GhoulMark& m : take_ghoul_marks()) ghouls.push_back({0.5f + (m.x - 0.5f) * share.x, 0.5f + (m.y - 0.5f) * share.y, m.reaper, m.arrow, m.health});
             d.menu->ghoul_marks(std::move(ghouls));
             std::optional<ui::Menu::WayMark> way;
             if (const auto m = take_way_mark()) way = {0.5f + (m->x - 0.5f) * share.x, 0.5f + (m->y - 0.5f) * share.y, m->outside};
@@ -2701,6 +2854,7 @@ void swap(rt::Context& c) {
             std::optional<ui::Menu::WayMark> book;
             if (const auto m = take_book_mark()) book = {0.5f + (m->x - 0.5f) * share.x, 0.5f + (m->y - 0.5f) * share.y, m->outside};
             d.menu->book_mark(book);
+            d.menu->room_rules(take_room_rules());
             d.menu->message_up(d.config.settings && d.config.settings->own_buttons ? host::message_shown(mem(c)) : std::string());
         }
         see_sounds(c, d);
@@ -2723,6 +2877,9 @@ void swap(rt::Context& c) {
     if (seen) d.renderer->present();
     else d.renderer->present_unseen();
     d.scene.fsr3 = d.picture.fsr3;
+    graphics_anew(c, d);
+    menu_anew(d);
+    leave_out_sleep(d, host::clock::now());  // (one in this frame's work: the counter showed the night as its worst frame)
     if (d.menu && d.config.settings && d.config.settings->performance_overlay) {
         const auto now = std::chrono::steady_clock::now();
         if (d.last_shown.time_since_epoch().count()) {
@@ -2738,7 +2895,7 @@ void swap(rt::Context& c) {
             if (s.frame_limit && (d.frame_rate == Rate::Display || d.frame_rate == Rate::Unlimited))
                 details.push_back(strf("limited to %u", s.frame_limit));
             if (s.battery_limit && d.on_battery && d.frame_rate != Rate::Original) details.push_back(strf("on battery: limited to %u", s.battery_limit));
-            details.push_back(strf("vsync %s%s", d.picture.vsync ? "on" : "off", d.picture.vsync && d.picture.low_latency ? ", low latency" : ""));
+            details.push_back(strf("vsync %s%s", d.picture.vsync ? "on" : "off", d.picture.shortest ? ", shortest delay" : d.picture.vsync && d.picture.low_latency ? ", low latency" : ""));
             details.push_back(strf("game time step %.2f ms", double(std::bit_cast<float>(ld(c, host::layout_address(0x5096C0)))) * 1000.0));
             if (uint32_t used = 0, allowed = 0; d.renderer->gpu_memory(&used, &allowed)) details.push_back(strf("GPU memory: %u of %u MB", used, allowed));
             for (std::string& line : d.packs.status()) details.push_back(std::move(line));
@@ -2762,24 +2919,25 @@ void swap(rt::Context& c) {
     if (reload_packs) d.packs.reload();
     give_buttons(d);
     host::comfort_by_keys(!d.menu ? host::device_script_by_keys() : d.menu->played_with() == ui::PlayedWith::Keyboard);
-    d.packs.update();  // (texture packs: the settings' changes, and the replacements read since)
+    // (Texture packs: the settings' changes, and the replacements read since. A change, smaller ones say, is tried at once.)
+    if (d.packs.update()) d.pack_open = 0, d.pack_most = 0;
     if (reload_packs) d.menu->banner(d.packs.found());
-    if (d.config.window && d.config.window->take_low_memory()) {
-        d.packs.low_memory();
-        host::note_event("the system is short of memory");
-    }
+    keep_room(d);
     // Pictures of a pack left out, once each time its folder is read (after what else is being said).
     if (d.menu && !d.menu->banner_up()) {
         if (d.packs.take_left_out()) {
             d.menu->banner("Texture packs: a picture can't be used, and the game's own is drawn. The log says which and why.");
+        } else if (d.packs.take_unsaved()) {
+            d.menu->banner("A picture couldn't be saved: is the disk full?");
         } else if (d.pack_full != d.pack_full_said) {
             d.pack_full_said = d.pack_full;
-            d.menu->banner("Texture packs: the graphics card's memory is full, so some of the game's own textures are drawn. For more room, lower Largest replacement on the menu's Display page.");
+            d.menu->banner("Texture packs: the graphics card's memory is full, so some pictures are drawn smaller or as the game has them. For more room, lower Largest replacement on the menu's Display page.");
         }
     }
     d.pack_bytes = 0;
     mute_follows_focus(d);
     tell_troubles(d);
+    tell_refused(d);
     if (d.config.input) d.config.input->keep_rumbling();  // (SDL ends a rumble after 65 s; the game's lasts until changed)
     // The settings menu, once the window has shown a frame (it draws with the window's images).
     if (!d.menu && d.config.window && d.config.settings) {
@@ -2809,10 +2967,13 @@ void swap(rt::Context& c) {
     if (d.menu && d.menu->open()) {
         stand_still(d, true);
         d.menu->bonus_books(host::bonus_books(mem(c)));
+        d.menu->room_rules(host::room_rules(mem(c)));  // (for its list, whatever the setting)
         while (d.menu->open()) {
             pump_window(d);
             d.menu->tick();
             d.renderer->present_again();
+            graphics_anew(c, d);
+            menu_anew(d);
             if (d.menu->take_screenshot()) screenshot(d);
             screenshot_said(d);
             // (Paused behind another window, a few pictures a second are enough.)
@@ -2824,7 +2985,8 @@ void swap(rt::Context& c) {
         if (d.settings_changed) host::log_settings(*d.config.settings);  // the log's line from the start isn't true any more
         if (d.config.input) d.config.input->hold_until_released();  // the press that closed the menu isn't also the game's
     }
-    update_aspect(c, d, std::exchange(d.settings_changed, false));
+    const bool scale_again = std::exchange(d.scale_again, false);
+    update_aspect(c, d, std::exchange(d.settings_changed, false) || scale_again);
     // The HUD keeps to the lines it had in play until the pause menu's words,
     // which fly off over it for eight of the game's frames once the menu is
     // closed, are gone (a second at the most: the HUD may have changed).
@@ -2898,7 +3060,7 @@ void swap(rt::Context& c) {
                      static_cast<unsigned long long>(d.runs_turned_away), d.run_candidates.waiting(d.swaps));
     }
     if (g_recorded_watched) trace_line(strf("casters %u ", d.swaps - 1) + host::shadow_report(c));
-    deliver_frame(d);
+    deliver_frame(c, d);
     d.hud_corners = {};
     test_run(d);
     capture_step(c, d);
@@ -4069,6 +4231,7 @@ void sweep_textures(const uint8_t* guest, Device& d) {
     for (const uint64_t key : going) {
         const auto it = d.textures.find(key);
         if (it->second.id) d.renderer->destroy_texture(it->second.id);
+        d.pack_held -= it->second.pack_held;
         d.textures.erase(it);
     }
     if (!going.empty()) ++d.textures_dropped;
@@ -4089,13 +4252,146 @@ uint64_t room_for_replacements(uint32_t used, uint32_t allowed) {
     const uint32_t keep = used + std::clamp(allowed / 8, 128u, 512u);
     return allowed > keep ? uint64_t(allowed - keep) << 20 : 0;
 }
+// Where the driver doesn't say, a share of the card's memory
+// (Renderer::picture_memory), and less once it has refused some.
+bool packs_shut(const Device& d) { return d.pack_open && int32_t(d.swaps - d.pack_open) < 0; }
 uint64_t replacement_room(Device& d) {
+    if (packs_shut(d)) return 0;
     if (!d.pack_looked || d.swaps - *d.pack_looked >= 16) {
         uint32_t used = 0, allowed = 0;
-        d.pack_room = d.renderer->gpu_memory(&used, &allowed) ? room_for_replacements(used, allowed) : UINT64_MAX;
+        if (d.renderer->gpu_memory(&used, &allowed)) {
+            d.pack_room = room_for_replacements(used, allowed);
+        } else {
+            uint64_t most = uint64_t(d.renderer->picture_memory()) << 20;
+            if (d.pack_most) most = most ? std::min(most, d.pack_most) : d.pack_most;
+            d.pack_room = !most ? UINT64_MAX : most > d.pack_held ? most - d.pack_held : 0;
+        }
         d.pack_looked = d.swaps;
     }
     return d.pack_room;
+}
+void hold_replacement(Device& d, Device::CachedTexture& e, uint64_t bytes) { d.pack_held += bytes - std::exchange(e.pack_held, bytes); }
+
+// The bytes of a replacement without its `cut` largest levels.
+uint64_t replacement_bytes(const PackImage& p, uint32_t cut) {
+    gfx::TextureData t;
+    t.width = p.width, t.height = p.height, t.levels = p.levels, t.blocks = p.blocks;
+    return p.bytes() - t.level_offset(0, cut);
+}
+
+// After replacements that were being drawn had to give way no others come for
+// ten seconds, and twice as long each time it happens again soon after: they
+// would be read, take the room and give way again.
+void rest_replacements(Device& d) {
+    if (!packs_shut(d)) {
+        const bool again = d.pack_open && d.swaps - d.pack_open < 2 * d.pack_rest;
+        d.pack_rest = again ? std::min(d.pack_rest * 2, swaps_for(d, 9000)) : swaps_for(d, 300);
+    }
+    d.pack_open = std::max(d.swaps + d.pack_rest, 1u);
+}
+
+// Replacements let go of on the GPU until `wanted` bytes of them are: those not
+// drawn for ten seconds first, the largest and longest unseen before the
+// others; then of those being drawn the largest, a size smaller each time
+// (from the picture in memory, where it still is; else the game's own is drawn
+// until there is room). Unseen: only the first, and none if that isn't enough.
+// All: every one. The bytes let go.
+enum class GiveWay : uint8_t { Unseen, Smaller, All };
+uint64_t give_way(Device& d, uint64_t wanted, GiveWay how) {
+    struct One {
+        Device::CachedTexture* texture;
+        uint64_t bytes, unseen;
+        uint32_t cut;
+    };
+    std::vector<One> unseen, seen;
+    uint64_t idle_bytes = 0;
+    const uint32_t idle = swaps_for(d, 300);
+    for (auto& [key, e] : d.textures) {
+        if (!e.pack_held) continue;
+        const uint32_t since = d.swaps - e.used;
+        if (since >= idle) idle_bytes += e.pack_held;
+        (since >= idle ? unseen : seen).push_back({&e, e.pack_held, since, e.pack_cut});
+    }
+    if (how == GiveWay::Unseen && idle_bytes < wanted) return 0;
+    uint64_t freed = 0;
+    const uint64_t held = d.pack_held;
+    // (Made again when it is next drawn: smaller by `cut` levels, or none, and then once there is room.)
+    const auto drop = [&](Device::CachedTexture& e, uint32_t cut) {
+        d.renderer->destroy_texture(std::exchange(e.id, 0));
+        hold_replacement(d, e, 0);
+        e.pack_replaced = false, e.pack_cut = cut, e.pack_needs = cut ? UINT64_MAX : e.pack_least;
+    };
+    std::ranges::sort(unseen, [](const One& a, const One& b) { return a.bytes * a.unseen > b.bytes * b.unseen; });
+    for (const One& o : unseen) {
+        if (how != GiveWay::All && freed >= wanted) break;
+        freed += o.bytes, drop(*o.texture, 0);
+    }
+    if (how != GiveWay::Unseen && (how == GiveWay::All || freed < wanted) && !seen.empty()) {
+        const auto smaller = [](const One& a, const One& b) { return a.bytes < b.bytes; };
+        const auto touched = [&](const One& o) {
+            if (d.packs.from_pack(o.texture->pack_name)) d.pack_full = d.packs.generation();  // (to be said)
+        };
+        std::ranges::make_heap(seen, smaller);
+        while (!seen.empty() && (how == GiveWay::All || freed < wanted)) {
+            std::ranges::pop_heap(seen, smaller);
+            One& o = seen.back();
+            if (how == GiveWay::All || o.cut >= o.texture->pack_most_cut) {
+                freed += o.bytes, touched(o), drop(*o.texture, 0);
+                seen.pop_back();
+                continue;
+            }
+            freed += o.bytes - o.bytes / 4, o.bytes /= 4, ++o.cut;
+            std::ranges::push_heap(seen, smaller);
+        }
+        for (const One& o : seen)
+            if (o.cut > o.texture->pack_cut) touched(o), drop(*o.texture, o.cut);
+        rest_replacements(d);
+        std::fprintf(stderr, "qilin: the graphics card is short of memory (swap %u): of %llu MB of replacement pictures %llu MB are left on it\n", d.swaps,
+                     static_cast<unsigned long long>(held >> 20), static_cast<unsigned long long>(d.pack_held >> 20));
+    }
+    if (freed) ++d.textures_dropped, d.pack_looked.reset();  // (the draws translated with their ids)
+    return freed;
+}
+
+// The card's memory running short: replacements give way before an effect is
+// turned off or the render resolution lowered, and before the driver moves
+// images to the computer's memory because another program took the card's.
+// Nothing here but two looks at a flag while there is room.
+void keep_room(Device& d) {
+    if (std::exchange(d.pack_low, false) && d.pack_held) give_way(d, d.pack_held / 2, GiveWay::Smaller);
+    if (gfx::g_short.load(std::memory_order_relaxed)) d.pack_short |= gfx::g_short.exchange(0);
+    // Refused by the driver: a quarter of them, then half of what is left, then
+    // all, and each time what was refused is tried again; with none left the
+    // renderer turns it off and that is said (went_short). Eight frames apart:
+    // the ones before have to be through first.
+    const bool refused = d.pack_short || gfx::g_short_bytes.load(std::memory_order_relaxed);
+    if (refused && (!d.pack_round || d.swaps - d.pack_round_at >= 8)) {
+        if (d.swaps - d.pack_round_at > swaps_for(d, 300)) d.pack_round = 0;
+        ++d.pack_round, d.pack_round_at = d.swaps;
+        const uint64_t bytes = gfx::g_short_bytes.exchange(0), held = d.pack_held;
+        const uint32_t what = std::exchange(d.pack_short, 0);
+        if (held) {
+            give_way(d, std::max(bytes * 2, held / (d.pack_round == 1 ? 4 : 2)), d.pack_round >= 3 ? GiveWay::All : GiveWay::Smaller);
+            rest_replacements(d);
+            if (uint32_t used = 0, allowed = 0; !d.renderer->gpu_memory(&used, &allowed)) d.pack_most = std::max(d.pack_held, held / 8);
+        }
+        if (what & ~uint32_t{gfx::kRefusedScale}) d.renderer->try_refused(what & ~uint32_t{gfx::kRefusedScale});
+        if (what & gfx::kRefusedScale) d.scale_asked = {0, 0}, d.scale_again = true;
+        return;
+    }
+    if (d.swaps % 32 || (!d.pack_held && !d.pack_left)) return;
+    // The driver allows less than before, or the game has come to need more:
+    // down to the eighth kept free (room_for_replacements), but not before
+    // half of that is gone, so that what has just come doesn't go again.
+    if (uint32_t used = 0, allowed = 0; d.pack_held && d.renderer->gpu_memory(&used, &allowed) && used + std::clamp(allowed / 16, 64u, 256u) > allowed) {
+        give_way(d, uint64_t(used + std::clamp(allowed / 8, 128u, 512u) - allowed) << 20, GiveWay::Smaller);
+        return;
+    }
+    // One that is drawn waits for room: those not seen for long make it.
+    const uint64_t wanted = std::exchange(d.pack_wanted, 0), room = replacement_room(d);
+    if (packs_shut(d)) return;
+    const bool made = wanted <= room || give_way(d, wanted - room, GiveWay::Unseen);
+    if (std::exchange(d.pack_left, false) && !made) d.pack_full = d.packs.generation();
 }
 
 const Device::CachedTexture* stage_texture(rt::Context& c, Device& d, const char* fn, uint32_t tex, uint32_t stage) {
@@ -4143,8 +4439,8 @@ const Device::CachedTexture* stage_texture(rt::Context& c, Device& d, const char
         if ((current || !pack_room || !d.packs.ready(e.pack_name)) && e.texels.size() == shape.bytes && std::memcmp(e.texels.data(), texels, shape.bytes) == 0) {
             if (!current && !d.packs.ready(e.pack_name)) (void)d.packs.replacement(e.pack_name, shape.levels > 1);  // (asked for)
             e.pack_generation = d.packs.generation();
-            if (current) e.pack_waiting.clear();
-            else e.pack_waiting = e.pack_name;
+            if (!current) e.pack_waiting = e.pack_name, e.pack_needs = 0;
+            else if (!e.pack_needs) e.pack_waiting.clear();  // (else a smaller one than it could be: it still waits)
             if (d.packs.made_sharper(e.pack_name) && d.packs.want_dump(e.pack_name)) e.pack_undumped = true;  // (saving switched on since)
         }
     }
@@ -4152,9 +4448,15 @@ const Device::CachedTexture* stage_texture(rt::Context& c, Device& d, const char
     // last (or it is a replacement and they're off now), its replacement has
     // been read since (or can't be, the last one still drawn), or there's room
     // now to save it (texture_packs.hpp).
+    const auto has_room = [&] {
+        if (!e.pack_needs || e.pack_needs <= replacement_room(d)) return true;
+        d.pack_wanted = std::max(d.pack_wanted, e.pack_needs);
+        return false;
+    };
     const bool packs_again = e.id && ((e.pack_generation != d.packs.generation() && (d.packs.active() || e.pack_replaced)) ||
-                                      (!e.pack_waiting.empty() && pack_room && (!e.pack_needs || e.pack_needs <= replacement_room(d)) && d.packs.ready(e.pack_waiting)) ||
-                                      (e.pack_replaced && !e.pack_waiting.empty() && d.packs.failed(e.pack_waiting)) ||
+                                      (!e.pack_waiting.empty() && pack_room && has_room() && d.packs.ready(e.pack_waiting)) ||
+                                      (e.pack_cut && !e.pack_replaced && pack_room) ||  // (its smaller size waits for the next swap's bytes alone)
+                                      (e.pack_replaced && !e.pack_waiting.empty() && !e.pack_needs && d.packs.failed(e.pack_waiting)) ||  // (a smaller one that can't grow stays)
                                       (e.pack_own && e.pack_own != d.packs.own_generation()) ||
                                       (e.pack_undumped && (pack_room || !e.pack_replaced) && d.packs.dump_room(size_t(e.width) * e.height * 4)));
     if (!packs_again && since == Since::Same) {
@@ -4185,7 +4487,11 @@ const Device::CachedTexture* stage_texture(rt::Context& c, Device& d, const char
         // coordinates (not a cube, volume or linear one), by the hash of its
         // texels, header words and palette: drawn as its replacement once
         // that is ready, else dumped (once) if dumping is on.
-        e.pack_generation = d.packs.generation(), e.pack_waiting.clear(), e.pack_replaced = e.pack_undumped = false, e.level_shift = 0, e.pack_own = 0, e.pack_needs = 0;
+        const uint64_t waits = std::exchange(e.pack_needs, 0);  // (for room, the picture pack_name)
+        const uint32_t cut_to = std::exchange(e.pack_cut, 0);
+        const uint64_t had = e.pack_held;  // (its place on the GPU is free for the next)
+        hold_replacement(d, e, 0);
+        e.pack_generation = d.packs.generation(), e.pack_waiting.clear(), e.pack_replaced = e.pack_undumped = false, e.level_shift = 0, e.pack_own = 0;
         e.sharp_name.clear();
         if (e.id && !packs_again) e.pack_churn = d.swaps - e.pack_changed <= 30 ? e.pack_churn + 1 : 0, e.pack_changed = d.swaps;
         if (d.packs.active() && t.faces == 1 && t.depth == 1 && !t.linear) {
@@ -4202,25 +4508,55 @@ const Device::CachedTexture* stage_texture(rt::Context& c, Device& d, const char
                 std::memcpy(first.data(), rgba.data(), first.size() * 4);
                 e.pack_undumped = !d.packs.dump(name, t.width, t.height, std::move(first));
             }
-            if (d.packs.has(name)) {
+            // One known to have no room on the GPU isn't read to find that out:
+            // it waits, smaller meanwhile if it is in memory (give_way).
+            const bool no_room = waits && e.pack_name == name && e.pack_pictures == d.packs.pictures(name) && !e.pack_own && waits > replacement_room(d);
+            const bool at_hand = no_room && cut_to && d.packs.at_hand(name), smaller = at_hand && pack_room;
+            if (no_room && !smaller && (d.packs.has(name) || d.packs.sharpens(name))) {
+                e.pack_waiting = name, e.pack_needs = e.pack_least;
+                if (at_hand) e.pack_cut = cut_to;  // (too many bytes for this swap: at the next)
+            } else if (d.packs.has(name)) {
                 // (No room this frame: asked for all the same, so it's read meanwhile.)
                 const auto p = pack_room || !d.packs.ready(name) ? d.packs.replacement(name, t.levels > 1) : nullptr;
-                // (Without room for it on the GPU the game's own is drawn, until there is.)
-                if (p && !e.pack_own && p->bytes() > replacement_room(d)) {
-                    e.pack_waiting = name, e.pack_needs = p->bytes();
-                    if (!d.packs.made_sharper(name)) d.pack_full = d.packs.generation();
+                // Without room for it on the GPU as many of its largest levels
+                // are left out as it takes, while it stays larger than the
+                // game's own; without room for that the game's own is drawn, until there is.
+                uint32_t cut = 0, most_cut = 0;
+                bool fits = true;
+                if (p && !e.pack_own) {
+                    const uint64_t left = replacement_room(d), room = left > UINT64_MAX - had ? left : left + had;
+                    while (t.levels > 1 && most_cut + 1 < p->levels && p->width >> (most_cut + 1) > t.width && p->height >> (most_cut + 1) > t.height) ++most_cut;
+                    if (smaller) cut = std::min(cut_to, most_cut);
+                    else
+                        while (!(fits = replacement_bytes(*p, cut) <= room) && cut < most_cut) ++cut;
+                    e.pack_name = name, e.pack_pictures = d.packs.pictures(name), e.pack_most_cut = most_cut, e.pack_least = replacement_bytes(*p, most_cut);
+                    if (!fits || cut) d.pack_wanted = std::max(d.pack_wanted, fits ? replacement_bytes(*p, cut - 1) : e.pack_least);
+                    if ((!fits || cut) && d.packs.from_pack(name)) {
+                        // (Said at once only where nothing could make room for it: keep_room.)
+                        if (d.pack_held) d.pack_left = true;
+                        else d.pack_full = d.packs.generation();
+                    }
+                }
+                if (!fits) {
+                    e.pack_waiting = name, e.pack_needs = e.pack_least;
                 } else if (p) {
                     // (Read ahead with its levels, where the original has none: the largest alone.)
-                    const uint32_t levels = t.levels > 1 ? p->levels : 1;
+                    const uint32_t levels = t.levels > 1 ? p->levels - cut : 1;
+                    const uint32_t width = std::max(p->width >> cut, 1u), height = std::max(p->height >> cut, 1u);
                     // (Every level, one after the other, as TextureData lays them out.)
-                    if (levels > 1) e.level_shift = int32_t(std::bit_width(std::max(p->width, p->height))) - int32_t(std::bit_width(std::max(t.width, t.height)));
+                    if (levels > 1) e.level_shift = int32_t(std::bit_width(std::max(width, height))) - int32_t(std::bit_width(std::max(t.width, t.height)));
                     t = gfx::TextureData{};
-                    t.width = p->width, t.height = p->height, t.levels = levels;
+                    t.width = width, t.height = height, t.levels = levels;
                     t.blocks = p->blocks;
+                    t.replaces = !e.pack_own;
                     // (Its owner's, not a copy: up to 64 MB of them were copied within one frame.)
                     if (p->blocks != gfx::Blocks::None) t.borrowed = p->block_data;
                     else t.borrowed = {reinterpret_cast<const uint8_t*>(p->pixels.data()), p->pixels.size() * 4};
-                    if (levels < p->levels) {
+                    if (cut) {
+                        // (Until there is room for the next larger size.)
+                        t.borrowed = t.borrowed.last(size_t(replacement_bytes(*p, cut)));
+                        e.pack_waiting = name, e.pack_needs = replacement_bytes(*p, cut - 1), e.pack_cut = cut;
+                    } else if (levels < p->levels) {
                         const size_t across = (p->width + 3) / 4, down = (p->height + 3) / 4;
                         t.borrowed = t.borrowed.first(p->blocks == gfx::Blocks::None ? size_t(p->width) * p->height * 4
                                                                                      : across * down * (p->blocks == gfx::Blocks::Bc1 ? 8 : 16));
@@ -4228,6 +4564,7 @@ const Device::CachedTexture* stage_texture(rt::Context& c, Device& d, const char
                     t.owner = p;
                     d.pack_bytes += t.borrowed.size();
                     if (d.pack_room != UINT64_MAX) d.pack_room -= std::min<uint64_t>(d.pack_room, t.borrowed.size());  // (the driver counts it once it's made)
+                    if (t.replaces) hold_replacement(d, e, t.borrowed.size());
                     e.pack_replaced = true, e.pack_name = name, e.pack_pictures = d.packs.pictures(name);
                 } else {
                     e.pack_waiting = name;
@@ -5100,7 +5437,8 @@ void note_texture_uses(Device& d, const StageBinding& b, const gfx::DrawCmd& cmd
             d.packs.keep_plain(e.sharp_name, lights ? "for shadows" : "over another");
             e.sharp_name.clear();
             if (e.pack_replaced || !e.pack_waiting.empty()) e.pack_generation = ~uint64_t{0};  // (made again from the game's at its next draw)
-        } else if (surface && !e.pack_replaced && (e.pack_waiting.empty() || !d.packs.has(e.pack_waiting))) {
+        } else if (surface && (!e.pack_replaced || e.pack_cut) && (e.pack_waiting.empty() || !d.packs.has(e.pack_waiting)) &&
+                   (!e.pack_needs || e.pack_needs <= replacement_room(d))) {  // (not made again while the GPU has no room for it; a smaller one is, to grow)
             gfx::TextureShape shape;
             std::string why;
             if (gfx::texture_shape(e.sharp_format, e.sharp_size, &shape, &why) && shape.bytes == e.texels.size() &&
@@ -5181,14 +5519,19 @@ float picture_reach(const gfx::DrawCmd& cmd, const gfx::nv2a::CombinerSetup& cs,
 // triangle lies between its corners, and the GPU's rounding is far less.
 // `m`: the program's position matrix, x, y, z and w its rows; `scale` and
 // `offset`: the viewport's, which take x / w and y / w to the target's texels.
-bool stays_inside(const float* m, const float* scale, const float* offset, const Floats& positions, uint32_t count, uint32_t width, uint32_t height) {
-    if (positions.size() < size_t(count) * 4) return false;
+// `covers`: where they do, all that they cover, a texel to spare on each side.
+bool stays_inside(const float* m, const float* scale, const float* offset, const Floats& positions, uint32_t count, uint32_t width, uint32_t height, gfx::Rect& covers) {
+    if (!count || positions.size() < size_t(count) * 4) return false;
+    float x0 = float(width), y0 = float(height), x1 = 0, y1 = 0;
     for (uint32_t i = 0; i < count; ++i) {
         const float* p = &positions[size_t(i) * 4];
         const auto row = [&](size_t r) { return p[0] * m[r] + p[1] * m[r + 1] + p[2] * m[r + 2] + p[3] * m[r + 3]; };
         const float w = row(12), x = row(0) / w * scale[0] + offset[0], y = row(4) / w * scale[1] + offset[1];
         if (!(w > 1e-3f && x >= 2 && y >= 2 && x <= float(width) - 2 && y <= float(height) - 2)) return false;
+        x0 = std::min(x0, x), y0 = std::min(y0, y), x1 = std::max(x1, x), y1 = std::max(y1, y);
     }
+    covers.x = int32_t(x0) - 1, covers.y = int32_t(y0) - 1;
+    covers.w = uint32_t(int32_t(x1) + 2 - covers.x), covers.h = uint32_t(int32_t(y1) + 2 - covers.y);
     return true;
 }
 
@@ -6377,6 +6720,18 @@ void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertic
     }
     const bool character_shadow = is_character_shadow(cmd, cs);
     if (character_shadow) note_shadow_draw(d, cmd, cs);
+    // Into a texture whose edges hold 0 so far: whether they still will, and
+    // where in it the draw is. (Only the fixed-function draws the pictures of
+    // webs and curtains are made of: no fan joins those.)
+    cmd.covers = {};
+    Device::TargetTexture* into = nullptr;
+    bool still_empty = false;
+    if (!d.targets.empty()) {
+        if (auto target = d.targets.find(ld(c, ld(c, dev + host::device_offset(kDevRenderTarget)) + 4)); target != d.targets.end()) into = &target->second;
+        still_empty = into && into->texture.empty_edges && fixed_function && !flat && prim >= 5 && tr.position_at && *tr.position_at >= 0 && !in_arena &&
+                      !(v.constant & 1) &&
+                      stays_inside(&vsu[size_t(*tr.position_at) * 4], &vsu[58 * 4], &vsu[59 * 4], v.attr[0], v.count, target_w, target_h, cmd.covers);
+    }
     // At strength 0 nothing of it would be seen, and it writes no depth.
     if (!(character_shadow && words.shadow_strength == 0)) {
         if (flat && d.config.settings && d.config.settings->smooth_hud && enlarges_softly(cmd, cs)) {
@@ -6400,16 +6755,10 @@ void issue_draw(rt::Context& c, Device& d, const char* fn, uint32_t prim, Vertic
         if (prim == 7 && !apart && d.renderer->extends() && !flat && !passthrough && !fixed_function && !character_shadow && !cmd.floor_projection && !fsr3_here(d) &&
             !trace_draws(d) && !check_state_cache() && std::ranges::none_of(tr.binding.t, [](const auto* t) { return t && t->palettized; }))
             d.joinable = {true, d.swaps, d.memory_epoch, d.attribute_writes, d.track.gen, d.vertex_epoch, v.constant, joinable_words(c), camera_draws, solid_draws};
-        if (cmd.write_mask && !d.targets.empty()) {
-            const uint32_t data = ld(c, ld(c, dev + host::device_offset(kDevRenderTarget)) + 4);
-            if (auto target = d.targets.find(data); target != d.targets.end()) {
-                target->second.guest_current = false;
-                if (!d.scene.copies.empty()) std::erase_if(d.scene.copies, [&](const auto& k) { return k.target == target->second.texture.id; });
-                // (Only the fixed-function draws the pictures of webs and curtains are made of: no fan joins those.)
-                bool& empty = target->second.texture.empty_edges;
-                empty = empty && fixed_function && !flat && prim >= 5 && tr.position_at && *tr.position_at >= 0 && !in_arena && !(v.constant & 1) &&
-                        stays_inside(&vsu[size_t(*tr.position_at) * 4], &vsu[58 * 4], &vsu[59 * 4], v.attr[0], v.count, target_w, target_h);
-            }
+        if (cmd.write_mask && into) {
+            into->guest_current = false;
+            if (!d.scene.copies.empty()) std::erase_if(d.scene.copies, [&](const auto& k) { return k.target == into->texture.id; });
+            into->texture.empty_edges = still_empty;
         }
     }
     t_spare_vertices = std::move(v);

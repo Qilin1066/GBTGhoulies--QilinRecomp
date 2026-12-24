@@ -1,6 +1,6 @@
 # GBTGhoulies--QilinRecomp
 
-**Plays on Windows, macOS, Linux, Android and iPad / iPhone (iOS).** The Mac download installs it on your iPad or iPhone.
+**Plays on Windows, macOS, Linux, Android and iPad / iPhone (iOS).** The Mac download installs it on your iPad or iPhone. To play: [the download for your system](#downloads).
 
 A static recompilation of **Grabbed by the Ghoulies** (Rare / Microsoft Game Studios, original Xbox, 2003) into portable C++23 with a Vulkan 1.3 renderer, for 64-bit Windows, Linux and macOS on x86-64 or ARM64. Any GPU with a Vulkan 1.3 driver is in scope, down to the Raspberry Pi 4 (Mesa 24.3+). Macs run it through MoltenVK: the download needs macOS 14.5 or later (the game is compiled on your Mac with Apple's Command Line Tools, which need it); built from source, the game itself runs from macOS 10.15.
 
@@ -8,7 +8,7 @@ A static recompilation of **Grabbed by the Ghoulies** (Rare / Microsoft Game Stu
 
 ## Your disc
 
-**Expanded support.** The launcher builds the USA, Europe/Australia (PAL), and Japan/Asia retail releases. Japan/Asia has its own runtime layout and language list, and the Comfort and Extras pages' settings don't work with it.
+The Japan/Asia release has its own runtime layout and language list, and the Comfort and Extras pages' settings don't work with it.
 
 **Releases** (`recomp/src/build.hpp`, `kBuilds`):
 
@@ -55,7 +55,7 @@ In F1, tick **Original** to compare the original picture with your current displ
 ### Performance
 
 - **Higher frame rates** — 30 (the original), 60, the display's refresh rate or unlimited, with the game moving by real time at any of them.
-- **Low latency** — vsync off, or vsync with at most one frame waiting; a frame-time graph on F3.
+- **Low latency** — vsync off, or vsync with at most one frame waiting; a setting for the shortest delay on top; a frame-time graph on F3.
 
 ### Play
 
@@ -65,7 +65,6 @@ In F1, tick **Original** to compare the original picture with your current displ
 - **The settings menu** — in English, German, French, Spanish or Italian, with a search, an explanation of each setting and what it costs, text in the size you need, a high contrast look, profiles, and an undo.
 - **On-screen controls** — on Android, the sticks and buttons drawn over the game when no controller is connected: put each where your thumbs want it, as large and as clear as you like.
 - **Sound** — 5.1 surround or stereo, on the sound device you choose; muted while another window is in front, if you like.
-- **Windows, Linux, Raspberry Pi, macOS, Android and iPad** — downloads that build the game from your copy; the Mac app also builds and installs it on an iPad.
 
 ## Status
 
@@ -92,19 +91,19 @@ Each release on the [Releases page](https://github.com/Qilin1066/GBTGhoulies--Qi
 
 | System | Download | Then |
 |---|---|---|
-| Windows 10 or 11, 64-bit | `GBTGhoulies--QilinRecomp-<version>-windows-x64.zip` | unzip it, double-click **Play Grabbed by the Ghoulies.exe** |
-| Linux x86-64 (glibc 2.35 or later) | `GBTGhoulies--QilinRecomp-<version>-linux-x86_64.tar.gz` | unpack it, double-click **Play Grabbed by the Ghoulies** |
+| Windows 10 or 11, 64-bit | `GBTGhoulies--QilinRecomp-<version>-windows-x64.zip` | unzip it, double-click **Play Grabbed by the Ghoulies.exe**; if Windows says it protected your PC (the download isn't signed): **More info**, **Run anyway** |
+| Steam Deck, or Linux x86-64 (glibc 2.35 or later) | `GBTGhoulies--QilinRecomp-<version>-linux-x86_64.tar.gz` | unpack it, double-click **Play Grabbed by the Ghoulies** (on a Steam Deck in desktop mode: its `README.txt` has the steps) |
 | Linux ARM64: Raspberry Pi 4 or 5 (64-bit Raspberry Pi OS) | `GBTGhoulies--QilinRecomp-<version>-linux-arm64.tar.gz` | the same |
-| macOS 14.5 or later, Apple silicon or Intel | `GBTGhoulies--QilinRecomp-<version>-macos.dmg` | drag the app onto Applications and open it; the first time, Privacy & Security's **Open Anyway** |
-| Android 13 or newer, ARM64, Vulkan 1.3 | `GBTGhoulies--QilinRecomp-<version>-android.apk` | install it, choose your disc image or folder, tap **Build game** (**On Android**, below) |
+| macOS 14.5 or later, Apple silicon or Intel | `GBTGhoulies--QilinRecomp-<version>-macos.dmg` | drag the app onto Applications and open it; the first time macOS stops it: **Done**, then System Settings, Privacy & Security, **Open Anyway** |
+| Android 13 or newer, ARM64, Vulkan 1.3 | `GBTGhoulies--QilinRecomp-<version>-android.apk` | install it and choose your disc image or folder; the game is then built by itself ([On Android](#on-android)) |
 
-Choose an Xbox disc image or its extracted folder, or drag either onto the window. The first start builds the game from it on your computer, in a few minutes (longer on a Raspberry Pi); after that, **Play** starts it. The launcher speaks the same five languages as the settings menu: your system's, or the one chosen under **More**. Each download's `README.txt` has the details, the controls and where saves go. Windows and Linux bring their own compiler (LLVM-MinGW, zig); a Mac uses Apple's command line tools, which the app offers to install. A graphics driver with Vulkan 1.3 is needed everywhere (on a Pi, Raspberry Pi OS Trixie or later). The game's code is built from your copy and never distributed. The launcher is the one all the QilinRecomp projects share (`tools/player-kit/launcher`, from ToyCommander--QilinRecomp); `docs/platforms.md` describes the downloads.
+Choose an Xbox disc image or its extracted folder, or drag either onto the window. The first start builds the game from it on your computer, in a few minutes (longer on a Raspberry Pi); after that, **Play** starts it. Building takes about 2 GB of free space, and a disc image, which is unpacked, about 3 GB more. The launcher speaks the same five languages as the settings menu: your system's, or the one chosen under **More**. Each download's `README.txt` has the details, the controls and where saves go. Windows and Linux bring their own compiler; a Mac uses Apple's, which the app offers to install. A graphics driver with Vulkan 1.3 is needed everywhere (on a Pi, Raspberry Pi OS Trixie or later). How the downloads work: [docs/platforms.md](docs/platforms.md).
 
-On a Mac with Xcode, the app can also build the game for an iPad and install it there (**Play on iPad**, with your Apple ID; it copies your disc folder across), as Toy Commander--QilinRecomp's does: [docs/platforms.md](docs/platforms.md). Without a controller or a keyboard, the sticks and buttons are drawn on the screen.
+On a Mac with Xcode, the app can also build the game for an iPad or iPhone (iOS 16 or newer) and install it there: **Play on iPad**, once the game is built for the Mac. It needs your Apple ID, copies your disc across and says what is missing; with a free Apple ID the game has to be installed again every seven days. Without a controller or a keyboard, the sticks and buttons are drawn on the screen.
 
 ### On Android
 
-Each release has an Android app, `GBTGhoulies--QilinRecomp-<version>-android.apk`, that builds the game on the phone, tablet or handheld itself from your own disc: no PC is needed. It needs Android 13 or newer on ARM64 with a Vulkan 1.3 driver, and about 5 GB free while it sets up.
+The Android app builds the game on the phone, tablet or handheld itself from your own disc: no PC is needed. It needs Android 13 or newer on ARM64 with a Vulkan 1.3 driver, and about 4 GB free while it sets up, or 1 GB if it plays your disc image from where it is.
 
 1. **Install it.** Copy the APK to the device and open it; Android asks you to allow installs from the app you opened it with. (The earlier preview APK, `android-on-device-preview`, was signed differently: uninstall it first.)
 2. **Choose your disc:** its image (`.iso` or `.xiso`), or the folder you extracted it into (the one holding `default.xbe`, or the folder above it), on the device or a USB drive. A disc image can also be opened with the app, or shared to it, from a file manager. The app checks that it is the right disc, then copies it (**Disc kept on**, where the device has a memory card or another drive, says where to, and moves the copy there is); you can delete your own copy from the device afterwards. An image on the device itself can also be played where it is, which saves the second copy: keep the file then.

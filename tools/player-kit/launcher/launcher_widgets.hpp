@@ -52,6 +52,11 @@ inline bool Checkbox(const char* label, bool* on) {
     read_item(tr(label), tr(*on ? "on" : "off"));
     return changed;
 }
+inline bool RadioButton(const char* label, bool chosen) {
+    const bool pressed = ::ImGui::RadioButton(label_in_lines(label, ::ImGui::GetFrameHeight() + ::ImGui::GetStyle().ItemInnerSpacing.x).c_str(), chosen);
+    read_item(tr(label), tr(chosen ? "on" : "off"));
+    return pressed;
+}
 inline bool Selectable(const char* label, bool selected = false) {  // (its words are names, or translated by the caller)
     const bool pressed = ::ImGui::Selectable(label, selected);
     const std::string_view words(label);

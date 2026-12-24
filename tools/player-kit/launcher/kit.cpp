@@ -8,10 +8,15 @@
 #include <fstream>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
+#include <cstdlib>
+#include <future>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <set>
+#include <thread>
 #if defined(_WIN32)
 #include <io.h>
 #include <process.h>
@@ -479,28 +484,77 @@ std::optional<fs::path> read_remembered_disc(const Kit& kit) {
     return path;
 }
 
-void settle_on_disk(const fs::path& path, std::uintmax_t smallest, const std::atomic<bool>* cancel) {
-    const auto settle = [](const fs::path& at) {
+namespace {
+
+// One file onto the drive: "", or why the drive lost it. (One that another program
+// holds, or a drive that knows no such request, isn't a loss: it is written later.)
+std::string settle_file(const fs::path& at) {
 #if defined(_WIN32)
-        std::FILE* const file = _wfopen(at.c_str(), L"r+b");
-        if (!file) return;
-        (void)_commit(_fileno(file));
-#else
-        std::FILE* const file = std::fopen(at.c_str(), "rb");
-        if (!file) return;
-        (void)fsync(fileno(file));
-#endif
-        std::fclose(file);
-    };
-    const fs::path root = long_path(path);
-    std::error_code ec;
-    if (fs::is_regular_file(fs::symlink_status(root, ec))) return settle(root);
-    for (fs::recursive_directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
-        if (cancel && cancel->load()) return;
-        std::error_code entry;
-        if (!fs::is_regular_file(it->symlink_status(entry))) continue;
-        if (const auto size = it->file_size(entry); !entry && size > 0 && size >= smallest) settle(it->path());
+    std::FILE* const file = _wfopen(at.c_str(), L"r+b");
+    if (!file) return errno == ENOENT ? system_message(2) : std::string();  // (there a moment ago)
+    std::string why;
+    if (_commit(_fileno(file)) != 0) {
+        // Write-protected, not ready, bad sectors, full, not there any more, a broken network: winerror.h's numbers.
+        const unsigned long error = _doserrno;
+        for (const unsigned long lost : {19ul, 21ul, 23ul, 27ul, 29ul, 31ul, 39ul, 55ul, 59ul, 64ul, 112ul, 433ul, 1006ul, 1117ul, 1167ul})
+            if (error == lost) why = system_message(error);
     }
+#else
+    std::FILE* const file = std::fopen(at.c_str(), "rb");
+    if (!file) return errno == ENOENT || errno == EIO ? system_message(static_cast<unsigned long>(errno)) : std::string();
+    std::string why;
+    if (fsync(fileno(file)) != 0) {
+        const int error = errno;
+        for (const int lost : {EIO, ENOSPC, EDQUOT, ENXIO, ENODEV, ESTALE, ETIMEDOUT})
+            if (error == lost) why = system_message(static_cast<unsigned long>(error));
+    }
+#endif
+    std::fclose(file);
+    return why;
+}
+
+}  // namespace
+
+Settling settle_on_disk(const fs::path& path, std::uintmax_t smallest, const std::atomic<bool>* cancel, std::atomic<std::uint64_t>* done) {
+    // The thread's own, as it may outlive this call.
+    struct Shared {
+        std::atomic<bool> stop{false};
+        std::atomic<std::uint64_t> done{0};
+        std::string failed;
+    };
+    const auto shared = std::make_shared<Shared>();
+    std::packaged_task<void()> work([shared, smallest, root = long_path(path)] {
+        std::error_code ec;
+        if (fs::is_regular_file(fs::symlink_status(root, ec))) {
+            shared->failed = settle_file(root);
+            return;
+        }
+        for (fs::recursive_directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
+            if (shared->stop) return;
+            std::error_code entry;
+            if (!fs::is_regular_file(it->symlink_status(entry))) continue;
+            const auto size = it->file_size(entry);
+            if (entry || !size || size < smallest) continue;
+            shared->failed = settle_file(it->path());
+            if (!shared->failed.empty()) return;
+            shared->done += size;
+        }
+        if (ec) shared->failed = ec.message();
+    });
+    Settling out;
+    std::shared_future<void> working = work.get_future().share();
+    std::thread(std::move(work)).detach();
+    while (working.wait_for(std::chrono::milliseconds(50)) != std::future_status::ready) {
+        if (done) *done = shared->done.load();
+        if (!cancel || !cancel->load()) continue;
+        shared->stop = true;
+        if (working.wait_for(std::chrono::milliseconds(300)) == std::future_status::ready) break;
+        out.writing = std::move(working);
+        return out;
+    }
+    if (done) *done = shared->done.load();
+    out.failed = std::move(shared->failed);
+    return out;
 }
 
 std::expected<void, std::string> write_file(const fs::path& path, std::string_view text) {

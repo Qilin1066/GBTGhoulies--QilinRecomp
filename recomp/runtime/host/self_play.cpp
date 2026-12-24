@@ -662,6 +662,7 @@ std::string kept(const rt::Mem& m, uint32_t body) {
                             uint32_t(rt::ld16(m, body + kHealth, 0)), uint32_t(rt::ld16(m, body + kFullHealth, 0)),
                             rt::ld32(m, body + kHolds, 0) ? uint32_t(rt::ld16(m, rt::ld32(m, body + kHolds, 0) + 6, 0)) : 0u, rt::ld32(m, kBeaten, 0), rt::ld32(m, kDefeats, 0));
     for (uint32_t k = 0; k < 5; ++k) more += strf(" %u", rt::ld32(m, kTotals + 4 * k, 0));
+    if (const auto* const set = d3d_config().settings; set && set->defeat_help) more += strf("; hits take %u %%", damage_share(m, *set));
     return more;
 }
 

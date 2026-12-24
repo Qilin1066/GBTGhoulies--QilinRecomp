@@ -21,6 +21,7 @@
 #include <string>
 
 #include "bonus_books.hpp"
+#include "room_rules.hpp"
 #include "button_pictures.hpp"
 #include "goals.hpp"
 #include "input.hpp"
@@ -38,6 +39,7 @@ union SDL_Event;
 
 namespace qilin::gfx {
 class Renderer;
+struct Overlay;
 }
 namespace qilin::platform {
 class Window;
@@ -75,6 +77,17 @@ public:
     void close_and_save() { close(); }
     // What was changed so far, the menu staying open: a phone may end an app that isn't in front without a word.
     void keep();
+    // The computer is awake again, or its screen went dark: the menu opens (pause_asleep).
+    void computer_slept();
+    // A renderer was made in a lost one's place (gfx::Renderer::renew). Before
+    // it, on the lost device still: what the menu has there is given up, and
+    // it draws nothing. After it, once the window has shown a frame: made
+    // again; false where it can't be yet. Then said to the player, the game
+    // paused as after the computer's sleep.
+    void let_go();
+    bool take_up();
+    bool let_go_of() const { return gone_; }
+    void card_back(bool another);
     bool quit_requested() const { return quit_; }
     void stay_open() { quit_ = false; }  // the request isn't followed
 
@@ -131,6 +144,7 @@ public:
     void run_clock(RunShown shown) { run_ = std::move(shown); }
     // A goal's name (goals.hpp), or how many the save had reached before they were turned on.
     void goal_reached(const char* name);
+    void turned_off(const char* setting);  // the graphics card can't do it, or has no memory for it
     void goals_known(uint32_t count);
     // Where that picture is, or that it couldn't be written.
     void screenshot_done(const std::string& file, bool written);
@@ -164,6 +178,8 @@ public:
     struct GhoulMark {
         float x, y;
         bool reaper = false;  // the Grim Reaper: another shape and colour
+        bool arrow = true;
+        float health = -1;    // 0-1: a bar with as much of it full; below 0: none
     };
     void ghoul_marks(std::vector<GhoulMark> marks) { ghoul_marks_ = std::move(marks); }
     // Where what the scene waits for is, for this frame (show_way): as the
@@ -175,6 +191,8 @@ public:
     void way_mark(const std::optional<WayMark>& mark) { way_mark_ = mark; }
     // The same for the scene's bonus book (show_book).
     void book_mark(const std::optional<WayMark>& mark) { book_mark_ = mark; }
+    // What a locked room asks: for this frame's picture, with the setting room_rules; and as the menu opens, for its list.
+    void room_rules(std::vector<RoomRule> rules) { rules_ = std::move(rules); }
     // The books found, by chapter (empty: no save yet), as the menu opens; shown with play_tools.
     void bonus_books(std::vector<ChapterBooks> books) { books_ = std::move(books); }
     // The game's message that is up ("": none), with own_buttons: which of the
@@ -204,6 +222,8 @@ private:
     void draw_way_mark(const WayMark& mark, bool book);
     std::string own_words(platform::Control c);  // of a control a message names; "": it is as the message has it
     void draw_named_controls(const std::string& words);
+    std::string rule_words(const RoomRule& rule) const;
+    void rules_list();
     void books_list();
     void goals_list();
     void run_section();
@@ -296,6 +316,8 @@ private:
     std::filesystem::path folder_;
     std::function<void(const platform::Settings&)> apply_;
     bool ok_ = false, sdl_backend_ = false, vulkan_backend_ = false;
+    bool gone_ = false;  // let_go, and not taken up since
+    bool start_drawing(const gfx::Overlay& o);  // ImGui's side of the renderer
     bool open_ = false, quit_ = false, close_asked_ = false, peek_ = false, drawing_ = false;
     // The window's full screen as last seen: what the player changes (F11,
     // Alt+Enter, the menu) is kept, a --fullscreen start alone isn't.
@@ -316,7 +338,9 @@ private:
     MedalShown medal_;  // the medal in reach, drawn where the clock is
     std::string clock_, clock_best_;
     RunShown run_;      // under them
+    std::vector<RoomRule> rules_;
     std::vector<std::string> clock_lines_;
+    size_t rule_lines_ = 0;  // of them, the first ones: the room's rules
     std::array<float, 4> clock_box_{};  // x, y, width, height; no height: not shown
     bool clock_part_ = false;
     enum class RunAsked : uint8_t { None, GiveUp, Forget } run_asked_ = RunAsked::None;

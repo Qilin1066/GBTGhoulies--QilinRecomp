@@ -15,9 +15,11 @@
 // became.
 //
 // The game's thread runs at most one frame ahead: a present waits until the
-// one before it is done.
+// one before it is done, or, with the setting for the shortest delay, while
+// frames would pile up otherwise, until it is done itself (short_queue.hpp).
 #include "gfx.hpp"
 
+#include "device_lost.hpp"
 #include "nv2a_shaders.hpp"
 #include "pipeline_recipe.hpp"
 #include "spare_batches.hpp"
@@ -28,6 +30,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdio>
@@ -72,6 +75,11 @@ constexpr size_t kBatchTexels = size_t(32) << 20, kMostTexels = size_t(256) << 2
 // What the batches done with may keep (spare_batches.hpp): a megabyte, the
 // least, for each of kMostQueued, and room for a few large ones.
 constexpr size_t kMostSpare = size_t(96) << 20;
+// The longest a present waits until it is done itself (Renderer::keeps_short):
+// past it the game goes on a frame ahead, as it does without that.
+constexpr auto kOwnPresentWait = std::chrono::milliseconds(100);
+// The most vertices arena_alloc gives in one piece (renderer.cpp's segment).
+constexpr size_t kMostInArena = size_t(1) << 17;
 
 // Bytes copied for the render thread, each piece 16-byte aligned, the memory
 // kept from batch to batch (not cleared: every byte used is written). In
@@ -125,7 +133,7 @@ private:
 enum class Op : uint8_t {
     Clear, Present, PresentUnseen, PresentAgain, ShowFront, SetPicture, SetAnisotropy, SetOverlay, WriteFrameBuffer, WriteFrameBufferRect,
     SetGammaRamp, CreateTexture, UpdateTexture, DestroyTexture, ArenaFree, Draw, CreateRenderTarget, CreateDepthTarget,
-    SetRenderTarget, SetTargetScale, PackDepth, WriteRenderTarget, CopyFrameToTarget, EndScene, SceneEffects, Narrow, Prepare
+    SetRenderTarget, SetTargetScale, PackDepth, WriteRenderTarget, CopyFrameToTarget, EndScene, SceneEffects, Narrow, Prepare, TryRefused
 };
 struct Cmd {
     Op op;
@@ -177,9 +185,9 @@ class ThreadedRenderer final : public Renderer {
 public:
     explicit ThreadedRenderer(std::unique_ptr<Renderer> inner) : r_(std::move(inner)) {
         buffers_ = r_->config().back_buffers + 1;
-        device_name_ = r_->device_name();
-        takes_blocks_ = r_->takes_blocks(), takes_bc7_ = r_->takes_bc7(), wide_lines_ = r_->wide_lines(), packs_depth_ = r_->packs_depth();
-        max_anisotropy_ = r_->max_anisotropy();
+        mirror_card();
+        back_ = r_->back_index(), front_ = r_->front_index();
+        frames_ = r_->frames_presented();
         resync();
         stats_ = std::getenv("QILIN_DRAW_STATS") != nullptr;
         cur_ = std::make_unique<Batch>();
@@ -199,7 +207,8 @@ public:
     }
 
     const std::string& device_name() const override { return device_name_; }
-    const Config& config() const override { return r_->config(); }  // (changed only by set_resolution_scale, which waits)
+    const std::vector<std::string>& cards() const override { return cards_; }
+    const Config& config() const override { return lost_ ? config_ : r_->config(); }  // (changed only by set_resolution_scale, which waits)
 
     void clear(const Rect* rects, uint32_t count, uint32_t flags, const float rgba[4], float depth, uint32_t stencil) override {
         Batch& b = *cur_;
@@ -223,10 +232,10 @@ public:
         queue_present();
     }
     void park(bool parked) override {
-        wait_idle("park");
-        r_->park(parked);
+        direct("park", [&] { r_->park(parked); });
     }
     bool acquire_early() override { return false; }  // (the render thread takes the window's image at the present)
+    bool keeps_short() const override { return !lost_ && r_->keeps_short(); }
     uint64_t frames_presented() const override { return frames_; }
     void set_picture(const Picture& p) override {
         picture_ = p;
@@ -250,12 +259,12 @@ public:
         Cmd k{Op::Narrow};
         k.at = cur_->bytes.put(values, sizeof values);
         cur_->cmds.push_back(k);
+        narrow_ = {left, right, strength};
     }
-    void set_anisotropy(uint32_t level) override { cur_->cmds.push_back({Op::SetAnisotropy, level}); }
+    void set_anisotropy(uint32_t level) override { cur_->cmds.push_back({Op::SetAnisotropy, anisotropy_ = level}); }
     uint32_t max_anisotropy() const override { return max_anisotropy_; }
     bool overlay(Overlay& out) const override {
-        const_cast<ThreadedRenderer*>(this)->wait_idle("overlay");
-        return r_->overlay(out);
+        return const_cast<ThreadedRenderer*>(this)->answer("overlay", [&] { return r_->overlay(out); });
     }
     void set_overlay(std::function<void(const OverlayPass& pass)> draw) override {
         cur_->cmds.push_back({Op::SetOverlay, 0, 0, 0, 0, cur_->overlays.size()});
@@ -270,20 +279,19 @@ public:
     uint32_t back_index() const override { return back_; }
     uint32_t front_index() const override { return front_; }
     void flush() override {
-        wait_idle("flush");
-        r_->flush();
+        direct("flush", [&] { r_->flush(); });
     }
 
-    Image read_front_buffer() override { return answer("read_front_buffer", [&] { return r_->read_front_buffer(); }); }
-    Image read_back_buffer() override { return answer("read_back_buffer", [&] { return r_->read_back_buffer(); }); }
-    Image read_front_buffer_full() override { return answer("read_front_buffer_full", [&] { return r_->read_front_buffer_full(); }); }
+    Image read_front_buffer() override { return sized(answer("read_front_buffer", [&] { return r_->read_front_buffer(); })); }
+    Image read_back_buffer() override { return sized(answer("read_back_buffer", [&] { return r_->read_back_buffer(); })); }
+    Image read_front_buffer_full() override { return sized(answer("read_front_buffer_full", [&] { return r_->read_front_buffer_full(); })); }
     Image read_shown(uint32_t width, uint32_t height) override {
         return answer("read_shown", [&] { return r_->read_shown(width, height); });
     }
     Image read_presented(uint32_t width, uint32_t height, uint32_t turn) override {
         return answer("read_presented", [&] { return r_->read_presented(width, height, turn); });
     }
-    Image read_frame_buffer(uint32_t index) override { return answer("read_frame_buffer", [&] { return r_->read_frame_buffer(index); }); }
+    Image read_frame_buffer(uint32_t index) override { return sized(answer("read_frame_buffer", [&] { return r_->read_frame_buffer(index); })); }
     void write_frame_buffer(uint32_t index, const Image& image) override {
         cur_->cmds.push_back({Op::WriteFrameBuffer, index, 0, 0, 0, cur_->images.size()});
         cur_->images.push_back(image);
@@ -302,6 +310,7 @@ public:
         Cmd k{Op::SetGammaRamp};
         k.at = cur_->bytes.put(ramp, 3 * 256);
         cur_->cmds.push_back(k);
+        std::memcpy(gamma_, ramp, sizeof gamma_), gamma_set_ = true;
     }
 
     uint32_t create_texture(const TextureData& data) override {
@@ -330,7 +339,15 @@ public:
     }
     bool takes_blocks() const override { return takes_blocks_; }
     bool takes_bc7() const override { return takes_bc7_; }
-    bool gpu_memory(uint32_t* used, uint32_t* allowed) const override { return r_->gpu_memory(used, allowed); }
+    bool gpu_memory(uint32_t* used, uint32_t* allowed) const override {
+        std::lock_guard<std::mutex> hold(renewing_);
+        return !lost_ && r_->gpu_memory(used, allowed);
+    }
+    uint32_t picture_memory() const override {
+        std::lock_guard<std::mutex> hold(renewing_);
+        return lost_ ? 0 : r_->picture_memory();
+    }
+    void try_refused(uint32_t what) override { cur_->cmds.push_back({Op::TryRefused, what}); }
     bool wide_lines() const override { return wide_lines_; }
     // Another valid shape is made again under the same id on the render
     // thread, as the caller would have done with a new one.
@@ -351,8 +368,20 @@ public:
     // The arena's allocations are the renderer's own, under its lock
     // (Renderer::arena_alloc); a free goes in order with the draws, as the
     // renderer frees after what was recorded before it.
-    bool arena_alloc(uint32_t vertices, uint32_t* first) override { return r_->arena_alloc(vertices, first); }
-    float* arena_attribute(uint32_t attribute, uint32_t first) override { return r_->arena_attribute(attribute, first); }
+    bool arena_alloc(uint32_t vertices, uint32_t* first) override { return !lost_ && r_->arena_alloc(vertices, first); }
+    float* arena_attribute(uint32_t attribute, uint32_t first) override {
+        if (!lost_) {
+            const Catching with(Catches::Loss);
+            try {
+                return r_->arena_attribute(attribute, first);
+            } catch (const DeviceLost& l) {
+                lose(l);
+            }
+        }
+        // Given room before the loss, and written for nothing.
+        if (nowhere_.empty()) nowhere_.resize(kMostInArena * 4);
+        return nowhere_.data();
+    }
     void arena_free(uint32_t first, uint32_t vertices) override { cur_->cmds.push_back({Op::ArenaFree, first, vertices}); }
 
     void draw(const DrawCmd& c) override {
@@ -475,8 +504,11 @@ public:
         return true;
     }
 
-    void make_ahead(std::vector<PipelineRecipe> recipes) override { r_->make_ahead(std::move(recipes)); }  // (its own lock)
-    AheadCount ahead_count() override { return r_->ahead_count(); }
+    void make_ahead(std::vector<PipelineRecipe> recipes) override {  // (its own lock)
+        std::lock_guard<std::mutex> hold(renewing_);
+        if (!lost_) r_->make_ahead(std::move(recipes));
+    }
+    AheadCount ahead_count() override { return lost_ ? AheadCount{} : r_->ahead_count(); }
     void prepare(const DrawCmd& c) override {
         DrawRec& rec = cur_->draws.emplace_back(c);
         rec.cmd.vs_code = codes_[0].keep(c.vs_key, c.vs_code);
@@ -488,11 +520,14 @@ public:
 
     uint32_t create_render_target(uint32_t width, uint32_t height, uint32_t scale) override {
         const uint32_t id = next_id_++;
-        made_[id] = {Kind::RenderTarget, width, height};
+        made_[id] = {Kind::RenderTarget, width, height, scale};
         cur_->cmds.push_back({Op::CreateRenderTarget, id, width, height, scale});
         return id;
     }
-    void set_target_scale(uint32_t id, uint32_t scale) override { cur_->cmds.push_back({Op::SetTargetScale, id, scale}); }
+    void set_target_scale(uint32_t id, uint32_t scale) override {
+        cur_->cmds.push_back({Op::SetTargetScale, id, scale});
+        if (const auto it = made_.find(id); it != made_.end()) it->second.scale = scale;
+    }
     uint32_t create_depth_target(uint32_t width, uint32_t height) override {
         const uint32_t id = next_id_++;
         made_[id] = {Kind::DepthTarget, width, height};
@@ -511,7 +546,9 @@ public:
     }
     bool packs_depth() const override { return packs_depth_; }
     Image read_render_target(uint32_t id) override {
-        return answer("read_render_target", [&] { return r_->read_render_target(real(id)); });
+        Image im = answer("read_render_target", [&] { return r_->read_render_target(real(id)); });
+        const auto it = made_.find(id);
+        return im.rgba.empty() && lost_ && it != made_.end() ? black(it->second.width, it->second.height) : im;
     }
     void write_render_target(uint32_t id, const Image& image) override {
         cur_->cmds.push_back({Op::WriteRenderTarget, id, 0, 0, 0, cur_->images.size()});
@@ -530,8 +567,8 @@ public:
         return const_cast<ThreadedRenderer*>(this)->answer("validation_errors", [&] { return r_->validation_errors(); });
     }
     void watch_recorded(bool on) override {
-        wait_idle("watch_recorded");
-        r_->watch_recorded(on);
+        watched_ = on;
+        direct("watch_recorded", [&] { r_->watch_recorded(on); });
     }
     std::vector<RecordedDraw> take_recorded() override {
         return answer("take_recorded", [&] { return r_->take_recorded(); });
@@ -542,18 +579,62 @@ public:
         return std::exchange(costs_, Costs{});
     }
     void set_resolution_scale(uint32_t x, uint32_t y) override {
-        wait_idle("set_resolution_scale");
-        r_->set_resolution_scale(x, y);
-        resync();
+        direct("set_resolution_scale", [&] { r_->set_resolution_scale(x, y); });
+        if (!lost_) return resync();
+        config_.scale_x = std::clamp(x, 1u, 8u), config_.scale_y = std::clamp(y, 1u, 8u);  // the next one's
+        scale_x_ = config_.scale_x, scale_y_ = config_.scale_y;
     }
     uint32_t resolution_scale_x() const override { return scale_x_; }
     uint32_t resolution_scale_y() const override { return scale_y_; }
+
+    bool lost() const override { return lost_; }
+    std::string lost_why() const override {
+        std::lock_guard<std::mutex> hold(m_);
+        return lost_why_;
+    }
+    bool renew(bool any_card, std::string* error) override {
+        wait_idle("renew");  // (what was queued since is passed over)
+        if (!lost_) return true;
+        std::lock_guard<std::mutex> hold(renewing_);
+        r_.reset();  // first: a window has one surface at a time
+        g_refused = 0, g_short = 0, g_short_bytes = 0;  // (what a dying device refused isn't the player's to hear)
+        Config want = config_;
+        want.only_card = any_card ? std::string() : device_name_;
+        want.no_software = any_card;
+        if (any_card) want.gpu = -1;
+        const Catching with(Catches::AnyFailure);
+        try {
+            std::unique_ptr<Renderer> made = Renderer::create(want, error);
+            if (!made) return false;
+            for (uint32_t k = 0; k < buffers_ && made->back_index() != back_; ++k) made->present_unseen();
+            made->set_picture(picture_);
+            made->set_anisotropy(anisotropy_);
+            if (gamma_set_) made->set_gamma_ramp(gamma_);
+            made->narrow(narrow_[0], narrow_[1], narrow_[2]);
+            if (watched_) made->watch_recorded(true);
+            std::ranges::fill(real_, 0);
+            for (const auto& [id, m] : made_) {
+                if (m.kind == Kind::RenderTarget) set_real(id, made->create_render_target(m.width, m.height, m.scale));
+                else if (m.kind == Kind::DepthTarget) set_real(id, made->create_depth_target(m.width, m.height));
+            }
+            r_ = std::move(made);
+        } catch (const DeviceLost& l) {
+            if (error) *error = l.text;
+            return false;
+        }
+        nowhere_ = {};
+        mirror_card();
+        lost_ = false;
+        resync();
+        return true;
+    }
 
 private:
     enum class Kind : uint8_t { Texture, RenderTarget, DepthTarget };
     struct Made {
         Kind kind;
         uint32_t width, height;
+        uint32_t scale = 0;  // a render target's own
     };
 
     // ---- the game's thread
@@ -628,6 +709,7 @@ private:
         // QILIN_FRAMES_AHEAD=2 (more lag, for measuring).
         static const uint64_t ahead = [] { const char* e = std::getenv("QILIN_FRAMES_AHEAD"); return e && *e == '2' ? 2ull : 1ull; }();
         to_producer_.wait(hold, [&] { return presents_queued_ - presents_done_ <= ahead; });
+        if (keeps_short()) to_producer_.wait_for(hold, kOwnPresentWait, [&] { return presents_queued_ == presents_done_; });
         if (stats_ && presents_queued_ % 600 == 0) print_stats_locked();
     }
     // Everything queued done, and the render thread waiting for more: the
@@ -638,17 +720,46 @@ private:
         to_producer_.wait(hold, [&] { return queue_.empty() && !busy_; });
         ++waits_[why];
     }
+    // On a lost device the answer is an empty one.
     template <class F>
     auto answer(const char* why, F&& f) -> decltype(f()) {  // (declared, not deduced: used above its body)
         wait_idle(why);
-        return f();
+        if (lost_) return {};
+        const Catching with(Catches::Loss);
+        try {
+            return f();
+        } catch (const DeviceLost& l) {
+            lose(l);
+        }
+        return {};
     }
-    // What this side mirrors, as the renderer has it (on this thread, the render thread idle).
+    template <class F>
+    void direct(const char* why, F&& f) {
+        (void)answer(why, [&] { return f(), true; });
+    }
+    static Image black(uint32_t width, uint32_t height) { return {width, height, std::vector<uint8_t>(size_t(width) * height * 4)}; }
+    // A frame read back; from a lost device a black one of the game's size (its callers count on that).
+    Image sized(Image&& im) const { return im.rgba.empty() && lost_ ? black(config_.width, config_.height) : std::move(im); }
+    // What this side mirrors, as the renderer has it (on this thread, the
+    // render thread idle). The frame buffers' numbers and the count of frames
+    // are this side's own from the start on: a renderer made anew begins its own.
     void resync() {
-        back_ = r_->back_index(), front_ = r_->front_index();
         scale_x_ = r_->resolution_scale_x(), scale_y_ = r_->resolution_scale_y();
-        frames_ = r_->frames_presented();
         picture_ = r_->picture();
+    }
+    void mirror_card() {
+        device_name_ = r_->device_name(), cards_ = r_->cards();
+        takes_blocks_ = r_->takes_blocks(), takes_bc7_ = r_->takes_bc7(), wide_lines_ = r_->wide_lines(), packs_depth_ = r_->packs_depth();
+        max_anisotropy_ = r_->max_anisotropy();
+    }
+    // The device is gone: the renderer is called no more. (On the thread that met it: the
+    // render thread, or the game's with that one idle or, for the arena, at work.)
+    void lose(const DeviceLost& l) {
+        std::lock_guard<std::mutex> hold(m_);
+        if (lost_) return;
+        config_ = r_->config();
+        lost_why_ = l.text;
+        lost_ = true;  // (last: config() reads the copy from here on)
     }
     void print_stats() {
         std::lock_guard<std::mutex> hold(m_);
@@ -670,6 +781,7 @@ private:
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
 #endif
         std::vector<std::unique_ptr<Batch>> gone;
+        const Catching with(Catches::Loss);
         for (;;) {
             std::unique_ptr<Batch> b;
             {
@@ -682,8 +794,16 @@ private:
                 queue_.pop_front();
                 busy_ = true;
             }
-            run(*b);
-            const Costs k = r_->take_costs();
+            Costs k;
+            if (!lost_) {
+                try {
+                    run(*b);
+                    scale_x_ = r_->resolution_scale_x(), scale_y_ = r_->resolution_scale_y();
+                    k = r_->take_costs();
+                } catch (const DeviceLost& l) {
+                    lose(l);
+                }
+            }  // (else passed over: renew has what counts of it from the game's side)
             // Emptied before the lock is taken: its textures' megabytes are
             // freed here, and the game's thread wants the lock at each batch.
             const uint32_t presents = b->presents;
@@ -732,6 +852,7 @@ private:
                 break;
             }
             case Op::SetAnisotropy: r_->set_anisotropy(k.a); break;
+            case Op::TryRefused: r_->try_refused(k.a); break;
             case Op::EndScene: {
                 SceneEnd s;
                 std::memcpy(static_cast<void*>(&s), b.bytes.at(k.at), sizeof s);
@@ -801,14 +922,22 @@ private:
     std::unique_ptr<Renderer> r_;
     // The game's thread's: what it mirrors, and its batch.
     std::string device_name_;
+    std::vector<std::string> cards_;
     bool takes(const TextureData& t) const {
         return t.blocks == Blocks::None || ((t.blocks == Blocks::Bc7 ? takes_bc7_ : takes_blocks_) && t.depth == 1);
     }
     bool takes_bc7_ = false;
     bool takes_blocks_ = false, wide_lines_ = false, packs_depth_ = false, stats_ = false;
-    uint32_t max_anisotropy_ = 1, buffers_ = 2, back_ = 0, front_ = 0, scale_x_ = 1, scale_y_ = 1;
+    uint32_t max_anisotropy_ = 1, buffers_ = 2, back_ = 0, front_ = 0;
+    std::atomic<uint32_t> scale_x_{1}, scale_y_{1};  // (the render thread lowers them where memory runs out: Renderer's create_render_target)
     uint64_t frames_ = 0, presents_queued_ = 0;
     Picture picture_;
+    // And what a renderer made anew is told again (renew).
+    uint32_t anisotropy_ = 1;
+    uint8_t gamma_[3][256] = {};
+    bool gamma_set_ = false, watched_ = false;
+    std::array<float, 3> narrow_{0, 1, 1};
+    std::vector<float> nowhere_;  // arena_attribute's on a lost device
     uint32_t next_id_ = 1;
     std::unordered_map<uint32_t, Made> made_;  // live textures and targets by producer-side id
     Kept<std::vector<uint32_t>> codes_[2];  // vertex, fragment: by key
@@ -818,8 +947,13 @@ private:
     std::unordered_map<std::string, uint64_t> waits_;  // why the game's thread waited for the render thread to be idle
     // The render thread's: what each id became.
     std::vector<uint32_t> real_;
+    // The device is lost: r_ isn't called, and is null between two tries of renew.
+    std::atomic<bool> lost_{false};
+    Config config_;             // the lost one's, from then on
+    mutable std::mutex renewing_;  // held while r_ is replaced, and by what calls it from any thread
     // Between them, under m_.
-    std::mutex m_;
+    std::string lost_why_;
+    mutable std::mutex m_;
     std::condition_variable to_worker_, to_producer_;
     std::deque<std::unique_ptr<Batch>> queue_;
     SpareBatches<Batch> spare_{kMostSpare};

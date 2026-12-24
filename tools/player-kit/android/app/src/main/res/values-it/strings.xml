@@ -105,6 +105,7 @@
     <string name="sticks_float">Le levette partono da dove si posa il pollice</string>
     <string name="touch_buzz">Vibra al tocco</string>
     <string name="usual_places">Ripristina</string>
+    <string name="undo_reset">Annulla ripristino</string>
     <string name="done">Fine</string>
     <string name="place">Disco conservato su: %1$s</string>
     <string name="place_title">Dove conservare il disco</string>

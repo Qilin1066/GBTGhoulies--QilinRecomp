@@ -33,6 +33,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -58,6 +59,7 @@
 #include "game_words.hpp"
 #include "kept_files.hpp"
 #include "mods.hpp"
+#include "other_ghouls.hpp"
 #include "path.hpp"
 #include "scene_files.hpp"
 #include "sched.hpp"
@@ -475,6 +477,16 @@ std::optional<Resolved> resolve(std::string name, const std::string& root, uint3
                 return r;
             }
         }
+        // A room of the story with other ghouls (other_ghouls.hpp), where no mod has it.
+        if (!d.writable && low.find("\\aid_script\\") != std::string::npos) {
+            std::string own = low.substr(d.name.size());
+            own.erase(0, own.find_first_not_of('\\'));
+            std::ranges::replace(own, '\\', '/');
+            if (auto file = other_ghouls::stand_in(own)) {
+                r.host = std::move(*file);
+                return r;
+            }
+        }
         // A disc name found before: the disc doesn't change, and each look is
         // a call to the system for every folder in it (off Windows a name in
         // another case reads the whole folder, hundreds of files).
@@ -596,6 +608,7 @@ DiscOrder& disc_order() {
 std::string disc_name(const fs::path& host, const fs::path& disc) {
     if (mods::active())
         if (const std::string* own = mods::name_of(host)) return *own;
+    if (const std::string* own = other_ghouls::name_of(host)) return *own;
     std::string name = lower(qilin::utf8_path(host.lexically_relative(disc)));
     std::ranges::replace(name, '\\', '/');
     return name;
@@ -725,7 +738,9 @@ std::atomic<bool> g_disc_given_up{false};
 // or a card after the computer slept, a network share): `attempt` again
 // for up to four seconds, the time such a drive takes to be back. Once
 // that has passed in vain the later attempts aren't waited for, until one
-// succeeds or the disk opens a file. With the folder there (`gone` false: a damaged
+// succeeds or the disk opens a file. In the minute after the computer woke,
+// half a minute: a network, or a disk that has to start up, takes longer then.
+// With the folder there (`gone` false: a damaged
 // sector, more likely), for one second, and once for a file: the game asks
 // for it again and again. True once `attempt` is.
 template <class Attempt>
@@ -738,10 +753,17 @@ bool when_disc_is_back(const std::string& object, bool gone, Attempt attempt) {
         if (gone ? g_disc_given_up.load() : !tried.insert(object).second) return false;
     }
     std::fprintf(stderr, "qilin: %s can't be read: waiting for the drive the game is on\n", object.c_str());
-    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(gone ? 4 : 1);
-    while (std::chrono::steady_clock::now() < until) {
+    uint32_t sleeps = times_slept(clock::now());
+    // (By the host's clock: virtual time stands still while this thread waits, and the wait had no end.)
+    const auto patience = [&] { return std::chrono::steady_clock::now() + std::chrono::seconds(!gone ? 1 : woke_lately(clock::now()) ? 30 : 4); };
+    auto until = patience();
+    for (;;) {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        if (!attempt()) continue;
+        if (!attempt()) {
+            if (const uint32_t n = times_slept(clock::now()); std::exchange(sleeps, n) != n) until = patience();  // (it slept while this waited)
+            if (std::chrono::steady_clock::now() >= until) break;
+            continue;
+        }
         std::fprintf(stderr, "qilin: the game's files can be read again\n");
         note_event("the disc folder came back");
         return true;
@@ -1912,6 +1934,17 @@ struct MovieRead {
     bool copying = false;              // its bytes are on their way to the game's memory
     std::atomic<bool> dropped{false};  // the game frees it: the reader alone has the job, and its file
 };
+// The reading threads' room for a file: none (false) is as a read that
+// failed, where the exception would have ended the run (nothing catches it there).
+template <class Bytes>
+bool make_room(Bytes& bytes, size_t size) {
+    try {
+        bytes.resize(size);
+        return true;
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
+}
 class MovieReader;
 MovieReader& movie_reader();
 void tell_finished_reads();
@@ -1976,7 +2009,7 @@ private:
         as_slow_disc(&SlowDisc::read);
         job.file->clear();
         job.file->seekg(0);
-        bytes.resize(job.size);
+        if (!make_room(bytes, job.size)) return false;
         job.file->read(bytes.data(), job.size);
         return uint64_t(job.file->gcount()) == job.size;
     }
@@ -1999,7 +2032,6 @@ private:
                 return read(*job, bytes);
             });
             if (!whole) {
-                bytes.assign(job->size, 0);
                 note_failure(job->object, "reading", "the disk gave an error (is the drive or this copy of the file damaged?)");
             }
             game_read_done(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - began).count()), job->size);
@@ -2014,7 +2046,8 @@ private:
             }
             job->copying = true;
             lock.unlock();
-            std::memcpy(job->memory.base + job->to, bytes.data(), job->size);
+            if (whole) std::memcpy(job->memory.base + job->to, bytes.data(), job->size);
+            else std::memset(job->memory.base + job->to, 0, job->size);
             lock.lock();
             job->copying = false;
             job->read = true;
@@ -2210,10 +2243,11 @@ private:
     void read_piece(std::unique_lock<std::mutex>& lock, const std::shared_ptr<StreamFile> file, const std::shared_ptr<StreamFile::Piece> piece) {
         piece->reading = true;
         lock.unlock();
-        std::vector<char> data(piece->size);
+        std::vector<char> data;
+        const bool room = make_room(data, piece->size);
         g_game_reads.fetch_add(1, std::memory_order_relaxed);
         const auto began = std::chrono::steady_clock::now();
-        const bool whole = read_file(*file, piece->at, data.data(), piece->size);
+        const bool whole = room && read_file(*file, piece->at, data.data(), piece->size);
         game_read_done(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - began).count()), piece->size);
         lock.lock();
         // One that failed says nothing: the game's own read of it will, if it comes.
@@ -2398,7 +2432,7 @@ private:
         const auto file = open_disc_file(host, size);
         if (!file) return bytes;
         as_slow_disc(&SlowDisc::read);
-        bytes.resize(size_t(size));
+        if (!make_room(bytes, size_t(size))) return bytes;
         file->seekg(0);  // (its size was asked for at its end)
         file->read(bytes.data(), std::streamsize(size));
         if (uint64_t(file->gcount()) != size) bytes.clear();

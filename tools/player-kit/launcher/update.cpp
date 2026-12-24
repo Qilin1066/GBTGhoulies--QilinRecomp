@@ -214,6 +214,7 @@ std::expected<fs::path, std::string> install_update(const Kit& kit, const Releas
                                                     const std::atomic<bool>& cancel) {
     progress.received = 0;
     progress.total = 0;
+    progress.waiting = false;
     progress.verifying = false;
     progress.unpacking = false;
     const StayAwake awake;
@@ -262,7 +263,7 @@ std::expected<fs::path, std::string> install_update(const Kit& kit, const Releas
         return give_up("The update needs over " + show_bytes(need) + " free beside this folder, and there are " +
                        show_bytes(space.available) + ". Free some space, then try again.");
     const fs::path archive = staging / from_utf8(release.asset_name);
-    if (const auto got = download(release.asset_url, archive, progress.received, cancel); !got) {
+    if (const auto got = download(release.asset_url, archive, progress.received, cancel, &progress.waiting); !got) {
         if (cancel) return give_up("The update was stopped.");
         return give_up("The download failed: " + got.error() + "." + full_note(staging));
     }
@@ -292,8 +293,19 @@ std::expected<fs::path, std::string> install_update(const Kit& kit, const Releas
     const auto unpacked = unpack(archive, staging / "unpacked", unpack_log, &cancel);
     if (cancel) return give_up("The update was stopped.");
     // (The programs and libraries. A small file a power cut spoils, the next compile names.)
-    if (unpacked) settle_on_disk(staging / "unpacked", 1 << 20, &cancel);
+    Settling settling;
+    if (unpacked) settling = settle_on_disk(staging / "unpacked", 1 << 20, &cancel);
+    if (settling.writing.valid()) {
+        // Stopped while the drive still takes a large file: the folder goes once it has.
+        std::thread([at = staging, last = settling.writing] {
+            last.wait();
+            std::error_code ignored;
+            remove_tree(at, ignored);
+        }).detach();
+        return std::unexpected("The update was stopped. Nothing was changed.");
+    }
     if (cancel) return give_up("The update was stopped.");
+    if (!settling.failed.empty()) return give_up("Unpacking the download failed (" + settling.failed + ")." + full_note(staging));
     if (!unpacked) {
         const std::string detail = tail(unpack_log, 20);
         note_update(kit, release, "Unpacking failed: " + unpacked.error() + "\n" + detail);

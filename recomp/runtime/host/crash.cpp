@@ -30,6 +30,7 @@
 #include "build_line.hpp"
 #include "fatal.hpp"
 #include "host.hpp"
+#include "kept_report.hpp"
 #include "start_up.hpp"
 #include "trouble.hpp"
 
@@ -68,6 +69,40 @@ constexpr const char* kClosing = "qilin: the game was closing, with the saves an
     std::_Exit(code);
 }
 
+// A piece of a report: to the log, and to the file kept for the next start.
+void say(std::string_view text) {
+#if defined(_WIN32)
+    std::fwrite(text.data(), 1, text.size(), stderr);
+    std::fflush(stderr);
+#else
+    [[maybe_unused]] const ssize_t written = write(2, text.data(), text.size());
+#endif
+    kept_report::add(text);
+}
+// The build's line, which the kept file has already.
+void begin_report() {
+    kept_report::begin();
+#if defined(_WIN32)
+    say_build_line(stderr);
+#else
+    [[maybe_unused]] const ssize_t build = write(2, g_build_line, g_build_line_size);
+    [[maybe_unused]] const ssize_t end = write(2, "\n", g_build_line_size ? 1 : 0);
+#endif
+}
+std::atomic<bool> g_told{false};  // the report is out: std::abort after it adds none
+
+// An abort nobody has reported: a library's own check (the C library's of its
+// memory, a driver's), or one of ours after its line. (From a signal handler.)
+void gave_up() {
+    if (g_leaving.load() >= 0 || g_told.exchange(true)) return;
+    begin_report();
+    constexpr std::string_view kLine = "qilin: crashed: the program or a library in it gave up (abort)\n";
+    say(kLine);
+    say(trouble_report());
+    qilin::keep_stop(kLine.data() + 7, kLine.size() - 8);
+    settle_file_work();  // a save the game was writing keeps its history's copy
+}
+
 #if defined(_WIN32)
 // The filter this one replaced: the C runtime's own. A C++ exception nobody
 // caught reaches the filter first, as a Windows exception (Microsoft's code,
@@ -86,7 +121,7 @@ std::atomic<bool> g_crashed{false};
 void say_calls([[maybe_unused]] const CONTEXT& from) {
 #if defined(_M_X64) || defined(__x86_64__)
     CONTEXT c = from;
-    std::fprintf(stderr, "  called from:\n");
+    say("  called from:\n");
     for (int k = 0; k < 24 && c.Rip; ++k) {
         DWORD64 image = 0;
         if (PRUNTIME_FUNCTION f = RtlLookupFunctionEntry(c.Rip, &image, nullptr)) {
@@ -112,10 +147,11 @@ void say_calls([[maybe_unused]] const CONTEXT& from) {
                 if (*p == '\\' || *p == '/') base = p + 1;
         uintptr_t past = 0;
         const uint32_t fn = g_lifted_function_at ? g_lifted_function_at(uintptr_t(c.Rip), &past) : 0;
-        std::fprintf(stderr, "    %s+0x%llX", base, static_cast<unsigned long long>(c.Rip - uintptr_t(module)));
-        if (fn) std::fprintf(stderr, " (the game's %08X +0x%llX)", fn, static_cast<unsigned long long>(past));
-        std::fprintf(stderr, "\n");
-        std::fflush(stderr);
+        char line[MAX_PATH + 96];
+        std::snprintf(line, sizeof line, "    %s+0x%llX", base, static_cast<unsigned long long>(c.Rip - uintptr_t(module)));
+        say(line);
+        if (fn) std::snprintf(line, sizeof line, " (the game's %08X +0x%llX)", fn, static_cast<unsigned long long>(past)), say(line);
+        say("\n");
     }
 #endif
 }
@@ -161,15 +197,14 @@ LONG WINAPI crashed(EXCEPTION_POINTERS* e) {
             std::snprintf(access, sizeof access, " (%s host address %p)", kind == 0 ? "reading" : kind == 1 ? "writing" : "executing",
                           reinterpret_cast<void*>(e->ExceptionRecord->ExceptionInformation[1]));
         }
-        say_build_line(stderr);
-        std::fprintf(stderr, "qilin: crashed: exception %08lX%s at %p (%s+0x%llX), thread %lu\n", static_cast<unsigned long>(code),
-                     access, at, name, offset,
-                     static_cast<unsigned long>(GetCurrentThreadId()));
+        begin_report();
+        char line[MAX_PATH + 256];
+        std::snprintf(line, sizeof line, "qilin: crashed: exception %08lX%s at %p (%s+0x%llX), thread %lu\n", static_cast<unsigned long>(code),
+                      access, at, name, offset, static_cast<unsigned long>(GetCurrentThreadId()));
+        say(line);
         char where[512];
-        std::fwrite(where, 1, describe_fault(where, sizeof where, uintptr_t(at)), stderr);
-        const std::string_view report = trouble_report();
-        std::fwrite(report.data(), 1, report.size(), stderr);
-        std::fflush(stderr);
+        say({where, describe_fault(where, sizeof where, uintptr_t(at))});
+        say(trouble_report());
         settle_file_work();   // a save the game was writing keeps its history's copy
         std::fflush(stdout);  // the log's last lines: the system ends the process without the C runtime's exit
         if (leaving >= 0) std::fputs(kClosing, stderr);
@@ -185,9 +220,9 @@ LONG WINAPI crashed(EXCEPTION_POINTERS* e) {
 // ends the program as it would have (with its core dump or crash report).
 void crashed(int sig, siginfo_t* info, void* context) {
     qilin::finish_log(true);  // what was said before this comes before it
-    [[maybe_unused]] const ssize_t build = write(2, g_build_line, g_build_line_size);
-    char line[160] = "\n";  // the build line's end (nothing written before announce_build)
-    size_t n = g_build_line_size ? 1 : 0;
+    begin_report();
+    char line[160];
+    size_t n = 0;
     const auto text = [&](const char* t) {
         while (*t && n < sizeof line - 1) line[n++] = *t++;
     };
@@ -202,17 +237,18 @@ void crashed(int sig, siginfo_t* info, void* context) {
          : sig == SIGBUS ? " (hex, SIGBUS: a bad memory access)"
          : sig == SIGILL ? " (hex, SIGILL: an illegal instruction)"
          : sig == SIGFPE ? " (hex, SIGFPE: an arithmetic error)"
+         : sig == SIGTRAP ? " (hex, SIGTRAP: a check of the program's or the system's own)"
                          : " (hex)");
     text(" at host address ");
     hex(reinterpret_cast<unsigned long long>(info ? info->si_addr : nullptr), 16);
     text("\n");
-    [[maybe_unused]] const ssize_t written = write(2, line, n);
+    say({line, n});
     // The address above is the memory's (or the instruction's, for SIGILL
     // and SIGFPE); the code's, and the game's function, are what find it.
     char where[512];
-    [[maybe_unused]] const ssize_t place = write(2, where, describe_fault(where, sizeof where, fault_pc(context)));
-    const std::string_view report = trouble_report();
-    [[maybe_unused]] const ssize_t rest = write(2, report.data(), report.size());
+    say({where, describe_fault(where, sizeof where, fault_pc(context))});
+    say(trouble_report());
+    if (g_leaving.load() < 0) qilin::keep_stop(line + 7, n - 8);  // (iPadOS: from "crashed", less the line's end)
     settle_file_work();  // a save the game was writing keeps its history's copy
     if (const int leaving = g_leaving.load(); leaving >= 0) {
         [[maybe_unused]] const ssize_t closing = write(2, kClosing, std::char_traits<char>::length(kClosing));
@@ -225,11 +261,13 @@ void crashed(int sig, siginfo_t* info, void* context) {
 }
 
 // std::abort, or a library's: the log's last lines first (the thread that
-// writes them ends with the process). abort() ends it after this returns,
-// but for a game that is closing: a driver's or the C library's own check
-// failing in the tear-down loses nothing either (as crashed() has it).
+// writes them ends with the process), then a report, as for a crash. abort()
+// ends it after this returns, but for a game that is closing: a driver's or
+// the C library's own check failing in the tear-down loses nothing either
+// (as crashed() has it).
 void aborted(int) {
     qilin::finish_log(true);
+    gave_up();
     if (const int leaving = g_leaving.load(); leaving >= 0) {
         [[maybe_unused]] const ssize_t closing = write(2, kClosing, std::char_traits<char>::length(kClosing));
         end_process(leaving);
@@ -241,21 +279,22 @@ void aborted(int) {
 // says, before the program ends as it would have.
 [[noreturn]] void terminated() {
     qilin::finish_log();
-    say_build_line(stderr);
+    begin_report();
+    std::string what = "std::terminate was called";
     if (const std::exception_ptr e = std::current_exception()) {
         try {
             std::rethrow_exception(e);
         } catch (const std::exception& x) {
             // (A file error names the file by its whole path.)
-            std::fprintf(stderr, "qilin: stopped by an exception nobody caught: %s\n", log_text(x.what()).c_str());
+            what = "stopped by an exception nobody caught: " + log_text(x.what());
         } catch (...) {
-            std::fprintf(stderr, "qilin: stopped by an exception nobody caught\n");
+            what = "stopped by an exception nobody caught";
         }
-    } else {
-        std::fprintf(stderr, "qilin: std::terminate was called\n");
     }
-    const std::string_view report = trouble_report();
-    std::fwrite(report.data(), 1, report.size(), stderr);
+    say("qilin: " + what + "\n");
+    say(trouble_report());
+    g_told = true;
+    if (g_leaving.load() < 0) qilin::keep_stop(what.data(), what.size());
     std::fflush(nullptr);
     settle_file_work();  // a save the game was writing keeps its history's copy
     if (const int leaving = g_leaving.load(); leaving >= 0) {
@@ -273,12 +312,13 @@ void aborted(int) {
 // Microsoft's runtime keeps std::set_terminate's handler for each thread by
 // itself, so an exception nobody caught on any thread but the first ended the
 // program without a word. Its std::terminate aborts, and that signal is the
-// whole program's. An abort without an exception has had its line said.
+// whole program's.
 void aborted(int) {
 #if defined(_MSC_VER)
     if (std::current_exception()) terminated();
 #endif
     qilin::finish_log();
+    gave_up();
     if (const int leaving = g_leaving.load(); leaving >= 0) {  // (as crashed() has it)
         std::fputs(kClosing, stderr);
         std::fflush(stderr);
@@ -300,6 +340,7 @@ void before_stop() {
 void begin_leaving(int exit_code, bool watch) {
     int not_yet = -1;
     if (!g_leaving.compare_exchange_strong(not_yet, exit_code)) return;  // begun already: the first one's code holds
+    kept_report::end_freeze();
 #if defined(_WIN32)
     // SDL_Quit frees Vulkan's loader, and with it a driver whose device the
     // renderer left (gfx/renderer.cpp's destroy), under that driver's
@@ -358,6 +399,9 @@ void report_crashes() {
     action.sa_flags = SA_SIGINFO | SA_RESETHAND | SA_ONSTACK;
     sigemptyset(&action.sa_mask);
     for (const int sig : {SIGSEGV, SIGBUS, SIGILL, SIGFPE}) sigaction(sig, &action, nullptr);
+#if defined(__APPLE__)
+    sigaction(SIGTRAP, &action, nullptr);  // (how Apple's libraries and an ARM processor stop at a failed check)
+#endif
     // Whoever read the output gone (a terminal's `| tee`): the line is lost, not the
     // game with its unsaved progress. libdbus sees to that only where it is connected.
     std::signal(SIGPIPE, SIG_IGN);

@@ -105,6 +105,7 @@
     <string name="sticks_float">摇杆以拇指落点为中心</string>
     <string name="touch_buzz">触摸时振动</string>
     <string name="usual_places">重置</string>
+    <string name="undo_reset">取消重置</string>
     <string name="done">完成</string>
     <string name="place">光盘保存位置：%1$s</string>
     <string name="place_title">光盘保存位置</string>

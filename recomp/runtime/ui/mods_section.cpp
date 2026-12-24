@@ -32,6 +32,11 @@ void Menu::mods_section() {
     std::ranges::stable_sort(mods_, {}, [&](const ModShown& m) { return std::ranges::find(s_.mods, m.name) - s_.mods.begin(); });
     std::string up;  // to go before the one above it
     for (const ModShown& mod : mods_) {
+        if (mod.archive) {
+            ImGui::TextWrapped("%s", mod.name.c_str());
+            ImGui::TextWrapped("An archive isn't read: unpack it into a folder of its own here.");
+            continue;
+        }
         const auto at = std::ranges::find(s_.mods, mod.name);
         const bool on = at != s_.mods.end(), later = on && at != s_.mods.begin();
         bool ticked = on;
@@ -45,7 +50,7 @@ void Menu::mods_section() {
             if (ImGui::Button("Before the one above")) up = mod.name;
         }
         if (!mod.there) ImGui::TextWrapped("It isn't in the mods folder any more.");
-        else if (!mod.files) ImGui::TextWrapped("It has no file named as one of the disc's.");
+        else if (!mod.files) ImGui::TextWrapped("It has no file named as one of the disc's. The folders bundles, demand and so on have to lie directly in it; pictures alone are a texture pack.");
         else ImGui::TextWrapped("Files that stand in for the disc's: %d", int(mod.files));
         if (mod.left_out) ImGui::TextWrapped("%s", fill(T("Damaged and left out: {0}, the first {1}. The game's log says why."), {std::to_string(mod.left_out), mod.first_out}).c_str());
         ImGui::PopID();

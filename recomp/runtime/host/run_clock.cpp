@@ -29,6 +29,7 @@
 #include "file_store.hpp"
 #include "host.hpp"
 #include "mods.hpp"
+#include "other_ghouls.hpp"
 #include "path.hpp"
 #include "run_clock.hpp"
 #include "settings.hpp"
@@ -120,15 +121,16 @@ std::string save_name(const rt::Mem& m) {
     return name;
 }
 
-uint32_t notes_now(const platform::Settings& s) {
+uint32_t notes_now(const rt::Mem& m, const platform::Settings& s, std::string_view script) {
     uint32_t notes = 0;
-    if (s.damage_taken < 100 || s.damage_dealt > 100 || s.fight_auto) notes |= kNoteFight;
+    if (damage_share(m, s) < 100 || s.damage_dealt > 100 || s.fight_auto) notes |= kNoteFight;
     if (s.button_time > 100 || s.button_auto || !s.button_penalty || !s.button_fail) notes |= kNoteButtons;
     if (s.game_speed < 100) notes |= kNoteSlow;
     if (s.reaper_time > 100) notes |= kNoteReaper;
     if (s.skip_cutscenes || story_skipping() || fast_scene_on()) notes |= kNoteCutscenes;
     if (s.quick_transitions) notes |= kNoteQuick;
     if (mods::active()) notes |= kNoteMods;
+    if (other_ghouls::changed(script)) notes |= kNoteGhouls;
     return notes;
 }
 
@@ -174,9 +176,9 @@ RunsShown::Line line_of(const Run& run, int64_t when) {
 
 }  // namespace
 
-bool plays_with_help(const platform::Settings& s) {
+bool plays_with_help(const rt::Mem& m, const platform::Settings& s, std::string_view script) {
     Run with;
-    with.notes = notes_now(s);
+    with.notes = notes_now(m, s, script);
     return with.easier();
 }
 
@@ -200,7 +202,7 @@ RunNow run_frame(const rt::Mem& m, const SceneLook& scene) {
     RunsKept& runs = kept();
     const auto when = int64_t(std::time(nullptr));
     if (begins) say(g.clock.begin(scene.script, story_scripts(m), save_name(m), when, runs), now), g.changed |= g.clock.playing();
-    const RunEvent event = g.clock.frame(scene.script, scene.over, scene.seconds, real, notes_now(*s), when, runs);
+    const RunEvent event = g.clock.frame(scene.script, scene.over, scene.seconds, real, notes_now(m, *s, scene.script), when, runs);
     if (event.kind != RunEvent::None) say(event, now), g.changed = true;
     g.changed |= g.clock.playing();
     // (As something is said; and as the player stops, so that little is lost with a program that is ended.)

@@ -10,6 +10,7 @@
 #include <charconv>
 #include <cstdint>
 #include <fstream>
+#include <future>
 #include <map>
 #include <system_error>
 #include <thread>
@@ -151,6 +152,7 @@ struct ImageInfo {
     std::uint64_t size;
     fs::file_time_type time;
     std::optional<FileStamp> stamp;  // where it settles whether the image changed (see same_input)
+    bool plain;                      // size and write time do: a drive without change times (FAT), and it wasn't written just now
     std::vector<ImageInfo> more;     // a split image's other parts (`size` is this file's own)
     std::uint64_t whole_size() const {
         std::uint64_t total = size;
@@ -175,8 +177,10 @@ std::expected<ImageInfo, std::string> file_info(const fs::path& image) {
     auto stamp = file_stamp(absolute);
     const auto now = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
     const std::string ext = lower(show(absolute.extension()));
-    if (stamp && (stamp->newest + 2 >= now || ext == ".cue" || ext == ".gdi")) stamp.reset();
-    return ImageInfo{absolute, size, time, std::move(stamp), {}};
+    const bool sheet = ext == ".cue" || ext == ".gdi";
+    const bool plain = !stamp && !sheet && time + std::chrono::seconds(4) < fs::file_time_type::clock::now();
+    if (stamp && (stamp->newest + 2 >= now || sheet)) stamp.reset();
+    return ImageInfo{absolute, size, time, std::move(stamp), plain, {}};
 }
 
 std::expected<ImageInfo, std::string> image_info(const fs::path& image) {
@@ -219,15 +223,32 @@ std::expected<std::string, std::string> extraction_input(const ImageInfo& info, 
     return identity;
 }
 
-bool same_input(const ImageInfo& info, std::string_view expected, const std::atomic<bool>* cancel) {
+// A step's numbers before its name: the window reads them the other way round.
+void begin_step(PrepareProgress* progress, PrepareProgress::Step step, std::uint64_t total) {
+    if (!progress) return;
+    progress->step = PrepareProgress::Step::None;
+    progress->done = 0;
+    progress->total = total;
+    progress->step = step;
+}
+
+bool same_input(const ImageInfo& info, std::string_view expected, const std::atomic<bool>* cancel, PrepareProgress* progress = nullptr) {
     // The stamp taken before the image was first read still holds: it is the
-    // same, without reading gigabytes again.
+    // same, without reading gigabytes again. (On a drive that keeps no change
+    // time, its size and write time: an image copied over it within these
+    // minutes brings its own.)
     const auto same = [](const ImageInfo& file) {
+        if (file.plain) {
+            std::error_code ec;
+            const auto native = long_path(file.path);
+            return fs::file_size(native, ec) == file.size && !ec && fs::last_write_time(native, ec) == file.time && !ec;
+        }
         const auto now = file.stamp ? file_stamp(file.path) : std::nullopt;
         return now && now->key == file.stamp->key;
     };
     if (same(info) && std::ranges::all_of(info.more, same)) return true;
-    const auto current = extraction_input(info, cancel);
+    begin_step(progress, PrepareProgress::Step::Checking, info.whole_size());
+    const auto current = extraction_input(info, cancel, progress ? &progress->done : nullptr);
     return current && *current == expected;
 }
 
@@ -237,6 +258,7 @@ void remove_quietly(const fs::path& p) {
 }
 
 constexpr std::string_view kStagePrefix = ".extract-";
+constexpr const char* kStageGivenUp = "stopped.txt";  // in a stage nobody works on any more (RemoveStage)
 
 // A stage that couldn't be removed (a file in it still open, a scanner
 // reading it) is said in cleanup.log beside it, as it can hold gigabytes; the
@@ -249,7 +271,7 @@ void remove_stage(const fs::path& stage) {
                      "Couldn't remove " + show(stage) + " (" + ec.message() + "): it goes at an unpacking after a day, or remove it yourself.\n");
 }
 
-// Stages a day old or more: a launcher closed, killed or stopped by a crash
+// Stages given up, or a day old or more: a launcher closed, killed or stopped by a crash
 // while it unpacked, whose stage would otherwise stay (gigabytes for a Wii
 // disc). A stage in use is younger: an unpacking takes minutes.
 void remove_stale_stages(const fs::path& discs) {
@@ -261,28 +283,38 @@ void remove_stale_stages(const fs::path& discs) {
         std::error_code age;
         if (!name.starts_with(kStagePrefix) || !it->is_directory(age) || it->is_symlink(age)) continue;
         const auto written = fs::last_write_time(it->path(), age);
-        if (!age && now - written >= std::chrono::hours(24)) stale.push_back(discs / it->path().filename());
+        if ((!age && now - written >= std::chrono::hours(24)) || fs::exists(it->path() / kStageGivenUp, age)) stale.push_back(discs / it->path().filename());
     }
     for (const fs::path& stage : stale) remove_stage(stage);
 }
 
 // Every extractor owns its output path, even across launcher instances.
 std::expected<fs::path, std::string> extraction_stage(const fs::path& discs) {
-    remove_stale_stages(discs);
     static std::atomic<unsigned> serial{0};
     for (int attempt = 0; attempt < 32; ++attempt) {
         const auto ticks = std::chrono::steady_clock::now().time_since_epoch().count();
         const auto stage = discs / (std::string(kStagePrefix) + std::to_string(ticks) + "-" + std::to_string(serial.fetch_add(1)));
         std::error_code ec;
         if (fs::create_directory(long_path(stage), ec)) return stage;
-        if (ec && ec != std::errc::file_exists) return std::unexpected("Can't create " + show(stage) + ": " + ec.message() + ".");
+        if (ec && ec != std::errc::file_exists) return std::unexpected("Can't make the folder " + show(stage) + ": " + ec.message() + ".");
     }
     return std::unexpected("Can't reserve a temporary extraction folder in " + show(discs) + ".");
 }
 
 struct RemoveStage {
     const fs::path& path;
-    ~RemoveStage() { remove_stage(path); }
+    std::shared_future<void> writing{};  // a file in it still being written after a Stop (Settling): removed once that is done
+    ~RemoveStage() {
+        if (!writing.valid()) {
+            remove_stage(path);
+            return;
+        }
+        std::ofstream(long_path(path / kStageGivenUp)) << "stopped\n";  // (the launcher may be closed before then)
+        std::thread([at = fs::path(path), last = writing] {
+            last.wait();
+            remove_stage(at);
+        }).detach();
+    }
 };
 
 constexpr std::uint64_t kMB = std::uint64_t{1} << 20;
@@ -349,6 +381,7 @@ std::expected<fs::path, std::string> place_with_room(const std::vector<fs::path>
     std::string blocked, where;        // where: those that could be used but for their room
     for (const fs::path& place : places) {
         std::error_code ec;
+        remove_stale_stages(place);  // (before its room is asked: they can be what fills the drive)
         // Check the nearest existing parent before making anything.
         const fs::path probe = existing_parent(place, ec);
         if (ec || !fs::is_directory(long_path(probe), ec)) {
@@ -369,6 +402,26 @@ std::expected<fs::path, std::string> place_with_room(const std::vector<fs::path>
     if (where.empty()) return std::unexpected(blocked);
     if (least > need) what += " and building the game";
     return std::unexpected(what + " needs about " + gigabytes(least) + " free on " + where + ". Make room and choose it again.");
+}
+
+// What was unpacked didn't all get onto the drive.
+std::string not_all_written(const fs::path& image, const fs::path& place, std::uint64_t bytes) {
+    return "What comes out of " + show(image.filename()) + " couldn't all be written to " + show(place.root_name().empty() ? place : place.root_name()) +
+           ": the drive is full, or was taken out. It needs about " + gigabytes(bytes) + " free there: make room and choose the image again.";
+}
+
+// How much of a folder is written so far. (Windows' list of a folder has a file's size only once the file is closed.)
+std::uint64_t written_so_far(const fs::path& root) {
+    std::uint64_t total = 0;
+    std::error_code ec;
+    for (fs::recursive_directory_iterator it(long_path(root), ec), end; !ec && it != end; it.increment(ec)) {
+        std::error_code entry;
+        if (!it->is_regular_file(entry)) continue;
+        auto size = it->file_size(entry);
+        if (!entry && !size) size = fs::file_size(it->path(), entry);
+        if (!entry) total += size;
+    }
+    return total;
 }
 
 bool nonempty_folder(const fs::path& path) {
@@ -445,14 +498,15 @@ bool move_aside(const fs::path& folder, const fs::path& aside) {
 // Puts a folder just unpacked under its own name. On Windows that fails while
 // an antivirus or the search indexer reads one of the new files, as they do
 // for some seconds after gigabytes were written: tried again for up to twenty,
-// rather than throwing minutes of unpacking away. Not when the name is taken.
+// rather than throwing minutes of unpacking away. Not when the name is taken,
+// nor when the drive has gone with the folder.
 void move_into_place(const fs::path& data, const fs::path& folder, const std::atomic<bool>* cancel, std::error_code& ec) {
     ec.clear();
     fs::rename(long_path(data), long_path(folder), ec);
 #if defined(_WIN32)
     for (int tries = 0; ec && tries < 80 && !stopped(cancel); ++tries) {
         std::error_code there;
-        if (fs::exists(long_path(folder), there)) return;
+        if (fs::exists(long_path(folder), there) || !fs::exists(long_path(data), there)) return;
         std::this_thread::sleep_for(std::chrono::milliseconds(250));
         ec.clear();
         fs::rename(long_path(data), long_path(folder), ec);
@@ -494,19 +548,34 @@ void forget_replaced(const std::vector<fs::path>& places, const fs::path& kept, 
     }
 }
 
+// Beside an unpacked folder: where its image is (`image`, as forget_replaced compares it). Written again
+// when the image was found somewhere else, or another one put in its old place would take the folder away.
+void note_image(const fs::path& folder, std::string_view image) {
+    const fs::path note = folder.parent_path() / (show(folder.filename()) + ".image.txt");
+    if (const auto text = read_file(note, 64 * 1024); !text || *text != image) (void)write_file(note, image);
+}
+
+// `unwritten`: what to say when the drive didn't take it all.
 template <typename IsWhole>
-std::expected<fs::path, std::string> publish_disc(const fs::path& data, const fs::path& stage, const fs::path& discs,
+std::expected<fs::path, std::string> publish_disc(const fs::path& data, RemoveStage& stage, const fs::path& discs,
                                                 const std::string& key, std::string_view source, std::string_view image,
-                                                const std::vector<fs::path>& places, IsWhole is_whole, const std::atomic<bool>* cancel) {
+                                                const std::vector<fs::path>& places, IsWhole is_whole, const std::string& unwritten,
+                                                const std::atomic<bool>* cancel, PrepareProgress* progress = nullptr) {
     fs::path folder = discs / key;
     fs::path marker = discs / (key + ".source.txt");
     const auto reusable = [&] {
         const auto established = read_file(marker, 64 * 1024);
         return established && *established == source && is_whole(folder);
     };
-    if (reusable()) return folder;
-    settle_on_disk(data, 0, cancel);
+    if (reusable()) {
+        note_image(folder, image);
+        return folder;
+    }
+    if (progress) begin_step(progress, PrepareProgress::Step::Settling, folder_size(data));
+    Settling settling = settle_on_disk(data, 0, cancel, progress ? &progress->done : nullptr);
+    stage.writing = std::move(settling.writing);
     if (stopped(cancel)) return stopped_message();
+    if (!settling.failed.empty()) return std::unexpected(unwritten);
     std::error_code ec;
     move_into_place(data, folder, cancel, ec);
     if (ec && stopped(cancel)) return stopped_message();
@@ -514,7 +583,7 @@ std::expected<fs::path, std::string> publish_disc(const fs::path& data, const fs
     // another launcher or prepare that got there first and may not have
     // written its marker yet. Used, and this copy goes with the stage.
     if (ec && is_whole(folder)) ec.clear();
-    else if (ec && move_aside(folder, stage / "replaced")) {
+    else if (ec && move_aside(folder, stage.path / "replaced")) {
         // An earlier unpacking of the same contents that is no longer whole
         // (a file in it changed or went): taken away in one rename (to go
         // with this stage), and this one put in its place.
@@ -523,16 +592,17 @@ std::expected<fs::path, std::string> publish_disc(const fs::path& data, const fs
     }
     if (ec) {
         // Still there (a file in it open): kept, and this one beside it. The suffix belongs to this stage.
-        const std::string alternate = key + "-" + show(stage.filename()).substr(kStagePrefix.size());
+        const std::string alternate = key + "-" + show(stage.path.filename()).substr(kStagePrefix.size());
         folder = discs / alternate;
         marker = discs / (alternate + ".source.txt");
         move_into_place(data, folder, cancel, ec);
         if (ec && stopped(cancel)) return stopped_message();
+        if (std::error_code gone; ec && !fs::exists(long_path(data), gone)) return std::unexpected(unwritten);
         if (ec) return std::unexpected("Can't move the extracted disc to " + show(folder) + ": " + ec.message() + ".");
     }
     write_files_note(folder);
     (void)write_file(marker, source);  // Without metadata, this cache entry will not be reused.
-    (void)write_file(discs / (show(folder.filename()) + ".image.txt"), image);
+    note_image(folder, image);
     forget_replaced(places, folder, image);
     return folder;
 }
@@ -562,38 +632,34 @@ std::expected<fs::path, std::string> extract_disc_image(const Kit& kit, const fs
                                                         PrepareProgress* progress) {
     const auto info = image_info(image);
     if (!info) return std::unexpected(info.error());
-    if (progress) {
-        progress->done = 0;
-        progress->total = info->whole_size();
-        progress->step = PrepareProgress::Step::Reading;
-    }
+    begin_step(progress, PrepareProgress::Step::Reading, info->whole_size());
     const auto input_identity = extraction_input(*info, cancel, progress ? &progress->done : nullptr);
     if (!input_identity) return std::unexpected(input_identity.error());
     const std::string name = show(info->path.filename());
     const auto extractor = sha256_file(kit.qilin(), cancel);
     if (stopped(cancel)) return stopped_message();
-    if (!extractor) return std::unexpected(extractor.error());
+    if (!extractor) return std::unexpected("This download is incomplete: " + extractor.error() + ". Unpack it again.");
     const std::string from = "qilin-extract\n" + sha256_hex(kit.game) + "\n" + *extractor + "\n" + *input_identity + "\n";
     const std::string key = sha256_hex(from).substr(0, 16);
     const std::vector<fs::path> places = disc_places(kit, image);
-    if (const auto cached = cached_disc(places, from, whole_folder); cached && unchanged(*info)) return *cached;
+    const std::string image_record = "qilin-extract\n" + kit.game + "\n" + show(info->path) + "\n";
+    if (const auto cached = cached_disc(places, from, whole_folder); cached && unchanged(*info)) {
+        note_image(*cached, image_record);
+        return *cached;
+    }
     // The build comes after it, on the download's drive: where that is the same
     // one, room for both, or the build would stop after minutes of unpacking.
     std::error_code built;
     const std::uint64_t build = fs::exists(long_path(kit.game_exe()), built) ? 0 : kit.build_space_mb * kMB;
-    std::uint64_t need = space_needed(info->whole_size(), false);
-    auto discs = place_with_room(places, need, "Extracting " + name, build, kit.work);
-    // An image is mostly larger than the files in it: what they need, before saying there is no room.
-    if (!discs)
-        if (const auto exact = files_size(kit, info->path, cancel); exact && space_needed(*exact, false) < need) {
-            need = space_needed(*exact, false);
-            discs = place_with_room(places, need, "Extracting " + name, build, kit.work);
-        }
+    // An image is mostly larger than the files in it: what they need, where the recompiler can say.
+    const auto exact = files_size(kit, info->path, cancel);
     if (stopped(cancel)) return stopped_message();
+    const std::uint64_t need = space_needed(std::min(info->whole_size(), exact.value_or(UINT64_MAX)), false);
+    const auto discs = place_with_room(places, need, "Extracting " + name, build, kit.work);
     if (!discs) return std::unexpected(discs.error());
     const auto stage = extraction_stage(*discs);
     if (!stage) return std::unexpected(stage.error());
-    const RemoveStage cleanup{*stage};
+    RemoveStage cleanup{*stage};
     const fs::path staging = *stage / "output";
     Command command = tool(kit.qilin(), {"extract", show(path_for_tools(info->path)), "--out", show(path_for_tools(staging, kDeepest))}, *discs, *stage / "extract.log");
     command.err = *stage / "extract-errors.log";
@@ -603,11 +669,10 @@ std::expected<fs::path, std::string> extract_disc_image(const Kit& kit, const fs
         std::atomic<bool> extracted{false};
         std::thread watcher;
         if (progress) {
-            progress->done = 0;
-            progress->step = PrepareProgress::Step::Extracting;
+            begin_step(progress, PrepareProgress::Step::Extracting, exact.value_or(0));
             watcher = std::thread([&] {
                 for (int tick = 0; !extracted; ++tick) {
-                    if (tick % 10 == 0) progress->done = folder_size(staging);
+                    if (tick % 10 == 0) progress->done = written_so_far(staging);
                     std::this_thread::sleep_for(std::chrono::milliseconds(50));
                 }
             });
@@ -629,12 +694,11 @@ std::expected<fs::path, std::string> extract_disc_image(const Kit& kit, const fs
                                (said.empty() ? "" : " " + said) + " See " +
                                show(*discs / command.out.filename()) + ".");
     }
-    if (!same_input(*info, *input_identity, cancel)) {
+    if (!same_input(*info, *input_identity, cancel, progress)) {
         if (stopped(cancel)) return stopped_message();
         return std::unexpected("The disc image changed while it was being extracted. Choose it again.");
     }
-    const std::string image_record = "qilin-extract\n" + kit.game + "\n" + show(info->path) + "\n";
-    return publish_disc(staging, *stage, *discs, key, from, image_record, places, whole_folder, cancel);
+    return publish_disc(staging, cleanup, *discs, key, from, image_record, places, whole_folder, not_all_written(info->path, *discs, need), cancel, progress);
 }
 
 // native_images: the kit's own recompiler unpacks the image, as above, into
@@ -651,16 +715,20 @@ std::expected<fs::path, std::string> extract_natively(const Kit& kit, const fs::
     const std::string name = show(info->path.filename());
     const auto extractor = sha256_file(kit.qilin(), cancel);
     if (stopped(cancel)) return stopped_message();
-    if (!extractor) return std::unexpected(extractor.error());
+    if (!extractor) return std::unexpected("This download is incomplete: " + extractor.error() + ". Unpack it again.");
     const std::string from = "qilin-extract\n" + sha256_hex(kit.game) + "\n" + *extractor + "\n" + *input_identity + "\n";
     const std::vector<fs::path> places = disc_places(kit, image);
     const auto is_whole = [](const fs::path& folder) { return disc_id(folder).has_value() && check_unpacked(folder).has_value(); };
-    if (const auto cached = cached_disc(places, from, is_whole); cached && unchanged(*info)) return *cached;
+    const std::string image_record = "qilin-extract\n" + kit.game + "\n" + show(info->path) + "\n";
+    if (const auto cached = cached_disc(places, from, is_whole); cached && unchanged(*info)) {
+        note_image(*cached, image_record);
+        return *cached;
+    }
     const auto discs = place_with_room(places, space_needed(info->size, true), "Unpacking " + name);
     if (!discs) return std::unexpected(discs.error());
     const auto stage = extraction_stage(*discs);
     if (!stage) return std::unexpected(stage.error());
-    const RemoveStage cleanup{*stage};
+    RemoveStage cleanup{*stage};
     const fs::path staging = *stage / "output";
     Command command = tool(kit.qilin(), {"extract", show(path_for_tools(info->path)), "--out", show(path_for_tools(staging, kDeepest))}, *discs, *stage / "extract.log");
     command.err = *stage / "extract-errors.log";
@@ -689,8 +757,8 @@ std::expected<fs::path, std::string> extract_natively(const Kit& kit, const fs::
     const auto id = disc_id(staging);
     if (!id) return std::unexpected(name + "'s sys/boot.bin doesn't name a disc.");
     const std::string key = *id + "-" + sha256_hex(from).substr(0, 16);
-    const std::string image_record = "qilin-extract\n" + kit.game + "\n" + show(info->path) + "\n";
-    return publish_disc(staging, *stage, *discs, key, from, image_record, places, is_whole, cancel);
+    return publish_disc(staging, cleanup, *discs, key, from, image_record, places, is_whole,
+                        not_all_written(info->path, *discs, space_needed(info->size, true)), cancel);
 }
 
 }  // namespace
@@ -707,9 +775,12 @@ std::string extraction_advice(const fs::path& image, std::string_view said, cons
     if (!fs::exists(long_path(image), ec)) return image_unreadable(image, "it isn't there any more");
     // (The words of the kit's extractor, xiso.cpp: "cannot read <file>", "cannot write <file> (is the disk full?)".)
     if (said.find("cannot read ") != std::string_view::npos) return image_unreadable(image, said);
-    if (said.find("cannot write ") == std::string_view::npos && said.find("not enough free space") == std::string_view::npos) return {};
-    return "What comes out of " + show(image.filename()) + " couldn't all be written to " + show(place.root_name().empty() ? place : place.root_name()) +
-           ": the drive is full, or was taken out. It needs about " + gigabytes(bytes) + " free there: make room and choose the image again.";
+    // ("cannot finish writing <file> (is the disk full?)": the last of a file. The place itself gone: whatever it said.)
+    if (std::ranges::none_of(std::array<std::string_view, 3>{"cannot write ", "(is the disk full?)", "not enough free space"},
+                             [&](std::string_view words) { return said.find(words) != std::string_view::npos; }) &&
+        fs::exists(long_path(place), ec))
+        return {};
+    return not_all_written(image, place, bytes);
 }
 
 std::vector<std::string> disc_damage(const fs::path& disc) {
@@ -885,7 +956,11 @@ std::expected<fs::path, std::string> unpack_disc_image(const Kit& kit, const std
         const auto id = disc_id(folder);
         return id && show(folder.filename()).starts_with(*id + "-") && check_unpacked(folder).has_value();
     };
-    if (const auto cached = cached_disc(places, from, is_whole); cached && unchanged(*info)) return *cached;
+    const std::string image_record = "dolphin-extract\n" + show(info->path) + "\n";
+    if (const auto cached = cached_disc(places, from, is_whole); cached && unchanged(*info)) {
+        note_image(*cached, image_record);
+        return *cached;
+    }
 
     // The player's choice, else Dolphin's own release (fetched once), else an installed Dolphin.
     std::optional<DolphinTool> dolphin = configured ? configured : named_dolphin_tool(kit);
@@ -908,7 +983,7 @@ std::expected<fs::path, std::string> unpack_disc_image(const Kit& kit, const std
 
     const auto stage = extraction_stage(discs);
     if (!stage) return std::unexpected(stage.error());
-    const RemoveStage cleanup{*stage};
+    RemoveStage cleanup{*stage};
     const fs::path staging = *stage / "output";
     std::vector<std::string> args = dolphin->prefix;
     for (const char* a : {"extract", "-i"}) args.emplace_back(a);
@@ -956,8 +1031,7 @@ std::expected<fs::path, std::string> unpack_disc_image(const Kit& kit, const std
     const auto id = disc_id(data);
     if (!id) return std::unexpected(name + "'s unpacked sys/boot.bin doesn't name a disc.");
     const std::string key = *id + "-" + sha256_hex(from).substr(0, 16);
-    const std::string image_record = "dolphin-extract\n" + show(info->path) + "\n";
-    return publish_disc(data, *stage, discs, key, from, image_record, places, is_whole, cancel);
+    return publish_disc(data, cleanup, discs, key, from, image_record, places, is_whole, not_all_written(info->path, discs, need), cancel);
 }
 
 std::string dolphin_missing(const Kit& kit, bool frontend, std::string_view extension, std::string_view why) {

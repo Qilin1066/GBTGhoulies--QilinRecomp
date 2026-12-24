@@ -12,6 +12,7 @@
 {"Draw distance", "display.draw_distance"},
 {"Width of the view", "display.view_width"},
 {"Frame rate", "display.frame_rate"},
+{"Graphics card", "display.graphics_card"},
 {"Frame rate limit", "display.frame_limit"},
 {"Limit in the background", "display.unfocused_limit"},
 {"Limit on battery", "display.battery_limit"},
@@ -174,3 +175,14 @@
 {"Sharper textures", "display.sharp_textures"},
 // ---- a whole run (host/run_clock.cpp)
 {"Clock for a whole run", "comfort.run_clock"},
+// ---- the shortest delay (gfx/short_queue.hpp)
+{"Shortest delay (sooner on the screen, may stutter more)", "display.shortest_delay"},
+// ---- the computer asleep
+{"Pause when the computer sleeps", "display.pause_asleep"},
+// ---- what a room asks, the ghouls' health, help after a defeat
+{"What a locked room asks, in words", "comfort.room_rules"},
+{"Show the ghouls' health", "comfort.ghoul_health"},
+{"Less damage after each defeat", "comfort.defeat_help"},
+// ---- other ghouls in the rooms
+{"Other ghouls in the rooms", "comfort.other_ghouls"},
+{"Number of the mansion", "comfort.mansion"},

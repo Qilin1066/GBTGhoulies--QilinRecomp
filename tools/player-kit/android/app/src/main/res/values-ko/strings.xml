@@ -105,6 +105,7 @@
     <string name="sticks_float">엄지를 댄 곳에서 스틱 시작</string>
     <string name="touch_buzz">터치할 때 진동</string>
     <string name="usual_places">초기화</string>
+    <string name="undo_reset">초기화 취소</string>
     <string name="done">완료</string>
     <string name="place">디스크 저장 위치: %1$s</string>
     <string name="place_title">디스크 저장 위치</string>

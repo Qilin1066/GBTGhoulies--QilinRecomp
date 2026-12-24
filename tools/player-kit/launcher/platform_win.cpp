@@ -13,16 +13,23 @@
 #include <winhttp.h>
 
 #include <algorithm>
+#include <chrono>
+#include <condition_variable>
 #include <cwchar>
 #include <cwctype>
 #include <fstream>
 #include <functional>
+#include <memory>
+#include <mutex>
 #include <span>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
+#include <vector>
 
 #include "bring_forward.hpp"
+#include "download_tries.hpp"
 #include "kit.hpp"
 #include "process.hpp"
 #include "hash.hpp"
@@ -349,13 +356,22 @@ std::string network_error(DWORD code) {
     return out;
 }
 
+// Why a request failed, and whether the connection did (`lost`: another try may get
+// further) rather than the server saying no.
+struct Failure {
+    std::string why;
+    bool lost = false;
+};
+
 // An HTTPS GET; the body goes to `sink` piece by piece (false from it stops).
 // Redirects (GitHub's downloads go to its file servers) are followed.
 // `resumed`: for a request with a Range header, whether the answer is that
 // range (206) rather than the whole file again (200).
-std::expected<void, std::string> http_get(const std::string& url, const std::vector<std::string>& headers,
-                                          const std::function<bool(const char*, std::size_t)>& sink,
-                                          const std::function<bool(bool resumed)>& begin = {}) {
+std::expected<void, Failure> http_get(const std::string& url, const std::vector<std::string>& headers,
+                                      const std::function<bool(const char*, std::size_t)>& sink,
+                                      const std::function<bool(bool resumed)>& begin = {}) {
+    const auto broken = [] { return std::unexpected(Failure{network_error(GetLastError()), true}); };
+    const auto refused = [](std::string why) { return std::unexpected(Failure{std::move(why), false}); };
     const std::wstring wide = widen(url);
     URL_COMPONENTS parts{};
     parts.dwStructSize = sizeof parts;
@@ -363,7 +379,7 @@ std::expected<void, std::string> http_get(const std::string& url, const std::vec
     parts.dwUrlPathLength = static_cast<DWORD>(-1);
     parts.dwExtraInfoLength = static_cast<DWORD>(-1);
     if (!WinHttpCrackUrl(wide.c_str(), 0, 0, &parts) || parts.nScheme != INTERNET_SCHEME_HTTPS)
-        return std::unexpected("not an https address: " + url);
+        return refused("not an https address: " + url);
     const std::wstring host(parts.lpszHostName, parts.dwHostNameLength);
     std::wstring path(parts.lpszUrlPath, parts.dwUrlPathLength);
     if (parts.lpszExtraInfo) path.append(parts.lpszExtraInfo, parts.dwExtraInfoLength);
@@ -372,44 +388,99 @@ std::expected<void, std::string> http_get(const std::string& url, const std::vec
     Internet session(WinHttpOpen(L"QilinRecomp-launcher", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
     if (!session.h)  // before Windows 8.1
         session.h = WinHttpOpen(L"QilinRecomp-launcher", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!session.h) return std::unexpected(network_error(GetLastError()));
+    if (!session.h) return broken();
     WinHttpSetTimeouts(session.h, 15000, 15000, 30000, 60000);
     const Internet connection(WinHttpConnect(session.h, host.c_str(), parts.nPort, 0));
-    if (!connection.h) return std::unexpected(network_error(GetLastError()));
+    if (!connection.h) return broken();
     const Internet request(WinHttpOpenRequest(connection.h, L"GET", path.c_str(), nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
                                               WINHTTP_FLAG_SECURE));
-    if (!request.h) return std::unexpected(network_error(GetLastError()));
+    if (!request.h) return broken();
     std::wstring header_text;
     for (const std::string& h : headers) header_text += widen(h) + L"\r\n";
     if (!WinHttpSendRequest(request.h, header_text.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : header_text.c_str(),
                             header_text.empty() ? 0 : static_cast<DWORD>(-1), WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
         !WinHttpReceiveResponse(request.h, nullptr))
-        return std::unexpected(network_error(GetLastError()));
+        return broken();
 
     DWORD status = 0;
     DWORD size = sizeof status;
     if (!WinHttpQueryHeaders(request.h, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &status, &size,
                              WINHTTP_NO_HEADER_INDEX))
-        return std::unexpected(network_error(GetLastError()));
+        return broken();
     if (status == 403 || status == 429) {
         // GitHub's limit for addresses that ask too often; another server (Dolphin's) refusing is its own.
         const bool github = host == L"github.com" || host.ends_with(L".github.com") || host.ends_with(L".githubusercontent.com");
-        if (github) return std::unexpected(std::string("GitHub is turning away too many requests just now: try again in an hour"));
-        return std::unexpected("the server turned the request away (" + std::to_string(status) + "): try again later");
+        if (github) return refused("GitHub is turning away too many requests just now: try again in an hour");
+        return refused("the server turned the request away (" + std::to_string(status) + "): try again later");
     }
-    if (status == 404) return std::unexpected(std::string("the server has no such page or file (404)"));
-    if (status >= 500 && status < 600) return std::unexpected("the server is having trouble (" + std::to_string(status) + "): try again later");
-    if (status != 200 && !(begin && status == 206)) return std::unexpected("the server answered " + std::to_string(status));
-    if (begin && !begin(status == 206)) return std::unexpected(std::string("stopped"));
+    if (status == 404) return refused("the server has no such page or file (404)");
+    if (status >= 500 && status < 600)
+        return std::unexpected(Failure{"the server is having trouble (" + std::to_string(status) + "): try again later", true});
+    if (status != 200 && !(begin && status == 206)) return refused("the server answered " + std::to_string(status));
+    if (begin && !begin(status == 206)) return refused("stopped");
 
     std::vector<char> buffer(1 << 16);
     for (;;) {
         DWORD got = 0;
-        if (!WinHttpReadData(request.h, buffer.data(), static_cast<DWORD>(buffer.size()), &got)) return std::unexpected(network_error(GetLastError()));
+        if (!WinHttpReadData(request.h, buffer.data(), static_cast<DWORD>(buffer.size()), &got)) return broken();
         if (got == 0) break;
-        if (!sink(buffer.data(), got)) return std::unexpected(std::string("stopped"));
+        if (!sink(buffer.data(), got)) return refused("stopped");
     }
     return {};
+}
+
+// http_get on a thread of its own, so that `cancel` is answered at once: WinHTTP's calls
+// return only after up to a minute on a connection that has gone quiet (a lost network, a
+// sleep). What arrives is handed over piece by piece, and `sink` and `begin` run here; left
+// behind, the thread touches nothing but what it shares, and ends by itself.
+std::expected<void, Failure> http_get_until(const std::atomic<bool>* cancel, const std::string& url, const std::vector<std::string>& headers,
+                                            const std::function<bool(const char*, std::size_t)>& sink,
+                                            const std::function<bool(bool resumed)>& begin = {}) {
+    enum class Handed { Nothing, Begin, Piece };
+    struct Shared {
+        std::mutex mutex;
+        std::condition_variable changed;
+        Handed handed = Handed::Nothing;
+        const char* piece = nullptr;  // (the thread's own buffer: it waits until the piece is taken)
+        std::size_t size = 0;
+        bool resumed = false, accepted = false, left = false, done = false;
+        std::expected<void, Failure> result;
+
+        bool hand_over(Handed what, const char* p, std::size_t n, bool range) {
+            std::unique_lock lock(mutex);
+            if (left) return false;
+            handed = what, piece = p, size = n, resumed = range;
+            changed.notify_all();
+            changed.wait(lock, [&] { return left || handed == Handed::Nothing; });
+            return !left && accepted;
+        }
+    };
+    const auto shared = std::make_shared<Shared>();
+    std::thread([shared, url, headers, begins = static_cast<bool>(begin)] {
+        std::function<bool(bool)> first;
+        if (begins) first = [&](bool range) { return shared->hand_over(Handed::Begin, nullptr, 0, range); };
+        auto got = http_get(url, headers, [&](const char* p, std::size_t n) { return shared->hand_over(Handed::Piece, p, n, false); }, first);
+        const std::lock_guard lock(shared->mutex);
+        shared->result = std::move(got);
+        shared->done = true;
+        shared->changed.notify_all();
+    }).detach();
+    std::unique_lock lock(shared->mutex);
+    for (;;) {
+        shared->changed.wait_for(lock, std::chrono::milliseconds(100), [&] { return shared->done || shared->handed != Handed::Nothing; });
+        if (cancel && *cancel) {
+            shared->left = true;
+            shared->changed.notify_all();
+            return std::unexpected(Failure{"stopped", false});
+        }
+        if (shared->handed != Handed::Nothing) {
+            shared->accepted = shared->handed == Handed::Begin ? begin(shared->resumed) : sink(shared->piece, shared->size);
+            shared->handed = Handed::Nothing;
+            shared->changed.notify_all();
+        } else if (shared->done) {
+            return shared->result;
+        }
+    }
 }
 
 fs::path system_tool(const wchar_t* name) {
@@ -423,31 +494,31 @@ fs::path system_tool(const wchar_t* name) {
 std::expected<std::string, std::string> fetch_text(const std::string& url, const std::vector<std::string>& headers, const std::atomic<bool>* cancel) {
     std::string body;
     bool oversized = false;
-    const auto got = http_get(url, headers, [&](const char* p, std::size_t n) {
+    const auto got = http_get_until(cancel, url, headers, [&](const char* p, std::size_t n) {
         oversized = n > kMaxFetchedTextBytes - body.size();
-        if (oversized || (cancel && *cancel)) return false;
+        if (oversized) return false;
         body.append(p, n);
         return true;
     });
     if (oversized) return std::unexpected("the server's response exceeds the size limit");
-    if (!got) return std::unexpected(got.error());
+    if (!got) return std::unexpected(got.error().why);
     return body;
 }
 
 std::expected<void, std::string> download(const std::string& url, const fs::path& to, std::atomic<std::uint64_t>& received,
-                                          const std::atomic<bool>& cancel) {
+                                          const std::atomic<bool>& cancel, std::atomic<bool>* waiting) {
     if (cancel.load()) return std::unexpected("stopped");
     std::ofstream out(long_path(to), std::ios::binary | std::ios::trunc);
     if (!out) return std::unexpected("can't write " + show(to));
     std::uint64_t written = 0;
-    std::expected<void, std::string> got;
-    // A connection broken on the way: the rest is asked for (a Range), as long as each try brought something.
-    for (int attempt = 0; attempt < 5; ++attempt) {
-        const std::uint64_t before = written;
+    std::expected<void, Failure> got;
+    DownloadTries tries;
+    // A connection broken on the way: the rest is asked for (a Range).
+    for (;;) {
         std::vector<std::string> headers;
         if (written) headers.push_back("Range: bytes=" + std::to_string(written) + "-");
-        got = http_get(url, headers, [&](const char* p, std::size_t n) {
-            if (cancel) return false;
+        got = http_get_until(&cancel, url, headers, [&](const char* p, std::size_t n) {
+            if (waiting) *waiting = false;
             out.write(p, static_cast<std::streamsize>(n));
             if (!out) return false;
             written += n;
@@ -462,13 +533,16 @@ std::expected<void, std::string> download(const std::string& url, const fs::path
             }
             return static_cast<bool>(out);
         });
-        if (got || cancel || !out || written <= before) break;
-        for (int i = 0; i < 20 && !cancel; ++i) Sleep(100);
+        if (got || cancel || !out || !got.error().lost) break;
+        const auto wait = tries.again(written, awake_ms());
+        if (!wait) break;
+        if (waiting) *waiting = true;
+        for (std::int64_t passed = 0; passed < *wait && !cancel; passed += 100) Sleep(100);
     }
     out.close();
     if (cancel) return std::unexpected(std::string("stopped"));
     if (!out) return std::unexpected(std::string("can't write the download (is the drive full?)"));
-    if (!got) return std::unexpected(got.error());
+    if (!got) return std::unexpected(got.error().why);
     return {};
 }
 

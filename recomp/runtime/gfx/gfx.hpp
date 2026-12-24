@@ -8,6 +8,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -29,6 +30,7 @@ struct Config {
     uint32_t scale_x = 1, scale_y = 1;
     bool depth_stencil = true;           // a 24-bit depth, 8-bit stencil buffer
     int gpu = -1;                        // index among the Vulkan devices; -1 picks the best one
+    std::string card;                    // with gpu -1: the one of this name (card_choice.hpp), where it can draw; empty: the best one
     bool validation = false;             // Vulkan validation layers, if installed (also QILIN_VK_VALIDATION=1)
     // Where compiled pipelines are kept between runs (Vulkan's pipeline
     // cache, saved as the driver gives it); empty for none.
@@ -50,7 +52,36 @@ struct Config {
         std::function<uint64_t(void* instance, std::string* error)> create;  // a VkSurfaceKHR, 0 on failure
         std::function<void(uint32_t* width, uint32_t* height)> size;        // the drawable size in pixels now
     } surface;
+
+    // A renderer made in a lost one's place (Renderer::renew): only on the
+    // card of this name (Renderer::device_name; empty: any), and none that
+    // draws on the processor.
+    std::string only_card;
+    bool no_software = false;
 };
+
+// What the graphics card can't do or had no memory for, and the run goes on
+// without: set by the renderer, from whichever thread; the host tells the
+// player each once and takes it off.
+enum Refused : uint32_t {
+    kRefusedCard = 1,      // the best card couldn't be started: another draws
+    kRefusedScale = 2,     // the render resolution: a lower one is drawn
+    kRefusedSmaa = 4,
+    kRefusedFsr1 = 8,
+    kRefusedFsr3 = 16,
+    kRefusedBetween = 32,  // FSR 3's frame generation
+    kRefusedEffects = 64,  // ambient occlusion and glow
+    kRefusedChosen = 128,  // the card asked for (Config::card) isn't there or couldn't be started: the best one draws
+};
+inline std::atomic<uint32_t> g_refused{0};
+// The same bits, of what there was no memory for while replacement pictures
+// (TextureData::replaces) were on the GPU: the player isn't told, the host lets
+// go of some and has it tried again (Renderer::try_refused). And the largest
+// piece of memory the GPU's own had no room for meanwhile, in bytes.
+inline std::atomic<uint32_t> g_short{0};
+inline std::atomic<uint64_t> g_short_bytes{0};
+// The log's line of the graphics devices with their drivers, and which one draws, for a crash's report.
+inline std::string g_devices_line;
 
 // How the window shows the frame (the settings' [display] section).
 struct Picture {
@@ -66,6 +97,10 @@ struct Picture {
     // With vsync, a frame that missed its refresh is shown at once (it may
     // tear) instead of at the next one, where the display can (FIFO_RELAXED).
     bool adaptive_vsync = false;
+    // A shorter time from the controls to the picture, for a little less slack:
+    // where frames pile up before the display or the graphics card, the game
+    // waits until its last one is on its way (short_queue.hpp).
+    bool shortest = false;
     // A phone or tablet held another way than its screen is built: the
     // window's images made the way the screen is, the picture and the menu
     // turned as they are drawn into them. Off, the system turns each finished
@@ -216,6 +251,9 @@ struct DrawCmd {
     uint8_t stencil_ref = 0, stencil_read_mask = 0xFF, stencil_write_mask = 0xFF;
     Cull cull = Cull::None;
     Rect scissor;
+    // Into a texture: all that the draw can touch, in the texture's pixels at
+    // the game's size (w 0: not known). The render pass is kept to it.
+    Rect covers;
 
     uint32_t vertex_count = 0;
     const float* attributes[16] = {};
@@ -261,6 +299,8 @@ public:
     virtual ~Renderer() = default;
 
     virtual const std::string& device_name() const = 0;  // "NVIDIA GeForce …", "llvmpipe (LLVM …)"
+    // The graphics cards that can draw the game, by the names Config::card takes (none for one that draws on the processor).
+    virtual const std::vector<std::string>& cards() const = 0;
     virtual const Config& config() const = 0;
 
     // Clears the back buffer and/or the depth and stencil buffers: all of
@@ -287,6 +327,10 @@ public:
     // reads its input for the next frame just after it. False where there's
     // no window or nothing was waited for.
     virtual bool acquire_early() = 0;
+    // Whether the caller is to wait, before its next frame, until its last
+    // present is done (Picture::shortest; short_queue.hpp says when). Asked by
+    // the render thread's caller (make_threaded): elsewhere it always has.
+    virtual bool keeps_short() const { return false; }
     virtual uint64_t frames_presented() const = 0;
     // How the window shows frames, from the next one shown.
     virtual void set_picture(const Picture& p) = 0;
@@ -353,6 +397,13 @@ public:
         (void)used, (void)allowed;
         return false;
     }
+    // What pictures in the textures' place may take of the GPU's memory
+    // where gpu_memory doesn't say, in megabytes: half of a graphics card's,
+    // an eighth of a computer's or a phone's that the GPU shares (0: not known).
+    virtual uint32_t picture_memory() const { return 0; }
+    // What there was no memory for (Refused's bits) is tried again from the
+    // next frame on: some has been given back.
+    virtual void try_refused(uint32_t what) { (void)what; }
     // Whether lines wider than a pixel are drawn (Vulkan's wideLines).
     virtual bool wide_lines() const = 0;
     // New texels for a texture made by create_texture, of the same shape,
@@ -475,6 +526,7 @@ public:
         uint32_t arena_peak = 0, planes = 0;
         uint32_t own_in_arena = 0, room_submissions = 0;
         uint64_t passes = 0, early_passes = 0;  // render passes, and those of them run before the frame's others
+        uint64_t part_passes = 0;  // and those into a part of a texture (DrawCmd::covers)
     };
     virtual Counts counts() const = 0;
     // Validation messages of error severity so far (0 without the layers),
@@ -560,12 +612,30 @@ public:
     // a picture in (a storybook page on a wide screen; 0 and 1: all of it),
     // and how much of Picture::beside its sides get (it fades in).
     virtual void narrow(float left, float right, float strength) { (void)left, (void)right, (void)strength; }
+
+    // The graphics device was lost (docs/graphics.md, "A lost device"): from
+    // then on nothing is drawn, what is read back is black and arena_alloc
+    // has no room, until renew has made another renderer. Only through
+    // make_threaded; without it a loss ends the run.
+    virtual bool lost() const { return false; }
+    // What the run would have ended with.
+    virtual std::string lost_why() const { return {}; }
+    // One try at it, on the card there was or on `any_card`: false, with the
+    // reason, where it isn't there (yet). The ids of targets stay, black
+    // (depth 0); those of textures and what lay in the arena have to be given
+    // back before. The settings, the front and back buffers' numbers and the
+    // count of frames stay too; the overlay has to be set again.
+    virtual bool renew(bool any_card, std::string* error) {
+        (void)any_card, (void)error;
+        return false;
+    }
 };
 
 // The renderer's work on a thread of its own (threaded_renderer.cpp): the
 // same interface, its calls queued for that thread in order, those that
 // answer with what the renderer holds waiting for the queue to empty.
-// The caller's thread runs at most a frame ahead of it.
+// The caller's thread runs at most a frame ahead of it (none ahead while
+// Renderer::keeps_short).
 std::unique_ptr<Renderer> make_threaded(std::unique_ptr<Renderer> inner);
 // The vertex uniforms' vec4s a program reads, a bit each (all of them for
 // none, or one that addresses them relatively), the renderer's own two

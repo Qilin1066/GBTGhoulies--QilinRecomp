@@ -3,6 +3,8 @@
 // supplies d3d.cpp's symbols in place of the library's copy.
 #include "d3d.cpp"
 
+#include <volk.h>
+
 #include <chrono>
 #include <fstream>
 #include <iterator>
@@ -126,8 +128,13 @@ int main() {
             large[18] = large[22] = 0x40, large[19] = large[23] = 0;  // 16384x16384
             REQUIRE(needs(large, 0, true) == uint64_t(16384) * 16384 * 4 * 7 / 3 && needs(huge, 0, true) == 0 && needs("x", 1, true) == 0);
             std::string blocks("DDS \x7C\0\0\0\0\0\0\0\0\x10\0\0\0\x10\0\0\0\0\0\0\0\0\0\0\x0D\0\0\0", 32);  // 4096x4096, 13 levels
-            const uint64_t file = 22369776;
-            REQUIRE(needs(blocks, file, true) == file * 2 && needs(blocks, file, false) == file + uint64_t(4096) * 4096 * 4 * 7 / 3);
+            blocks.resize(148), blocks[80] = 4, blocks.replace(84, 4, "DXT5");
+            const uint64_t file = 22369776, texels = uint64_t(4096) * 4096 * 4 * 7 / 3;
+            REQUIRE(needs(blocks, file, true) == file * 2 && needs(blocks, file, false) == file + texels);
+            // (With its smaller levels cut off they are made from its texels; and BC7 is another thing to take than BC1-3.)
+            REQUIRE(needs(blocks, 16777216 + 128, true) == 16777216 + 128 + texels);
+            blocks.replace(84, 4, "DX10"), blocks[128] = 98;
+            REQUIRE(needs(blocks, file, true) == file + texels);
             const auto pc = host::pack_reading(32768), phone = host::pack_reading(4096);
             REQUIRE(pc.together == uint64_t(768) << 20 && pc.one == uint64_t(16) << 30 && phone.together == uint64_t(256) << 20 && phone.one == uint64_t(2) << 30);
             const std::string name = host::pack_name(4, 2, 11);
@@ -138,6 +145,95 @@ int main() {
             REQUIRE(packs.update() && !packs.replacement(name, true) && !packs.take_left_out());
             packs.wait_idle();
             REQUIRE(!packs.update() && packs.failed(name) && packs.take_left_out() && !packs.take_left_out());
+        }
+        // More pixels than the header's picture has: not unpacked to their end (the
+        // decoder did, up to 4 GB, and drew it). One as large as it says is read.
+        {
+            const fs::path from = dir / "strange";
+            fs::create_directories(from);
+            std::string packed("\x78\x01", 2);
+            uint32_t held = 0, bits = 0;
+            const auto put = [&](uint32_t code, uint32_t length) {  // (a code's highest bit first)
+                while (length--) {
+                    held |= (code >> length & 1) << bits;
+                    if (++bits == 8) packed += char(held), held = bits = 0;
+                }
+            };
+            put(1, 1), put(2, 2), put(0x30, 8);              // the last block, with the fixed codes: a 0,
+            while (packed.size() < 90'000) put(0xC5, 8), put(0, 5);  // then 258 more, and again: 14 MB of them
+            put(0, 7), put(0, 7);
+            packed += std::string(4, '\0');
+            const auto chunk = [](const char* kind, const std::string& data) {
+                std::string s;
+                for (int k = 3; k >= 0; --k) s += char(data.size() >> (8 * k));
+                return s + kind + data + std::string(4, '\0');  // (its check sum isn't looked at)
+            };
+            const std::string name_bomb = host::pack_name(16, 16, 20), name_noise = host::pack_name(16, 16, 21), name_other = host::pack_name(16, 16, 22),
+                              name_link = host::pack_name(16, 16, 23);
+            std::ofstream(from / name_bomb, std::ios::binary)
+                << std::string("\x89PNG\r\n\x1A\n", 8) + chunk("IHDR", std::string("\0\0\0\x10\0\0\0\x10\x08\x06\0\0\0", 13)) + chunk("IDAT", packed) + chunk("IEND", "");
+            gfx::Image noise{256, 256, {}};
+            for (uint32_t k = 0, r = 1; k < 256 * 256 * 4; ++k) r = r * 1664525 + 1013904223, noise.rgba.push_back(uint8_t(r >> 24));
+            REQUIRE(gfx::write_png(utf8_path(from / name_noise), noise) && fs::file_size(from / name_noise) > 100'000);
+            std::ofstream(from / (name_other.substr(0, name_other.size() - 4) + ".dds"), std::ios::binary) << std::string(5000, 'x');
+            std::error_code no_link;
+            fs::create_symlink(from / name_noise, from / name_link, no_link);  // (where the system lets one be made)
+            host::TexturePacks packs;
+            packs.configure(from, {});
+            REQUIRE(packs.update() && !packs.has(name_link));
+            for (const std::string* name : {&name_bomb, &name_noise, &name_other}) REQUIRE(!packs.replacement(*name, false));
+            packs.wait_idle(), packs.update();
+            REQUIRE(packs.failed(name_bomb) && packs.failed(name_other) && packs.ready(name_noise));
+            REQUIRE(packs.status().front().find("1 read, 0 drawn") != std::string::npos);
+            const auto p = packs.replacement(name_noise, false);
+            REQUIRE(p && std::memcmp(p->pixels.data(), noise.rgba.data(), noise.rgba.size()) == 0);
+            REQUIRE(packs.status().front().find("1 read, 1 drawn") != std::string::npos);
+
+            // Every kind of PNG is taken, interlaced or not, at 70 KB and more of pixels
+            // (fewer aren't looked at), very wide and very high ones too. Stored, not packed.
+            const fs::path kinds = dir / "kinds";
+            fs::create_directories(kinds);
+            std::vector<std::string> names;
+            bool looked_at = true;
+            const auto add = [&](uint32_t depth, uint32_t kind, uint32_t w, uint32_t h, bool interlaced) {
+                const uint32_t channels = kind == 2 ? 3 : kind == 4 ? 2 : kind == 6 ? 4 : 1;
+                std::string rows;
+                constexpr uint32_t start[7][4] = {{0, 0, 8, 8}, {4, 0, 8, 8}, {0, 4, 4, 8}, {2, 0, 4, 4}, {0, 2, 2, 4}, {1, 0, 2, 2}, {0, 1, 1, 2}};
+                for (uint32_t pass = 0; pass < (interlaced ? 7u : 1u); ++pass) {
+                    const auto [x, y, across, down] = interlaced ? std::to_array(start[pass]) : std::array<uint32_t, 4>{0, 0, 1, 1};
+                    if (x >= w) continue;
+                    const size_t row = (size_t((w - x + across - 1) / across) * channels * depth + 7) / 8;
+                    for (uint32_t at = y; at < h; at += down) {
+                        rows += '\0';
+                        for (size_t k = 0; k < row; ++k) rows += char(k * 37 + at * 11);
+                    }
+                }
+                std::string stored("\x78\x01", 2);
+                for (size_t at = 0; at < rows.size(); at += 65535) {
+                    const size_t n = std::min<size_t>(rows.size() - at, 65535);
+                    stored += char(at + n == rows.size()), stored += char(n), stored += char(n >> 8), stored += char(~n), stored += char(~n >> 8);
+                    stored.append(rows, at, n);
+                }
+                looked_at = looked_at && stored.size() > 65536;
+                std::string head;
+                for (const uint32_t side : {w, h})
+                    for (int k = 3; k >= 0; --k) head += char(side >> (8 * k));
+                head += char(depth), head += char(kind), head += std::string(2, '\0'), head += char(interlaced);
+                names.push_back(host::pack_name(16, 16, 1000 + names.size()));
+                std::ofstream(kinds / names.back(), std::ios::binary)
+                    << std::string("\x89PNG\r\n\x1A\n", 8) + chunk("IHDR", head) + (kind == 3 ? chunk("PLTE", std::string(size_t(3) << depth, 'p')) : std::string()) +
+                           chunk("IDAT", stored + std::string(4, '\0')) + chunk("IEND", "");
+            };
+            for (const auto& [kind, depths] : std::vector<std::pair<uint32_t, std::vector<uint32_t>>>{{0, {1, 2, 4, 8, 16}}, {2, {8, 16}}, {3, {1, 2, 4, 8}}, {4, {8, 16}}, {6, {8, 16}}})
+                for (const uint32_t depth : depths)
+                    for (const bool interlaced : {false, true}) add(depth, kind, 75 * 8 / depth + 3, 1001, interlaced), add(depth, kind, 7000 * 8 / (depth * 4) + 5, 41, interlaced);
+            for (const bool interlaced : {false, true}) add(16, 6, 1, 16384, interlaced), add(16, 6, 16384, 1, interlaced), add(1, 0, 16384, 33, interlaced);
+            host::TexturePacks all;
+            all.configure(kinds, {});
+            REQUIRE(looked_at && all.update());
+            for (const std::string& name : names) REQUIRE(!all.replacement(name, false));
+            all.wait_idle(), all.update();
+            for (const std::string& name : names) REQUIRE(all.ready(name));
         }
         // Four readers and room for two: never more in it, and one that needs more than all of it is let in alone.
         {
@@ -199,6 +295,18 @@ int main() {
                 REQUIRE(!packs.update() && packs.replacement(name_deep, false));
             }
             fs::remove_all(whole, ec);
+            // A file's path of 260 letters or more, its folder's shorter: found, and couldn't be opened.
+            const fs::path folder = whole / std::string(235 - fs::path(odd).native().size(), 'c');
+            fs::create_directories(folder);
+            fs::copy_file(dir / (name_wide.substr(0, name_wide.size() - 4) + "_stove.png"), folder / name_deep);
+            {
+                host::TexturePacks packs;
+                packs.configure(odd, {});
+                REQUIRE(packs.update() && packs.has(name_deep) && !packs.replacement(name_deep, false));
+                packs.wait_idle();
+                REQUIRE(!packs.update() && packs.replacement(name_deep, false));
+            }
+            fs::remove_all(whole, ec);
         }
 #endif
         // Dumps: what the folder has isn't wanted again, a deleted file is
@@ -220,7 +328,15 @@ int main() {
                 REQUIRE(packs.want_dump(name) == refused);
             }
             packs.wait_idle();
-            REQUIRE(packs.dump_room(size_t{64} << 20));
+            REQUIRE(packs.dump_room(size_t{64} << 20) && !packs.take_unsaved());
+            // What can't be saved is told once for each look: a file that can't be made, then a folder.
+            fs::create_directories(to / name_wide);
+            REQUIRE(packs.dump(name_wide, 1, 1, {0u}));
+            packs.wait_idle();
+            REQUIRE(packs.take_unsaved() && !packs.take_unsaved());
+            std::ofstream(dir / "taken") << "a file";
+            packs.configure({}, dir / "taken" / "dump");
+            REQUIRE(packs.update() && !packs.dumping() && packs.take_unsaved() && !packs.take_unsaved());
         }
         fs::remove_all(dir, ec);
     }
@@ -324,13 +440,14 @@ int main() {
         // Which limit holds: the smallest, the battery's only on it, and none ever at the console's rate.
         platform::Settings s;
         s.frame_rate = Rate::Display;
-        REQUIRE(host::limit_now(s, false, true) == 0);
+        REQUIRE(host::limit_now(s, false, true, false) == 0 && host::limit_now(s, true, false, true) == 60);
         s.frame_limit = 120, s.unfocused_limit = 60, s.battery_limit = 40;
-        REQUIRE(host::limit_now(s, true, false) == 120 && host::limit_now(s, false, false) == 60 && host::limit_now(s, false, true) == 40);
+        REQUIRE(host::limit_now(s, true, false, false) == 120 && host::limit_now(s, false, false, false) == 60 && host::limit_now(s, false, true, false) == 40);
+        REQUIRE(host::limit_now(s, true, false, true) == 60 && host::limit_now(s, true, true, true) == 40);  // paused: 60, or a lower one
         s.frame_rate = Rate::Sixty;
-        REQUIRE(host::limit_now(s, true, false) == 0 && host::limit_now(s, true, true) == 40);
+        REQUIRE(host::limit_now(s, true, false, false) == 0 && host::limit_now(s, true, true, false) == 40);
         s.frame_rate = Rate::Original;
-        REQUIRE(host::limit_now(s, false, true) == 0);
+        REQUIRE(host::limit_now(s, false, true, false) == 0 && host::limit_now(s, true, false, true) == 0);
     }
     // A run converted at once is bit for bit each vertex converted alone:
     // floats of every size, both colour orders, the signed and packed kinds.
@@ -490,17 +607,20 @@ int main() {
         const float m[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0};  // w = z
         const float half[2] = {320, -240}, middle[2] = {320, 240};
         host::Floats at = {-1.9f, -1.9f, 2, 1, 1.9f, 0, 2, 1, 0, 1.9f, 2, 1};
-        REQUIRE(host::stays_inside(m, half, middle, at, 3, 640, 480) && !host::stays_inside(m, half, middle, at, 4, 640, 480));
+        gfx::Rect covers;
+        REQUIRE(host::stays_inside(m, half, middle, at, 3, 640, 480, covers) && !host::stays_inside(m, half, middle, at, 4, 640, 480, covers));
+        // x from 16 to 624, y from 12 to 468 and a texel round it.
+        REQUIRE(covers.x == 15 && covers.y == 11 && covers.x + int(covers.w) >= 625 && covers.x + int(covers.w) <= 626 && covers.y + int(covers.h) >= 469 && covers.y + int(covers.h) <= 470);
         for (const float x : {2.0f, -2.0f, 1.99f, 5.0f, NAN, INFINITY})
             for (const size_t axis : {0, 1}) {
                 auto other = at;
                 other[8 + axis] = x;
-                REQUIRE(!host::stays_inside(m, half, middle, other, 3, 640, 480));
+                REQUIRE(!host::stays_inside(m, half, middle, other, 3, 640, 480, covers));
             }
         for (const float z : {0.0f, -2.0f}) {
             auto other = at;
             other[6] = z;
-            REQUIRE(!host::stays_inside(m, half, middle, other, 3, 640, 480));
+            REQUIRE(!host::stays_inside(m, half, middle, other, 3, 640, 480, covers));
         }
     }
     // A capture's first frames are left alone, the others' targets read.
@@ -777,6 +897,146 @@ int main() {
         REQUIRE(draw(1000)->width == 4 && draw(0)->width == 4 && d.packs.replaced() == taken);
         REQUIRE(draw(2000)->width == 16 && d.pack_room == 2000 - 16 * 16 * 4 && draw(0)->width == 16);
         REQUIRE(host::room_for_replacements(500, 2048) == uint64_t(1292) << 20 && host::room_for_replacements(1900, 2048) == 0);
+        d.packs.configure({}, {}), d.packs.update();
+        std::error_code ec;
+        fs::remove_all(dir, ec);
+    }
+    // The card short of memory: what gives way, in which order, and back again.
+    {
+        namespace fs = std::filesystem;
+        const auto word = [&](uint32_t where, uint32_t v) { std::memcpy(ram.get() + where, &v, 4); };
+        constexpr uint32_t kFormat = 0x06u << 8 | 0x20u | 5u << 16 | 4u << 20 | 4u << 24 | 0x9;  // 16x16 with its levels, A8R8G8B8
+        const fs::path dir = fs::temp_directory_path() / ("qilin-pack-order-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        fs::create_directories(dir);
+        const uint32_t sides[3] = {128, 64, 256};
+        for (uint32_t i = 0; i < 3; ++i) {
+            const uint32_t data = 0xD50000 + i * 0x1000;
+            word(0x900 + i * 32 + 4, data), word(0x900 + i * 32 + 12, kFormat), word(0x900 + i * 32 + 16, 0);
+            std::memset(ram.get() + data, int(0x41 + i), 0x1000);
+            const std::string name = host::pack_name(16, 16, host::pack_key(host::pack_bytes_hash(ram.get() + data, 1364), kFormat, 0, 0));
+            REQUIRE(gfx::write_png(utf8_path(dir / name), gfx::Image{sides[i], sides[i], std::vector<uint8_t>(size_t(sides[i]) * sides[i] * 4, uint8_t(0x90 + i))}));
+        }
+        // The budget the driver tells: `base` MB beside the replacements.
+        static VkDeviceSize base = 0, allowed = 0;
+        static const host::Device* device = nullptr;
+        static PFN_vkGetPhysicalDeviceMemoryProperties2 told = nullptr;
+        base = 1000, allowed = 4096, device = &d, told = vkGetPhysicalDeviceMemoryProperties2;
+        vkGetPhysicalDeviceMemoryProperties2 = [](VkPhysicalDevice gpu, VkPhysicalDeviceMemoryProperties2* all) {
+            told(gpu, all);
+            for (auto* p = static_cast<VkBaseOutStructure*>(all->pNext); p; p = p->pNext)
+                if (p->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT) {
+                    auto* budget = reinterpret_cast<VkPhysicalDeviceMemoryBudgetPropertiesEXT*>(p);
+                    for (uint32_t i = 0; i < all->memoryProperties.memoryHeapCount; ++i) budget->heapUsage[i] = (base << 20) + device->pack_held, budget->heapBudget[i] = allowed << 20;
+                }
+        };
+        uint32_t used = 0, most = 0;
+        const bool tells = d.renderer->gpu_memory(&used, &most);
+        d.pack_held = 0, d.pack_open = 0, d.pack_looked.reset();
+        for (auto& [key, e] : d.textures) e.pack_held = 0;
+        d.packs.configure(dir, {}), d.packs.update();
+        const auto draw = [&](uint32_t i) { return host::stage_texture(c, d, "test", 0x900 + i * 32, 0); };
+        const auto frame = [&](uint32_t on) {
+            d.swaps += on, d.pack_bytes = 0;
+            d.packs.update(), host::keep_room(d);
+        };
+        const auto to_look = [&] { frame(32 - d.swaps % 32); };  // (to the next swap the budget is looked at)
+        const uint32_t idle = host::swaps_for(d, 300);
+        const auto all_whole = [&] {
+            for (int k = 0; k < 2; ++k) {
+                for (uint32_t i = 0; i < 3; ++i) draw(i);
+                d.packs.wait_idle(), frame(1);
+            }
+            return draw(0)->width == 128 && draw(1)->width == 64 && draw(2)->width == 256;
+        };
+        REQUIRE(all_whole());
+        const uint64_t whole = d.pack_held;
+        REQUIRE(whole == draw(0)->pack_held + draw(1)->pack_held + draw(2)->pack_held && whole > 0);
+        // Enough memory: nothing is touched, however long.
+        const uint32_t id = draw(2)->id;
+        for (int k = 0; k < 40; ++k) frame(16), draw(0), draw(1), draw(2);
+        REQUIRE(d.pack_held == whole && draw(2)->id == id && !d.pack_open);
+        // First what was not seen for long, though it isn't the largest; not at all where that isn't enough.
+        frame(idle + 1), draw(1), draw(2);
+        REQUIRE(host::give_way(d, whole, host::GiveWay::Unseen) == 0 && d.pack_held == whole);
+        REQUIRE(host::give_way(d, 1, host::GiveWay::Smaller) > 0 && host::cached_texture(d, uint64_t(0xD50000) << 32 ^ uint64_t(kFormat) * 0x9E3779B1u).id == 0);
+        REQUIRE(draw(1)->width == 64 && draw(2)->id == id && !d.pack_open);
+        REQUIRE(all_whole());
+        // Then of those in view the largest, a size smaller; none larger again while they rest, and no file read for it.
+        const uint64_t was_full = d.pack_full;
+        d.pack_full = 0;
+        REQUIRE(host::give_way(d, 1, host::GiveWay::Smaller) > 0 && d.pack_full == d.packs.generation());
+        REQUIRE(draw(2)->width == 128 && draw(2)->level_shift == 3 && draw(0)->width == 128 && draw(1)->width == 64 && d.pack_open);
+        frame(1);
+        REQUIRE(draw(2)->width == 128);
+        const uint32_t rest = d.pack_rest;
+        frame(rest + 1);
+        REQUIRE(all_whole() && draw(2)->level_shift == 4 && d.pack_held == whole);
+        // Soon again: a rest twice as long.
+        REQUIRE(host::give_way(d, 1, host::GiveWay::Smaller) > 0 && d.pack_rest == rest * 2);
+        frame(2 * rest + 1);
+        REQUIRE(all_whole());
+        if (tells) {
+            // Another program takes the memory: all go, the game's own are
+            // drawn, and nothing is read; given back, they come again.
+            frame(4 * rest), draw(0), draw(1), draw(2);
+            allowed = 1050;
+            to_look();
+            const uint32_t taken = d.packs.replaced();
+            REQUIRE(d.pack_held == 0 && draw(0)->width == 16 && draw(1)->width == 16 && draw(2)->width == 16);
+            for (int k = 0; k < 8; ++k) frame(d.pack_rest / 4), draw(0), draw(1), draw(2);
+            REQUIRE(d.pack_held == 0 && d.packs.replaced() == taken);
+            allowed = 4096;
+            d.pack_looked.reset();
+            REQUIRE(all_whole());
+        }
+        // What the renderer has no memory for: some, more, then all, a few
+        // frames apart, and nothing is said; with none left it is the renderer's to say.
+        frame(10 * idle), draw(0), draw(1), draw(2);
+        uint64_t held = d.pack_held;
+        for (int round = 1; round <= 3; ++round) {
+            gfx::g_short = gfx::kRefusedScale;
+            frame(8);
+            REQUIRE(d.pack_held < held && (d.pack_held == 0) == (round == 3) && std::exchange(d.scale_again, false));
+            for (uint32_t i = 0; i < 3; ++i) draw(i);
+            held = d.pack_held;
+            gfx::g_short = gfx::kRefusedScale;
+            frame(1);
+            REQUIRE(d.pack_held == held && !d.scale_again);  // (the round before has to be through)
+            d.pack_short = 0;
+        }
+        REQUIRE(gfx::g_refused == 0 && gfx::g_short == 0);
+        // A smaller size past what a swap may take comes with the next one, not after the rest.
+        const auto room_again = [&] { d.pack_open = 0, d.pack_most = 0, d.pack_looked.reset(); };
+        room_again();
+        REQUIRE(all_whole() && host::give_way(d, 1, host::GiveWay::Smaller) > 0);
+        d.pack_bytes = host::kPackBytesPerSwap;
+        REQUIRE(draw(2)->width == 16);
+        frame(1);
+        REQUIRE(draw(2)->width == 128 && draw(2)->pack_held && host::packs_shut(d));
+        // Its file gone as there is room for more: the smaller one stays.
+        {
+            const std::string name = draw(2)->pack_name;
+            d.packs.low_memory(), fs::rename(dir / name, dir / "away"), room_again(), frame(1);
+            REQUIRE(!d.packs.at_hand(name) && draw(2)->width == 128);
+            d.packs.wait_idle(), frame(1);
+            REQUIRE(d.packs.failed(name) && draw(2)->width == 128);
+        }
+        // One made sharper here, smaller for want of room and gone from memory, is made again to grow.
+        if (d.renderer->takes_blocks()) {
+            d.packs.configure({}, {}, {0, true, false, 50}), d.packs.update(), room_again(), draw(1), draw(2);  // (their pack's gone)
+            const auto show = [&] {
+                host::StageBinding b;
+                b.t[0] = draw(0), b.levels[0] = 5;
+                host::note_texture_uses(d, b, gfx::DrawCmd{}, true, false);
+                d.packs.wait_idle(), frame(1);
+                return draw(0)->width;
+            };
+            REQUIRE(show() == 64 && host::give_way(d, 1, host::GiveWay::Smaller) > 0 && draw(0)->width == 32);
+            d.packs.low_memory(), room_again();
+            REQUIRE(!d.packs.at_hand(draw(0)->pack_name) && show() == 64);
+        }
+        vkGetPhysicalDeviceMemoryProperties2 = told;
+        d.pack_full = was_full;
         d.packs.configure({}, {}), d.packs.update();
         std::error_code ec;
         fs::remove_all(dir, ec);

@@ -18,6 +18,7 @@
 #include <sys/mount.h>
 #include <sys/param.h>
 #include <sys/sysctl.h>
+#include <time.h>
 #endif
 
 #include <algorithm>
@@ -35,6 +36,7 @@
 
 #include "bring_forward.hpp"
 #include "desktop_text.hpp"
+#include "download_tries.hpp"
 #include "kit.hpp"
 #include "kit_text.hpp"
 #include "process.hpp"
@@ -230,8 +232,12 @@ bool same_drive(const fs::path& a, const fs::path& b) {
 }
 
 std::int64_t awake_ms() {
+#if defined(__APPLE__)
+    return static_cast<std::int64_t>(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1'000'000);  // (its steady clock counts the sleep)
+#else
     // (Linux's steady clock stands still while the computer sleeps.)
     return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+#endif
 }
 
 #if defined(__APPLE__)
@@ -344,9 +350,11 @@ fs::path scratch_file(std::string_view what) {
 }
 
 // curl (or wget) fetching `url` to `to`; `received` follows the file's size.
-// `resume`: go on from what `to` already holds.
+// `resume`: go on from what `to` already holds. `lost`: set where the connection failed
+// (another try may get further), not the server's or the drive's no. `waiting`: cleared once more has come.
 std::expected<void, std::string> transfer(const std::string& url, const std::vector<std::string>& headers, const fs::path& to,
-                                          std::atomic<std::uint64_t>* received, const std::atomic<bool>* cancel, bool resume = false) {
+                                          std::atomic<std::uint64_t>* received, const std::atomic<bool>* cancel, bool resume = false,
+                                          bool* lost = nullptr, std::atomic<bool>* waiting = nullptr) {
     if (cancel && cancel->load()) return std::unexpected("stopped");
     if (!url.starts_with("https://")) return std::unexpected("not an https address: " + url);
     const fs::path errors = scratch_file("errors.txt");
@@ -358,7 +366,9 @@ std::expected<void, std::string> transfer(const std::string& url, const std::vec
     if (const fs::path curl = find_program("curl"); !curl.empty()) {
         c.exe = curl;
         c.args = {"--fail", "--silent", "--show-error", "--location", "--proto", "=https", "--proto-redir", "=https",
-                  "--connect-timeout", "15", "--retry", "2",
+                  "--connect-timeout", "15",
+                  // (A download's tries are download()'s: curl's own first cut off what this one has brought.)
+                  "--retry", received ? "0" : "2",
                   // A connection that stalls (Wi-Fi gone, a half-open proxy) ends after a minute with no
                   // data, as wget's --timeout and WinHTTP's receive timeout do: curl itself waits forever.
                   "--speed-limit", "1", "--speed-time", "60", "--user-agent", "QilinRecomp-launcher", "--output", to.string()};
@@ -378,6 +388,8 @@ std::expected<void, std::string> transfer(const std::string& url, const std::vec
         return std::unexpected(std::string("this system has neither curl nor wget to download with (install curl)"));
     }
     c.args.push_back(url);
+    std::error_code there;
+    const auto before = resume ? fs::file_size(to, there) : 0;
     auto p = Process::start(for_system(c));
     if (!p) return std::unexpected(p.error());
     while (p->running()) {
@@ -392,6 +404,7 @@ std::expected<void, std::string> transfer(const std::string& url, const std::vec
             std::error_code ec;
             const auto size = fs::file_size(to, ec);
             if (!ec) *received = size;
+            if (!ec && waiting && size > before) *waiting = false;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
@@ -439,6 +452,16 @@ std::expected<void, std::string> transfer(const std::string& url, const std::vec
     const auto status = [&](std::string_view number) {
         return said.find("error: " + std::string(number)) != std::string::npos || said.find("ERROR " + std::string(number)) != std::string::npos;
     };
+    if (lost) {
+        const bool trouble = said.find("error: 5") != std::string::npos || said.find("ERROR 5") != std::string::npos;
+        if (by_wget) *lost = code == 4 || (code == 8 && trouble);  // (4: a network failure; 8: the server's answer)
+        // curl's numbers for no name, no connection, a part, a timeout, a failed handshake, nothing or a broken line; 22: the server's answer.
+        else *lost = code == 22 ? trouble
+                                : std::ranges::any_of(std::array<unsigned long, 11>{5, 6, 7, 16, 18, 28, 33, 35, 52, 55, 56},
+                                                      [&](unsigned long one) { return one == code; });
+        if (!by_wget && code == 33) fs::remove(to, ec);  // (a server that can't go on in the middle: from its start)
+    }
+    if (code == (by_wget ? 3ul : 23ul)) return std::unexpected(std::string("can't write the download (is the drive full?)"));
     if (status("403") || status("429")) {
         // GitHub's limit for addresses that ask too often; another server (Dolphin's) refusing is its own.
         const std::string_view host = std::string_view(url).substr(8, std::string_view(url).find_first_of("/:?#", 8) - 8);
@@ -480,21 +503,23 @@ std::expected<std::string, std::string> fetch_text(const std::string& url, const
 }
 
 std::expected<void, std::string> download(const std::string& url, const fs::path& to, std::atomic<std::uint64_t>& received,
-                                          const std::atomic<bool>& cancel) {
+                                          const std::atomic<bool>& cancel, std::atomic<bool>* waiting) {
     const auto size = [&]() -> std::uint64_t {
         std::error_code ec;
         const auto bytes = fs::file_size(to, ec);
         return ec ? 0 : bytes;
     };
-    auto got = transfer(url, {}, to, &received, &cancel);
-    // A connection broken on the way: the rest is asked for, as long as each try brought something.
-    for (std::uint64_t before = 0; !got && !cancel && size() > before;) {
-        before = size();
-        for (int i = 0; i < 20 && !cancel; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        if (cancel) break;
-        got = transfer(url, {}, to, &received, &cancel, true);
+    DownloadTries tries;
+    for (bool resume = false;; resume = size() > 0) {
+        bool lost = false;
+        auto got = transfer(url, {}, to, &received, &cancel, resume, &lost, waiting);
+        if (got || cancel || !lost) return got;
+        // A connection broken on the way: the rest is asked for.
+        const auto wait = tries.again(size(), awake_ms());
+        if (!wait) return got;
+        if (waiting) *waiting = true;
+        for (std::int64_t passed = 0; passed < *wait && !cancel; passed += 100) std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
-    return got;
 }
 
 std::expected<void, std::string> unpack(const fs::path& archive, const fs::path& into, const fs::path& log,

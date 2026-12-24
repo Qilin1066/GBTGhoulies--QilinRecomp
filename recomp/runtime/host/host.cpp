@@ -382,8 +382,8 @@ std::atomic<uint64_t> g_frames_shown{0};
 }
 uint64_t frames_shown() { return g_frames_shown.load(std::memory_order_relaxed); }
 void frame_shown() {
-    if (g_frames_shown.fetch_add(1, std::memory_order_relaxed)) return;
-    if (void (*const first)() = g_first_frame.load()) first();
+    if (g_frames_shown.fetch_add(1, std::memory_order_relaxed) + 1 != kStartedFrames) return;
+    if (void (*const started)() = g_start_over.load()) started();
 }
 
 int xdk_ret_bytes(std::string_view name) {
@@ -484,10 +484,10 @@ void mmio_write32(uint32_t addr, uint32_t value, uint32_t at) {
 [[noreturn]] void trap(uint32_t guest_addr, const char* why) {
     qilin::finish_log();
     say_build_line(stderr);
-    std::fprintf(stderr, "qilin: stopped at %08X: %s\n", guest_addr, why);
+    std::string said = strf("qilin: stopped at %08X: %s\n", guest_addr, why);
     if (const Context* c = host::g_current) {
-        std::fprintf(stderr, "  eax %08X ecx %08X edx %08X ebx %08X esp %08X ebp %08X esi %08X edi %08X\n", c->eax,
-                     c->ecx, c->edx, c->ebx, c->esp, c->ebp, c->esi, c->edi);
+        said += strf("  eax %08X ecx %08X edx %08X ebx %08X esp %08X ebp %08X esi %08X edi %08X\n", c->eax, c->ecx, c->edx, c->ebx, c->esp,
+                     c->ebp, c->esi, c->edi);
         // Which guest thread was running (the KPCR's CurrentThread, its
         // ETHREAD's UniqueThread): the number the log's "thread N started"
         // lines give it. Read by hand, as a checked access could stop again.
@@ -498,16 +498,19 @@ void mmio_write32(uint32_t addr, uint32_t value, uint32_t at) {
         };
         uint32_t thread = 0, id = 0;
         if (c->fs_base && word(c->fs_base + 0x28, thread) && thread && word(thread + 0x12C, id) && id)
-            std::fprintf(stderr, "  on guest thread %u\n", id);
+            said += strf("  on guest thread %u\n", id);
     }
+    std::fwrite(said.data(), 1, said.size(), stderr);
     const std::string_view report = host::trouble_report();
     std::fwrite(report.data(), 1, report.size(), stderr);
     std::fflush(stderr);
-    qilin::report_fatal(strf("Stopped at %08X: %s", guest_addr, why).c_str());  // shown on iPadOS (fatal.hpp)
     // The files the game wrote, closed, and the save history's copies still
     // queued, written: a save the game has just begun rewriting is otherwise
     // lost with its copy (kernel_io.cpp's Closer).
+    // (Before the stop is shown, which waits for the player.)
     host::finish_file_work();
+    qilin::g_stop_details = said;
+    qilin::report_fatal(strf("Stopped at %08X: %s", guest_addr, why).c_str());  // shown in a box (fatal.hpp)
     std::_Exit(3);  // other guest threads may be blocked: no static destructors
 }
 

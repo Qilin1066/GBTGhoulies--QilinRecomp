@@ -31,6 +31,7 @@
 #include "file_store.hpp"
 #include "goals.hpp"
 #include "host.hpp"
+#include "other_ghouls.hpp"
 #include "path.hpp"
 #include "scene_clock.hpp"
 #include "settings.hpp"
@@ -170,7 +171,7 @@ GoalLook look(const rt::Mem& m, const platform::Settings& s) {
     now.reaper = now.free && reaper_there(m);
     now.broken = rt::ld32(m, kBroken, 0);
     now.help.slow = s.game_speed < 100;
-    now.help.fight = s.damage_taken < 100 || s.damage_dealt > 100 || s.fight_auto;
+    now.help.fight = damage_share(m, s) < 100 || s.damage_dealt > 100 || s.fight_auto || other_ghouls::changed(now.script);
     const uint32_t node = rt::ld32(m, kPlayers, 0), who = node ? node - kPlayerNode : 0, body = who ? rt::ld32(m, who + kBody, 0) : 0;
     const uint32_t kind = who ? rt::ld16(m, who + 6, 0) : 0;
     if (kind && kind < kActorKinds) {

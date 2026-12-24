@@ -407,6 +407,17 @@ inline std::optional<std::int64_t> parse_iso8601(std::string_view s) {
     return days * 86400 + static_cast<std::int64_t>(*h) * 3600 + static_cast<std::int64_t>(*mi) * 60 + *sec - offset;
 }
 
+// "Saturday 5 December 2026 at 14:03" (English whatever the system's language: the window
+// translates it with the sentence it stands in). As std::tm counts: months and weekdays from 0.
+inline std::string date_text(int year, int month, int day, int weekday, int hour, int minute) {
+    static constexpr const char* days[] = {"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"};
+    static constexpr const char* months[] = {"January", "February", "March", "April", "May", "June",
+                                             "July", "August", "September", "October", "November", "December"};
+    if (weekday < 0 || weekday > 6 || month < 0 || month > 11) return "an unknown date";
+    const auto two = [](int n) { return (n < 10 ? "0" : "") + std::to_string(n); };
+    return std::string(days[weekday]) + " " + std::to_string(day) + " " + months[month] + " " + std::to_string(year) + " at " + two(hour) + ":" + two(minute);
+}
+
 // ---- The provisioning profile ----
 
 struct Profile {
@@ -472,7 +483,20 @@ struct Device {
     // Developer Mode came with iOS 16: before it there is none to turn on.
     bool developer_mode_on() const { return developer_mode == "enabled" || (developer_mode.empty() && os_major() > 0 && os_major() < 16); }
     bool ready() const { return reachable() && paired() && developer_mode_on(); }
+    // Older than `oldest` (oldest_ios); a version that isn't known isn't.
+    bool too_old(int oldest) const { return os_major() > 0 && os_major() < oldest; }
 };
+
+// The oldest iOS the kit's app runs on, from the target its flags name
+// ("-target arm64-apple-ios16.0"); 0 if they name none.
+inline int oldest_ios(std::string_view cxxflags) {
+    constexpr std::string_view kTarget = "-apple-ios";
+    const std::size_t at = cxxflags.find(kTarget);
+    if (at == std::string_view::npos) return 0;
+    Device target;
+    target.os_version = std::string(cxxflags.substr(at + kTarget.size(), 8));
+    return target.os_major();
+}
 
 // The iPhones and iPads (physical, iOS or iPadOS) in devicectl's JSON;
 // Apple TVs, watches, Vision Pros and simulators are left out.
@@ -912,6 +936,13 @@ inline bool entitlement_refused(std::string_view text, const std::vector<std::st
 constexpr const char* kDiskFull = "No space left on device";  // the system's words for it (ENOSPC), of the Mac's disk too
 constexpr const char* kMacFull = "This Mac's disk is full. Free some space, then try again: what is compiled is kept.";
 
+constexpr const char* kAppLimit =
+    "Apple's limit for free Apple IDs has been reached (a few apps per device, and 10 new app identifiers a week). Delete another app you "
+    "installed from Xcode from the iPad, or wait a few days, then try again.";
+
+// The app's identifier belongs to another team: Apple gives each to one only, the first that signs with it.
+inline bool identifier_taken(std::string_view text) { return says(text, "cannot be registered to your development team"); }
+
 inline std::string build_failure(std::string_view text, const std::string& team, const std::string& device) {
     if (says(text, kDiskFull)) return kMacFull;
     // Asked for by name: gone since the checks (the first build compiles for many minutes), or of an
@@ -922,8 +953,7 @@ inline std::string build_failure(std::string_view text, const std::string& team,
         return "Xcode can't reach " + device + ". Plug it into this Mac, unlock it and keep it unlocked, then try again: what is compiled is kept.";
     }
     if (says(text, "maximum App ID limit") || says(text, "maximum number of apps"))
-        return "Apple's limit for free Apple IDs has been reached (a few apps per device, and 10 new app identifiers a week). Delete "
-               "another app you installed from Xcode from the iPad, or wait a few days, then try again.";
+        return kAppLimit;
     if (says(text, "has no devices") || says(text, "register the device") || says(text, "device registration"))
         return "Xcode couldn't register the iPad with your team. Keep it plugged in and unlocked, then try again.";
     // The developer programme's own agreement, renewed now and then: not Xcode's, and not agreed to in Xcode.
@@ -936,10 +966,15 @@ inline std::string build_failure(std::string_view text, const std::string& team,
                "signed in (sign in again if it asks), then try again.";
     if (says(text, "Xcode license") || says(text, "Xcode/iOS license") || says(text, "xcodebuild -license"))
         return "Xcode's licence hasn't been agreed to yet. Open Xcode once and agree to it, then try again.";
-    return "Building the iPad app failed.";
+    // codesign wasn't let at the key (Apple's "Resolving errSecInternalComponent errors during code signing").
+    if (says(text, "errSecInternalComponent"))
+        return "macOS didn't let Xcode use your signing key. Try again, and when macOS asks for your keychain's password, enter your Mac's "
+               "password and click Always Allow.";
+    return "Building the iPad app failed. Try again; if it fails again, send build.log with a problem report.";
 }
 
 inline std::string install_failure(std::string_view text, const std::string& device) {
+    if (says(text, "maximum number of apps")) return kAppLimit;
     if (says(text, "Developer Mode"))
         return "Developer Mode is off on " + device + ": Settings > Privacy & Security > Developer Mode, then try again.";
     if (says(text, "locked")) return "Unlock " + device + " and keep it unlocked while the game installs, then try again.";
@@ -949,7 +984,7 @@ inline std::string install_failure(std::string_view text, const std::string& dev
         return device + " hasn't enough free space for the game and its data. Free some, then try again.";
     if (says(text, "unavailable") || says(text, "not connected") || says(text, "disconnected"))
         return device + " isn't connected any more. Plug it in, unlock it, then try again.";
-    return "Installing on " + device + " failed.";
+    return "Installing on " + device + " failed. Unplug it, plug it in again and unlock it, then try again.";
 }
 
 // ---- What is remembered ----

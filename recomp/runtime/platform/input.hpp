@@ -209,6 +209,10 @@ public:
     // `button` of `pad` is only a finger resting on a stick or a grip (Steam's
     // controllers feel it): no press.
     static bool only_touched(::SDL_Gamepad* pad, int button);
+    // A mouse's event that is a finger's on the screen, or a phone's or
+    // tablet's pen (SDL gives both as a mouse's too): it works the menu and the
+    // drawn controls, and isn't the mouse. A desktop's pen is.
+    static bool on_the_screen(uint32_t mouse);
     // The largest distance from the centre at which any controller's sticks
     // rest now, in percent of their travel (0 with no controller).
     uint32_t sticks_rest_at() const;

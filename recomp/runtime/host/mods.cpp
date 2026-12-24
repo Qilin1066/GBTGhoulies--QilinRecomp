@@ -14,6 +14,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <set>
 #include <span>
 #include <system_error>
@@ -205,6 +206,18 @@ std::vector<std::string> mods_in(const fs::path& mods) {
     std::ranges::sort(names, {}, [](const std::string& n) { return std::pair(lower(n), n); });
     return names;
 }
+// The archives there: a mod dropped in as it was downloaded.
+std::vector<std::string> archives_in(const fs::path& mods) {
+    std::vector<std::string> names;
+    std::error_code ec;
+    for (fs::directory_iterator it(reachable(mods), ec), end; !ec && it != end; it.increment(ec)) {
+        std::error_code one;
+        const std::string name = utf8_path(it->path().filename()), small = lower(name);
+        if (!name.starts_with(".") && (small.ends_with(".zip") || small.ends_with(".7z") || small.ends_with(".rar")) && it->is_regular_file(one)) names.push_back(name);
+    }
+    std::ranges::sort(names);
+    return names;
+}
 // The name in `names` a setting means: the same, or the same but for the case.
 const std::string* meant(const std::vector<std::string>& names, const std::string& wanted) {
     auto it = std::ranges::find(names, wanted);
@@ -355,14 +368,26 @@ std::string bank_fault(std::span<const uint8_t> head, uint64_t size, uint32_t le
 }
 
 // Whether the game can be given `f` now.
-bool whole(File& f, const fs::path& disc) {
+bool whole(File& f, const fs::path& disc, bool ahead = false) {
     const std::lock_guard lock(f.mutex);
     std::error_code ec, ec2;
     const uint64_t size = fs::file_size(f.path, ec);
     const fs::file_time_type changed = fs::last_write_time(f.path, ec2);
     const bool there = !ec && !ec2;
     if (f.looked_at && (there ? f.size == size && f.changed == changed : !f.whole)) return f.whole;
-    const std::string why = there ? fault(f.path, f.name, disc) : std::string("it can't be read, or is gone");
+    std::string why;
+    bool looked = true;
+    if (!there) {
+        why = "it can't be read, or is gone";
+    } else {
+        // (A bundle is read whole for it, up to 96 MB: refused, that ended the run.)
+        try {
+            why = fault(f.path, f.name, disc);
+        } catch (const std::bad_alloc&) {
+            if (ahead) return false;  // (looked at again when the game wants it)
+            why = "there isn't the memory to look at it", looked = false;
+        }
+    }
     f.looked_at = true, f.whole = why.empty(), f.size = size, f.changed = changed;
     if (f.whole) {
         const std::lock_guard shared_lock(shared().mutex);
@@ -375,6 +400,7 @@ bool whole(File& f, const fs::path& disc) {
         const std::lock_guard shared_lock(shared().mutex);
         f.mod->left_out.insert(f.name);
     }
+    if (!looked) return false;
     if (there) tell_player(strf("A file of the mod %s is damaged and was left out: %s. The game's log says why.", f.mod->name.c_str(), f.name.c_str()));
     else tell_player(strf("A file of the mod %s is gone and was left out: %s.", f.mod->name.c_str(), f.name.c_str()));
     return false;
@@ -498,11 +524,17 @@ void start(const fs::path& folder, const std::vector<std::string>& wanted, const
     }
     g_now.store(t, std::memory_order_release);
     if (ahead)
-        std::thread([t] {
-            name_thread("mods' files");
-            background_thread();
-            for (const auto& f : t->files) whole(*f, t->disc);
-        }).detach();
+        try {
+            std::thread([t] {
+                name_thread("mods' files");
+                background_thread();
+                try {
+                    for (const auto& f : t->files) whole(*f, t->disc, true);
+                } catch (const std::bad_alloc&) {  // (the rest when the game wants them)
+                }
+            }).detach();
+        } catch (const std::system_error&) {  // (no thread to be had: each when the game wants it)
+        }
 }
 
 bool active() { return g_now.load(std::memory_order_acquire) != nullptr; }
@@ -563,6 +595,10 @@ std::vector<ModShown> shown(const std::vector<std::string>& wanted, bool make) {
             ModShown& mod = list.emplace_back();
             mod.name = want, mod.there = false;
         }
+    for (const std::string& name : archives_in(folder)) {
+        ModShown& one = list.emplace_back();
+        one.name = name, one.archive = true;
+    }
     if (const Table* const t = g_now.load(std::memory_order_acquire)) {
         const std::lock_guard lock(s.mutex);
         for (ModShown& one : list)

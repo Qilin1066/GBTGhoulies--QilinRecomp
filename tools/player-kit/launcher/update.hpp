@@ -34,6 +34,7 @@ std::expected<Release, std::string> find_release(const Kit& kit, OtherRelease wh
 struct UpdateProgress {
     std::atomic<std::uint64_t> received{0};
     std::atomic<std::uint64_t> total{0};  // 0 while unknown
+    std::atomic<bool> waiting{false};     // the connection broke: tried again
     std::atomic<bool> verifying{false};
     std::atomic<bool> unpacking{false};
 };

@@ -246,6 +246,20 @@ void ghouls() {
     CHECK(marks().empty());
     set(0x50EA9C, 0), g_s.mark_ghouls = false;
     CHECK(marks().empty());
+    // Their health (ghoul_health): 20 of 20, and once hurt; never the Reaper's.
+    using Health = platform::Settings::GhoulHealth;
+    g_s.ghoul_health = Health::Hurt;
+    CHECK(marks().empty());
+    set(body + 0x94, 5 | 20 << 16);
+    seen = marks();
+    CHECK(seen.size() == 2 && near(seen[0].health, 0.25f) && !seen[0].arrow && !seen[1].reaper);
+    g_s.ghoul_health = Health::Always, set(body + 0x94, 30 | 20 << 16);
+    seen = marks();
+    CHECK(seen.size() == 2 && near(seen[0].health, 1));
+    g_s.mark_ghouls = true, g_s.ghoul_health = Health::Hurt;
+    seen = marks();
+    CHECK(seen.size() == 3 && seen[0].arrow && seen[0].health < 0 && seen[2].reaper && seen[2].health < 0);
+    g_s.mark_ghouls = false, g_s.ghoul_health = Health::Off;
 }
 
 // The button scenes' jolt (0x84E50): how strong it is in each frame of its
@@ -333,6 +347,29 @@ void health() {
     CHECK(hit(8) == 2);
     g_s.damage_taken = 100;
     CHECK(hit(10) == 10);
+    // Less for each defeat in this part (0x506C8C), a quarter at least; not in a challenge (0x4E17C8).
+    g_s.defeat_help = 20;
+    CHECK(hit(10) == 10);
+    set(0x506C8C, 2);
+    CHECK(hit(10) == 6 && taken(10, 4, 50) == 24);
+    set(0x506C8C, 50);
+    CHECK(hit(8) == 2 && host::damage_share(mem(), g_s) == 25);
+    g_s.damage_taken = 50;
+    CHECK(host::damage_share(mem(), g_s) == 13);
+    g_s.damage_taken = 0;
+    CHECK(host::damage_share(mem(), g_s) == 0);
+    g_s.damage_taken = 100;
+    set(0x4E17C8, 3);
+    CHECK(hit(10) == 10);
+    set(0x4E17C8, 1);
+    // The point that beats him counts the defeat within the same call: what is owed stays under one.
+    set(0x506C8C, 0), g_s.damage_taken = 90;
+    for (int k = 0; k < 4; ++k) {
+        rt::st16(mem(), brain + 0x94, 1, 0), set(actor + 0x95C, brain), set(hold + 0x20, actor), g_c.eax = hold;
+        run(0x8BE60, [] { rt::st16(mem(), brain + 0x94, uint16_t(rt::ld16(mem(), brain + 0x94, 0) - 1), 0), set(0x506C8C, word(0x506C8C) + 1); });
+    }
+    g_s.damage_taken = 100, g_s.defeat_help = 0, set(0x506C8C, 0);
+    CHECK(taken(10, 1, 50) == 10);
     g_s.damage_dealt = 250;  // the ghouls alone: not the player, a friend or a prisoner
     CHECK(hit(10) == 10);
     set(actor + 0x93C, 0);
@@ -594,7 +631,7 @@ void words() {
         std::vector<SoundHeard> many;
         for (uint32_t k = 0; k < 7; ++k) many.push_back({k + 1, 50.0f + 37.0f * float(k), 0.5f, k % 2 ? imp : door});
         CHECK(shown.next(many, 0, false, 40000).size() == SoundsShown::kMost);
-        // A sound that grows faint: its mark in 0.4 s as good as at 60 frames a second at 15, and at 60 as it was.
+        // A sound that grows faint: its mark in 0.4 s as good as at 60 frames a second at 15, 125 and 250, and at 60 as it was.
         const auto after = [&](uint64_t apart, uint32_t frames) {
             SoundsShown marks;
             float strength = 0;
@@ -602,6 +639,7 @@ void words() {
             return strength;
         };
         CHECK(near(after(16, 25), std::pow(0.97f, 25.0f)) && std::fabs(after(67, 6) - std::pow(0.97f, 24.0f)) < 0.01f);
+        CHECK(std::fabs(after(8, 50) - std::pow(0.97f, 24.0f)) < 0.01f && std::fabs(after(4, 100) - std::pow(0.97f, 24.0f)) < 0.01f);
     }
     SoundPulses p;
     CHECK(!p.next(0.0f, 90, 10000).left && !p.next(1.0f, 20, 10000).right);  // nothing, or in view

@@ -78,7 +78,8 @@ void apply(gfx::Renderer& r, platform::Input& input, const platform::Settings& s
     p.adaptive_vsync = s.adaptive_vsync;
     p.own_rotation = s.own_rotation;
     p.exclusive = s.exclusive_fullscreen;
-    p.low_latency = s.low_latency;
+    p.shortest = s.shortest_delay && s.frame_rate != platform::Settings::FrameRate::Original;
+    p.low_latency = s.low_latency || p.shortest;
     p.aspect = aspect;
     r.set_picture(p);
     r.set_anisotropy(s.anisotropy);
@@ -143,6 +144,8 @@ void show_marks(ui::Menu& menu, const std::string& line) {
     }
     menu.sound_marks(std::move(marks));
     menu.scene_clock({}, {}, false), menu.medal_in_reach({}), menu.run_clock({}), menu.photo_mode(false, false), menu.skip_prompt(false), menu.goes_fast(false), menu.way_mark({}), menu.book_mark({}), menu.message_up({});
+    std::vector<ui::Menu::GhoulMark> ghouls;
+    std::vector<RoomRule> rules;
     std::array<std::array<float, 4>, 4> corners{};
     size_t corner = 0;
     for (size_t at = line.find(';'); at != std::string::npos; at = line.find(';', at + 1)) {
@@ -160,11 +163,14 @@ void show_marks(ui::Menu& menu, const std::string& line) {
             menu.way_mark(ui::Menu::WayMark{r[0], r[1], r[0] < 0 || r[0] > 1 || r[1] < 0 || r[1] > 1});
         else if (std::sscanf(item.c_str(), "book %f %f", &r[0], &r[1]) == 2)
             menu.book_mark(ui::Menu::WayMark{r[0], r[1], r[0] < 0 || r[0] > 1 || r[1] < 0 || r[1] > 1});
+        else if (std::sscanf(item.c_str(), "ghoul %f %f %f %f", &r[0], &r[1], &r[2], &r[3]) >= 3) ghouls.push_back({r[0], r[1], false, r[3] > 0, r[2]});  // (its health, 1: marked too)
+        else if (std::sscanf(item.c_str(), "rule %d %d %f", &medal, &has, &r[0]) == 3) rules.push_back({uint32_t(medal), has, uint32_t(r[0])});  // (kind, number, ghoul)
         else if (item.starts_with("message ")) menu.message_up(item.substr(8));
         else if (item == "skip") menu.skip_prompt(true);
         else if (item == "fast") menu.goes_fast(true);
         else if (item.starts_with("said ")) menu.banner(item.substr(5));
     }
+    menu.ghoul_marks(std::move(ghouls)), menu.room_rules(std::move(rules));
     menu.hud_corners(corners);
 }
 bool write_marks(const std::filesystem::path& folder, const std::string& line) {
@@ -238,6 +244,7 @@ int main(int argc, char** argv) {
     gc.width = kWidth;
     gc.height = kHeight;
     gc.gpu = gpu;
+    gc.card = settings.graphics_card;
     platform::Window* w = window.get();
     gc.surface.instance_extensions = w->vulkan_instance_extensions();
     gc.surface.loader = w->vulkan_loader();
@@ -331,6 +338,7 @@ int main(int argc, char** argv) {
             // As in the game, with made-up best times.
             m->play_tools = true;
             m->last_messages = [] { return std::vector<std::string>{"Crivens: The key is hidden somewhere in this room, sir.", "Look for the Grab icon."}; };
+            m->room_rules({{3, 4, 60}, {11, -1, 0}});
             m->scene_times = [] { return std::vector<std::pair<std::string, qilin::SceneTime>>{{"chapter1_scene2", 61300}, {"chapter2a_scene10", {83456, true}}}; };
             m->mods = [](const std::vector<std::string>&, bool) {
                 return std::vector<ModShown>{{"Better Kitchen", true, 14, 0, ""}, {"Loud Zombies", true, 3, 1, "xwavebank/099edd10"}, {"My first try", true, 0, 0, ""}, {"Old one", false, 0, 0, ""}};

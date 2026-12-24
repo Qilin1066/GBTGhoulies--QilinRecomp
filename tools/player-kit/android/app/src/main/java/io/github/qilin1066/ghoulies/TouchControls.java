@@ -68,6 +68,7 @@ final class TouchControls extends View implements InputManager.InputDeviceListen
     private boolean menuOpen;  // the settings menu, worked by touch: nothing in its way
     private boolean arranging; // TouchEditor is over them
     private Runnable editorChanged;  // TouchEditor's: another control chosen, or a drag begun or ended
+    private View panel;        // TouchEditor's, under them
     private int chosen = -1;
     private boolean dragging;
     private int grabbed = -1;  // the finger that chose or drags it
@@ -193,6 +194,15 @@ final class TouchControls extends View implements InputManager.InputDeviceListen
 
     // ---- Drawing
 
+    // The editor's panel lies over the controls in their usual places, but under those the player has
+    // moved: one put where the panel is could never be taken from there again.
+    private boolean onPanel(float x, float y) {
+        return panel != null && panel.getVisibility() == VISIBLE && x >= panel.getLeft() && x < panel.getRight() &&
+            y >= panel.getTop() && y < panel.getBottom();
+    }
+
+    private boolean moved(Control control) { return layout.spots[control.spot].x >= 0; }
+
     // `alpha` as at the usual opacity of 50 percent.
     private int shade(int colour, int alpha) {
         return colour & 0xFFFFFF | Math.min(255, alpha * layout.opacity / 50) << 24;
@@ -209,6 +219,9 @@ final class TouchControls extends View implements InputManager.InputDeviceListen
             boolean held = control.pointer >= 0 || pad == null && control.spot == chosen;
             boolean off = pad == null && layout.spots[control.spot].off;
             float r = control.radius;
+            canvas.save();
+            if (panel != null && panel.getVisibility() == VISIBLE && !moved(control))
+                canvas.clipOutRect(panel.getLeft(), panel.getTop(), panel.getRight(), panel.getBottom());
             fill.setColor(held ? shade(0xFFFFFF, 0x60) : shade(0, 0x28));
             line.setColor(shade(control.colour, off ? 0x30 : held ? 0xD0 : 0x80));
             line.setStrokeWidth(Math.max(2, r / 16));
@@ -234,6 +247,7 @@ final class TouchControls extends View implements InputManager.InputDeviceListen
                 canvas.drawText(control.label, control.x, control.y - (text.ascent() + text.descent()) / 2, text);
             }
             if (off) canvas.drawLine(control.x - r * 0.7f, control.y + r * 0.7f, control.x + r * 0.7f, control.y - r * 0.7f, line);
+            canvas.restore();
         }
     }
 
@@ -241,9 +255,10 @@ final class TouchControls extends View implements InputManager.InputDeviceListen
 
     private Control at(float x, float y) {
         Control best = null;
-        float nearest = 1.3f;  // a little beside one still counts, the nearest of two
+        boolean onPanel = onPanel(x, y);
+        float nearest = onPanel ? 1 : 1.3f;  // a little beside one still counts, the nearest of two
         for (Control control : controls) {
-            if (!there(control) || control.pointer >= 0) continue;
+            if (!there(control) || control.pointer >= 0 || onPanel && !moved(control)) continue;
             float away = (float) Math.hypot(x - control.x, y - control.y) / control.radius;
             if (away < nearest) {
                 nearest = away;
@@ -359,7 +374,10 @@ final class TouchControls extends View implements InputManager.InputDeviceListen
 
     // ---- Being arranged (TouchEditor)
 
-    void onEditorChange(Runnable changed) { editorChanged = changed; }
+    void setEditor(View panel, Runnable changed) {
+        this.panel = panel;
+        editorChanged = changed;
+    }
 
     int chosen() { return chosen; }
 
@@ -372,6 +390,7 @@ final class TouchControls extends View implements InputManager.InputDeviceListen
         switch (event.getActionMasked()) {
         case MotionEvent.ACTION_DOWN:
             Control touched = at(x, y);
+            if (touched == null && onPanel(x, y)) return false;  // the panel's
             chosen = touched == null ? -1 : touched.spot;
             grabbed = event.getPointerId(0);
             if (touched != null) {

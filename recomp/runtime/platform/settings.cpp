@@ -611,7 +611,7 @@ void default_controls(Settings& s) {
 }
 void default_sound(Settings& s) { reset_sections(s, {"sound"}, {}); }
 // The settings of [comfort] that are on the Extras page.
-static constexpr std::string_view kExtras[] = {"play_as_amber", "show_book", "goals", "scene_clock", "run_clock", "medal_in_reach"};
+static constexpr std::string_view kExtras[] = {"play_as_amber", "other_ghouls", "mansion", "show_book", "goals", "scene_clock", "run_clock", "medal_in_reach"};
 void default_extras(Settings& s) {
     std::vector<std::string> names;
     for (const std::string_view name : kExtras) names.push_back("comfort." + std::string(name));
@@ -919,8 +919,15 @@ static std::string text_of(const Settings& s, bool for_older) {
          "battery_limit = " << s.battery_limit << "\n"
          "# on: with vsync, at most one frame waiting for the screen (the least lag).\n"
          "low_latency = " << on(s.low_latency) << "\n"
+         "# on: the controls answer sooner still where frames pile up, with vsync or on\n"
+         "# a graphics card at its limit; a frame that takes long is seen as a stutter\n"
+         "# more often. low_latency counts as on with it. Not with original.\n"
+         "shortest_delay = " << on(s.shortest_delay) << "\n"
          "# on: the frame rate counter, top left (F3 switches it).\n"
          "performance_overlay = " << on(s.performance_overlay) << "\n"
+         "# The graphics card that draws the game, where the computer has several, by\n"
+         "# its name as the settings menu lists it; empty: the best one. From the next start.\n"
+         "graphics_card = " << write_string(s.graphics_card) << "\n"
          "# Texture filtering: 1 (the console's), 2, 4, 8 or 16.\n"
          "anisotropy = " << s.anisotropy << "\n"
          "# draw_distance: 1 (original), 2, 4, 8 or 16.\n"
@@ -1003,6 +1010,9 @@ static std::string text_of(const Settings& s, bool for_older) {
          "# on: the settings menu opens, and pauses the game, when another window\n"
          "# takes the focus.\n"
          "pause_unfocused = " << on(s.pause_unfocused) << "\n"
+         "# on: the same when the computer slept, or its screen went dark (not on a\n"
+         "# phone, where pause_unfocused does it).\n"
+         "pause_asleep = " << on(s.pause_asleep) << "\n"
          "# on: at most 30 frames a second while a phone or tablet is too hot.\n"
          "cool_when_hot = " << on(s.cool_when_hot) << "\n";
     kept("display");
@@ -1137,7 +1147,10 @@ static std::string text_of(const Settings& s, bool for_older) {
          "game_speed = " << s.game_speed << "\n"
          "# What hits take from you: 0-100 percent of the game's own.\n";
     both("damage_taken", s.damage_taken, std::max(s.damage_taken, kOlderDamage));
-    o << "# What a hit takes from a ghoul: 100-300 percent.\n"
+    o << "# How much less hits take from you for each defeat in the same part of the\n"
+         "# story: 0-50 percent, down to a quarter. The next part begins anew.\n"
+         "defeat_help = " << s.defeat_help << "\n"
+         "# What a hit takes from a ghoul: 100-300 percent.\n"
          "damage_dealt = " << s.damage_dealt << "\n"
          "# How long the Grim Reaper's countdown lasts: 100-1000 percent.\n";
     both("reaper_time", s.reaper_time, std::min(s.reaper_time, kOlderReaper));
@@ -1176,6 +1189,11 @@ static std::string text_of(const Settings& s, bool for_older) {
          "show_hud = " << on(s.show_hud) << "\n"
          "# on: an arrow over each ghoul in view, two red ones over the Grim Reaper.\n"
          "mark_ghouls = " << on(s.mark_ghouls) << "\n"
+         "# The health each ghoul in view has left, as a bar over it: off, hurt (only\n"
+         "# over those that have lost some), or always.\n"
+         "ghoul_health = " << (s.ghoul_health == Settings::GhoulHealth::Always ? "always" : s.ghoul_health == Settings::GhoulHealth::Hurt ? "hurt" : "off") << "\n"
+         "# on: what a locked room asks stands bottom left in words, with what is left.\n"
+         "room_rules = " << on(s.room_rules) << "\n"
          "# A blue arrow to what the scene waits for (a door, a thing, a key): off,\n"
          "# stuck (once nothing has moved on for a minute), or always.\n"
          "show_way = " << (s.show_way == Settings::ShowWay::Always ? "always" : s.show_way == Settings::ShowWay::Stuck ? "stuck" : "off") << "\n"
@@ -1186,6 +1204,11 @@ static std::string text_of(const Settings& s, bool for_older) {
          "# on: you play the story as Amber, from the next scene on. Not with\n"
          "# frame_rate = original.\n"
          "play_as_amber = " << on(s.play_as_amber) << "\n"
+         "# on: other ghouls in some of the story's rooms, from the room after the next\n"
+         "# on. Not with frame_rate = original.\n"
+         "other_ghouls = " << on(s.other_ghouls) << "\n"
+         "# Which ones, 1 to 999: the same number has the same ghouls for everybody.\n"
+         "mansion = " << s.mansion << "\n"
          "# on: an arrow at the screen's edge for each sound to the side or behind.\n"
          "show_sounds = " << on(s.show_sounds) << "\n"
          "# on: the name of who makes the sound beside each arrow.\n"
@@ -1367,7 +1390,7 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
             continue;
         }
         // Names and words are read whatever their case ("VSync = On", as a
-        // hand edit may have it); the keyboard keys and the sound device keep theirs.
+        // hand edit may have it); the keyboard keys and the devices' names keep theirs.
         std::string key = lower(trim(line.substr(0, eq)));
         if (key.ends_with(kNewer) && has_newer(section, std::string_view(key).substr(0, key.size() - kNewer.size()))) {
             key.resize(key.size() - kNewer.size());
@@ -1387,7 +1410,7 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
                     v = before;
                     break;
                 }
-        } else if (section == "display" || section == "controls" || section == "console" || section == "controller" || !kind.empty() || section == "comfort" || (section == "sound" && key != "device") ||
+        } else if ((section == "display" && key != "graphics_card") || section == "controls" || section == "console" || section == "controller" || !kind.empty() || section == "comfort" || (section == "sound" && key != "device") ||
             (section == "saves" && key != "folder"))
             if (const size_t note = v.find(" ;"); note != std::string::npos) v = trim(v.substr(0, note));
         const std::string lv = lower(v);
@@ -1405,6 +1428,10 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
         if (section == "display") {
             if (key == "fullscreen") ok = flag(&s.fullscreen);
             else if (key == "exclusive_fullscreen") ok = flag(&s.exclusive_fullscreen);
+            else if (key == "graphics_card") {
+                ok = read_string(v, s.graphics_card);
+                expect = "a graphics card's name, any quotes closed";
+            }
             else if (key == "scaling") {
                 expect = "integer, fit or stretch";
                 if (lv == "integer") s.scaling = Settings::Scaling::Integer;
@@ -1465,6 +1492,7 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
                 ok = lv == "0" || lv == "off" ? (*out = 0, true) : number(focused ? 30 : 15, 500, out);
                 expect = focused ? "0 or 30-500" : "0 or 15-500";
             } else if (key == "low_latency") ok = flag(&s.low_latency);
+            else if (key == "shortest_delay") ok = flag(&s.shortest_delay);
             else if (key == "performance_overlay") ok = flag(&s.performance_overlay);
             else if (key == "anisotropy") ok = number(1, 16, &s.anisotropy);
             else if (key == "draw_distance") {
@@ -1518,6 +1546,7 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
                 if (ok) s.menu_language = word->first;
             } else if (key == "menu_contrast") ok = flag(&s.menu_contrast);
             else if (key == "pause_unfocused") ok = flag(&s.pause_unfocused);
+            else if (key == "pause_asleep") ok = flag(&s.pause_asleep);
             else if (key == "cool_when_hot") ok = flag(&s.cool_when_hot);
             else if (key == "resolution") {
                 ok = lv == "auto" ? (s.resolution = 0, true) : number(1, 4, &s.resolution);
@@ -1628,6 +1657,7 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
         } else if (section == "comfort") {
             if (key == "game_speed") ok = number(50, 100, &s.game_speed);
             else if (key == "damage_taken") ok = number(0, 100, &s.damage_taken);
+            else if (key == "defeat_help") ok = number(0, 50, &s.defeat_help);
             else if (key == "damage_dealt") ok = number(100, 300, &s.damage_dealt);
             else if (key == "reaper_time") ok = number(100, 1000, &s.reaper_time);
             else if (key == "message_time") ok = number(100, 400, &s.message_time);
@@ -1646,6 +1676,13 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
             else if (key == "show_health") ok = flag(&s.show_health);
             else if (key == "show_hud") ok = flag(&s.show_hud);
             else if (key == "mark_ghouls") ok = flag(&s.mark_ghouls);
+            else if (key == "room_rules") ok = flag(&s.room_rules);
+            else if (key == "ghoul_health") {
+                if (lv == "off") s.ghoul_health = Settings::GhoulHealth::Off;
+                else if (lv == "hurt") s.ghoul_health = Settings::GhoulHealth::Hurt;
+                else if (lv == "always") s.ghoul_health = Settings::GhoulHealth::Always;
+                else ok = false;
+            }
             else if (key == "show_way") {
                 expect = "off, stuck or always";
                 if (lv == "off") s.show_way = Settings::ShowWay::Off;
@@ -1656,6 +1693,8 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
             else if (key == "show_book") ok = flag(&s.show_book);
             else if (key == "fight_auto") ok = flag(&s.fight_auto);
             else if (key == "play_as_amber") ok = flag(&s.play_as_amber);
+            else if (key == "other_ghouls") ok = flag(&s.other_ghouls);
+            else if (key == "mansion") ok = number(1, 999, &s.mansion);
             else if (key == "show_sounds") ok = flag(&s.show_sounds);
             else if (key == "name_sounds") ok = flag(&s.name_sounds);
             else if (key == "rumble_sounds") ok = flag(&s.rumble_sounds);
@@ -1917,7 +1956,8 @@ std::optional<Settings> load_profile(const std::filesystem::path& folder, uint32
     for (const std::string& w : warnings)
         std::printf("qilin_run: %s, %s\n", qilin::utf8_path(profile_file(folder, profile).filename()).c_str(), w.c_str());
     keep_run(s, now);
-    // This computer's own, not the profile's: another's folder may not be there.
+    // This computer's own, not the profile's: another's folder or graphics card may not be there.
+    s.graphics_card = now.graphics_card;
     s.backup_saves = now.backup_saves, s.backup_folder = now.backup_folder, s.mods = now.mods;
     return s;
 }

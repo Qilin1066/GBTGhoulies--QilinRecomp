@@ -34,6 +34,7 @@
 #include "fatal.hpp"
 #include "file_store.hpp"
 #include "host.hpp"
+#include "kept_report.hpp"
 #include "menu_text.hpp"
 #include "path.hpp"
 #include "saves.hpp"
@@ -65,6 +66,9 @@ constexpr const char* kTitle = "Grabbed by the Ghoulies";
 
 ui::Lang g_box_lang = ui::Lang::English;
 bool g_box_lang_known = false;  // set_box_language was called
+
+constexpr const char* kNewReport = "crash-new.txt";
+constexpr const char* kReport = "crash-report.txt";
 
 // The start being watched (watch_start).
 bool g_start_box = false;
@@ -217,7 +221,7 @@ std::string processor_name() {
 }
 
 // ---- The start under way: "starting.txt", with how many starts before it
-// never came to a frame. Gone at the first frame, or as the run ends in order.
+// never came to a picture. Gone with kStartedFrames shown, or as the run ends in order.
 fs::path& start_mark() {
     static fs::path* p = new fs::path;  // (read as the process ends)
     return *p;
@@ -232,6 +236,7 @@ void start_done() {
 const std::chrono::steady_clock::time_point g_started = std::chrono::steady_clock::now();
 void run_ended() {
     start_done();
+    kept_report::end_freeze();
     const long long s = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - g_started).count();
     std::printf("qilin_run: ended after %lld:%02lld:%02lld, %llu frames\n", s / 3600, s / 60 % 60, s % 60,
                 static_cast<unsigned long long>(frames_shown()));
@@ -407,8 +412,10 @@ void watch_start([[maybe_unused]] const fs::path& data, [[maybe_unused]] bool bo
     g_start_box = box && !log_in_file();  // (asked now: later the log goes through a thread's pipe)
     start_data() = data;
     if (!g_start_box) return;
+    kept_report::keep_in(data / kNewReport);
     qilin::g_fatal_hook = [](const char* message) {
-        if (frames_shown()) return;
+        if (qilin::g_leaving.load() >= 0) return;  // (the game is closing: nothing is lost)
+        if (frames_shown() >= kStartedFrames) return say_no_start(NoStart::InPlay, message);
         constexpr std::string_view kRenderer = "Can't start the renderer: ";  // (d3d.cpp)
         const std::string_view text = message;
         if (text.starts_with(kRenderer)) say_no_start(NoStart::Picture, text.substr(kRenderer.size()));
@@ -419,8 +426,16 @@ void watch_start([[maybe_unused]] const fs::path& data, [[maybe_unused]] bool bo
 
 void say_no_start(NoStart what, std::string_view why) {
     if (!g_start_box || (what == NoStart::NoGame && !double_clicked())) return;
+    // As the log has it, which goes with the console.
+    const auto report = [&] {
+        return (g_stop_details.empty() ? "qilin: " + log_text(std::string(why)) + "\n" : std::string(g_stop_details)) + std::string(trouble_report());
+    };
 #if defined(__APPLE__)
-    if (!sched::on_main_thread()) return;  // (a box is the main thread's there, which may wait for this one)
+    if (!sched::on_main_thread()) {  // (a box is the main thread's there, which may wait for this one: said at the next start)
+        kept_report::begin();
+        kept_report::add(report());
+        return;
+    }
 #endif
     if (!std::exchange(g_start_box, false)) return;  // one is enough
     if (!g_box_lang_known) read_box_language(start_data());
@@ -443,8 +458,36 @@ void say_no_start(NoStart what, std::string_view why) {
             text = say("The game can't show its picture ({0}). It needs Vulkan 1.3: update the graphics driver.");
             break;
         case NoStart::Stopped: text = say("The game stopped before it showed a picture: {0}"); break;
+        case NoStart::InPlay: text = say("The game had to stop: {0}. Start it again: it goes on from your last save."); break;
     }
-    SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, kTitle, ui::fill(text, {why}).c_str(), nullptr);
+    std::string shown = ui::fill(text, {why});
+    // (What is wrong with the disc, the box says whole.)
+    if (const fs::path kept = start_data() / kReport;
+        (what == NoStart::Picture || what == NoStart::Stopped || what == NoStart::InPlay) && kept_report::stopped(kept, report())) {
+        std::error_code ec;
+        const fs::path whole = fs::absolute(kept, ec);
+        shown += "\n\n" + ui::fill(say("What happened is written in {0}: send it with a problem report."), {utf8_path(ec ? kept : whole)});
+    }
+    SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, kTitle, shown.c_str(), nullptr);
+    kept_report::end_freeze();  // (no frames while it was read, which is no freeze: the next start said this stop again as one)
+}
+
+static fs::path& last_end() {
+    static fs::path* p = new fs::path;
+    return *p;
+}
+void look_for_last_end(const fs::path& data) {
+    std::error_code ec;
+    if (fs::is_regular_file(data / kNewReport, ec)) last_end() = data;
+}
+std::string take_last_end() {
+    if (last_end().empty()) return {};
+    const fs::path data = std::exchange(last_end(), {});
+    const auto time = kept_report::take(data / kNewReport, data / kReport);
+    if (!time) return {};
+    const std::string when = date(*time);
+    std::printf("qilin_run: the run before crashed or froze (%s): its report is %s\n", when.c_str(), kReport);
+    return ui::fill("The game crashed or froze the last time ({0}). It goes on from your last save. For a report: crash-report.txt in the data folder.", {when});
 }
 
 void say_running_already(const fs::path& data, bool box) {
@@ -525,6 +568,10 @@ void check_disc_folder(const fs::path& disc, bool box) {
 bool reset_settings(const fs::path& data) {
     std::error_code ec;
     fs::rename(data / "vulkan_pipelines.cache", data / "vulkan_pipelines.cache-before-reset", ec);  // (none is as good)
+    std::vector<fs::path> others;  // (other graphics cards', gfx/renderer.cpp's load_pipeline_cache: only a copy of what is made again)
+    for (fs::directory_iterator it(data, ec), end; !ec && it != end; it.increment(ec))
+        if (const std::string name = utf8_path(it->path().filename()); name.starts_with("vulkan_pipelines-") && name.ends_with(".cache")) others.push_back(it->path());
+    for (const fs::path& p : others) fs::remove(p, ec);
     const fs::path file = platform::settings_file(data);
     if (!fs::exists(file, ec)) return true;
     // A name of its own each time: a second reset would write the defaults over the player's.
@@ -569,7 +616,7 @@ bool note_start(const fs::path& data, bool ask) {
         std::fprintf(f, "%u\n", failed);
         std::fclose(f);
         g_start_marked = true;
-        g_first_frame = start_done;
+        g_start_over = start_done;
     }
     return reset;
 }
@@ -592,6 +639,7 @@ void log_computer() {
     computer_line() = strf("%s, %s, %d threads, %d MB of memory%s", system_name().c_str(), processor_name().c_str(), SDL_GetNumLogicalCPUCores(),
                            SDL_GetSystemRAM(), power == SDL_POWERSTATE_ON_BATTERY ? ", on battery" : "");
     std::printf("qilin_run: %s\n", computer_line().c_str());
+    kept_report::fact(kept_report::Fact::Computer, computer_line());
 }
 
 void log_settings(const platform::Settings& settings) {
@@ -607,6 +655,7 @@ void log_settings(const platform::Settings& settings) {
     const std::string line = "settings changed from the defaults: " + (changed.empty() ? "none" : changed);
     if (line == settings_line()) return;
     const bool again = !std::exchange(settings_line(), line).empty();
+    kept_report::fact(kept_report::Fact::Settings, line);
     if (again) note_event("the settings were changed");
     std::printf("qilin_run: %s%s\n", again ? "now, " : "", line.c_str());
 }

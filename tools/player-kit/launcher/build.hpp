@@ -36,6 +36,7 @@ struct BuildProgress {
     std::atomic<int> done{0};   // files compiled (or taken from the cache); while Recompiling, steps done
     std::atomic<int> total{0};  // files to compile; while Recompiling, steps
     std::atomic<int> cached{0};
+    std::atomic<std::uint64_t> check_bytes{0}, check_total{0};  // while Checking: a disc's folder read, of its size
     // The files that have to be compiled (none from the cache), by their
     // size, for a bar and a time left that mean something: the largest go
     // first, and one can take as long as fifty small ones.
@@ -72,13 +73,15 @@ std::expected<std::string, std::string> build_identity(const Kit& kit, const std
 // write time back still changes the file's change time, so it is read again.
 // A digest is remembered only for a file last changed more than two seconds
 // before it was read (the change time's resolution: an edit in the same tick
-// as the reading can't hide), and never where file_stamp knows nothing.
+// as the reading can't hide), and never where file_stamp knows nothing: there
+// size and write time do, but only for this object, so within one build.
 // A build reads everything once (reuse = false: nothing remembered from
 // before is believed), then only what changed during it.
 class FileDigests {
 public:
     explicit FileDigests(std::filesystem::path file, bool reuse = true);
-    std::expected<std::string, std::string> digest(const std::filesystem::path& path, const std::atomic<bool>* cancel = nullptr);
+    std::expected<std::string, std::string> digest(const std::filesystem::path& path, const std::atomic<bool>* cancel = nullptr,
+                                                  std::atomic<std::uint64_t>* read = nullptr);
     // Writes the entries used since loading, and those loaded for other
     // files that are still there, if that differs from what was loaded.
     void save() const;
@@ -87,15 +90,18 @@ private:
     std::filesystem::path file_;
     bool reuse_;
     std::map<std::string, std::string, std::less<>> known_, used_;  // "path|stamp" -> digest
+    std::map<std::string, std::string, std::less<>> this_run_;       // "path|size|write time" -> digest, where there is no stamp
 };
 
 // The selected input and its contents, including tracks named by a disc
 // descriptor. `digests`: remembered digests used where they still hold.
-// `read` (without `digests`): counts the bytes read.
+// `read`: counts the bytes read (and those of files whose digest is remembered).
 std::expected<std::string, std::string> build_input_identity(const std::filesystem::path& input,
                                                              const std::atomic<bool>* cancel = nullptr,
                                                              FileDigests* digests = nullptr,
                                                              std::atomic<std::uint64_t>* read = nullptr);
+// LAUNCHER_VERSION's number.
+std::string_view launcher_version();
 // What the last build recorded (work\built-with.txt), if any.
 std::optional<std::string> built_with(const Kit& kit);
 // Whether the recorded executable still matches the kit and, when supplied, the input.

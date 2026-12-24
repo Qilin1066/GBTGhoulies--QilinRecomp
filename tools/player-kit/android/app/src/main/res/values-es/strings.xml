@@ -105,6 +105,7 @@
     <string name="sticks_float">Los sticks empiezan donde se apoya el pulgar</string>
     <string name="touch_buzz">Vibrar al tocar</string>
     <string name="usual_places">Restablecer</string>
+    <string name="undo_reset">Deshacer</string>
     <string name="done">Listo</string>
     <string name="place">Disco guardado en: %1$s</string>
     <string name="place_title">Dónde guardar el disco</string>
