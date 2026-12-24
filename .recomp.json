@@ -14,7 +14,9 @@
   "targets": [
     "Windows",
     "Linux",
-    "macOS"
+    "macOS",
+    "iOS",
+    "Android"
   ],
   "maintainers": [
     {
@@ -46,5 +48,5 @@
   "tags": [
     "in-progress"
   ],
-  "notes": "The game runs and is playable, and has been play-tested by the maintainer. Bugs are still common, so feedback and bug reports are greatly appreciated. The Linux ARM64 download is for the Raspberry Pi."
+  "notes": "The game runs and is playable, and has been play-tested by the maintainer. Bugs are still common, so feedback and bug reports are greatly appreciated. The Linux ARM64 download is for the Raspberry Pi. The Mac download can also build the game for an iPad or iPhone (Play on iPad, with the player's own Apple ID). An Android app builds the game on the phone or tablet from your own copy. The latest release, 0.54.0, is for Windows and Linux only; the macOS and Android downloads are those of 0.53.2 for now."
 }
