@@ -64,6 +64,7 @@
 #include "scene_files.hpp"
 #include "sched.hpp"
 #include "settings.hpp"
+#include "short_memory.hpp"
 #include "start_up.hpp"
 #include "strf.hpp"
 #include "threads.hpp"
@@ -837,7 +838,7 @@ public:
     // the file it makes or closes, for wait_closed.
     void later(fs::path path, std::function<void()> work) {
         std::lock_guard lock(mutex_);
-        if (!thread_.joinable()) thread_ = std::thread([this] { run(); });
+        if (!thread_.joinable()) thread_ = needed_thread([this] { run(); });
         queue_.emplace_back(std::move(path), std::move(work));
         ++g_file_work;
         wake_.notify_all();
@@ -1174,8 +1175,8 @@ public:
         waiting_ = true;
         if (running_) return;
         if (thread_.joinable()) thread_.join();
+        thread_ = needed_thread([this] { run(); });  // (its first step waits for the lock)
         running_ = true;
-        thread_ = std::thread([this] { run(); });
     }
     std::optional<std::string> bytes(const fs::path& file) {
         std::lock_guard lock(mutex_);
@@ -1959,7 +1960,7 @@ public:
         rt::st32(m, iosb + 4, 0, 0);
         h.reading = job;
         const std::lock_guard lock(mutex_);
-        if (!started_) std::thread([this] { run(); }).detach(), started_ = true;
+        if (!started_) needed_thread([this] { run(); }).detach(), started_ = true;
         queue_.push_back(std::move(job));
         wake_.notify_one();
     }
@@ -2149,7 +2150,7 @@ public:
             uint64_t next = at + n;
             for (int k = 0; k < 2; ++k) next = read_ahead(h.stream, next, std::min(n, kLargest / 8) * 8);
         }
-        if (!started_) std::thread([this] { run(); }).detach(), started_ = true;
+        if (!started_) needed_thread([this] { run(); }).detach(), started_ = true;
         wake_.notify_one();
         return there;
     }
@@ -2399,8 +2400,11 @@ private:
         for (std::string& name : names)
             if (name != reading_ && !kept_files::has(name)) queue_.push_back(std::move(name));
         if (queue_.empty() || running_) return;
-        std::thread([this] { run(); }).detach();
-        running_ = true;
+        try {
+            std::thread([this] { run(); }).detach();
+            running_ = true;
+        } catch (const std::system_error&) {  // no thread to be had: the game reads them itself, as it did
+        }
     }
     void run() {
         name_thread("scenes' files");
@@ -2432,7 +2436,10 @@ private:
         const auto file = open_disc_file(host, size);
         if (!file) return bytes;
         as_slow_disc(&SlowDisc::read);
-        if (!make_room(bytes, size_t(size))) return bytes;
+        {
+            const MayFail ahead;
+            if (!make_room(bytes, size_t(size))) return bytes;
+        }
         file->seekg(0);  // (its size was asked for at its end)
         file->read(bytes.data(), std::streamsize(size));
         if (uint64_t(file->gcount()) != size) bytes.clear();

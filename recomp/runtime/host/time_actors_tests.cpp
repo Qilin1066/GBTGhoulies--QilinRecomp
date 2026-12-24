@@ -271,6 +271,48 @@ void test_ripple(int rate) {
     clear();
     frames(rate, rate, [] { run(0x5D710, [] { add(0x5462B0, 0.01f); }); });
     CHECK(near(get(0x5462B0), 0.3f, 0.001f));
+    if (rate == 30) return;
+    // Hours on it goes as far in a second, whole turns left out.
+    put(0x5462B0, 20000.0f);
+    frames(rate, rate, [] { run(0x5D710, [] { add(0x5462B0, 0.01f); }); });
+    CHECK(near(get(0x5462B0), std::fmod(20000.3f, 6.2831853f), 0.01f));
+}
+
+// The game's total times late in a long sitting: a minute more is a minute, where the
+// floats alone are off or stand still. Not `kept`: as the original adds them.
+void test_totals(int rate, float late, bool kept) {
+    clear();
+    constexpr uint32_t kTotal = 0x4DEA60, kScenes = 0x4312C8, kScene = 0x4312CC, kPlay = 0x4312D0;
+    const float step = 1.0f / float(rate);
+    put(kTotal, late), put(kScenes, late), put(kPlay, 100.0f);
+    bool still = false;
+    float alone = late;
+    const auto minute = [&] {
+        for (int i = 0; i < 60 * rate; ++i) {
+            put(kStep, step), put(0x5096B8, step), alone += step;
+            run(0x33C80, [&] { add(kTotal, get(0x5096B8)); });
+            const float by = still ? 0.0f : step * get(0x4312C4);
+            add(kScenes, by), add(kScene, by);
+            if (!still) add(kPlay, by);
+            rt::st32(mem(), 0x4312D8, rt::ld32(mem(), 0x4312D8, 0) + 1, 0);
+        }
+        put(0x5096B8, 0.0f);
+        run(0x33C80, [] {});  // (the scenes' are put right at the next frame's start)
+    };
+    minute();
+    if (!kept) {
+        CHECK(near(get(kTotal), alone, 0.02f) && near(get(kScenes), alone, 0.02f));
+        return;
+    }
+    CHECK(near(get(kTotal), late + 60, 0.03f) && near(get(kScenes), late + 60, 0.03f));
+    CHECK(near(get(kScene), 60, 0.01f) && near(get(kPlay), 160, 0.01f));
+    still = true;  // (a hit's standstill)
+    minute();
+    CHECK(near(get(kTotal), late + 120, 0.04f) && near(get(kScenes), late + 60, 0.03f) && near(get(kPlay), 160, 0.01f));
+    // A new scene, and a time added to its play by the game.
+    still = false, put(kScene, 0.0f), put(kPlay, 7.0f);
+    minute();
+    CHECK(near(get(kScenes), late + 120, 0.04f) && near(get(kScene), 60, 0.01f) && near(get(kPlay), 67, 0.01f));
 }
 
 // The dust: three bones every second console frame, 45 in a second.
@@ -554,11 +596,14 @@ int main() {
         for (const float pace : {1.0f, 0.5f}) test_leap(rate, 0x80200, pace), test_leap(rate, 0x133E50, pace);
         test_slowed(rate);
     }
+    for (const int rate : {60, 144, 240})
+        for (const float late : {0.0f, 5000.0f, 70000.0f, 140000.0f}) test_totals(rate, late, true);
     test_untouched(1.0f / 30.0f);
     test_untouched(1.0f / 15.0f);
     settings.frame_rate = platform::Settings::FrameRate::Original;
     test_slowed(30);
     test_untouched(1.0f / 60.0f);
+    test_totals(30, 70000.0f, false);
     if (failures) std::fprintf(stderr, "%d check(s) failed\n", failures);
     else std::printf("all time_actors tests passed\n");
     return failures != 0;

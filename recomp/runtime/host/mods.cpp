@@ -25,6 +25,7 @@
 #include "host.hpp"
 #include "inflate.hpp"
 #include "path.hpp"
+#include "short_memory.hpp"
 #include "strf.hpp"
 #include "threads.hpp"
 #include "trouble.hpp"
@@ -528,6 +529,7 @@ void start(const fs::path& folder, const std::vector<std::string>& wanted, const
             std::thread([t] {
                 name_thread("mods' files");
                 background_thread();
+                const MayFail may_fail;
                 try {
                     for (const auto& f : t->files) whole(*f, t->disc, true);
                 } catch (const std::bad_alloc&) {  // (the rest when the game wants them)

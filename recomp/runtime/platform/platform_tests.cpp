@@ -1195,6 +1195,26 @@ int main() {
         CHECK(most < 0.004f && on[2 * 240] == -0.4f && on[2 * 20 + 1] == -0.4f && !splice.working());
     }
 
+    // The cushion that grew comes down again after ten minutes of sound
+    // without a gap, and more slowly where it had to grow again.
+    {
+        GrownCushion g;
+        uint64_t now = 1000;
+        const auto bad = [&] { return g.dry(now += 100, 60) || g.dry(now += 100, 60) || g.dry(now += 100, 60); };
+        const auto minutes = [&](uint32_t n) {
+            bool less = false;
+            for (uint32_t k = 0; k < n * 60; ++k) less |= g.played(48000, 48000), now += 1000;
+            return less;
+        };
+        CHECK(!minutes(30) && g.ms() == 0);
+        CHECK(bad() && bad() && g.ms() == 40);
+        CHECK(!minutes(9) && !g.dry(now, 60) && !minutes(9) && minutes(1) && g.ms() == 20);
+        CHECK(bad() && g.ms() == 40 && !minutes(19) && minutes(1) && minutes(20) && g.ms() == 0 && !minutes(60));
+        for (int k = 0; k < 8; ++k) bad();
+        CHECK(g.ms() == 100);  // 160 ms in all at the most
+        CHECK(!GrownCushion{}.dry(now, 200));
+    }
+
     SDL_SetHint(SDL_HINT_AUDIO_DRIVER, "not-a-real-driver");
     {
         AudioOut output;

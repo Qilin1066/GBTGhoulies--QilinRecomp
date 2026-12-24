@@ -10,7 +10,7 @@ A texture pack draws your own pictures in place of the game's textures. Nothing 
 
 To switch part of a pack off, add `.off` to its folder's name (`kitchen.off`) and Reload.
 
-If the graphics card runs short of memory, "Largest replacement" on the same page (`texture_pack_size`) makes the larger pictures smaller as they are read. The files aren't touched. Replacements are the first to give way, before an effect is turned off or the render resolution lowered: those you haven't seen for the longest time, then the largest ones on the screen, which are drawn at half or a quarter of their size, or as the game has them. They come back once there is room; the screen says so once.
+If the graphics card runs short of memory, "Largest replacement" on the same page (`texture_pack_size`) makes the larger pictures smaller as they are read. The files aren't touched. Replacements are the first to give way, before an effect is turned off or the render resolution lowered: those you haven't seen for the longest time, then the largest ones on the screen, which are drawn at half or a quarter of their size, or as the game has them. They come back once there is room, after an effect or the render resolution that had to give way too; the screen says so once.
 
 ## Making one
 

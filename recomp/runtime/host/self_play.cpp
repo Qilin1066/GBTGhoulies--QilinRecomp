@@ -540,7 +540,11 @@ void trace(const rt::Mem& m, uint32_t who, bool free) {
     std::string more = strf(" cutscene %x page %x pause %x held %x message %x done %x on %x still %.2f health %u state %u", rt::ld32(m, 0x4E1C34, 0), rt::ld32(m, 0x4DE9AC, 0),
                             rt::ld32(m, kPauseMenu, 0), rt::ld32(m, 0x50E768, 0), rt::ld32(m, 0x4EE1EC, 0), rt::ld32(m, 0x50E788, 0), rt::ld32(m, 0x50E78C, 0),
                             double(ldf(m, 0x4312DC)), body ? uint32_t(rt::ld16(m, body + kHealth, 0)) : 0u, body ? uint32_t(rt::ld16(m, body + 0x748, 0)) : 0u);
-    if (g.goal.what == Goal::Do::Fight && g.actors.contains(g.goal.id))
+    // (The ghoul after which he is was looked at in the frame before: beaten, it may be gone
+    // since, its memory with it. So it is asked of the game's list, not of ours.)
+    bool there = false;
+    if (g.goal.what == Goal::Do::Fight) each_node(m, kActors, kNode, [&](uint32_t q) { there = there || q == g.goal.id; });
+    if (there)
         if (const uint32_t its = rt::ld32(m, g.goal.id + kBody, 0))
             more += strf(" ghoul %s health %u state %u", actor_name(m, g.goal.id).c_str(), uint32_t(rt::ld16(m, its + kHealth, 0)), uint32_t(rt::ld16(m, its + 0x748, 0)));
     if (const uint32_t state = rt::ld32(m, kChallengeState, 0); state > 1) {

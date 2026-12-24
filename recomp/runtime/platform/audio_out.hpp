@@ -36,6 +36,29 @@ private:
     std::vector<float> off_;  // how far the wave was off, each channel
 };
 
+// How much longer than the settings' the cushion is kept, by how often the
+// device runs dry: kDryTimes within kDryWindowMs, and it grows by kGrowMs. It
+// only ever grew, so a few bad moments in a day (a virus scan, an update)
+// left the sound a tenth of a second later until the game was closed: after
+// ten minutes of sound without a gap a step is taken back. Where it has to
+// grow again after that, twice as long the next time, to kMostCalmMs.
+class GrownCushion {
+public:
+    static constexpr uint32_t kDryTimes = 3, kDryWindowMs = 10000, kGrowMs = 20, kMostGrownMs = 160;
+    static constexpr uint64_t kCalmMs = 600'000, kMostCalmMs = 16 * kCalmMs;
+    uint32_t ms() const { return steps_ * kGrowMs; }  // more than the settings' `base_ms`
+    // The device ran dry at `now` (ms): whether the cushion grows.
+    bool dry(uint64_t now, uint32_t base_ms);
+    // So much was played since without a gap: whether it gets shorter.
+    bool played(uint32_t frames, uint32_t rate);
+    void restart() { *this = {}; }
+
+private:
+    uint32_t steps_ = 0, lately_ = 0;
+    uint64_t since_ = 0, frames_ = 0, calm_ms_ = kCalmMs;
+    bool taken_back_ = false;
+};
+
 class AudioOut {
 public:
     AudioOut();
@@ -129,6 +152,7 @@ private:
     void let_leaving_go();
     void failed();
     void note_dry(uint64_t now);
+    void set_target();  // the cushion in frames, by the settings and what it has grown
     uint64_t retry_at_ = 0, full_since_ = 0;
     uint64_t next_device_check_ = 0;
     uint32_t selected_device_id_ = 0;
@@ -157,8 +181,8 @@ private:
     std::vector<float> last_;       // the last frame queued
     std::vector<float> faded_;      // push's working copy
     Splice splice_;
-    uint64_t dry_ = 0, dry_since_ = 0;
-    uint32_t dry_lately_ = 0;
+    uint64_t dry_ = 0;
+    GrownCushion grown_;
 };
 
 }  // namespace qilin::platform

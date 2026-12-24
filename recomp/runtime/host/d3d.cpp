@@ -79,10 +79,12 @@
 #include "menu.hpp"
 #include "menu_text.hpp"
 #include "settings.hpp"
+#include "short_memory.hpp"
 #include "strf.hpp"
 #include "surface_memory.hpp"
 #include "sharp_textures.hpp"
 #include "texture_packs.hpp"
+#include "try_again.hpp"
 #include "button_pictures.hpp"
 
 #if defined(_MSC_VER) && !defined(__clang__) && defined(_M_X64)
@@ -766,10 +768,13 @@ struct Device {
     bool pack_left = false;
     // No more of them until this swap (0: never yet), and how long that is.
     uint32_t pack_open = 0, pack_rest = 0;
+    float pack_share = 1;  // the swaps to one of the console's that they are counted in (swap_share)
     // What the renderer had no memory for (gfx::g_short), and how often in a row pictures gave way for it.
     uint32_t pack_short = 0, pack_round = 0, pack_round_at = 0;
     bool pack_low = false;     // the system said that it is short of memory
+    std::optional<uint32_t> short_noted;  // the swap an allocation refused was last noted for a report in
     bool scale_again = false;  // the render resolution is asked for again
+    TryAgain again;            // what the renderer goes on without, and when that is tried again (try_left_out)
 };
 Device* g_device = nullptr;
 #if defined(QILIN_IOS)
@@ -927,6 +932,7 @@ constexpr double kVblankHz = 60000.0 / 1001.0;
 void leave_out(Device& d, std::chrono::steady_clock::duration away) {
     d.epoch += away;
     if (d.clock_last.time_since_epoch().count()) d.clock_last += away;
+    d.rate_from += away;  // (after an hour under the menu no swap a second had been shown: a second long all counted in them was over at once)
     d.last_shown = {};
     if (d.menu) d.menu->restart_frame_times();
     d.frame_began = {};
@@ -2080,13 +2086,20 @@ void give_buttons(Device& d) {
 // What the graphics card couldn't do and the renderer goes on without: the
 // player's settings stay as they are, and what to change is said, one at a time.
 // (The last run's end before that, once.)
+void note_left_out(Device& d) {
+    if (gfx::g_left_out.load(std::memory_order_relaxed))
+        d.again.left_out(gfx::g_left_out.exchange(0), std::chrono::duration<double>(host::clock::now().time_since_epoch()).count());
+}
 void tell_refused(Device& d) {
     if (d.menu && !d.menu->banner_up())
         if (std::string ended = host::take_last_end(); !ended.empty()) return d.menu->banner(std::move(ended));
-    const uint32_t refused = gfx::g_refused.load();
+    const uint32_t refused = gfx::g_refused.load();  // (before the next: the renderer sets that one first)
+    note_left_out(d);
     if (!refused || !d.menu || d.menu->banner_up()) return;
     const uint32_t one = refused & (~refused + 1);
+    if (d.again.trying() & one) return;  // (its answer first: it may be back)
     gfx::g_refused &= ~one;
+    if ((d.again.out() & one) && !d.again.to_tell(one)) return;  // (tried again and refused again: said already)
     switch (one) {
         case gfx::kRefusedCard: d.menu->banner("The best graphics card couldn't be started, so another one draws the game. Update the first one's driver, then restart the computer."); break;
         case gfx::kRefusedChosen: d.menu->banner("The graphics card chosen on the menu's Display page isn't there or couldn't be started, so the best one draws the game."); break;
@@ -2774,6 +2787,7 @@ void forget_graphics(Device& d) {
     for (auto& [data, t] : d.depth_targets) t.packed_drawn = ~0ull;
     d.pack_looked.reset();
     d.pack_held = d.pack_most = 0, d.pack_open = d.pack_short = d.pack_round = 0;
+    d.again.anew();
 }
 void graphics_anew(rt::Context& c, Device& d) {
     if (!d.renderer->lost()) return;
@@ -3661,16 +3675,23 @@ void age_whole_buffers(Device& d, uint32_t idle) {
 // Frames for a time given in the console's (30 a second): as many more as are
 // shown now. Counted in frames alone, at 240 a second what was out of sight
 // for half a second left the arena, and looking back converted it all again.
-uint32_t swaps_for(const Device& d, uint32_t console_swaps) {
-    if (d.frame_rate == platform::Settings::FrameRate::Original) return console_swaps;
-    return uint32_t(float(console_swaps) * std::clamp(d.swaps_a_second / 30.0f, 1.0f, 40.0f));
+float swap_share(const Device& d) {
+    return d.frame_rate == platform::Settings::FrameRate::Original ? 1.0f : std::clamp(d.swaps_a_second / 30.0f, 1.0f, 40.0f);
 }
+uint32_t swaps_for(const Device& d, uint32_t console_swaps) { return uint32_t(float(console_swaps) * swap_share(d)); }
 void measure_swap_rate(Device& d) {
     const auto now = std::chrono::steady_clock::now();
     const float seconds = std::chrono::duration<float>(now - d.rate_from).count();
     if (seconds < 1) return;
     if (d.rate_from_swap) d.swaps_a_second = float(d.swaps - d.rate_from_swap) / seconds;
     d.rate_from = now, d.rate_from_swap = d.swaps;
+    // The replacements' rest goes on for as long as it was meant to: five
+    // minutes begun at 240 a second were twenty on the pause page, at 60.
+    const float share = swap_share(d), by = share / std::exchange(d.pack_share, share);
+    if (by == 1) return;
+    const auto at_this_rate = [by](uint32_t swaps) { return uint32_t(std::lround(double(swaps) * double(by))); };
+    d.pack_rest = at_this_rate(d.pack_rest);
+    if (d.pack_open && int32_t(d.pack_open - d.swaps) > 0) d.pack_open = std::max(d.swaps + at_this_rate(d.pack_open - d.swaps), 1u);
 }
 
 // Runs not drawn lately leave the arena: all of them looked at under
@@ -3839,6 +3860,12 @@ Device::WholeBuffer* whole_buffer(rt::Context& c, Device& d, const VertexLayout&
         }
         w.room = std::make_shared<Device::WholeRoom>(Device::WholeRoom{first, count, 0});
     }
+    for (uint32_t bits = fed; bits; bits &= bits - 1)  // (room, but no memory for these: as without room)
+        if (!d.renderer->arena_attribute(uint32_t(std::countr_zero(bits)), w.room->first)) {
+            forget_whole_buffer(d, w);
+            w.refused_until = d.swaps + kUnstableSwaps;
+            return nullptr;
+        }
     w.room->attributes |= fed;
     w.count = count, w.used = d.swaps, w.seen = d.track.gen;
     const std::array<Slot, 16>& sl = vl.slots;
@@ -3978,7 +4005,9 @@ bool stream_from_arena(rt::Context& c, Device& d, const VertexLayout& vl, uint32
         r.vertices = count;
         for (uint32_t bits = fed; bits; bits &= bits - 1) {
             const uint32_t n = uint32_t(std::countr_zero(bits));
-            convert_attribute_run(mem(c).base + stream_at + sl[n].offset, stride, count, sl[n].format, d.renderer->arena_attribute(n, r.first));
+            float* const to = d.renderer->arena_attribute(n, r.first);
+            if (!to) return forget_vertex_run(d, r), false;  // (no memory for it: for this draw alone)
+            convert_attribute_run(mem(c).base + stream_at + sl[n].offset, stride, count, sl[n].format, to);
         }
         r.src.assign(src, src + span);
         r.sample = sample_bytes(src, span);
@@ -4256,7 +4285,7 @@ uint64_t room_for_replacements(uint32_t used, uint32_t allowed) {
 // (Renderer::picture_memory), and less once it has refused some.
 bool packs_shut(const Device& d) { return d.pack_open && int32_t(d.swaps - d.pack_open) < 0; }
 uint64_t replacement_room(Device& d) {
-    if (packs_shut(d)) return 0;
+    if (packs_shut(d) || d.again.pictures_wait()) return 0;
     if (!d.pack_looked || d.swaps - *d.pack_looked >= 16) {
         uint32_t used = 0, allowed = 0;
         if (d.renderer->gpu_memory(&used, &allowed)) {
@@ -4353,13 +4382,76 @@ uint64_t give_way(Device& d, uint64_t wanted, GiveWay how) {
     return freed;
 }
 
+// All textures made again as they are drawn next.
+void textures_anew(Device& d) {
+    for (auto& [key, t] : d.textures) {
+        hold_replacement(d, t, 0);
+        if (t.id) d.renderer->destroy_texture(std::exchange(t.id, 0));
+    }
+    ++d.textures_dropped, d.pack_looked.reset();
+}
+
+// What the renderer turned off, lowered or moved to the computer's memory for
+// want of the card's own is tried again (TryAgain): where the driver tells
+// what is free, once that holds it and the eighth kept for the frame. What
+// replacement pictures hold counts as free, and they give way for it: they
+// take all there is within a few frames, and it was never tried again.
+void try_left_out(Device& d) {
+    note_left_out(d);
+    TryAgain& again = d.again;
+    if (!again.out() && !again.trying()) return;
+    const uint32_t now_x = d.renderer->resolution_scale_x(), now_y = d.renderer->resolution_scale_y();
+    const gfx::Picture& p = d.picture;
+    again.unwanted((p.smaa ? 0u : gfx::kRefusedSmaa) | (p.fsr ? 0u : gfx::kRefusedFsr1) | (p.fsr3 ? 0u : gfx::kRefusedFsr3) |
+                   (p.fsr3 && p.fsr3_fg ? 0u : gfx::kRefusedBetween) | (p.occlusion > 0 || p.glow > 0 ? 0u : gfx::kRefusedEffects) |
+                   (d.scale_asked.first > now_x || d.scale_asked.second > now_y || (again.trying() & gfx::kRefusedScale) ? 0u : gfx::kRefusedScale));
+    const auto missing = [&](uint32_t bit) -> uint64_t {
+        uint32_t used = 0, allowed = 0;
+        if (!d.renderer->gpu_memory(&used, &allowed)) return 0;
+        const uint64_t game = uint64_t(d.renderer->config().width) * d.renderer->config().height * 4, frame = game * now_x * now_y;
+        const uint64_t needs = bit == gfx::kRefusedScale      ? game * std::max(d.scale_asked.first * d.scale_asked.second, now_x * now_y) * 8
+                               : bit == gfx::kRefusedTextures ? uint64_t(64) << 20
+                               : bit == gfx::kRefusedFsr3 || bit == gfx::kRefusedNear ? frame * 8
+                                                                                      : frame * 4;
+        const uint64_t all = needs + (uint64_t(used + std::clamp(allowed / 8, 128u, 512u)) << 20), has = uint64_t(allowed) << 20;
+        return all > has ? all - has : 0;
+    };
+    const double now = std::chrono::duration<double>(host::clock::now().time_since_epoch()).count();
+    const uint32_t bit = again.due(now, d.swaps, [&](uint32_t b) { return missing(b) <= d.pack_held; });
+    if (const uint32_t back = again.take_back() & ~uint32_t{gfx::kRefusedNear}; back) {
+        gfx::g_refused &= ~back;  // (still waiting behind another message: it isn't off any more)
+        std::fprintf(stderr, "qilin: the graphics card has room again: what was left out is drawn again (%s%s, swap %u)\n",
+                     back & gfx::kRefusedScale ? "the render resolution" : back & gfx::kRefusedTextures ? "textures" : "an effect, number ",
+                     back & (gfx::kRefusedScale | gfx::kRefusedTextures) ? "" : std::to_string(back).c_str(), d.swaps);
+    }
+    if (bit && bit != gfx::kRefusedTextures)
+        if (const uint64_t bytes = missing(bit); bytes) give_way(d, bytes, GiveWay::Smaller);
+    if (bit == gfx::kRefusedScale) d.scale_asked = {0, 0}, d.scale_again = true;
+    else if (bit == gfx::kRefusedTextures) textures_anew(d);
+    else if (bit) d.renderer->try_refused(bit);
+}
+
 // The card's memory running short: replacements give way before an effect is
 // turned off or the render resolution lowered, and before the driver moves
 // images to the computer's memory because another program took the card's.
 // Nothing here but two looks at a flag while there is room.
 void keep_room(Device& d) {
     if (std::exchange(d.pack_low, false) && d.pack_held) give_way(d, d.pack_held / 2, GiveWay::Smaller);
+    // The computer's own memory: what is only kept to be at hand goes.
+    if (const bool main = gfx::g_short_main.exchange(false); host::take_short() || main) {
+        d.packs.low_memory(), d.ready_texels.drop();
+        // (Not at each Swap for as long as it lasts: a report keeps the last few events.)
+        if (!d.short_noted || d.swaps - *d.short_noted >= swaps_for(d, 1800)) d.short_noted = d.swaps, host::note_event("the computer is short of memory");
+    }
+    try_left_out(d);
     if (gfx::g_short.load(std::memory_order_relaxed)) d.pack_short |= gfx::g_short.exchange(0);
+    // (Refused as it was tried again, with pictures there: they don't give way
+    // for it once more. It is off as before, and tried later.)
+    if (const uint32_t tried = d.pack_short & d.again.trying(); tried) {
+        d.again.left_out(tried, std::chrono::duration<double>(host::clock::now().time_since_epoch()).count());
+        if (!(d.pack_short &= ~tried)) gfx::g_short_bytes = 0;
+    }
+    if (d.again.trying()) return;  // (its answer first)
     // Refused by the driver: a quarter of them, then half of what is left, then
     // all, and each time what was refused is tried again; with none left the
     // renderer turns it off and that is said (went_short). Eight frames apart:
@@ -4389,7 +4481,7 @@ void keep_room(Device& d) {
     }
     // One that is drawn waits for room: those not seen for long make it.
     const uint64_t wanted = std::exchange(d.pack_wanted, 0), room = replacement_room(d);
-    if (packs_shut(d)) return;
+    if (packs_shut(d) || d.again.pictures_wait()) return;
     const bool made = wanted <= room || give_way(d, wanted - room, GiveWay::Unseen);
     if (std::exchange(d.pack_left, false) && !made) d.pack_full = d.packs.generation();
 }

@@ -72,6 +72,9 @@ enum Refused : uint32_t {
     kRefusedBetween = 32,  // FSR 3's frame generation
     kRefusedEffects = 64,  // ambient occlusion and glow
     kRefusedChosen = 128,  // the card asked for (Config::card) isn't there or couldn't be started: the best one draws
+    // Never in g_refused, as the picture lacks little or nothing (g_left_out):
+    kRefusedTextures = 256,  // some textures are smaller than the game's, or in the computer's memory
+    kRefusedNear = 512,      // some images are in the computer's memory, slower
 };
 inline std::atomic<uint32_t> g_refused{0};
 // The same bits, of what there was no memory for while replacement pictures
@@ -80,6 +83,11 @@ inline std::atomic<uint32_t> g_refused{0};
 // piece of memory the GPU's own had no room for meanwhile, in bytes.
 inline std::atomic<uint32_t> g_short{0};
 inline std::atomic<uint64_t> g_short_bytes{0};
+// What the renderer goes on without for want of memory alone, from then until
+// the host has it tried again (try_again.hpp); what the card can't do isn't in it.
+inline std::atomic<uint32_t> g_left_out{0};
+// The computer's own memory refused something: the host lets go of what it only keeps.
+inline std::atomic<bool> g_short_main{false};
 // The log's line of the graphics devices with their drivers, and which one draws, for a crash's report.
 inline std::string g_devices_line;
 
@@ -432,7 +440,8 @@ public:
     // "Vertex planes"). arena_alloc gives `vertices` indices in a row, from
     // *first, or false when there's no room; arena_attribute is where
     // attribute n (0-15) of vertex `first` is written, the run's others
-    // after it; arena_free gives them back once the GPU is done with what
+    // after it, or null where there is no memory for them (the run is given
+    // back then, and its draws bring their own); arena_free gives them back once the GPU is done with what
     // was submitted so far. Vertices just allocated aren't in use by the GPU.
     // arena_alloc and arena_attribute may be called on one thread while
     // everything else runs on another (make_threaded): their bookkeeping is

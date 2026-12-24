@@ -11,6 +11,7 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <iterator>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -51,6 +52,61 @@ void next_tick(const rt::Mem& m) {
     t_tick_phase += frame_steps(m);
     t_tick = t_tick_phase >= 0.9999f;  // (30 steps of 1/60 don't add up to exactly 15)
     if (t_tick) t_tick_phase = std::max(t_tick_phase - 1.0f, 0.0f);
+}
+
+// ---- The game's total times
+
+// Four sums in floats, whose steps grow coarse beside a short frame: at 240 a
+// second the first two ran 5% fast after an hour, 6% slow from the second on,
+// nearly twice as fast after 19 hours and stood still after 29 (at 144 after
+// 33), and with them the lamps, the menus' lights and the pictures of moving
+// textures. 0x33C80 adds the frame's whole step (0x5096B8) to the first;
+// 0x12B1F0, once in a frame of a scene, the step at the game's speed to the
+// others, unless all stands still (0x4312DC): to all scenes' time, never set
+// back, to the scene's, and to that of its play, which other times are added
+// to as well. Kept exactly here, and each cell given the float nearest to it;
+// one that holds something else than was given and added is taken as it is.
+constexpr uint32_t kTotal = 0x4DEA60, kWholeStep = 0x5096B8;
+constexpr uint32_t kSceneTotals[] = {0x4312C8, 0x4312CC, 0x4312D0}, kSceneFrames = 0x4312D8;  // (the last: how often 0x12B1F0 ran)
+
+struct Total {
+    double exact = 0;
+    float given = 0;
+    void take(float v) {
+        if (v != given) exact = given = v;
+    }
+    void add(const rt::Mem& m, uint32_t at, float step) { exact += double(step), given = float(exact), stf(m, at, given); }
+};
+struct Totals {
+    Total all, scene[3];
+    float step = 0;  // what the last frame added to the scenes'
+    uint32_t frames = 0;
+};
+thread_local Totals t_totals;
+
+bool totals_kept() {
+    const auto* settings = d3d_config().settings;
+    return !clock::is_virtual_console() && !(settings && settings->frame_rate == platform::Settings::FrameRate::Original);
+}
+
+void totals_begin(const rt::Mem& m) {
+    if (!totals_kept()) return;
+    Totals& t = t_totals;
+    t.all.take(ldf(m, kTotal));
+    const uint32_t frames = rt::ld32(m, kSceneFrames, 0);
+    const bool once = frames - std::exchange(t.frames, frames) == 1;
+    // (Too small a step for the first one's float to move: the scene's own, far younger, tells that there was one.)
+    const bool went_on = ldf(m, kSceneTotals[1]) != t.scene[1].given;
+    for (size_t k = 0; k < std::size(kSceneTotals); ++k) {
+        Total& s = t.scene[k];
+        const float now = ldf(m, kSceneTotals[k]);
+        if (once && now == s.given + t.step && (now != s.given || (k == 0 && went_on))) s.add(m, kSceneTotals[k], t.step);
+        else s.take(now);
+    }
+    t.step = ldf(m, kTimeStep) * ldf(m, kTimeScale);
+}
+void totals_end(const rt::Mem& m) {
+    if (totals_kept()) t_totals.all.add(m, kTotal, ldf(m, kWholeStep));
 }
 
 // ---- The camera's shakes
@@ -376,14 +432,16 @@ void portrait_end(const rt::Mem& m) {
 // ---- The ripple in a cloth's texture
 
 // 0x5D710 draws a cloth whose texture ripples, by a sine whose phase
-// (0x5462B0) gains 0.01 at every draw.
+// (0x5462B0) gains 0.01 at every draw. Nothing sets it back: once round is
+// taken off here, as after some hours the float has no room for a short step.
 constexpr uint32_t kRipple = 0x5D710, kRipplePhase = 0x5462B0;
 
 thread_local float t_ripple = 0;
 
 void ripple_end(const rt::Mem& m) {
     const float s = frame_steps(m);
-    if (s != 1.0f) stf(m, kRipplePhase, t_ripple + (ldf(m, kRipplePhase) - t_ripple) * s);
+    constexpr float kRound = 6.2831853f;
+    if (s != 1.0f) stf(m, kRipplePhase, std::fmod(t_ripple + (ldf(m, kRipplePhase) - t_ripple) * s, kRound));
 }
 
 // ---- The dust puffed from a character's bones
@@ -647,7 +705,7 @@ bool time_actors_begin(rt::Context& c, uint32_t fn) {
     const rt::Mem m{c.mem, c.mem_size};
     const auto argument = [&] { return rt::ld32(m, c.esp + 4, 0); };
     switch (fn) {
-        case kFrameStart: next_tick(m), t_recoil.frames += frame_steps(m); return true;
+        case kFrameStart: next_tick(m), t_recoil.frames += frame_steps(m), totals_begin(m); return true;
         case kShakes: shakes_begin(m); return true;
         case kPieces: pieces_begin(m, argument()); return true;
         case kThrowBit: throw_bit_begin(m, c.eax, c.edx); return true;
@@ -672,7 +730,7 @@ bool time_actors_begin(rt::Context& c, uint32_t fn) {
 bool time_actors_end(rt::Context& c, uint32_t fn) {
     const rt::Mem m{c.mem, c.mem_size};
     switch (fn) {
-        case kFrameStart: return true;
+        case kFrameStart: totals_end(m); return true;
         case kShakes: shakes_end(m), photo_moment_done(m); return true;
         case kPieces: pieces_end(m); return true;
         case kThrowBit: throw_bit_end(m); return true;

@@ -43,6 +43,7 @@
 #include "settings.hpp"
 #include "sched.hpp"
 #include "sha256.hpp"
+#include "short_memory.hpp"
 #include "start_up.hpp"
 #include "threads.hpp"
 #include "trouble.hpp"
@@ -250,6 +251,7 @@ int main(int argc, char** argv) {
 #endif
     host::announce_build(std::string(game::kTitle).c_str());  // the log's first line (iPadOS: made already)
     host::report_crashes();
+    host::watch_memory();
     host::g_lifted_function_at = lifted_function_at;
     host::g_guest_function_at = guest_function_at;
     const qilin::CommandLine command_line(argc, argv);

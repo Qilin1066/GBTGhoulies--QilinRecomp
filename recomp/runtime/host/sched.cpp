@@ -18,6 +18,7 @@
 // headers' wait lists stay empty.
 #include "sched.hpp"
 
+#include <cerrno>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -45,6 +46,7 @@
 #include "clock.hpp"
 #include "host.hpp"
 #include "kept_report.hpp"
+#include "short_memory.hpp"
 #include "strf.hpp"
 #include "threads.hpp"
 #include "time.hpp"
@@ -98,13 +100,16 @@ void start_host_thread(F body) {
     pthread_attr_setstacksize(&attr, size_t(16) << 20);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
     pthread_t id;
-    const int r = pthread_create(&id, &attr, [](void* p) -> void* {
+    const auto start = [](void* p) -> void* {
         std::unique_ptr<std::function<void()>> f(static_cast<std::function<void()>*>(p));
         guard_thread_stack();
         game_thread();
         (*f)();
         return nullptr;
-    }, fn);
+    };
+    int r = 0;
+    do r = pthread_create(&id, &attr, start, fn);
+    while (r == EAGAIN && wait_for_memory());
     pthread_attr_destroy(&attr);
     if (r != 0) {
         delete fn;
@@ -113,9 +118,9 @@ void start_host_thread(F body) {
         std::abort();
     }
 #else
-    std::thread([body = std::move(body)]() mutable {
+    needed_thread([body = std::make_shared<F>(std::move(body))] {
         guard_thread_stack();
-        body();
+        (*body)();
     }).detach();
 #endif
 }

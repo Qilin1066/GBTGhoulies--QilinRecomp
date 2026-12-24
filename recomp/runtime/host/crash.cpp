@@ -23,6 +23,7 @@
 #include <cstdlib>
 #include <exception>
 #include <initializer_list>
+#include <new>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -284,6 +285,8 @@ void aborted(int) {
     if (const std::exception_ptr e = std::current_exception()) {
         try {
             std::rethrow_exception(e);
+        } catch (const std::bad_alloc&) {
+            what = "stopped: the computer ran out of memory for the game: close other programs";
         } catch (const std::exception& x) {
             // (A file error names the file by its whole path.)
             what = "stopped by an exception nobody caught: " + log_text(x.what());

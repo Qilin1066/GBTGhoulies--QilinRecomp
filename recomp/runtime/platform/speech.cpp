@@ -6,6 +6,7 @@
 #include <condition_variable>
 #include <deque>
 #include <mutex>
+#include <system_error>
 #include <thread>
 #include <utility>
 
@@ -307,7 +308,11 @@ public:
             // (More than this waiting is about what's long past.)
             if (waiting_.size() >= 8) waiting_.pop_front();
             waiting_.push_back(std::move(r));
-            if (!thread_.joinable()) thread_ = std::thread([this] { run(); });
+            try {
+                if (!thread_.joinable()) thread_ = std::thread([this] { run(); });
+            } catch (const std::system_error&) {  // no thread to be had: this goes unsaid
+                waiting_.clear();
+            }
         }
         wake_.notify_one();
     }

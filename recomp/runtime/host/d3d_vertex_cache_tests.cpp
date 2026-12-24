@@ -968,7 +968,30 @@ int main() {
         REQUIRE(draw(2)->width == 128 && draw(2)->level_shift == 3 && draw(0)->width == 128 && draw(1)->width == 64 && d.pack_open);
         frame(1);
         REQUIRE(draw(2)->width == 128);
+        // (As long by the clock at another frame rate, and the time under the menu isn't one.)
         const uint32_t rest = d.pack_rest;
+        {
+            const auto was = std::pair(d.frame_rate, d.swaps_a_second);
+            const float share = d.pack_share;
+            d.frame_rate = platform::Settings::FrameRate::Unlimited;
+            const auto a_second = [&](uint32_t shown) {
+                d.rate_from = std::chrono::steady_clock::now() - std::chrono::seconds(1), d.rate_from_swap = d.swaps - shown;
+                host::measure_swap_rate(d);
+            };
+            const auto close = [](uint32_t a, uint32_t b) { return a + b / 20 >= b && a <= b + b / 20; };
+            a_second(240);
+            d.pack_open = d.swaps + 72000, d.pack_rest = 72000;
+            a_second(60);
+            REQUIRE(close(d.pack_open - d.swaps, 18000) && close(d.pack_rest, 18000));
+            a_second(240);
+            REQUIRE(close(d.pack_open - d.swaps, 72000) && close(host::swaps_for(d, 300), 2400));
+            d.rate_from = std::chrono::steady_clock::now() - std::chrono::seconds(3601), d.rate_from_swap = d.swaps - 240;
+            host::leave_out(d, std::chrono::hours(1));
+            host::measure_swap_rate(d);
+            REQUIRE(close(host::swaps_for(d, 300), 2400));
+            std::tie(d.frame_rate, d.swaps_a_second) = was;
+            d.pack_share = share, d.pack_rest = rest, d.pack_open = d.swaps + rest - 1;
+        }
         frame(rest + 1);
         REQUIRE(all_whole() && draw(2)->level_shift == 4 && d.pack_held == whole);
         // Soon again: a rest twice as long.
@@ -1005,6 +1028,60 @@ int main() {
             d.pack_short = 0;
         }
         REQUIRE(gfx::g_refused == 0 && gfx::g_short == 0);
+        // What was left out is tried again once there is room, before pictures
+        // grow; refused then, they don't give way for it, and it is tried later.
+        {
+            const auto asked = std::exchange(d.scale_asked, {8, 8});
+            const auto later = [&](int seconds) { host::clock::leap(std::chrono::seconds(seconds)), frame(1); };
+            const auto let = [&] { d.pack_open = 0, d.pack_most = 0, d.pack_looked.reset(); };
+            let();
+            REQUIRE(all_whole());
+            gfx::g_left_out = gfx::kRefusedScale;
+            frame(1);
+            REQUIRE(d.again.out() == gfx::kRefusedScale && !d.scale_again && host::replacement_room(d) == 0);
+            if (tells) {
+                allowed = 1050;
+                later(11);
+                REQUIRE(!d.scale_again);
+                allowed = 4096;
+            }
+            const uint64_t with = d.pack_held;
+            later(11);
+            REQUIRE(std::exchange(d.scale_again, false) && d.again.trying() == gfx::kRefusedScale);
+            d.scale_asked = {8, 8};
+            gfx::g_short = gfx::kRefusedScale, gfx::g_short_bytes = 1 << 20;
+            frame(1);
+            REQUIRE(!d.scale_again && d.pack_held == with && d.again.out() == gfx::kRefusedScale && !d.again.pictures_wait() && !gfx::g_short_bytes);
+            later(11);
+            REQUIRE(!d.scale_again);
+            later(11);
+            REQUIRE(std::exchange(d.scale_again, false));
+            d.scale_asked = asked;
+            for (int k = 0; k < 13; ++k) frame(1);
+            REQUIRE(!d.again.out() && !d.again.trying());
+            // Room for it only with what pictures took meanwhile: they give way.
+            if (tells) {
+                let();
+                REQUIRE(all_whole());
+                const uint64_t all = d.pack_held;
+                base = 4096 - 512, d.scale_asked = {2, 2};  // (nothing beside the eighth kept free, and it needs 384 KB)
+                gfx::g_left_out = gfx::kRefusedScale;
+                frame(1), later(400);
+                REQUIRE(std::exchange(d.scale_again, false) && d.pack_held > 0 && d.pack_held + (uint64_t(3) << 17) <= all);
+                d.scale_asked = asked;
+                gfx::g_refused = gfx::kRefusedScale;  // (its message still waiting: not said, as it is back)
+                for (int k = 0; k < 13; ++k) frame(1);
+                REQUIRE(!d.again.out() && !d.again.trying() && gfx::g_refused == 0);
+                base = 1000;
+            }
+            const auto dropped = d.textures_dropped;
+            gfx::g_left_out = gfx::kRefusedTextures;
+            frame(1), later(100);
+            REQUIRE(d.textures_dropped == dropped + 1 && d.pack_held == 0);
+            for (int k = 0; k < 13; ++k) frame(1);
+            let();
+            REQUIRE(all_whole() && !d.again.out() && gfx::g_refused == 0);
+        }
         // A smaller size past what a swap may take comes with the next one, not after the rest.
         const auto room_again = [&] { d.pack_open = 0, d.pack_most = 0, d.pack_looked.reset(); };
         room_again();

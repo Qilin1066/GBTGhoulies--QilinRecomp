@@ -4,6 +4,7 @@
 #include <chrono>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
@@ -3068,7 +3069,7 @@ int main(int argc, char** argv) {
             gfx::Picture larger;
             larger.fsr = true;
             r->set_picture(larger);
-            CHECK(r->read_presented(r->config().width * 5, r->config().height * 5).rgba.empty() && left == -1 && gfx::g_refused == 0);
+            CHECK(r->read_presented(r->config().width * 5, r->config().height * 5).rgba.empty() && left < 0 && gfx::g_refused == 0);
             r->set_picture({});
             short_of(one * 3);
             const uint32_t own = r->create_render_target(r->config().width, r->config().height, 4);
@@ -3189,6 +3190,150 @@ int main(int argc, char** argv) {
             CHECK(drawn(plain, cpu2) == 0);
             r->destroy_texture(plain);
             std::printf("DXT format %#x as BC on the GPU: within %d of the decoder\n", kd.code, worst);
+        }
+        // Memory refused, by its kind: the same pictures by other ways, and back again.
+        {
+            static VkPhysicalDeviceMemoryProperties types{};
+            static PFN_vkGetPhysicalDeviceMemoryProperties2 told = nullptr;
+            static PFN_vkAllocateMemory allocate = nullptr;
+            static VkMemoryPropertyFlags refused = 0;
+            static VkDeviceSize most = 0;
+            static std::atomic<int> refusals{0};
+            told = vkGetPhysicalDeviceMemoryProperties2;
+            vkGetPhysicalDeviceMemoryProperties2 = [](VkPhysicalDevice gpu, VkPhysicalDeviceMemoryProperties2* all) { told(gpu, all), types = all->memoryProperties; };
+            uint32_t used = 0, allowed = 0;
+            const bool tells = r->gpu_memory(&used, &allowed);
+            vkGetPhysicalDeviceMemoryProperties2 = told;
+            bool apart = tells;  // whether what the CPU writes and the GPU's own are two memories
+            for (uint32_t i = 0; i < types.memoryTypeCount && apart; ++i) {
+                const VkMemoryPropertyFlags f = types.memoryTypes[i].propertyFlags;
+                apart = !(f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) || !(f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) || types.memoryHeaps[types.memoryTypes[i].heapIndex].size < (VkDeviceSize(1) << 30);
+            }
+            allocate = vkAllocateMemory;
+            const auto refuse = [&](VkMemoryPropertyFlags kind, VkDeviceSize over) {
+                r->read_back_buffer();  // (what was asked for is done)
+                refused = kind, most = over, refusals = 0;
+                vkAllocateMemory = !kind ? allocate : [](VkDevice device, const VkMemoryAllocateInfo* info, const VkAllocationCallbacks* with, VkDeviceMemory* memory) -> VkResult {
+                    if (info->allocationSize <= most || !(types.memoryTypes[info->memoryTypeIndex].propertyFlags & refused)) return allocate(device, info, with, memory);
+                    ++refusals;
+                    return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+                };
+            };
+            gfx::vsh::Program other = prog;
+            other.code[1].a.index = 14;  // an attribute nothing has used yet
+            const auto vs14 = gfx::nv2a::vertex_program(other, 1u | 1u << 14);
+            const auto shown = [&](uint32_t tex, uint32_t uv_at) {
+                const float at[4][4] = {{0, 0, 0.5f, 1}, {256, 0, 0.5f, 1}, {0, 256, 0.5f, 1}, {256, 256, 0.5f, 1}};
+                gfx::DrawCmd c;
+                c.vs_key = uv_at == 14 ? 914 : 900, c.fs_key = 901, c.vs_code = uv_at == 14 ? &vs14 : &vs, c.fs_code = &fs;
+                c.inputs = 1u | 1u << uv_at, c.vertex_count = 4, c.primitive = gfx::Primitive::TriangleStrip;
+                c.attributes[0] = &at[0][0], c.attributes[uv_at] = &uv_v[0][0];
+                c.vs_uniforms = vsu.data(), c.fs_uniforms = fsu.data(), c.scissor = {0, 0, cfg.width, cfg.height};
+                c.textures[0] = tex, c.samplers[0].mag = c.samplers[0].min = gfx::Filter::Nearest;
+                const float clear[4] = {0, 0, 0, 0};
+                r->clear(nullptr, 0, gfx::kClearColor, clear, 1, 0);
+                r->draw(c);
+                return r->read_back_buffer().rgba;
+            };
+            if (apart) {
+                // Large textures (colour, grey, blocks) without a buffer to go through; first with one.
+                std::array<gfx::TextureData, 3> large;
+                for (uint32_t k = 0; k < 3; ++k) {
+                    gfx::TextureData& t = large[k];
+                    t.width = t.height = k == 2 ? 4096 : 2560;
+                    t.blocks = k == 2 ? gfx::Blocks::Bc1 : gfx::Blocks::None;
+                    t.rgba.resize(k == 2 ? size_t(4096) * 4096 / 2 : size_t(2560) * 2560 * 4);
+                    for (size_t i = 0; i < t.rgba.size(); ++i) t.rgba[i] = k == 1 ? uint8_t(i % 4 == 3 ? 255 : i / 4 / 2560 / 7 + i / 4 % 2560 / 5) : rnd();
+                }
+                for (const gfx::TextureData& t : large) {
+                    const uint32_t with = r->create_texture(t);
+                    const auto want = shown(with, 9);
+                    refuse(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, 65536);
+                    const uint32_t without = r->create_texture(t);
+                    const auto got = shown(without, 9);
+                    CHECK(refusals > 0 && got == want);
+                    CHECK(r->update_texture(without, t) && shown(without, 9) == want);
+                    refuse(0, 0);
+                    r->destroy_texture(with), r->destroy_texture(without);
+                }
+                // Vertices of an attribute there is no segment for.
+                const uint32_t tex = r->create_texture(large[0]);
+                const auto want = shown(tex, 9);
+                refuse(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, 65536);
+                CHECK(shown(tex, 14) == want && refusals > 0);
+                uint32_t first = 0;
+                CHECK(r->arena_alloc(8, &first) && !r->arena_attribute(14, first));
+                refuse(0, 0);
+                float* there = nullptr;
+                for (int k = 0; k < 100 && !(there = r->arena_attribute(14, first)); ++k) std::this_thread::sleep_for(std::chrono::milliseconds(50));  // (asked again a second later)
+                CHECK(there && shown(tex, 14) == want);
+                r->arena_free(first, 8);
+                // A texture none has room for: smaller, and the host told.
+                gfx::TextureData plain;
+                plain.width = plain.height = 2560, plain.rgba.resize(size_t(2560) * 2560 * 4);
+                for (size_t i = 0; i < plain.rgba.size(); ++i) plain.rgba[i] = uint8_t(0x11 * (i % 4 + 1));
+                const uint32_t whole = r->create_texture(plain);
+                const auto one_colour = shown(whole, 9);
+                gfx::g_left_out = 0;
+                refuse(~0u, VkDeviceSize(4) << 20);
+                const uint32_t less = r->create_texture(plain);
+                CHECK(shown(less, 9) == one_colour && refusals > 0 && (gfx::g_left_out.exchange(0) & gfx::kRefusedTextures));
+                refuse(0, 0);
+                for (const uint32_t id : {tex, whole, less}) r->destroy_texture(id);
+                // A target written and read back a part at a time; made in the computer's memory, and back in the GPU's own.
+                gfx::Image drawn;
+                drawn.width = drawn.height = 512, drawn.rgba.resize(size_t(512) * 512 * 4);
+                for (auto& b : drawn.rgba) b = rnd();
+                refuse(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
+                const uint32_t target = r->create_render_target(512, 512, 4);
+                r->write_render_target(target, drawn);
+                CHECK(r->read_render_target(target).rgba == drawn.rgba && (gfx::g_left_out.exchange(0) & gfx::kRefusedNear));
+                r->try_refused(gfx::kRefusedNear), r->present();
+                r->read_back_buffer();
+                CHECK(gfx::g_left_out.exchange(0) & gfx::kRefusedNear);  // (no room yet)
+                refuse(0, 0);
+                r->try_refused(gfx::kRefusedNear), r->present();
+                CHECK(r->read_render_target(target).rgba == drawn.rgba && gfx::g_left_out == 0);
+                // The images behind the bars' colours there: gone too, and made anew by the next picture.
+                {
+                    const gfx::Picture plain_picture = r->picture();
+                    gfx::Picture beside = plain_picture;
+                    beside.beside = 1;
+                    r->set_picture(beside), r->narrow(0.125f, 0.875f, 1);
+                    refuse(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
+                    (void)r->read_presented(cfg.width * 2, cfg.height);
+                    const int first_time = refusals;
+                    CHECK(first_time > 0 && (gfx::g_left_out.exchange(0) & gfx::kRefusedNear));
+                    refuse(0, 0);
+                    r->try_refused(gfx::kRefusedNear), r->present();
+                    refuse(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
+                    (void)r->read_presented(cfg.width * 2, cfg.height);
+                    CHECK(refusals > first_time / 2);  // (not the shown picture alone)
+                    refuse(0, 0);
+                    r->try_refused(gfx::kRefusedNear), r->present();
+                    r->narrow(0, 1, 1), r->set_picture(plain_picture);
+                    gfx::g_left_out = 0;
+                }
+                for (int k = 0; k < 700; ++k) r->present_unseen();  // (the read-back buffer goes)
+                refuse(VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, VkDeviceSize(2) << 20);
+                r->write_render_target(target, drawn);
+                CHECK(r->read_render_target(target).rgba == drawn.rgba && refusals > 0);
+                refuse(0, 0);
+                r->destroy_texture(target);
+            }
+            // A submission refused twice goes through the third time.
+            static PFN_vkQueueSubmit2 submit = nullptr;
+            static std::atomic<int> times{0};
+            const auto before = r->read_back_buffer();
+            submit = vkQueueSubmit2, times = 2;
+            vkQueueSubmit2 = [](VkQueue queue, uint32_t n, const VkSubmitInfo2* what, VkFence fence) -> VkResult {
+                return times.fetch_sub(1) > 0 ? VK_ERROR_OUT_OF_DEVICE_MEMORY : submit(queue, n, what, fence);
+            };
+            CHECK(r->read_back_buffer().rgba == before.rgba && times < 0);
+            vkQueueSubmit2 = submit;
+            gfx::g_short_bytes = 0, gfx::g_short_main = false, gfx::g_left_out = 0;
+            CHECK(r->validation_errors() == 0);
+            std::printf("memory refused%s: the same pictures by other ways\n", apart ? "" : " (a submission's alone: this device has one memory)");
         }
         // BC7 (texture packs'): pseudo-random blocks of each of its eight
         // modes, sixteen a picture, and the reserved one: the GPU's texels

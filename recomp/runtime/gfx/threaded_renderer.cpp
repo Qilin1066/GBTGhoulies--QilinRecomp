@@ -597,7 +597,7 @@ public:
         if (!lost_) return true;
         std::lock_guard<std::mutex> hold(renewing_);
         r_.reset();  // first: a window has one surface at a time
-        g_refused = 0, g_short = 0, g_short_bytes = 0;  // (what a dying device refused isn't the player's to hear)
+        g_refused = 0, g_short = 0, g_short_bytes = 0, g_left_out = 0;  // (what a dying device refused isn't the player's to hear)
         Config want = config_;
         want.only_card = any_card ? std::string() : device_name_;
         want.no_software = any_card;

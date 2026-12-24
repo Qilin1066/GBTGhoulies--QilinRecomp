@@ -79,6 +79,7 @@ New options that change how the game looks or plays are off, or neutral, until y
 - Night mode, a volume above 100% and mono on more than two speakers come in without a click, and closing the window in play fades the sound out.
 - With `frame_rate = original`, nearly every effect was silent for the first half minute.
 - Above 30 frames a second, Cooper's first two steps from standing no longer sound on top of each other.
+- Sound that was kept further ahead after gaps comes back to its setting once it has played well for ten minutes; it stayed late until the game was closed.
 
 #### Controls
 
@@ -99,6 +100,7 @@ New options that change how the game looks or plays are off, or neutral, until y
 - With the Japan/Asia disc the menu says which settings do nothing there and hides the Comfort page's.
 - Several explanations in the menu, `ghoulies.ini` and the README say what is so: 30 save backups are the newest 20 and the last of each day before.
 - For newcomers: the start names the keys when there is no controller, where fighting is on a keyboard without a number pad, and says when it doesn't know the controller there is.
+- After hours of play at high frame rates, pulsing lamps, glows, moving textures and rippling cloth keep their pace. At 240 fps they ran nearly twice as fast after about 19 hours and stood still after about 29.
 
 #### When something goes wrong
 
@@ -110,6 +112,7 @@ New options that change how the game looks or plays are off, or neutral, until y
 - After a sleep, a drive or network share with the game's files is given half a minute to come back, and the frame counter no longer shows the night as its worst frame.
 - A disc image that is cut short is told as that.
 - Linux and macOS: crash reports and copies of the saves no longer carry your account's name, and closing the terminal's reader no longer ends the game. On Linux a speech server that doesn't answer no longer holds up closing.
+- With too little graphics or computer memory the game goes on where it ended before: large textures, vertices and pictures take slower ways, and effects, the render resolution and textures come back by themselves once there is room, also beside a large texture pack.
 
 #### Launcher
 

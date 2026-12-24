@@ -1,5 +1,6 @@
 // Memory made ready while the storybook is up (ready_bytes.hpp).
 #include "ready_bytes.hpp"
+#include "short_memory.hpp"
 #include "threads.hpp"
 
 #include <new>
@@ -23,7 +24,10 @@ void ReadyBytes::ask() {
             name_thread("ready memory");
             helper_thread();
             while (wanted_ && ready() < kBlocks) {
-                Block b(new (std::nothrow) uint8_t[kBlock]);
+                Block b([] {
+                    const MayFail ahead;
+                    return new (std::nothrow) uint8_t[kBlock];
+                }());
                 if (!b) break;
                 constexpr size_t kPage = 4096;  // (the smallest: larger ones are touched more than once)
                 for (size_t at = 0; at < kBlock; at += kPage) const_cast<volatile uint8_t*>(b.get())[at] = 0;

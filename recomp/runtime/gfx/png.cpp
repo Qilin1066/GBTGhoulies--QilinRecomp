@@ -19,6 +19,7 @@
 #include <queue>
 #include <span>
 #include <stdexcept>
+#include <system_error>
 #include <thread>
 #include <utility>
 
@@ -531,7 +532,15 @@ public:
 
     void add(std::string path, Image image, std::function<void(bool)> done) {
         std::unique_lock lock(mutex_);
-        if (!thread_.joinable()) thread_ = std::thread([this] { run(); });
+        try {
+            if (!thread_.joinable()) thread_ = std::thread([this] { run(); });
+        } catch (const std::system_error&) {  // no thread to be had: written here
+            lock.unlock();
+            const bool written = write_png(path, image);
+            if (!written && !done) failures_.fetch_add(1);
+            if (done) done(written);
+            return;
+        }
         constexpr size_t kMaxImages = 64;
         const size_t bytes = image.rgba.size();
         done_.wait(lock, [&] {

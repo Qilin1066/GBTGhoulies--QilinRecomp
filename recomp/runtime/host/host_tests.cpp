@@ -16,6 +16,7 @@
 // Tests for the runtime's host side; no game files needed.
 #include <algorithm>
 #include <map>
+#include <new>
 #include <array>
 #include <cstring>
 #include <filesystem>
@@ -36,6 +37,8 @@
 #include "strf.hpp"
 #include "build_line.hpp"
 #include "button_pictures.hpp"
+#include "short_memory.hpp"
+#include "try_again.hpp"
 #include "host.hpp"
 #include "hud_placement.hpp"
 #include "scene_motion.hpp"
@@ -159,6 +162,44 @@ int main() {
     CHECK(host::device_offset(0x790) == 0x794 && host::device_offset(0xED0) == 0xEE0);
     host::use_test_build_tables();
     CHECK(host::layout_address(0x5096C0) == 0x5096C0 && host::device_offset(0x790) == 0x790);
+    {   // What the renderer left out for want of memory: tried one at a time, ever later, told once.
+        host::TryAgain a;
+        const auto yes = [](uint32_t) { return true; };
+        const auto no = [](uint32_t) { return false; };
+        a.left_out(4 | 8, 0);
+        CHECK(a.to_tell(4 | 8) == (4 | 8) && a.pictures_wait() && !a.due(9, 100, yes));
+        CHECK(!a.due(10, 101, no) && !a.pictures_wait() && a.due(12, 102, yes) == 4);  // (no room by the driver: not even tried)
+        a.left_out(4, 12.1);
+        CHECK(!a.to_tell(4) && !a.pictures_wait() && !a.due(31, 200, yes) && a.due(33, 201, yes) == 8);  // twice as long, and the next one's turn
+        CHECK(!a.due(33.1, 205, yes) && !a.due(33.2, 213, yes) && a.take_back() == 8 && a.due(34.3, 214, yes) == 4);
+        CHECK(!a.due(35, 226, yes) && a.take_back() == 4 && !a.out() && !a.pictures_wait());
+        a.left_out(4, 36);  // back for a moment only: later again, and not told
+        CHECK(!a.to_tell(4) && !a.due(75, 300, yes) && a.due(77, 301, yes) == 4);
+        for (int k = 0; k < 9; ++k) a.left_out(4, 77);
+        CHECK(!a.due(376, 400, yes) && a.due(378, 401, yes) == 4);  // five minutes at the most
+        a.left_out(4, 378), a.unwanted(4);
+        CHECK(!a.out() && !a.due(9999, 500, yes) && a.to_tell(4) == 4);
+    }
+    {   // An allocation refused: first the reserve, and what is only made ahead fails at once.
+        const std::new_handler before = std::get_new_handler();
+        host::watch_memory();
+        CHECK(!host::take_short());
+        const std::new_handler refused = std::get_new_handler();
+        const auto throws = [&] {
+            try {
+                refused();
+                return false;
+            } catch (const std::bad_alloc&) {
+                return true;
+            }
+        };
+        {
+            const host::MayFail ahead;
+            CHECK(throws() && !host::take_short());
+        }
+        CHECK(!throws() && host::take_short() && !host::take_short());
+        std::set_new_handler(before);
+    }
     {   // --list-saves with a save whose file is dated before 1970: on Windows the listing ended the program.
         const std::filesystem::path data = scratch() / "old-save", save = data / "partition1" / "UDATA" / "4d530053" / "000000000001";
         std::filesystem::create_directories(save);

@@ -42,7 +42,7 @@ Found 2026-11-17 by static analysis (`tools/cfg.py` + LLVM disassembly). Address
 | `0x6CFD0` breaking key | turns by an amount that shrinks to 0.992 | the sum of those turns over s, 0.992^s |
 | `0x76720` electric sparks | 40% chance of another picture | the same, on a tick |
 | `0x57450` portrait | 1% chance of a blink | the same, on a tick |
-| `0x5D710` rippling cloth | phase + 0.01 a draw | + 0.01 s |
+| `0x5D710` rippling cloth | phase + 0.01 a draw | + 0.01 s, whole turns left out |
 | `0x76390` dust from a character's bones | three bones puffed every second frame, over once none is left | the same, on ticks |
 | `0xCBD90` a thing thrown at its target | off the aimed arc by 1.5 frames' fall for each second flown | the missing 1.5 (1 - s) of a console frame's fall added at the throw; the same arc |
 | `0x1488D0` its flight | its speed's way and its own radius (about 2) on top, each frame | the way and s of the radius |
@@ -52,6 +52,8 @@ Found 2026-11-17 by static analysis (`tools/cfg.py` + LLVM disassembly). Address
 | `0x78630` the camera brought round by itself, near walls | its goal is 1/30 s of turning (21 degrees) ahead of it, and it goes there the faster the farther that is | the goal as far ahead (from `0x78840`, one of `kComfortHooks`) |
 
 A tick is counted at `0x33C80`, which runs once a frame just after the clock.
+
+**The game's total times** are sums in floats: `0x4DEA60` (every frame's whole step), `0x4312C8` (all scenes', at the game's speed; textures with several pictures go by it), `0x4312CC` (the scene's) and `0x4312D0` (its play's). The first two are never set back. By arithmetic, at a step of exactly 1/240 s they run 5.5% fast from 68 minutes on, 6% slow from 2 hours 13, 88% fast from 19 hours and stand still from 29; at 1/144 s 12.5% fast from 4 hours 36 and still from 33 hours; at 1/60 s never more than 6% off within three days. Unless `frame_rate = original`, `time_actors.cpp` keeps the sums in doubles from `0x33C80` and gives the cells the nearest float.
 
 **Interface, light and effects by the frame.** Some of the game's code counts frames, or does something once a frame, whatever the time step. `time_ui.cpp` times six such functions beside the lifted originals (`game.hpp`, `kTimeUiHooks`: a change to that list needs the game lifted again). A tick is a frame in which one of the console's 30 a second starts, counted from `0x4DEA58` (the frame's number) and the step. Unless `frame_rate = original`, and only for steps under 1/30 s:
 

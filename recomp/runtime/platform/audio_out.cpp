@@ -18,8 +18,6 @@ namespace qilin::platform {
 
 namespace {
 constexpr uint32_t kFade = 240;         // frames the sound comes in over from silence, and goes out over: 5 ms
-// Dry this many times within kDryWindowMs, the cushion grows by kGrowMs, to at most kMostGrownMs.
-constexpr uint32_t kDryTimes = 3, kDryWindowMs = 10000, kGrowMs = 20, kMostGrownMs = 160;
 constexpr float kMaxTrim = 0.005f;      // the most the playback rate is trimmed by, either way
 constexpr uint64_t kDeviceCheckMs = 1000;
 // A device that stops taking sound this soon after it opened never really
@@ -190,7 +188,7 @@ bool AudioOut::start(uint32_t rate, uint32_t channels, const std::string& device
     asked_channels_ = channels;
     channels_ = channels ? channels : 2;
     device_ = device;
-    target_frames_ = std::max(rate * cushion_ms_ / 1000, 1u);
+    grown_.restart(), set_target();
     fallback_on_retry_ = false;
     rejected_device_id_ = 0;
     discard_ = 0;
@@ -439,11 +437,29 @@ void AudioOut::select_cushion(uint32_t ms) {
     ms = std::clamp(ms, 20u, 200u);
     if (ms == cushion_ms_) return;
     cushion_ms_ = ms;
-    dry_lately_ = 0;
-    if (rate_) target_frames_ = std::max(rate_ * ms / 1000, 1u);
+    grown_.restart();
+    if (rate_) set_target();
 }
+void AudioOut::set_target() { target_frames_ = std::max(uint32_t(uint64_t(rate_) * (cushion_ms_ + grown_.ms()) / 1000), 1u); }
 
 void AudioOut::raise_thread_priority() { SDL_SetCurrentThreadPriority(SDL_THREAD_PRIORITY_HIGH); }
+
+bool GrownCushion::dry(uint64_t now, uint32_t base_ms) {
+    frames_ = 0;
+    if (!lately_ || now - since_ > kDryWindowMs) since_ = now, lately_ = 0;
+    if (++lately_ < kDryTimes) return false;
+    lately_ = 0;
+    if (base_ms + ms() + kGrowMs > kMostGrownMs) return false;
+    ++steps_;
+    if (std::exchange(taken_back_, false)) calm_ms_ = std::min(calm_ms_ * 2, kMostCalmMs);
+    return true;
+}
+bool GrownCushion::played(uint32_t frames, uint32_t rate) {
+    if (!steps_ || (frames_ += frames) < calm_ms_ * rate / 1000) return false;
+    frames_ = 0;
+    --steps_, taken_back_ = true;
+    return true;
+}
 
 // The queue ran out while sound was playing: what comes next comes in from
 // silence, and if it keeps happening the cushion grows. The cushion is put
@@ -454,14 +470,10 @@ void AudioOut::note_dry(uint64_t now) {
     ++dry_;
     fade_in_ = kFade;
     last_.clear(), splice_.forget();
-    if (!dry_lately_ || now - dry_since_ > kDryWindowMs) dry_since_ = now, dry_lately_ = 0;
-    if (++dry_lately_ < kDryTimes) return;
-    dry_lately_ = 0;
-    const uint32_t most = rate_ * kMostGrownMs / 1000, grown = target_frames_ + rate_ * kGrowMs / 1000;
-    if (grown > most) return;
-    target_frames_ = grown;
-    std::printf("qilin_run: sound: the device ran out of sound %u times in %u s; it's kept %u ms ahead from here\n", kDryTimes, kDryWindowMs / 1000,
-                unsigned(uint64_t(grown) * 1000 / rate_));
+    if (!grown_.dry(now, cushion_ms_)) return;
+    set_target();
+    std::printf("qilin_run: sound: the device ran out of sound %u times in %u s; it's kept %u ms ahead from here\n", GrownCushion::kDryTimes,
+                GrownCushion::kDryWindowMs / 1000, cushion_ms_ + grown_.ms());
 }
 
 int AudioOut::queued_frames() const {
@@ -549,6 +561,10 @@ void AudioOut::push(const float* frames, uint32_t count) {
         dropped_ += count; failed(); return;
     }
     pushed_ += count;
+    if (grown_.played(count, rate_)) {
+        set_target();
+        std::printf("qilin_run: sound: no gap for a good while; it's kept %u ms ahead again\n", cushion_ms_ + grown_.ms());
+    }
     // Hold the queue at the cushion: a longer queue plays a little faster,
     // a shorter one a little slower. The trim moves slowly, so it follows the
     // clocks' drift, not each catch-up's step.
