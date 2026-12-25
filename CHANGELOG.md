@@ -11,6 +11,8 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+## [0.55.0] - 2026-12-25
+
 ### Updating from 0.54.0
 
 - The game has to be built again after the update, a few minutes as the first time. The launcher does it by itself and doesn't unpack the disc again; the Android app asks for "Build game"; on an iPad or iPhone, "Play on iPad" on the Mac installs the new one, and the disc there stays.
@@ -1518,7 +1520,8 @@ Recompiler core foundations.
 ### Fixed
 - **CI:** use `macos-latest` (the `macos-14` image was retired).
 
-[Unreleased]: https://github.com/Qilin1066/GBTGhoulies--QilinRecomp/compare/v0.54.0...HEAD
+[Unreleased]: https://github.com/Qilin1066/GBTGhoulies--QilinRecomp/compare/v0.55.0...HEAD
+[0.55.0]: https://github.com/Qilin1066/GBTGhoulies--QilinRecomp/compare/v0.54.0...v0.55.0
 [0.54.0]: https://github.com/Qilin1066/GBTGhoulies--QilinRecomp/compare/v0.53.2...v0.54.0
 [0.53.2]: https://github.com/Qilin1066/GBTGhoulies--QilinRecomp/compare/v0.53.1...v0.53.2
 [0.53.1]: https://github.com/Qilin1066/GBTGhoulies--QilinRecomp/compare/v0.53.0...v0.53.1
