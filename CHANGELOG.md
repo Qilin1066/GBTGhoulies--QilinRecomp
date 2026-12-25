@@ -11,6 +11,8 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+## [0.55.1] - 2026-12-25
+
 - Android: when the game is closed it gets up to five seconds to finish what it is writing. After one second a save or the settings still being written could be cut off.
 - Linux: the launcher builds the game properly where it was started from another program's AppImage or in a shell with a developer's compiler settings (NixOS, say), and says plainly when the system's security rules (SELinux, AppArmor) refuse a program. On Bazzite and Silverblue its advice on Vulkan drivers names the right command.
 - Messages about other releases of the disc say plainly that they aren't officially supported.
@@ -1522,7 +1524,8 @@ Recompiler core foundations.
 ### Fixed
 - **CI:** use `macos-latest` (the `macos-14` image was retired).
 
-[Unreleased]: https://github.com/Qilin1066/GBTGhoulies--QilinRecomp/compare/v0.55.0...HEAD
+[Unreleased]: https://github.com/Qilin1066/GBTGhoulies--QilinRecomp/compare/v0.55.1...HEAD
+[0.55.1]: https://github.com/Qilin1066/GBTGhoulies--QilinRecomp/compare/v0.55.0...v0.55.1
 [0.55.0]: https://github.com/Qilin1066/GBTGhoulies--QilinRecomp/compare/v0.54.0...v0.55.0
 [0.54.0]: https://github.com/Qilin1066/GBTGhoulies--QilinRecomp/compare/v0.53.2...v0.54.0
 [0.53.2]: https://github.com/Qilin1066/GBTGhoulies--QilinRecomp/compare/v0.53.1...v0.53.2
