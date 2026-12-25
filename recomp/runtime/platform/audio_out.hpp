@@ -9,6 +9,8 @@
 // drift between the device's clock and the host's.
 #pragma once
 
+#include "../audio_band_limit.hpp"
+
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -181,6 +183,7 @@ private:
     std::vector<float> last_;       // the last frame queued
     std::vector<float> faded_;      // push's working copy
     Splice splice_;
+    AudioBandLimit band_limit_;     // for a device of a low rate, on the samples as they are queued (last_ is from before it)
     uint64_t dry_ = 0;
     GrownCushion grown_;
 };

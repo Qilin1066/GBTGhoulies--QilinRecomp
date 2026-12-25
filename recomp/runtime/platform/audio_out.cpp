@@ -389,6 +389,7 @@ void AudioOut::leave_device() {
         std::vector<float> tail(size_t(kFade) * channels_);
         for (uint32_t i = 0; i < kFade; ++i)
             for (uint32_t c = 0; c < channels_; ++c) tail[size_t(i) * channels_ + c] = last_[c] * (1.0f - float(i + 1) / float(kFade));
+        band_limit_.process(tail.data(), kFade, channels_);
         (void)SDL_PutAudioStreamData(stream_, tail.data(), int(tail.size() * sizeof(float)));
     }
     (void)SDL_FlushAudioStream(stream_);
@@ -430,6 +431,7 @@ void AudioOut::settle() {
     for (uint32_t i = 0; i < kFade; ++i)
         for (uint32_t c = 0; c < channels_; ++c) tail[size_t(i) * channels_ + c] = last_[c] * (1.0f - float(i + 1) / float(kFade));
     last_.clear();
+    band_limit_.process(tail.data(), kFade, channels_);
     if (!SDL_PutAudioStreamData(stream_, tail.data(), int(tail.size() * sizeof(float)))) failed();
 }
 
@@ -548,6 +550,7 @@ void AudioOut::push(const float* frames, uint32_t count) {
     if (count > room) splice_.cut();
     if (count > room) dropped_ += count - room, frames += size_t(count - room) * channels_, count = room;
     if (!count) return;
+    if (fade_in_ == kFade) band_limit_.restart();
     if (fade_in_ || splice_.working()) {
         faded_.assign(frames, frames + size_t(count) * channels_);
         for (uint32_t i = 0; fade_in_ && i < count; ++i, --fade_in_)
@@ -556,6 +559,12 @@ void AudioOut::push(const float* frames, uint32_t count) {
         frames = faded_.data();
     }
     last_.assign(frames + size_t(count - 1) * channels_, frames + size_t(count) * channels_);
+    band_limit_.follow(stream_, rate_);
+    if (!band_limit_.idle()) {  // (a device of a low rate)
+        if (frames != faded_.data()) faded_.assign(frames, frames + size_t(count) * channels_);
+        band_limit_.process(faded_.data(), count, channels_);
+        frames = faded_.data();
+    }
     flowing_ = true;
     if (!SDL_PutAudioStreamData(stream_, frames, int(size_t(count) * channels_ * sizeof(float)))) {
         dropped_ += count; failed(); return;

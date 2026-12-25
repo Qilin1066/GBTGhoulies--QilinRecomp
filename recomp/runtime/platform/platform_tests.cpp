@@ -14,10 +14,15 @@
 #include <utility>
 #include <array>
 #include <chrono>
+#include <cmath>
+#include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <numbers>
 #include <string>
+#include <system_error>
 #include <vector>
 
 namespace {
@@ -1299,6 +1304,74 @@ int main() {
         output.select_cushion(120);
         output.prime();
         CHECK(output.queued_frames() > 2880 && output.queued_frames() <= 5760);
+    }
+    // A device of a low rate (a headset whose microphone is in use): what it would play mirrored
+    // is taken out of the sound, the rest is as it was; any other device gets the samples as they are.
+    using qilin::AudioBandLimit;
+    {
+        for (const int device : {16000, 24000, 32000, 40000, 44100, 48000, 96000, 192000}) {
+            const auto level = [&](double hz) {
+                AudioBandLimit limit;
+                limit.set(48000, unsigned(device));
+                CHECK(limit.idle() == (device >= 40000));
+                std::vector<float> tone(2 * 24000);
+                for (size_t i = 0; i < 24000; ++i) tone[2 * i] = float(0.5 * std::sin(2 * std::numbers::pi * hz * double(i) / 48000));
+                std::vector<float> out = tone;
+                for (size_t at = 0; at < 24000; at += 480) limit.process(out.data() + 2 * at, 480, 2);
+                if (limit.idle()) CHECK(std::memcmp(out.data(), tone.data(), tone.size() * sizeof(float)) == 0);
+                double sum = 0;
+                for (size_t i = 12000; i < 24000; ++i) sum += double(out[2 * i]) * double(out[2 * i]);
+                CHECK(out[2 * 23999 + 1] == 0.0f);
+                return std::sqrt(sum / 12000) / (0.5 / std::sqrt(2.0));
+            };
+            CHECK(std::fabs(level(1000) - 1) < 0.01);
+            CHECK(device >= 40000 || (level(device * 0.35) > 0.9 && level(device * 0.65) < 0.025));
+        }
+        AudioBandLimit limit;
+        limit.set(48000, 16000);
+        std::vector<int16_t> square(960);
+        for (size_t i = 0; i < square.size(); ++i) square[i] = i / 48 % 2 ? int16_t(-32768) : int16_t(32767);
+        limit.process(square.data(), square.size(), 1);  // (it swings past the range at each edge: kept within it)
+        CHECK(*std::max_element(square.begin(), square.end()) == 32767 && *std::min_element(square.begin(), square.end()) == -32768);
+        CHECK(square[460] > 20000 || square[460] < -20000);
+    }
+    // The same through the output itself, into a file (SDL's disk driver: no device needed).
+    {
+        const auto heard = [&](double hz, unsigned device_rate) {
+            const std::filesystem::path file =
+                std::filesystem::temp_directory_path() / ("qilin-sound-test-" + std::to_string(SDL_GetPerformanceCounter()) + ".raw");
+            SDL_SetHint(SDL_HINT_AUDIO_DRIVER, "disk");
+            SDL_SetHint(SDL_HINT_AUDIO_DISK_OUTPUT_FILE, file.string().c_str());
+            AudioBandLimit::pretend_device_rate = device_rate;
+            {
+                AudioOut output;
+                CHECK(output.start(48000, 2));
+                std::vector<float> tone(960);
+                size_t sent = 0;
+                for (const Uint64 from = SDL_GetTicks(); SDL_GetTicks() - from < 400; SDL_Delay(5))
+                    for (; sent < (SDL_GetTicks() - from) * 48 + 480; sent += 480) {
+                        for (size_t i = 0; i < 480; ++i)
+                            tone[2 * i] = tone[2 * i + 1] = float(0.5 * std::sin(2 * std::numbers::pi * hz * double(sent + i) / 48000));
+                        output.push(tone.data(), 480);
+                    }
+            }
+            AudioBandLimit::pretend_device_rate = 0;
+            SDL_SetHint(SDL_HINT_AUDIO_DRIVER, "dummy");
+            std::vector<float> played;
+            {
+                std::ifstream in(file, std::ios::binary);
+                for (float x; in.read(reinterpret_cast<char*>(&x), sizeof x);) played.push_back(x);
+            }
+            std::error_code ec;
+            std::filesystem::remove(file, ec);
+            CHECK(played.size() > 9600);
+            double sum = 0;
+            for (const float x : played) sum += double(x) * double(x);
+            return std::sqrt(sum / double(std::max<size_t>(played.size(), 1)));
+        };
+        CHECK(heard(12000, 0) > 0.15);      // (0.35, less the silence it starts with)
+        CHECK(heard(1000, 16000) > 0.15);
+        CHECK(heard(12000, 16000) < 0.02);
     }
     CHECK(!SDL_WasInit(SDL_INIT_AUDIO)); // balanced subsystem ownership
     return failures ? 1 : 0;
