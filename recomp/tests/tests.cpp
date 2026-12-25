@@ -2221,8 +2221,8 @@ int main(int argc, char** argv) {
             CHECK(!game::kRuntimePinned.empty());
             CHECK(i.code == 3 && !i.ok && i.id == "MS-083" && i.title == "Grabbed by the Ghoulies (Europe)" && i.build == "Europe" && !i.checked);
             CHECK(i.message.starts_with("This is Grabbed by the Ghoulies (Europe), MS-083 version 0: a release this port knows by its certificate (SHA-256 " +
-                                        sha256_hex(europe) + ", timestamp 1066154049 (built 14 October 2003), title ID 4D530053, regions 4 (Europe)), "
-                                        "but has only been checked against the USA release. It can't be built yet"));
+                                        sha256_hex(europe) + ", timestamp 1066154049 (built 14 October 2003), title ID 4D530053, regions 4 (Europe)); "
+                                        "it officially supports the USA release. It can't be built yet"));
             CHECK(i.message.ends_with("This download is for Grabbed by the Ghoulies (USA), MS-083 (built 24 September 2003)."));
             i = id_xbe(with(kGhoulies.title_id, 1083196800u, 2), "");
             CHECK(i.code == 3 && i.build == "Japan" && i.title == "Grabbed by the Ghoulies (Japan)" && i.message.contains("regions 2 (Japan)"));

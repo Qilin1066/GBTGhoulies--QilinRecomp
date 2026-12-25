@@ -257,6 +257,17 @@ public final class GameActivity extends SDLActivity {
             getSystemService(AudioManager.class).removeOnModeChangedListener(calls);
             getSystemService(PowerManager.class).removeThermalStatusListener(heat);
         }
+        // SDL gives the game a second to end, and then its process is ended below: a save or the settings still being
+        // written were cut off.
+        Thread game = mSDLThread;
+        if (game != null && game.isAlive()) {
+            nativeSendQuit();
+            try {
+                game.join(5000);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
         super.onDestroy();
         Report.playing(this).delete();
         if (isFinishing()) android.os.Process.killProcess(android.os.Process.myPid());

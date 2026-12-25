@@ -261,8 +261,8 @@ Identity identify_xbe(std::span<const uint8_t> bytes, std::string_view missing_f
         const bool buildable = game::kRuntimePinned.empty();
         i.code = buildable ? 0 : 3;
         i.ok = buildable;
-        const std::string what = std::format("{} {}, {} version {}: a release this port knows by its certificate ({}), but has only been "
-                                             "checked against {}.",
+        const std::string what = std::format("{} {}, {} version {}: a release this port knows by its certificate ({}); it officially "
+                                             "supports {}.",
                                              this_is(kind), release.title, i.id, i.version, facts, pinned_releases(releases));
         if (!buildable) {
             i.message = what + " It can't be built yet: the game still needs some things this port knows only at the USA release's "
@@ -278,7 +278,7 @@ Identity identify_xbe(std::span<const uint8_t> bytes, std::string_view missing_f
                                     what, missing_folder);
             return i;
         }
-        i.message = what + " It is built unchecked: anything this port can't find in it stops the build with a message. Please report "
+        i.message = what + " It isn't officially supported: anything this port can't find in it stops the build with a message. Please report "
                            "how it goes, with its SHA-256.";
         return i;
     }

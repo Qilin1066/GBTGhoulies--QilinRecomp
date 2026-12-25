@@ -158,13 +158,13 @@ std::expected<FoundBuild, std::string> find_build_facts(const Xbe& xbe, std::spa
     const std::string title(selected.build ? selected.build->title : game::kTitle);
     if (!problems.empty()) {
         std::string why = pinned ? std::format("{}: the recorded facts don't hold for the pinned build:", title)
-                                 : std::format("{} is a build this port hasn't pinned (unchecked); not found in it:", title);
+                                 : std::format("{} is a build this port has no complete description of; not found in it:", title);
         for (const std::string& p : problems) why += "\n  " + p;
         return std::unexpected(why);
     }
     if (!pinned) {
         std::string why = std::format(
-            "{} is a build this port hasn't pinned (unchecked). Found by shape: {} XDK symbols, all {} anchors; .text's regions",
+            "{} is a build this port has no complete description of. Found by shape: {} XDK symbols, all {} anchors; .text's regions",
             title, found.symbols.size(), game::kAnchors.size());
         for (const TextRegion& r : found.text_regions) why += std::format(" {} {:08X}-{:08X}", r.name, r.lo, r.hi);
         why += ".\n  The runtime still has only the pinned build's addresses for these, so it can't run this build yet:";
