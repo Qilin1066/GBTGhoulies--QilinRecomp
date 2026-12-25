@@ -707,6 +707,7 @@ if(Python3_Interpreter_FOUND)
     add_test(NAME qilin_hooks_check COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/hooks_check.py)
     add_test(NAME qilin_shell_syntax_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/shell_syntax_test.py)
     set_tests_properties(qilin_shell_syntax_test PROPERTIES SKIP_RETURN_CODE 77)
+    add_test(NAME qilin_shader_build_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/shader_build_test.py)
     # The mod makers' script, on made-up files.
     add_test(NAME qilin_mod_files_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/mod_files_test.py)
     # The Android app without Gradle: its texts, resources, manifest and Java, where there is an Android SDK and a JDK.
