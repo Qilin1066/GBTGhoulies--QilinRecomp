@@ -21,6 +21,23 @@
             "xbe"
           ]
         }
+      ],
+      "dumps": [
+        {
+          "name": "Grabbed by the Ghoulies (USA)",
+          "size": 7825162240,
+          "crc32": "57da0dd6"
+        },
+        {
+          "name": "Grabbed by the Ghoulies (Europe, Australia)",
+          "size": 7825162240,
+          "crc32": "fd7de754"
+        },
+        {
+          "name": "Grabbed by the Ghoulies (Japan, Asia)",
+          "size": 7825162240,
+          "crc32": "bcdbf0a0"
+        }
       ]
     },
     {
