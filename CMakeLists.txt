@@ -498,7 +498,7 @@ add_library(qilin_host STATIC recomp/runtime/host/host.cpp recomp/runtime/host/r
                               recomp/runtime/host/call_guest.cpp recomp/runtime/host/d3d.cpp
                               recomp/runtime/host/dsound.cpp recomp/runtime/host/sound_log.cpp recomp/runtime/host/guest_ram.cpp recomp/runtime/host/crash.cpp recomp/runtime/host/kept_report.cpp recomp/runtime/host/aspect.cpp recomp/runtime/host/texture_packs.cpp recomp/runtime/host/sharp_textures.cpp
                               recomp/runtime/host/profiler.cpp recomp/runtime/host/precise_wait.cpp
-                              recomp/runtime/host/start_up.cpp recomp/runtime/host/threads.cpp recomp/runtime/host/trouble.cpp
+                              recomp/runtime/host/start_up.cpp recomp/runtime/host/session_end.cpp recomp/runtime/host/threads.cpp recomp/runtime/host/trouble.cpp
                               recomp/runtime/host/ready_pipelines.cpp
                               recomp/runtime/host/log_thread.cpp)
 target_compile_definitions(qilin_host PRIVATE QILIN_VERSION="${PROJECT_VERSION}")
@@ -537,6 +537,11 @@ foreach(ending order files exit terminate abort crash stop stuck)
     set_tests_properties(qilin_log_thread_${ending}_test PROPERTIES TIMEOUT 20)
 endforeach()
 # When a crash's or a freeze's report is left for the next start, and when not.
+add_executable(qilin_session_end_test recomp/runtime/host/session_end_test.cpp recomp/runtime/host/session_end.cpp)
+target_include_directories(qilin_session_end_test PRIVATE recomp/runtime/host)
+target_link_libraries(qilin_session_end_test PRIVATE qilin_warnings Threads::Threads)
+add_test(NAME qilin_session_end_test COMMAND qilin_session_end_test)
+set_tests_properties(qilin_session_end_test PROPERTIES TIMEOUT 20)
 add_executable(qilin_kept_report_test recomp/runtime/host/kept_report_test.cpp recomp/runtime/host/crash.cpp recomp/runtime/host/kept_report.cpp)
 target_include_directories(qilin_kept_report_test PRIVATE recomp/runtime recomp/runtime/platform)
 target_compile_definitions(qilin_kept_report_test PRIVATE QILIN_VERSION="${PROJECT_VERSION}")

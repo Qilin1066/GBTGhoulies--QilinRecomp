@@ -2305,6 +2305,9 @@ void Menu::display_page() {
             if (pick("Graphics card", &s_.graphics_card, choices, s_.graphics_card + " " + T("(can't be used now)"))) changed();
             if (renderer_.config().gpu >= 0) remark("The option --gpu chooses the graphics card in this run, not this setting.");
             else if (s_.graphics_card != renderer_.config().card) remark("The graphics card changes at the game's next start.");
+            else if (gfx::g_other_card)
+                remark(std::ranges::find(cards, s_.graphics_card) == cards.end() ? "The graphics card chosen isn't there or can't draw the game, so the best one draws it."
+                                                                                : "The graphics card chosen couldn't be started, so another one draws the game. Its driver may need an update.");
         }
     }
 }

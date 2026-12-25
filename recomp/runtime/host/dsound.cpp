@@ -44,6 +44,7 @@
 #include "clock.hpp"
 #include "host.hpp"
 #include "sched.hpp"
+#include "short_memory.hpp"
 #include "sound_log.hpp"
 #include "spoken_text.hpp"
 #include "strf.hpp"
@@ -859,7 +860,7 @@ void direct_sound_create(rt::Context& c) {
         // With virtual time the mix is brought up to the clock only from the
         // game's own threads (pump_audio, the calls), so completions come at
         // the same points every run.
-        if (!host::clock::is_virtual()) d.mixer = std::thread(mixer_thread);
+        if (!host::clock::is_virtual()) d.mixer = needed_thread(mixer_thread);
         if (!d.log_path.empty()) {
             d.log = std::make_unique<SoundLog>(d.log_path);
             if (!d.log->ok()) std::fprintf(stderr, "qilin: %s: cannot open the sound log\n", d.log_path.c_str()), d.log.reset();

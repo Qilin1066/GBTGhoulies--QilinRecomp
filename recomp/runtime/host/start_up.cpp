@@ -40,6 +40,7 @@
 #include "path.hpp"
 #include "saves.hpp"
 #include "sched.hpp"
+#include "session_end.hpp"
 #include "strf.hpp"
 #include "trouble.hpp"
 
@@ -370,12 +371,18 @@ bool bring_running_game_forward() {
 // Ctrl+C, the console window closed: the game ends as with its own window's
 // close button, the settings and saves written and the controller's motors at
 // rest. Both ended the process where it stood.
-static BOOL WINAPI on_console_event(DWORD event) {
+static void ask_to_quit() {
     SDL_Event quit{};
     quit.type = SDL_EVENT_QUIT;
     SDL_PushEvent(&quit);
-    // As this returns Windows ends the process, but for the two keys: the game has the 5 s the system gives.
-    if (event != CTRL_C_EVENT && event != CTRL_BREAK_EVENT) Sleep(4800);
+}
+constexpr std::chrono::milliseconds kLastSeconds{4800};  // of the 5 s the system gives
+static BOOL WINAPI on_console_event(DWORD event) {
+    const bool key = event == CTRL_C_EVENT || event == CTRL_BREAK_EVENT;
+    if (!key) session_ends();
+    ask_to_quit();
+    // As this returns Windows ends the process, but for the two keys.
+    if (!key) Sleep(DWORD(kLastSeconds.count()));
     return TRUE;
 }
 #endif
@@ -384,6 +391,7 @@ void come_forward_when_asked() {
     close_with_the_terminal();
 #if defined(_WIN32)
     SetConsoleCtrlHandler(on_console_event, TRUE);
+    watch_session_end(ask_to_quit, kLastSeconds);
 #endif
     raise_when_asked([] {
         // (On the main thread, as it next looks at its events.)
@@ -539,14 +547,19 @@ void look_after_saves(const fs::path& data, const platform::Settings& settings, 
     if (saves::list(files).empty()) return;
     // Read here, before the game can change them; written on a thread, as the
     // folder can be a network's or a cloud's, slow to answer.
-    std::thread([folder, taken = std::move(files)] {
+    const auto write = [folder, taken = std::move(files)] {
         std::string error;
         fs::path made;
         if (!saves::back_up(folder, taken, saves::kKeepBackups, &made, &error))
             std::fprintf(stderr, "qilin_run: no backup of the saves: %s\n", log_text(error).c_str());
         else if (!made.empty())
             std::printf("qilin_run: the saves are backed up in %s\n", log_path(made).c_str());
-    }).detach();
+    };
+    try {
+        std::thread(write).detach();
+    } catch (const std::system_error&) {  // no thread to be had: here, then
+        write();
+    }
 }
 
 void check_data_folder(const fs::path& data, bool box) {

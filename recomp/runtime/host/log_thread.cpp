@@ -26,6 +26,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <future>
+#include <memory>
+#include <system_error>
 #include <thread>
 
 #include "fatal.hpp"
@@ -395,14 +398,32 @@ bool start_log_thread() {
     const char* const wanted = std::getenv("QILIN_LOG_THREAD");
     if ((wanted && std::strcmp(wanted, "0") == 0) || g_pipe_count) return false;
     if (const char* const slow = std::getenv("QILIN_SLOW_LOG")) g_slow_ms = std::clamp(std::atoi(slow), 0, 1000);
+    // The thread first, waiting for the word: with the pipes made and none to
+    // be had, nobody would empty them. Without it each line is written where it's said.
+    auto word = std::make_shared<std::promise<bool>>();
+    try {
+        std::thread([made = word->get_future().share()] {
+            if (made.get()) run();
+        }).detach();
+    } catch (const std::system_error&) {
+        return false;
+    }
 #if defined(_WIN32)
     bool kept = false;
-    if (!make_pipes(kept)) return false;
-    if (kept) std::thread(send_on).detach();
+    const bool made = make_pipes(kept);
 #else
-    if (!make_pipes()) return false;
+    const bool made = make_pipes();
 #endif
-    std::thread(run).detach();
+    word->set_value(made);
+    if (!made) return false;
+#if defined(_WIN32)
+    if (kept) try {
+        std::thread(send_on).detach();
+    } catch (const std::system_error&) {  // (then none are kept together)
+        std::setvbuf(stdout, nullptr, _IONBF, 0);
+        std::setvbuf(stderr, nullptr, _IONBF, 0);
+    }
+#endif
     g_state.store(State::On);
     g_finish_log = finish;
     std::atexit([] { qilin::finish_log(); });

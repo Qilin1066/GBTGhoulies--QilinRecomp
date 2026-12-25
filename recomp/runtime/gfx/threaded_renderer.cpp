@@ -38,6 +38,7 @@
 #include <cstring>
 #include <deque>
 #include <mutex>
+#include <system_error>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -191,10 +192,20 @@ public:
         resync();
         stats_ = std::getenv("QILIN_DRAW_STATS") != nullptr;
         cur_ = std::make_unique<Batch>();
-        worker_ = std::thread([this] { work(); });
+    }
+    // Its thread. False, and `inner` given back, where the system has none to give.
+    bool start(std::unique_ptr<Renderer>& inner) {
+        try {
+            worker_ = std::thread([this] { work(); });
+        } catch (const std::system_error&) {
+            inner = std::move(r_);
+            return false;
+        }
         g_render_thread = reinterpret_cast<void*>(worker_.native_handle());
+        return true;
     }
     ~ThreadedRenderer() override {
+        if (!worker_.joinable()) return;
         submit();
         {
             std::lock_guard<std::mutex> hold(m_);
@@ -990,7 +1001,10 @@ void* render_thread_handle() { return g_render_thread.load(); }
 
 std::unique_ptr<Renderer> make_threaded(std::unique_ptr<Renderer> inner) {
     if (!inner) return inner;
-    return std::make_unique<ThreadedRenderer>(std::move(inner));
+    auto threaded = std::make_unique<ThreadedRenderer>(std::move(inner));
+    if (threaded->start(inner)) return threaded;
+    std::fprintf(stderr, "qilin: no thread to be had for the drawing: the game's own does it\n");
+    return inner;
 }
 
 }  // namespace qilin::gfx

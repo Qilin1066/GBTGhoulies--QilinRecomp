@@ -24,7 +24,7 @@ An unchecked release is recognised by its certificate (title ID and game regions
 
 **Saves:** the game's saves are kept by the certificate's title ID (`partition1/UDATA/4d530053/` in the data folder), so a release with the same title ID uses the same save folder as the USA one. Whether it accepts the USA release's saves depends on its certificate's signature key, which the game signs its saves with: save transfer between releases is untested. A release with another key would take the USA saves for damaged ones, so back the folder up before trying one.
 
-**What to choose:** select your Xbox disc image (`.iso` or `.xiso`), its extracted folder, or the `default.xbe` in that folder. The folder contains `default.xbe` and the `bundles`, `demand` and `xwavebank` folders. Images are extracted once on your computer or device.
+**What to choose:** select your Xbox disc image (`.iso` or `.xiso`), its extracted folder, or the `default.xbe` in that folder. The folder contains `default.xbe` and the `bundles`, `demand` and `xwavebank` folders. An image split into several files (`NAME.1.iso`, `NAME.2.iso` and so on, side by side) is read too on a computer: choose the first one. Images are extracted once on your computer or device.
 
 **Make one from your own console:** dump your own disc (this repository has no dumping guide); [`docs/platforms.md`](docs/platforms.md#what-the-player-gives-it) says what the downloads take.
 
@@ -278,4 +278,4 @@ The game itself is Microsoft's and Rare's and is not covered by anything here: y
 - **The kernel and XDK libraries are replaced natively**, not recompiled: D3D8, DSOUND, XPP, WMADEC and Bink. The C runtime, XAPI, XACT and XGraphics are lifted with the game, for exact behaviour, over a native kernel.
 - **Ground truth is xemu** running the original game.
 
-See [`docs/`](docs/) for the roadmap and the analysis notes.
+See [`docs/`](docs/) for the roadmap and the analysis notes. Before changing anything, read [docs/shared-lessons.md](docs/shared-lessons.md): how faults are found, how improvements are judged, and what each fault taught, for all 18 sister ports.

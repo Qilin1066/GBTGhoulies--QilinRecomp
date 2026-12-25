@@ -34,7 +34,11 @@ size_t describe_fault(char*, size_t, uintptr_t) { return 0; }
 #if !defined(_WIN32)
 uintptr_t fault_pc(const void*) { return 0; }
 #endif
-std::string_view trouble_report() { return "the events\n"; }
+bool g_slowly = false;
+std::string_view trouble_report() {
+    if (g_slowly) std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    return "the events\n";
+}
 std::string log_text(std::string text) { return text; }
 }  // namespace qilin::host
 
@@ -74,6 +78,18 @@ int child(std::string_view way, const fs::path& file) {
         void (*volatile nowhere)() = nullptr;
         nowhere();
     }
+    if (way == "crash on two threads") {  // the second mustn't end the process before the first's report is whole
+        qilin::host::g_slowly = true;
+        const auto fall = [] {
+            qilin::host::guard_thread_stack();
+            void (*volatile nowhere)() = nullptr;
+            nowhere();
+        };
+        std::thread first(fall);
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        std::thread second(fall);
+        first.join(), second.join();
+    }
     std::_Exit(0);  // as if ended by force
 }
 }  // namespace
@@ -86,7 +102,7 @@ int main(int argc, char** argv) {
     fs::create_directories(folder);
     int failures = 0;
     const struct { const char* way; const char* left; } ends[] = {
-        {"by force", nullptr}, {"crash", "qilin: crashed: "}, {"exception", "nobody caught: the test's"}, {"abort", "gave up (abort)"},
+        {"by force", nullptr}, {"crash", "qilin: crashed: "}, {"crash on two threads", "the events"}, {"exception", "nobody caught: the test's"}, {"abort", "gave up (abort)"},
 #if defined(_MSC_VER)
         {"bad argument", "invalid argument to the C library"},
 #endif

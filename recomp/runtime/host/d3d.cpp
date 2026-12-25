@@ -72,6 +72,7 @@
 #include "screen_place.hpp"
 #include "profiler.hpp"
 #include "sched.hpp"
+#include "session_end.hpp"
 #include "spoken_text.hpp"
 #include "window.hpp"
 #include "input.hpp"
@@ -2324,7 +2325,8 @@ void pump_window(Device& d) {
         }
         // Progress the disk still doesn't take would be lost: said, once,
         // and the window stays. Asked for again, it closes.
-        if (!g_stop_asked && d.menu && host::save_waits_for_disk() && !std::exchange(told, true)) {
+        // (Not as the session ends: nobody is there to read it, and the system ends the process.)
+        if (!g_stop_asked && !host::session_ending() && d.menu && host::save_waits_for_disk() && !std::exchange(told, true)) {
             asked.reset();
             w->stay_open();
             d.menu->stay_open();

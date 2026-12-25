@@ -1731,9 +1731,9 @@ void init_main(rt::Context& c, uint32_t kthread, GuestCall call) {
         rt::g_preempt.store(true);  // every preemption point counts (preempt())
         std::lock_guard lk(st_.mu);
         update_due();
-        if (self_playing()) std::thread(watch_play).detach();
+        if (self_playing()) needed_thread(watch_play).detach();
     } else {
-        std::thread(clock_thread).detach();
+        needed_thread(clock_thread).detach();
     }
 }
 

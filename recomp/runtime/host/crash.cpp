@@ -26,6 +26,7 @@
 #include <new>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 
 #include "build_line.hpp"
@@ -90,12 +91,35 @@ void begin_report() {
     [[maybe_unused]] const ssize_t end = write(2, "\n", g_build_line_size ? 1 : 0);
 #endif
 }
+// One report at a time: a second thread falling over the same bad data mixed
+// its lines with the first's, or ended the process halfway through it. True
+// for the first. Another thread waits here for the first to end the process
+// (ten seconds at most: the first may want what this one holds); a fall within
+// the report, on its own thread, isn't told again. (From a signal handler.)
+#if defined(_WIN32)
+using ThreadId = DWORD;
+ThreadId this_thread() { return GetCurrentThreadId(); }
+void pause_100ms() { Sleep(100); }
+#else
+using ThreadId = pthread_t;
+ThreadId this_thread() { return pthread_self(); }
+void pause_100ms() { usleep(100 * 1000); }
+#endif
+std::atomic<ThreadId> g_reporting{ThreadId{}};
+bool report_begins() {
+    ThreadId first{};
+    if (g_reporting.compare_exchange_strong(first, this_thread())) return true;
+    if (first == this_thread()) return false;
+    for (int k = 0; k < 100; ++k) pause_100ms();
+    return false;
+}
+
 std::atomic<bool> g_told{false};  // the report is out: std::abort after it adds none
 
 // An abort nobody has reported: a library's own check (the C library's of its
 // memory, a driver's), or one of ours after its line. (From a signal handler.)
 void gave_up(std::string_view line = "qilin: crashed: the program or a library in it gave up (abort)\n") {
-    if (g_leaving.load() >= 0 || g_told.exchange(true)) return;
+    if (g_leaving.load() >= 0 || !report_begins() || g_told.exchange(true)) return;
     begin_report();
     say(line);
     say(trouble_report());
@@ -112,7 +136,6 @@ void gave_up(std::string_view line = "qilin: crashed: the program or a library i
 // here (a filter that returned without it ended the program before
 // std::terminate was reached).
 LPTOP_LEVEL_EXCEPTION_FILTER g_runtime_filter = nullptr;
-std::atomic<bool> g_crashed{false};
 
 // The calls that led to a crash, innermost first: each as the module and the
 // offset in it, and the game's function where it is one (the lifted code
@@ -161,9 +184,7 @@ LONG WINAPI crashed(EXCEPTION_POINTERS* e) {
     const bool cpp_exception = code == 0xE06D7363 || (code & 0x20FFFFFF) == 0x20474343;
     // Read first: what the calls below find may take a while.
     const int leaving = g_leaving.load();
-    // A second thread falling as the game closes leaves the first its report.
-    if (!cpp_exception && leaving >= 0 && g_crashed.load()) Sleep(2000);
-    if (!cpp_exception && !g_crashed.exchange(true)) {
+    if (!cpp_exception && report_begins()) {
         qilin::finish_log(true);  // what was said before this comes before it
         // Where, as the module and the offset in it (what a debugger or the
         // build's PDB turns into a function), and for an access violation the
@@ -215,10 +236,16 @@ LONG WINAPI crashed(EXCEPTION_POINTERS* e) {
 }
 #else
 // Only what a signal handler may call: the line is put together by hand and
-// written with write(). The handler is taken off as it's entered
-// (SA_RESETHAND), so returning runs the instruction again and the system
-// ends the program as it would have (with its core dump or crash report).
+// written with write(). The signal's own handling is put back before
+// returning, which runs the instruction again, and the system ends the program
+// as it would have (with its core dump or crash report). Not SA_RESETHAND: a
+// second thread falling meanwhile has to come here and wait.
 void crashed(int sig, siginfo_t* info, void* context) {
+    if (!report_begins()) {
+        if (const int leaving = g_leaving.load(); leaving >= 0) end_process(leaving);
+        signal(sig, SIG_DFL);
+        return;
+    }
     qilin::finish_log(true);  // what was said before this comes before it
     begin_report();
     char line[160];
@@ -278,8 +305,9 @@ void aborted(int) {
 // An exception nobody caught (a std::filesystem error, no memory): what it
 // says, before the program ends as it would have.
 [[noreturn]] void terminated() {
+    const bool first = report_begins();
     qilin::finish_log();
-    begin_report();
+    if (first) begin_report();
     std::string what = "std::terminate was called";
     if (const std::exception_ptr e = std::current_exception()) {
         try {
@@ -293,10 +321,9 @@ void aborted(int) {
             what = "stopped by an exception nobody caught";
         }
     }
-    say("qilin: " + what + "\n");
-    say(trouble_report());
+    if (first) say("qilin: " + what + "\n"), say(trouble_report());
     g_told = true;
-    if (g_leaving.load() < 0) qilin::keep_stop(what.data(), what.size());
+    if (first && g_leaving.load() < 0) qilin::keep_stop(what.data(), what.size());
     std::fflush(nullptr);
     settle_file_work();  // a save the game was writing keeps its history's copy
     if (const int leaving = g_leaving.load(); leaving >= 0) {
@@ -375,13 +402,14 @@ void begin_leaving(int exit_code, bool watch) {
     // The GPU's last work, the pipelines still compiling and the driver's
     // tear-down take a second or so; a driver stuck in them left the game's
     // window on the screen, not responding, until the task manager.
-    std::thread([exit_code] {
+    try { std::thread([exit_code] {
         std::this_thread::sleep_for(std::chrono::seconds(30));
         std::fprintf(stderr, "qilin: the graphics driver hadn't let the game go after 30 s\n%s", kClosing);
         std::fflush(stderr);
         std::fflush(stdout);
         end_process(exit_code);
-    }).detach();
+    }).detach(); } catch (const std::system_error&) {  // no thread to be had: unwatched
+    }
 }
 
 void announce_build(const char* title) {
@@ -423,7 +451,7 @@ void report_crashes() {
     action.sa_sigaction = crashed;
     // On the thread's alternate stack (guard_thread_stack): a stack overflow
     // faults with no room left on the thread's own stack to run the handler.
-    action.sa_flags = SA_SIGINFO | SA_RESETHAND | SA_ONSTACK;
+    action.sa_flags = SA_SIGINFO | SA_ONSTACK;
     sigemptyset(&action.sa_mask);
     for (const int sig : {SIGSEGV, SIGBUS, SIGILL, SIGFPE}) sigaction(sig, &action, nullptr);
 #if defined(__APPLE__) || defined(__aarch64__)

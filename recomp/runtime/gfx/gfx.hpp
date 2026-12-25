@@ -86,6 +86,8 @@ inline std::atomic<uint64_t> g_short_bytes{0};
 // What the renderer goes on without for want of memory alone, from then until
 // the host has it tried again (try_again.hpp); what the card can't do isn't in it.
 inline std::atomic<uint32_t> g_left_out{0};
+// The card asked for (Config::card) isn't the one that draws, for the whole run: the menu says so beside the choice.
+inline std::atomic<bool> g_other_card{false};
 // The computer's own memory refused something: the host lets go of what it only keeps.
 inline std::atomic<bool> g_short_main{false};
 // The log's line of the graphics devices with their drivers, and which one draws, for a crash's report.

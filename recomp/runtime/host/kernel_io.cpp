@@ -295,7 +295,7 @@ void know_disc(const fs::path& root) {
     g_disc_known.store(nullptr);
     const uint32_t registered = ++g_disc_registered;
     if (root.empty() || disc_image::covers(root) || !disc_ahead()) return;
-    std::thread([root, registered] {
+    try { std::thread([root, registered] {
         name_thread("disc's names");
         auto disc = std::make_unique<DiscKnown>();
         disc->root = plain(root);
@@ -325,7 +325,8 @@ void know_disc(const fs::path& root) {
         const DiscKnown* const there = disc.release();
         g_disc_known.store(there, std::memory_order_release);
         there->bytes.store(tree_bytes(root, kDiscSector, false), std::memory_order_relaxed);
-    }).detach();
+    }).detach(); } catch (const std::system_error&) {  // no thread to be had: each name is asked for, the slow way
+    }
 }
 
 // The host path for one component under `dir`: the exact name if it exists,
@@ -3373,7 +3374,7 @@ bool game_reading() {
 // name. No more than `limit` bytes: on a computer with little memory more
 // would only push out what was read first, and the other programs'.
 void warm_disc(fs::path disc, fs::path order, uint64_t limit) {
-    std::thread([disc = std::move(disc), order = std::move(order), limit] {
+    try { std::thread([disc = std::move(disc), order = std::move(order), limit] {
         name_thread("disc warm-up");
         background_thread();
         const auto t0 = std::chrono::steady_clock::now();
@@ -3468,7 +3469,8 @@ void warm_disc(fs::path disc, fs::path order, uint64_t limit) {
         }
         std::fprintf(stderr, "qilin: %zu of the disc's %zu files (%.0f MB) read into the system's memory in %.1f s\n", count, ranked.size(), double(total) / 1e6,
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
-    }).detach();
+    }).detach(); } catch (const std::system_error&) {  // no thread to be had: the game waits for the disk, as it did
+    }
 }
 
 uint64_t take_file_read_ns() { return g_io_ns.exchange(0); }

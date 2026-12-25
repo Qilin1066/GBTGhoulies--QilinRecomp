@@ -1990,6 +1990,7 @@ bool VulkanRenderer::create_device() {
     VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
     f13.dynamicRendering = VK_TRUE;
     f13.synchronization2 = VK_TRUE;
+    f13.shaderTerminateInvocation = VK_TRUE;  // (what `discard` is in SMAA's shaders; every 1.3 device has it, but it has to be asked for)
     std::vector<const char*> extensions;
     if (surface_) extensions.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
     // What the renderer does better with, where the device has both the
@@ -2329,6 +2330,7 @@ bool VulkanRenderer::init(const Config& config, std::string* error) {
         std::fprintf(stderr, "qilin: the graphics card chosen in the settings, %s, isn't there or can't draw the game: %s draws it\n",
                      config_.card.c_str(), device_name_.c_str());
         g_refused |= kRefusedChosen;
+        g_other_card = true;
     }
     create_draw_objects();
     // A render scale whose frame the device's images can't hold (8x of
@@ -3144,9 +3146,12 @@ bool VulkanRenderer::write_pipeline_cache() {
 void VulkanRenderer::start_saver() {
     if (!pipeline_cache_ || config_.pipeline_cache.empty() || saver_.worker.joinable()) return;
     saver_.stop = false;
-    saver_.worker = std::thread([this, read = std::exchange(saver_.read, {})]() mutable {
+    const auto know_file = [this] {
+        const std::string read = std::exchange(saver_.read, {});
         if (!read.empty()) cache_written_ = std::hash<std::string_view>{}(read);
-        read = {};
+    };
+    try { saver_.worker = std::thread([this, know_file] {
+        know_file();
         std::unique_lock<std::mutex> hold(saver_.lock);
         for (;;) {
             saver_.wake.wait(hold, [&] { return saver_.stop || saver_.wanted || saver_.recipes; });
@@ -3157,7 +3162,9 @@ void VulkanRenderer::start_saver() {
             if (cache && !write_pipeline_cache()) saver_.failed = true;
             hold.lock();
         }
-    });
+    }); } catch (const std::system_error&) {  // no thread to be had: saved by the thread that draws (flip)
+        know_file();
+    }
 }
 
 // Waits for a save under way; the caller saves what is left itself.
@@ -7114,7 +7121,13 @@ void VulkanRenderer::start_library() {
     const uint32_t threads = std::min(std::clamp(std::thread::hardware_concurrency() / 2, 1u, 4u), uint32_t(entries.size() / 16) + 1);
     library_.threads = library_.working = threads;
     const auto t0 = std::chrono::steady_clock::now();
-    for (uint32_t i = 0; i < threads; ++i) library_.workers.emplace_back([this, t0] { make_library(t0); });
+    try {
+        for (uint32_t i = 0; i < threads; ++i) library_.workers.emplace_back([this, t0] { make_library(t0); });
+    } catch (const std::system_error&) {  // no more threads to be had: those there are do it, or the draws
+        const std::lock_guard<std::mutex> hold(library_.lock);
+        const uint32_t missing = threads - uint32_t(library_.workers.size());
+        library_.threads -= missing, library_.working -= missing;
+    }
 }
 
 VkPipeline VulkanRenderer::make_from(const PipelineRecipe& e) const {
@@ -7152,7 +7165,12 @@ void VulkanRenderer::make_ahead(std::vector<PipelineRecipe> recipes) {
     const uint32_t most = std::min(std::clamp(std::thread::hardware_concurrency() / 4, 1u, 4u), uint32_t(ahead_.queue.size() / 16) + 1);
     while (ahead_.running < most) {
         ++ahead_.running;
-        ahead_.workers.emplace_back([this] { run_ahead(); });
+        try {
+            ahead_.workers.emplace_back([this] { run_ahead(); });
+        } catch (const std::system_error&) {  // no thread to be had: those there are come to it, or the draws make them
+            --ahead_.running;
+            break;
+        }
     }
 }
 

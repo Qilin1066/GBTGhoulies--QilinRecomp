@@ -63,6 +63,8 @@ New options that change how the game looks or plays are off, or neutral, until y
 - The settings file: edited by hand with the menu open it is taken up, notes behind values are read everywhere, and a folder for the save backups on a network drive or pasted with quotes works. On Windows, a file held open by another program for a moment as the game starts no longer means a whole run with the defaults.
 - "Save as profile" asks again after another page before it replaces one.
 - Changing a setting or moving the window no longer stops the picture for a moment on a slow disk.
+- Windows: signing out, shutting down or restarting with the game open ends it as its close button does, with the save it was writing and the settings kept, where it was cut off.
+- Windows: settings and other files marked read-only (copied from an archive or another computer) are written over again, where every change to them was lost.
 - Mac: saves and settings are on the drive itself, not still in its memory, when a power cut comes.
 
 #### Picture
@@ -121,6 +123,10 @@ New options that change how the game looks or plays are off, or neutral, until y
 - A disc image that is cut short is told as that.
 - Linux and macOS: crash reports and copies of the saves no longer carry your account's name, and closing the terminal's reader no longer ends the game. On Linux a speech server that doesn't answer no longer holds up closing.
 - With too little graphics or computer memory the game goes on where it ended before: large textures, vertices and pictures take slower ways, and effects, the render resolution and textures come back by themselves once there is room, also beside a large texture pack.
+- A computer so short of memory that it can't start another thread no longer ends the game: what the thread was for is done another way, or waited for.
+- Two parts of the game failing at the same moment no longer cut each other's crash report short.
+- The Display page says when the graphics card you chose isn't the one that draws, and why.
+- SMAA uses a feature of the graphics card that the game hadn't asked for; most drivers allowed it anyway.
 - A graphics driver that hangs ends the game after half a minute, with the reason, where the window stood still for ever.
 - After a start that showed no picture, the next one leaves other programs' overlays and recorders out (Steam's, OBS's, RivaTuner's and others can keep the window black). `QILIN_VULKAN_LAYERS=off` does so at every start, `on` never; the log names those it finds.
 - FSR 3 and frame generation stay off, with the reason, on a graphics card whose limits are too small for them.
@@ -1510,7 +1516,11 @@ Recompiler core foundations.
 ### Fixed
 - **CI:** use `macos-latest` (the `macos-14` image was retired).
 
-[Unreleased]: https://github.com/Qilin1066/GBTGhoulies--QilinRecomp/compare/v0.52.6...HEAD
+[Unreleased]: https://github.com/Qilin1066/GBTGhoulies--QilinRecomp/compare/v0.54.0...HEAD
+[0.54.0]: https://github.com/Qilin1066/GBTGhoulies--QilinRecomp/compare/v0.53.2...v0.54.0
+[0.53.2]: https://github.com/Qilin1066/GBTGhoulies--QilinRecomp/compare/v0.53.1...v0.53.2
+[0.53.1]: https://github.com/Qilin1066/GBTGhoulies--QilinRecomp/compare/v0.53.0...v0.53.1
+[0.53.0]: https://github.com/Qilin1066/GBTGhoulies--QilinRecomp/compare/v0.52.6...v0.53.0
 [0.52.6]: https://github.com/Qilin1066/GBTGhoulies--QilinRecomp/compare/v0.52.5...v0.52.6
 [0.52.3]: https://github.com/Qilin1066/GBTGhoulies--QilinRecomp/compare/v0.52.1...v0.52.3
 [0.52.2]: https://github.com/Qilin1066/GBTGhoulies--QilinRecomp/compare/v0.52.1...v0.52.2

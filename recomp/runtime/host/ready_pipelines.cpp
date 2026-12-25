@@ -12,6 +12,7 @@
 #include <iterator>
 #include <memory>
 #include <mutex>
+#include <system_error>
 #include <thread>
 #include <utility>
 
@@ -589,7 +590,11 @@ void start(Run run) {
     g.run = std::move(run);
     g.stop = false, g.all = false;
     g_waiting = true;
-    g.thread = std::thread(look_or_leave);
+    try {
+        g.thread = std::thread(look_or_leave);
+    } catch (const std::system_error&) {  // no thread to be had: each made as it is drawn with
+        g_waiting = false;
+    }
 }
 
 void note_program(std::span<const uint32_t> words) {

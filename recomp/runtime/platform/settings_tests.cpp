@@ -1235,6 +1235,17 @@ int main() {
             CHECK(load_settings(damaged_folder).volume == 5 && load_settings(damaged_folder).sharpness == 35);
             CHECK(fs::exists(damaged_folder / "ghoulies.ini.damaged"));
         }
+        {  // A read-only file (copied from an archive, say) is written over like any other.
+            const auto locked = base / "read-only.ini";
+            CHECK(atomic_write(locked, "before"));
+            fs::permissions(locked, fs::perms::owner_write | fs::perms::group_write | fs::perms::others_write, fs::perm_options::remove, ec);
+            CHECK(!ec && !atomic_create(locked, "not over it"));
+            CHECK((fs::status(locked, ec).permissions() & fs::perms::owner_write) == fs::perms::none);
+            CHECK(atomic_write(locked, "after"));
+            std::string now;
+            std::getline(std::ifstream(locked, std::ios::binary), now);
+            CHECK(now == "after");
+        }
         const auto missing_target = folder / "missing_target";
         const auto linked_folder = folder / "linked";
         fs::create_directories(linked_folder, ec);

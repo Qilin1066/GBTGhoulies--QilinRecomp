@@ -92,20 +92,32 @@ enum class WriteMode { Replace, Create };
 bool publish_windows(const std::filesystem::path& source, const std::filesystem::path& destination,
                      bool replace) {
     const DWORD flags = MOVEFILE_WRITE_THROUGH | (replace ? MOVEFILE_REPLACE_EXISTING : 0);
+    // A read-only file in the way (settings copied from an archive, a disc or
+    // another computer keep the attribute) is replaced as elsewhere, where a
+    // rename doesn't ask the file it replaces: here every write of it was
+    // refused for good. The attribute is put back if it can't be replaced after all.
+    DWORD cleared = 0;
+    const auto refused = [&](DWORD error) {
+        if (cleared) (void)SetFileAttributesW(destination.c_str(), cleared);
+        SetLastError(error);
+        return false;
+    };
     // Indexers and sync clients can briefly hold either file without delete sharing.
     for (int tries = 0;; ++tries) {
         if (MoveFileExW(source.c_str(), destination.c_str(), flags)) return true;
         const DWORD error = GetLastError();
         if (tries == 50 ||
             (error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION && error != ERROR_LOCK_VIOLATION))
-            return false;
+            return refused(error);
         const DWORD attributes = GetFileAttributesW(destination.c_str());
-        const bool can_retry = attributes == INVALID_FILE_ATTRIBUTES
-            ? GetLastError() == ERROR_FILE_NOT_FOUND
-            : replace && !(attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY));
-        if (!can_retry) {
-            SetLastError(error);
-            return false;
+        if (attributes == INVALID_FILE_ATTRIBUTES) {
+            if (GetLastError() != ERROR_FILE_NOT_FOUND) return refused(error);
+        } else if (!replace || (attributes & FILE_ATTRIBUTE_DIRECTORY)) {
+            return refused(error);
+        } else if (attributes & FILE_ATTRIBUTE_READONLY) {
+            if (cleared || !SetFileAttributesW(destination.c_str(), attributes & ~DWORD(FILE_ATTRIBUTE_READONLY))) return refused(error);
+            cleared = attributes;
+            continue;
         }
         Sleep(10);
     }
