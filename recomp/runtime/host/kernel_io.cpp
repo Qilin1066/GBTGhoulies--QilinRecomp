@@ -1659,15 +1659,17 @@ uint32_t create_file(const rt::Context& c, uint32_t phandle, uint32_t access, ui
             note_save_failure(*r->device, r->object, "keeping the save history's copy of", "the file is left unchanged");
             return remakes ? in_memory({}) : kAccessDenied;
         }
-        // A save marked read-only (copied from a disc or by some backups) could never be saved again.
-        if (remakes && exists && (object.permissions() & fs::perms::owner_write) == fs::perms::none) {
-            fs::permissions(r->host, fs::perms::owner_write, fs::perm_options::add, ec);
-            if (!ec) std::fprintf(stderr, "qilin: %s was marked read-only: it no longer is, so the game can save\n", r->object.c_str());
-        }
         had_content = exists && r->device->partition == 1 && host_size(r->host) > 0;
         // Open and truncate together. The guest handle's data rights remain
         // limited to its requested access even when the host creates the file.
         mode |= std::ios::out | std::ios::trunc;
+    }
+    // A save marked read-only (copied from a disc or by some backups) could never be saved again,
+    // neither made anew nor opened to write in place.
+    if ((truncate ? remakes : want_write && r->device->writable) && exists &&
+        (object.permissions() & fs::perms::owner_write) == fs::perms::none) {
+        fs::permissions(r->host, fs::perms::owner_write, fs::perm_options::add, ec);
+        if (!ec) std::fprintf(stderr, "qilin: %s was marked read-only: it no longer is, so the game can save\n", r->object.c_str());
     }
     std::unique_ptr<std::fstream> f;
     int why = 0;
