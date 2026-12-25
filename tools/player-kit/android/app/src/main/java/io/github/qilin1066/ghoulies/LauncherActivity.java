@@ -605,7 +605,7 @@ public final class LauncherActivity extends Activity {
         }
         if (DeviceBuild.ready(this)) {
             if (Saves.gameRuns(this)) {
-                backToGame(30);
+                backToGame(80);
                 return;
             }
             try {
@@ -633,7 +633,8 @@ public final class LauncherActivity extends Activity {
     }
 
     // The game that waits in the background comes to the front again. One that has just been left still
-    // has its process for a moment, in which SDL starts no other: that is waited for, three seconds at most.
+    // has its process for a moment, in which SDL starts no other
+    // (six seconds when its save is slow): that is waited for, eight seconds at most.
     private void backToGame(int tries) {
         if (tries == 0 || Report.playing(this).isFile()) startGame();
         else if (!Saves.gameRuns(this)) playOrBuild();

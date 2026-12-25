@@ -17,6 +17,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 - Android: a phone whose battery ends, or that restarts, just after the game was built no longer leaves half a game that counts as ready and ends as it starts. The app sees that it isn't whole and offers to build it.
 - Android: a build goes on by itself when Android ends one of its programs because memory is short: the program is started again up to two more times. After that the app says that memory ran out.
 - Windows: the game plays from a disc image very deep inside other folders (paths of more than 260 characters), and saves can be restored from a folder there. It looked in the wrong place.
+- Android: Play pressed right after leaving the game waits up to eight seconds for the last game to end. It waited three, and a game that took longer to finish saving could take the new one with it.
 
 ## [0.55.1] - 2026-12-25
 
