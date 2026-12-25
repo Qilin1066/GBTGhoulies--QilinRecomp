@@ -3151,6 +3151,7 @@ void VulkanRenderer::start_saver() {
         if (!read.empty()) cache_written_ = std::hash<std::string_view>{}(read);
     };
     try { saver_.worker = std::thread([this, know_file] {
+        if (config_.background_thread) config_.background_thread("pipelines' file");  // (megabytes hashed and written)
         know_file();
         std::unique_lock<std::mutex> hold(saver_.lock);
         for (;;) {
@@ -7175,7 +7176,7 @@ void VulkanRenderer::make_ahead(std::vector<PipelineRecipe> recipes) {
 }
 
 void VulkanRenderer::run_ahead() {
-    if (config_.background_thread) config_.background_thread();
+    if (config_.background_thread) config_.background_thread("pipelines ahead");
     {  // the player's own first
         std::unique_lock<std::mutex> hold(library_.lock);
         library_.done.wait(hold, [&] { return ahead_.stop || !library_.working; });

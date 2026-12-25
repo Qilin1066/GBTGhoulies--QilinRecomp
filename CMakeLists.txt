@@ -497,7 +497,7 @@ add_library(qilin_host STATIC recomp/runtime/host/host.cpp recomp/runtime/host/r
                               recomp/runtime/host/kernel_io.cpp recomp/runtime/host/xinput.cpp recomp/runtime/host/input_script.cpp recomp/runtime/host/device_script.cpp
                               recomp/runtime/host/call_guest.cpp recomp/runtime/host/d3d.cpp
                               recomp/runtime/host/dsound.cpp recomp/runtime/host/sound_log.cpp recomp/runtime/host/guest_ram.cpp recomp/runtime/host/crash.cpp recomp/runtime/host/kept_report.cpp recomp/runtime/host/aspect.cpp recomp/runtime/host/texture_packs.cpp recomp/runtime/host/sharp_textures.cpp
-                              recomp/runtime/host/profiler.cpp recomp/runtime/host/precise_wait.cpp
+                              recomp/runtime/host/profiler.cpp recomp/runtime/host/precise_wait.cpp recomp/runtime/host/fine_condition.cpp
                               recomp/runtime/host/start_up.cpp recomp/runtime/host/session_end.cpp recomp/runtime/host/threads.cpp recomp/runtime/host/trouble.cpp
                               recomp/runtime/host/ready_pipelines.cpp
                               recomp/runtime/host/log_thread.cpp)
@@ -558,6 +558,10 @@ target_include_directories(qilin_precise_wait_test PRIVATE recomp/runtime)
 target_link_libraries(qilin_precise_wait_test PRIVATE qilin_warnings)
 add_test(NAME qilin_precise_wait_test COMMAND qilin_precise_wait_test)
 set_tests_properties(qilin_precise_wait_test PROPERTIES TIMEOUT 10)
+add_executable(qilin_fine_condition_test recomp/runtime/host/fine_condition_test.cpp recomp/runtime/host/fine_condition.cpp)
+target_link_libraries(qilin_fine_condition_test PRIVATE qilin_warnings Threads::Threads)
+add_test(NAME qilin_fine_condition_test COMMAND qilin_fine_condition_test)
+set_tests_properties(qilin_fine_condition_test PROPERTIES TIMEOUT 20)
 add_executable(qilin_tsc_test recomp/runtime/host/tsc_test.cpp
                recomp/runtime/host/tsc.cpp recomp/runtime/host/clock.cpp)
 target_include_directories(qilin_tsc_test PRIVATE recomp/runtime)

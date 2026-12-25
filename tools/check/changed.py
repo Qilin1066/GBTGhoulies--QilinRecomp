@@ -46,6 +46,7 @@ TESTS = [
     (r"tools/(mod_files|tests/mod_files_test)\.py", ["qilin_mod_files_test"]),
     (r"recomp/runtime/host/trouble", ["qilin_trouble_tests"]),
     (r"recomp/runtime/host/(precise_wait|clock|tsc)", ["qilin_precise_wait_test", "qilin_tsc_test"]),
+    (r"recomp/runtime/host/fine_condition", ["qilin_fine_condition_test"]),
     (r"recomp/runtime/host/d3d", ["qilin_d3d_lifetime_tests", "qilin_d3d_vertex_cache_tests"]),
     (r"recomp/runtime/host/", ["qilin_host_tests"]),
     (r"recomp/runtime/gfx/", ["qilin_gfx_format_tests", "qilin_gfx_tests"]),

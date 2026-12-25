@@ -1406,8 +1406,8 @@ void create_device(rt::Context& c) {
     gc.gpu = d->config.gpu;
     if (d->config.settings) gc.card = d->config.settings->graphics_card;
     gc.pipeline_cache = d->config.pipeline_cache;
-    gc.background_thread = [] {
-        host::name_thread("pipelines ahead");
+    gc.background_thread = [](const char* name) {
+        host::name_thread(name);
         host::helper_thread();
     };
     if (platform::Window* w = d->config.window) {
