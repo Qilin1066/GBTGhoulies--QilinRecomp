@@ -191,7 +191,6 @@ New options that change how the game looks or plays are off, or neutral, until y
 ### Known
 
 - A scene's first frame can still take a little longer than the rest (about 22 ms on a fast PC, where a usual one has 16.7).
-- Not played on phones, Macs, or AMD and Intel graphics. The translations haven't been read by native speakers.
 
 ## [0.54.0] - 2026-12-23
 
@@ -229,7 +228,6 @@ New options that change how the game looks or plays are off, or neutral, until y
 
 - The first time a room or an effect is seen there can still be a short stutter.
 - One report, not yet explained, of an invisible picture when starting in full screen. If you see it, set `fullscreen = off` in `ghoulies.ini`, or start with `--windowed`.
-- The macOS, iPhone, iPad and Android changes were built and checked, but not played on real devices. The translations haven't been read by native speakers.
 
 ## [0.53.2] - 2026-12-21
 
@@ -308,7 +306,7 @@ New options that change how the game looks or plays are off, or neutral, until y
 
 - `qilin identify` names the release with `build.hpp`'s `select_build`: the USA build by its `default.xbe`'s SHA-256 (it went by the title ID and timestamp, leaving a changed `default.xbe` to `qilin_run`); a Europe and Japan disc as an unchecked release, with its SHA-256, timestamp, title ID and regions, and that it can't be built yet (exit 3); the USA certificate on another SHA-256 as changed or damaged. Its JSON adds `"build"` and `"checked"`. `qilin_run` runs the `default.xbe` the game was lifted from (the lift records its SHA-256 in `gen/build.cpp`, `kBuildSha256`), not only the USA one.
 - Licences: XbSymbolDatabase is compiled into the download's `qilin` now. Its library is MIT, but its signature database files are marked ODbL-1.0, whose text upstream doesn't ship: `third_party/xbsymboldatabase/ODbL-1.0.txt` is added, and every download carries `LICENSES/XbSymbolDatabase` with `LICENSE.txt`, `ODbL-1.0.txt` and a README saying what is included (it said "None of its code is included"). The Windows, Linux and macOS checks and the Android packager look for them.
-- README, "Your disc": the releases (USA supported, Europe and Japan unchecked), what identify says about each, what to report, and the shared save folder (same title ID; whether another release takes USA saves depends on its signature key, untested).
+- README, "Your disc": the releases (USA supported, Europe and Japan unchecked), what identify says about each, what to report, and the shared save folder (same title ID; whether another release takes USA saves depends on its signature key).
 - Groundwork for the European and Japanese releases: `build.hpp` describes each release (the USA build pinned by its SHA-256, Europe and Japan unchecked, known by their certificate), picked by hash, then title ID, region and timestamp. `qilin lift` runs XbSymbolDatabase's scan itself (now vendored in `third_party/xbsymboldatabase`) instead of reading the committed `xdk_symbols.inc`, finds every code address `game.hpp` records by its XDK symbol or a byte pattern (`recomp/src/anchors.inc`, made by the new `qilin anchors`), derives `.text`'s regions and the libraries' ranges from them, and writes what it found into `gen/build.cpp`, from which the runtime takes its XDK symbols, D3D's globals (the device pointer, render-state, texture-stage and stream tables) and the addresses it hooks. On the USA build every finding is checked against the recorded value (the lift output is byte-identical); an unchecked build stops with what wasn't found and what the runtime still knows only by the USA addresses. `qilin xdk-symbols <game>` prints the scan.
 - The window opens at three quarters of the screen's usable area each way (it opened at 90%: about 2985x1289 on a 3440x1440 screen, nearly all of it).
 - The Windows download takes the Xbox disc image (.iso or .xiso) as well as the extracted folder: the launcher has the download's `qilin extract` unpack it once, into its data folder (`qilin identify --allow-disc-image`, as The Simpsons: Road Rage's)

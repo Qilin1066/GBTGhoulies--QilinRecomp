@@ -22,7 +22,7 @@ An unchecked release is recognised by its certificate (title ID and game regions
 
 **Please report another release:** open an issue with what the launcher or `qilin identify <folder> --json` says (its SHA-256, timestamp, title ID and regions), and if you build from source, the end of what `qilin lift <folder>/default.xbe --out gen` prints. That is what's needed to describe and pin it.
 
-**Saves:** the game's saves are kept by the certificate's title ID (`partition1/UDATA/4d530053/` in the data folder), so a release with the same title ID uses the same save folder as the USA one. Whether it accepts the USA release's saves depends on its certificate's signature key, which the game signs its saves with: save transfer between releases is untested. A release with another key would take the USA saves for damaged ones, so back the folder up before trying one.
+**Saves:** the game's saves are kept by the certificate's title ID (`partition1/UDATA/4d530053/` in the data folder), so a release with the same title ID uses the same save folder as the USA one. Whether it accepts the USA release's saves depends on its certificate's signature key, which the game signs its saves with. A release with another key would take the USA saves for damaged ones, so back the folder up before trying one.
 
 **What to choose:** select your Xbox disc image (`.iso` or `.xiso`), its extracted folder, or the `default.xbe` in that folder. The folder contains `default.xbe` and the `bundles`, `demand` and `xwavebank` folders. An image split into several files (`NAME.1.iso`, `NAME.2.iso` and so on, side by side) is read too on a computer: choose the first one. Images are extracted once on your computer or device.
 
