@@ -15,6 +15,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 - RecompLauncher shows a whole disc image that matches Redump's record of the USA, European/Australian or Japanese/Asian disc as verified.
 - Android: a phone whose battery ends, or that restarts, just after the game was built no longer leaves half a game that counts as ready and ends as it starts. The app sees that it isn't whole and offers to build it.
 - Android: a build goes on by itself when Android ends one of its programs because memory is short: the program is started again up to two more times. After that the app says that memory ran out.
+- Windows: the game plays from a disc image very deep inside other folders (paths of more than 260 characters), and saves can be restored from a folder there. It looked in the wrong place.
 
 ## [0.55.1] - 2026-12-25
 

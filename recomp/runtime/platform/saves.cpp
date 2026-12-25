@@ -321,7 +321,7 @@ std::optional<std::vector<File>> open(const fs::path& source, std::string* error
         return unpack(bytes, error);
     }
     // The folder itself, or what holds or is one of the folders the saves are in.
-    fs::path whole = fs::absolute(source, ec).lexically_normal();
+    fs::path whole = normal_path(fs::absolute(source, ec));
     if (ec) whole = source;
     if (!whole.has_filename()) whole = whole.parent_path();  // "folder/"
     std::vector<fs::path> partitions = {whole / "partition1", whole, whole / "qilin" / "ghoulies" / "partition1"};

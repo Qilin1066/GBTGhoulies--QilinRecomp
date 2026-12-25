@@ -768,12 +768,19 @@ int main() {
 
     // The I/O manager over a disc's image: names in any case, reads across the
     // stream's buffer and to a file's end, a folder's listing, what isn't there.
-    {
+    // Once more with the image very deep in folders, past Windows' 260 characters,
+    // named as the launcher names such a place there (\\?\C:\...).
+    for (const bool deep : {false, true}) {
         namespace fs = std::filesystem;
-        const fs::path root = scratch() / "qilin_host_tests_image";
+        fs::path top = scratch() / "qilin_host_tests_image";
+#if defined(_WIN32)
+        if (deep) top = fs::path(L"\\\\?\\" + fs::absolute(top).make_preferred().native());
+#endif
+        const fs::path root = deep ? top / std::string(120, 'a') / std::string(120, 'b') : top;
         std::error_code ec;
-        fs::remove_all(root, ec);
+        fs::remove_all(top, ec);
         fs::create_directories(root);
+        CHECK(!deep || qilin::normal_path(root / "game.iso") == root / "game.iso");
         constexpr uint32_t kSector = 2048, kLong = 20000;
         std::vector<uint8_t> image(60 * kSector, 0);
         const auto put32 = [&](size_t at, uint32_t value) { std::memcpy(&image[at], &value, 4); };
@@ -825,7 +832,7 @@ int main() {
         CHECK(g.call("NtQueryDirectoryFile", {folder, 0, 0, 0, iosb, buf, 128, 1, mask, 0}) == 0x80000006);
         CHECK(g.call("NtClose", {folder}) == 0);
         host::disc_image::unmount();
-        fs::remove_all(root, ec);
+        fs::remove_all(top, ec);
     }
 
     // The I/O manager, over a disc and a hard disk in a scratch directory.

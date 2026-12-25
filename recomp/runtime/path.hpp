@@ -11,6 +11,15 @@ namespace qilin {
 inline std::filesystem::path native_path(std::string_view text) {
     return std::filesystem::path(std::u8string(text.begin(), text.end()));
 }
+// The path without "." and "..", except one in Windows' form without the length limit (\\?\C:\...), as the launcher
+// names a folder very deep in others: that stays as it is. libc++, which the downloads are built with, takes its
+// beginning for another drive's name and drops it, and "C:folder" is not the same place.
+inline std::filesystem::path normal_path(const std::filesystem::path& path) {
+#if defined(_WIN32)
+    if (path.native().starts_with(L"\\\\?\\")) return path;
+#endif
+    return path.lexically_normal();
+}
 inline std::string utf8_path(const std::filesystem::path& path) {
 #if defined(_WIN32)
     // By hand: Windows takes any 16-bit words for a name, and u8string throws

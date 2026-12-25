@@ -840,7 +840,7 @@ int main(int argc, char** argv) {
     // Played from the image: its files as if they were in a folder of its name,
     // or in default.xbe's.
     if (image || image_fd >= 0) {
-        disc = (image ? qilin::existing_any_case(disc / game_path.filename()) : disc).lexically_normal();
+        disc = qilin::normal_path(image ? qilin::existing_any_case(disc / game_path.filename()) : disc);
         std::string why;
         if (!(image ? host::disc_image::mount(disc, disc, &why) : host::disc_image::mount_descriptor(image_fd, disc, &why))) {
             std::fprintf(stderr, "qilin_run: the disc image can't be read: %s\n", why.c_str());

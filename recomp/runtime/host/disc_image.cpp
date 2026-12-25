@@ -53,7 +53,7 @@ bool keep(std::expected<Xiso, std::string> opened, const fs::path& image, const 
         return false;
     }
     auto mounted = std::make_unique<Mounted>();
-    mounted->root = root.lexically_normal();
+    mounted->root = qilin::normal_path(root);
     if (!mounted->root.has_filename()) mounted->root = mounted->root.parent_path();  // "disc/"
     mounted->image = image;
     mounted->entries = opened->files();
