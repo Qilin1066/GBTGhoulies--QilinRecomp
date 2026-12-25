@@ -1043,6 +1043,24 @@ int main(int argc, char** argv) {
         CHECK(!cov.empty() && code > 0);
         CHECK(unknown == 7 && (spans == std::vector<std::pair<uint32_t, uint32_t>>{{0x113EBu, 7u}}));
     }
+    for (const uint8_t jump : {uint8_t(0x73), uint8_t(0x75)}) {
+        // 11010's switch with `jae` behind its `cmp eax, 2` has two entries,
+        // not three; with `jne`, which bounds nothing, the compare isn't believed.
+        auto bytes = make_xbe();
+        bytes[0x1017] = jump;
+        auto other = Xbe::parse(bytes);
+        CHECK(other.has_value());
+        if (!other) continue;
+        Decoder d(*other);
+        Cfg switches(*other, d, cc);
+        switches.run();
+        const auto& g = switches.functions();
+        CHECK(g.contains(0x11010) && g.at(0x11010).jtabs.size() == 1);
+        if (!g.contains(0x11010) || g.at(0x11010).jtabs.empty()) continue;
+        const JumpTable& t = g.at(0x11010).jtabs[0];
+        if (jump == 0x73) CHECK(t.how == "cmp" && t.bounded && t.entries == (std::vector<uint32_t>{0x11020, 0x11023}));
+        else CHECK(t.how != "cmp");
+    }
     {
         // Declared entries (game.hpp's start-up roots and lifted library
         // functions): a function right after another's ret, with no padding
