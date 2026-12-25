@@ -405,7 +405,7 @@ bool start_log_thread() {
         std::thread([made = word->get_future().share()] {
             if (made.get()) run();
         }).detach();
-    } catch (const std::system_error&) {
+    } catch (const std::exception&) {
         return false;
     }
 #if defined(_WIN32)
@@ -419,7 +419,7 @@ bool start_log_thread() {
 #if defined(_WIN32)
     if (kept) try {
         std::thread(send_on).detach();
-    } catch (const std::system_error&) {  // (then none are kept together)
+    } catch (const std::exception&) {  // (then none are kept together)
         std::setvbuf(stdout, nullptr, _IONBF, 0);
         std::setvbuf(stderr, nullptr, _IONBF, 0);
     }
