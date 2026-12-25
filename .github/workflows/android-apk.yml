@@ -128,7 +128,7 @@ jobs:
     permissions:
       contents: write   # the release's download
     if: startsWith(github.ref, 'refs/tags/v')
-    timeout-minutes: 60
+    timeout-minutes: 190
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v4
@@ -139,8 +139,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # The Windows download's workflow makes the release: wait for it.
+          # The Windows download's workflow makes the release once its checks are through, and
+          # may wait long for a machine: three hours, not half an hour with the APK never attached.
           found=
-          for i in $(seq 1 60); do gh release view "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1 && { found=1; break; }; sleep 30; done
-          [ -n "$found" ] || { echo "::error::No release $GITHUB_REF_NAME after half an hour: see the Windows, Linux and macOS downloads' runs, then run this job again"; exit 1; }
+          for i in $(seq 1 360); do gh release view "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1 && { found=1; break; }; sleep 30; done
+          [ -n "$found" ] || { echo "::error::No release $GITHUB_REF_NAME after three hours: see the Windows, Linux and macOS downloads' runs, then run this job again"; exit 1; }
           gh release upload "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --clobber apk/*-android.apk
