@@ -86,12 +86,16 @@ final class DeviceBuild {
         Files.write(file, contents.getBytes(StandardCharsets.UTF_8));
     }
 
+    // What `complete` says: what the library was made from, and its size. One cut short (the battery ended just after
+    // the build) counted as built, and the game ended as it started.
+    private static String receipt(String input, File library) { return input + ":" + library.length(); }
+
     static boolean ready(Context context) {
         if (!installed(context)) return true;
         try {
             File built = library(context);
             return DeviceRecipe.identityFile(context).exists() && built.isFile() && built.length() > 0 &&
-                   readText(work(context).resolve("complete")).equals(inputId(context));
+                   readText(work(context).resolve("complete")).equals(receipt(inputId(context), built));
         } catch (IOException e) {
             return false;
         }
@@ -244,6 +248,38 @@ final class DeviceBuild {
         StepFailed(String message) { super(message); }
     }
 
+    // One the system ended, which it does when memory runs out.
+    private static final class KilledException extends IOException {
+        KilledException(String message) { super(message); }
+    }
+
+    interface Before { void run() throws IOException; }
+
+    private static final int PAUSE = Integer.getInteger("qilin.pause", 5000);  // (shorter in tools/tests/android)
+
+    // `run` for a step a build can't do without: one Android ended is started again a little later, twice at most.
+    // `before` clears what the one before had begun to write.
+    static void runAgain(Context context, Path directory, String stage, List<String> args, Before before)
+            throws IOException, InterruptedException {
+        for (int left = 2;; --left) {
+            before.run();
+            try {
+                run(context, directory, stage, args);
+                return;
+            } catch (KilledException e) {
+                if (left == 0) throw e;
+                Files.write(log(context).toPath(), (stage + ": ended by Android; again\n").getBytes(StandardCharsets.UTF_8), StandardOpenOption.APPEND);
+                Thread.sleep(PAUSE);
+            }
+        }
+    }
+
+    // An empty folder for a program to write to.
+    static void emptyFolder(Path folder) throws IOException {
+        clearTree(folder);
+        Files.createDirectories(folder);
+    }
+
     static void run(Context context, Path directory, String stage, List<String> args)
             throws IOException, InterruptedException {
         // The self-test APK runs each program under its tracer (selftest-trace.c): a call the system
@@ -275,8 +311,7 @@ final class DeviceBuild {
         try {
             int code = child.waitFor();
             if (code == 0) return;
-            // (137: ended by the system, which does so when memory runs out.)
-            if (code == 137) throw new IOException(context.getString(R.string.memory_out));
+            if (code == 137) throw new KilledException(context.getString(R.string.memory_out));
             if (context.getFilesDir().getUsableSpace() < 32 << 20) throw new IOException(context.getString(R.string.storage_full));
             throw new StepFailed(context.getString(R.string.step_failed, stage, code));
         } catch (InterruptedException e) {
@@ -735,7 +770,7 @@ final class DeviceBuild {
         // fails twice running starts from nothing. (Not one that ran out of memory or room: they are good.)
         Path failedBefore = work(context).resolve("link-failed");
         try {
-            run(context, stage, "Native linker", link);
+            runAgain(context, stage, "Native linker", link, () -> Files.deleteIfExists(output));
         } catch (StepFailed e) {
             if (Files.deleteIfExists(failedBefore)) clearTree(cache);
             else writeText(failedBefore, "");
@@ -823,7 +858,7 @@ final class DeviceBuild {
             if (Files.size(output) == 0 || !output.toFile().setReadOnly())
                 throw new IOException("Could not make the game runtime read-only.");
             Path receipt = stage.resolve("complete");
-            writeText(receipt, input);
+            writeText(receipt, receipt(input, output.toFile()));
             toStorage(receipt);
             Files.deleteIfExists(done);
             Files.move(output, library(context).toPath(), StandardCopyOption.REPLACE_EXISTING,

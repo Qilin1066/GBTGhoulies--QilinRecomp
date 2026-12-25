@@ -13,6 +13,8 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 - Sound on a headset whose microphone is in use (Bluetooth "hands-free", as during a call) and on other devices with a low sample rate no longer has a harsh hiss and whistling in the treble. Every other device plays exactly what it did.
 - RecompLauncher shows a whole disc image that matches Redump's record of the USA, European/Australian or Japanese/Asian disc as verified.
+- Android: a phone whose battery ends, or that restarts, just after the game was built no longer leaves half a game that counts as ready and ends as it starts. The app sees that it isn't whole and offers to build it.
+- Android: a build goes on by itself when Android ends one of its programs because memory is short: the program is started again up to two more times. After that the app says that memory ran out.
 
 ## [0.55.1] - 2026-12-25
 

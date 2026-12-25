@@ -19,8 +19,8 @@ final class DeviceRecipe {
 
     static void checkDisc(Context context, Path work, File disc) throws IOException, InterruptedException {
         try {
-            DeviceBuild.run(context, work, CHECK, List.of(DeviceBuild.tool(context, "qilin_lift").getPath(),
-                "identify", disc.getPath(), "--json", "--build", "Grabbed by the Ghoulies"));
+            DeviceBuild.runAgain(context, work, CHECK, List.of(DeviceBuild.tool(context, "qilin_lift").getPath(),
+                "identify", disc.getPath(), "--json", "--build", "Grabbed by the Ghoulies"), () -> {});
         } catch (IOException e) {
             String said = answer(context);
             throw said.isEmpty() ? e : new IOException(said, e);
@@ -44,7 +44,7 @@ final class DeviceRecipe {
 
     static void generate(Context context, File disc, Path kit, Path stage, Path output)
             throws IOException, InterruptedException {
-        DeviceBuild.run(context, stage, "Game recompiler", List.of(DeviceBuild.tool(context, "qilin_lift").getPath(),
-            "lift", new File(disc, "default.xbe").getPath(), "--out", output.toString()));
+        DeviceBuild.runAgain(context, stage, "Game recompiler", List.of(DeviceBuild.tool(context, "qilin_lift").getPath(),
+            "lift", new File(disc, "default.xbe").getPath(), "--out", output.toString()), () -> DeviceBuild.emptyFolder(output));
     }
 }

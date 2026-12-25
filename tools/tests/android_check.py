@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """The Android app checked without Gradle: every text in every language, the resources and
 manifest (aapt2), the Java (javac), and the disc image reader, the on-screen controls' places,
-the reading of Android's error messages and the files of other apps run on made-up images, screens
-and failures.
+the reading of Android's error messages, the files of other apps and the app's own build
+(android_build_test.py) run on made-up images, screens and failures.
 
 Needs an Android SDK with a platform and build tools (ANDROID_HOME), a JDK (JAVA_HOME or
 javac on the PATH) and SDL's sources (--sdl): what of these is missing is said, and with
@@ -364,6 +364,10 @@ def main() -> int:
             print((said.stdout + said.stderr).strip())
             if said.returncode != 0:
                 errors.append("Outside: " + said.stdout + said.stderr)
+            said = run(sys.executable, Path(__file__).with_name("android_build_test.py"), "--javac", javac, "--java", java)
+            print((said.stdout + said.stderr).strip())
+            if said.returncode not in (0, 77):  # (77: no C compiler here)
+                errors.append("DeviceBuild: " + said.stdout + said.stderr)
         if not android.is_file() or not aapt2:
             skipped.append(f"no Android SDK with platform {platform} that runs here (ANDROID_HOME): resources and app not compiled")
         else:
