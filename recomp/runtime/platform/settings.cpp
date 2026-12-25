@@ -1862,10 +1862,10 @@ Settings load_settings(const std::filesystem::path& folder) {
     const bool damaged = damaged_text(text);
     if (std::string last; damaged && read_file(good, last) && !damaged_text(last)) {
         restored = true;
-        std::filesystem::path aside = path;
-        aside += ".damaged";
-        const bool kept = atomic_write(aside, text);
-        std::printf("qilin_run: ghoulies.ini was damaged%s; the settings of the last start are used\n", kept ? " (kept as ghoulies.ini.damaged)" : "");
+        // (A second damaged file took the first one's place, with what could still be read in it.)
+        const std::filesystem::path aside = keep_aside(path, ".damaged", text);
+        std::printf("qilin_run: ghoulies.ini was damaged%s; the settings of the last start are used\n",
+                    aside.empty() ? "" : (" (kept as " + qilin::utf8_path(aside.filename()) + ")").c_str());
         text = last;
         if (atomic_write(path, text)) last_seen()[path] = text;
     }
@@ -1882,9 +1882,7 @@ Settings load_settings(const std::filesystem::path& folder) {
     // file, every start put the file as saved since over the kept edit.
     if (warnings.size() > s.unknown.size()) {
         s.lines_refused = uint32_t(warnings.size() - s.unknown.size());
-        std::filesystem::path backup = path;
-        backup += ".bak";
-        if (atomic_write(backup, text))
+        if (const std::filesystem::path backup = keep_aside(path, ".bak", text); !backup.empty())
             std::printf("qilin_run: the settings file as it was is kept in %s\n", qilin::utf8_path(backup.filename()).c_str());
     } else if (std::string last; !damaged && (!read_file(good, last) || last != text)) {
         atomic_write(good, text);

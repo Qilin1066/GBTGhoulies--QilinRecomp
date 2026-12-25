@@ -237,6 +237,22 @@ bool atomic_create(const std::filesystem::path& destination, const std::function
     return publish_file(destination, WriteMode::Create, [&](std::FILE* file) { return emit(file); });
 }
 
+std::filesystem::path keep_aside(const std::filesystem::path& file, const char* suffix, std::string_view text) {
+    for (int n = 0; n < 1000; ++n) {
+        std::filesystem::path aside = file;
+        aside += suffix;
+        if (n) aside += "." + std::to_string(n);
+        std::error_code ec;
+        std::string there;
+        if (read_file(aside, there)) {
+            if (there == text) return aside;
+        } else if (std::filesystem::symlink_status(aside, ec).type() == std::filesystem::file_type::not_found) {
+            return atomic_create(aside, text) ? aside : std::filesystem::path();
+        }
+    }
+    return {};
+}
+
 bool atomic_copy(const std::filesystem::path& source, const std::filesystem::path& destination) {
     if (!valid_path(source) || !valid_path(destination)) return false;
     std::error_code ec;

@@ -1234,6 +1234,14 @@ int main() {
             CHECK(atomic_write(settings_file(damaged_folder), std::string(first_contents.size(), '\0')));
             CHECK(load_settings(damaged_folder).volume == 5 && load_settings(damaged_folder).sharpness == 35);
             CHECK(fs::exists(damaged_folder / "ghoulies.ini.damaged"));
+            // A second one is kept beside the first, the same one once more not again.
+            for (int twice = 0; twice < 2; ++twice) {
+                CHECK(atomic_write(settings_file(damaged_folder), std::string("[sound]\n\0", 9)) && load_settings(damaged_folder).volume == 5);
+                std::string first_kept, second_kept;
+                CHECK(read_file(damaged_folder / "ghoulies.ini.damaged", first_kept) && first_kept == std::string(first_contents.size(), '\0'));
+                CHECK(read_file(damaged_folder / "ghoulies.ini.damaged.1", second_kept) && second_kept.size() == 9);
+                CHECK(!fs::exists(damaged_folder / "ghoulies.ini.damaged.2"));
+            }
         }
         {  // A read-only file (copied from an archive, say) is written over like any other.
             const auto locked = base / "read-only.ini";

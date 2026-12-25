@@ -14,6 +14,10 @@ bool atomic_copy(const std::filesystem::path& source, const std::filesystem::pat
 bool atomic_write(const std::filesystem::path& destination, std::string_view text);
 // Publish a complete new file only if no entry already exists at the destination.
 bool atomic_create(const std::filesystem::path& destination, std::string_view text);
+// `text` kept beside `file`, in a file of its own named after it with `suffix`,
+// then `suffix`.1 and on: none that is there is written over, and one that has
+// the same bytes already is it. Its path; empty where it can't be kept.
+std::filesystem::path keep_aside(const std::filesystem::path& file, const char* suffix, std::string_view text);
 // Publish after the emitter, file sync and close all succeed.
 bool atomic_create(const std::filesystem::path& destination, const std::function<bool(std::FILE*)>& emit);
 // The data folder held by this process to its end, through the lock file

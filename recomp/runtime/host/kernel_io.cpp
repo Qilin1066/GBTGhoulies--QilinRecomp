@@ -3506,7 +3506,10 @@ const char* last_disc_file() { return g_last_disc_file; }
 void settle_file_work() {
     // (A save that waits for the disk was lost here though the disk would take it by now: its next try can be five seconds off.)
     LateSaves::hurry(true);
-    for (int k = 0; k < 400 && (LateSaves::waiting() || g_file_work.load() > 0 || !platform::file_writes().looks_idle()); ++k) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    // (By the clock: a sleep of 5 ms can take 15 on Windows, and 400 of them were six seconds.)
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while ((LateSaves::waiting() || g_file_work.load() > 0 || !platform::file_writes().looks_idle()) && std::chrono::steady_clock::now() < until)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
     LateSaves::hurry(false);
 }
 

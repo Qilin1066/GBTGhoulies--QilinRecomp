@@ -65,6 +65,8 @@ New options that change how the game looks or plays are off, or neutral, until y
 - Changing a setting or moving the window no longer stops the picture for a moment on a slow disk.
 - Windows: signing out, shutting down or restarting with the game open ends it as its close button does, with the save it was writing and the settings kept, where it was cut off.
 - Windows: settings and other files marked read-only (copied from an archive or another computer) are written over again, where every change to them was lost.
+- A second damaged settings file is kept beside the first one's copy (`ghoulies.ini.damaged.1` and on), and so is the copy of a file with lines that couldn't be read (`.bak`, `.bak.1`): the newer one replaced the older.
+- Windows: a crash waits two seconds at most for a save being written; it could be six.
 - Mac: saves and settings are on the drive itself, not still in its memory, when a power cut comes.
 
 #### Picture
