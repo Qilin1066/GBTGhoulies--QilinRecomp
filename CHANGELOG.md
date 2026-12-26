@@ -11,25 +11,24 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
-- Backups of the saves: one made after the clock of your computer was set back is the first in the list, under the date it was made on. It was listed as an older one, and was removed before older ones were.
-- Sounds with a place in the room take less of the processor: a few hundredths of the game's main thread, with the same sound bit for bit.
-- The launcher's download line and building time are wholly in German, French, Spanish and Italian: the time left and the seconds were in English.
-- "The image is damaged" is said only when the image is. A full drive or a folder that can't be written to is named for what it is.
-- Windows: with a very long folder path, the launcher finds the files of a disc's folder, on a network drive too.
-- Windows: when the connection breaks off during an update or another download, the launcher goes on from there. It took what had come for the whole file, refused it and began again from the start.
-- An update that was cut off is finished at a later start, once the new version's own files are seen to be whole, and its folder (over 1 GB, beside the game's) goes. The old launcher stayed with the new version, and the folder stayed for good.
-- An update that is cut off (the power, Task Manager) always leaves a "Play ..." file to start. In one short moment there was none.
-- Mac, iPad and iPhone: textures seen from far away use the level of detail the game asks for, and FSR 3's sharper textures work. Metal ignored both. Tested with a drawing test on an Apple M1, not yet in the game.
-- The launcher's Update button finishes (launcher 43): the new version was put in place, but the launcher then stayed at "Unpacking and installing..." for good. 0.55.0 and 0.55.1 still do that when they update to this version: end the launcher (on Windows with Task Manager; restarting the computer does it too), then start it again, and the new version is there.
-- Sound on a headset whose microphone is in use (Bluetooth "hands-free", as during a call) and on other devices with a low sample rate no longer has a harsh hiss and whistling in the treble. Every other device plays exactly what it did.
+- Sounds with a place in the room take a little less of the processor, and sound exactly the same.
+- Sound: on a Bluetooth headset whose microphone is in use, and other devices of a low sample rate, music and voices no longer have a harsh hiss or ringing over them. Every other device sounds exactly as before.
+- Backups of the saves: after your computer's clock was set back, a new one is the first in the list. It was listed as an older one, and was removed before older ones were.
+- A saves backup keeps each file's time exactly, and putting one back restores it. It could be a second or two off.
+- The launcher's download line and building time are wholly in German, French, Spanish and Italian. The time left was in English.
+- The launcher calls a disc image damaged only when it is. A full drive or a folder that can't be written to is named for what it is.
+- Windows: a download or update in the launcher that breaks off goes on where it stopped. It began again from the start.
+- The launcher finishes an update that was cut off (a power cut, say) the next time you start it, and its leftover folder of over 1 GB is removed. A "Play ..." file to start is always there.
+- The launcher's Update button finishes. 0.55.0 and 0.55.1 still stay at "Unpacking and installing..." when updating to this version, though it is in place by then: end the launcher (on Windows with Task Manager, or restart the computer) and start it again.
+- Windows: the launcher finds a disc's files in a very deep folder, on a network drive too.
+- Windows: the game plays from a disc image in a very deep folder (paths of more than 260 characters), and saves can be restored from one.
+- Windows: the game no longer keeps one core of the processor busy as long as it runs, so a laptop stays cooler and its battery lasts longer.
+- Mac, iPad and iPhone: textures seen from far away have the detail the game asks for, and FSR 3's sharper textures work. Metal ignored both.
+- Android: a phone that goes off or restarts just after the game was built no longer leaves half a game that counts as ready. The app sees that it isn't whole and offers to build it.
+- Android: when memory is short and Android ends a part of the build, that part is started again, up to twice, instead of the whole build stopping. After that the app says that memory ran out.
+- Android: Play pressed right after leaving the game waits up to eight seconds for it to end. After three, the new game could be closed together with a last one that was still saving.
 - RecompLauncher shows a whole disc image that matches Redump's record of the USA, European/Australian or Japanese/Asian disc as verified.
-- Android: a phone whose battery ends, or that restarts, just after the game was built no longer leaves half a game that counts as ready and ends as it starts. The app sees that it isn't whole and offers to build it.
-- Android: a build goes on by itself when Android ends one of its programs because memory is short: the program is started again up to two more times. After that the app says that memory ran out.
-- Windows: the game plays from a disc image very deep inside other folders (paths of more than 260 characters), and saves can be restored from a folder there. It looked in the wrong place.
-- Windows: the game no longer keeps one core of the processor busy as long as it runs. A laptop stays cooler and its battery lasts longer.
-- Android: Play pressed right after leaving the game waits up to eight seconds for the last game to end. It waited three, and a game that took longer to finish saving could take the new one with it.
-- A `gamecontrollerdb.txt` saved in Windows' Notepad as "Unicode" is read. No layout was found in it, and one saved as "UTF-8 with BOM" lost its first.
-- A saves backup keeps each file's time exactly, and putting one back gives it that time again: it could be a second or two off.
+- A `gamecontrollerdb.txt` saved in Windows' Notepad is read in full. One saved as "Unicode" gave no layouts, one saved as "UTF-8 with BOM" lost its first.
 
 ## [0.55.1] - 2026-12-25
 
