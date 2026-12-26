@@ -430,6 +430,9 @@ find_package(Threads REQUIRED)
 add_library(qilin_platform STATIC recomp/runtime/platform/window.cpp recomp/runtime/platform/window_sight.cpp recomp/runtime/platform/input.cpp recomp/runtime/platform/settings.cpp
     recomp/runtime/platform/audio_out.cpp recomp/runtime/platform/phone.cpp recomp/runtime/platform/speech.cpp)
 target_include_directories(qilin_platform PUBLIC recomp/runtime/platform)
+if (APPLE AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")  # window.cpp makes its Vulkan surface itself there
+    target_include_directories(qilin_platform PRIVATE third_party/vulkan-headers/include)
+endif()
 target_link_libraries(qilin_platform PUBLIC SDL3::SDL3 qilin_file_store PRIVATE qilin_warnings)
 if(WIN32)
     target_link_libraries(qilin_platform PRIVATE ole32 user32 gdi32 shell32)  # speech.cpp, window_sight.cpp

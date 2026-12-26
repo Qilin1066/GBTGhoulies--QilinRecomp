@@ -131,6 +131,10 @@ public:
 private:
     Window() = default;
     ::SDL_Window* window_ = nullptr;
+#if defined(__APPLE__) && !defined(QILIN_IOS)
+    void* metal_view_ = nullptr;  // SDL's, made with the window
+    bool vulkan_held_ = false;    // the Vulkan library, held past the view's making
+#endif
     bool quit_ = false;
     bool low_memory_ = false;  // (take_low_memory)
     bool keep_pointer_ = false;

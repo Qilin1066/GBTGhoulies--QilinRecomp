@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <string>
 #include <utility>
 #include <SDL3/SDL.h>
 
@@ -15,6 +16,12 @@
 #define SDL_MAIN_HANDLED  // the runtime's own main() starts everything; SDL is told it's ready
 #include <SDL3/SDL_main.h>
 #include <SDL3/SDL_vulkan.h>
+#if defined(__APPLE__)
+#include <SDL3/SDL_metal.h>
+#include <vulkan/vulkan_core.h>
+#define VK_USE_PLATFORM_METAL_EXT 1
+#include <vulkan/vulkan_metal.h>
+#endif
 
 #include <cstdlib>
 
@@ -292,6 +299,21 @@ std::unique_ptr<Window> Window::create(const std::string& title, uint32_t width,
         if (error) *error = std::string("can't open a window: ") + SDL_GetError();
         return nullptr;
     }
+#if defined(__APPLE__) && !defined(QILIN_IOS)
+    // The Metal view the pictures are shown in is made here, on the first
+    // thread: AppKit takes a window's views from no other, and the renderer
+    // is made on the game's. Made there (SDL_Vulkan_CreateSurface makes one
+    // itself), it never reached the screen: the window stayed black. SDL lets
+    // go of the Vulkan library as it makes the view, so it is held once more.
+    if (SDL_Vulkan_LoadLibrary(nullptr)) {
+        w->vulkan_held_ = true;
+        w->metal_view_ = SDL_Metal_CreateView(w->window_);
+    }
+    if (!w->metal_view_) {
+        if (error) *error = std::string("can't make a Metal view for the window: ") + SDL_GetError();
+        return nullptr;
+    }
+#endif
     SDL_SetWindowMinimumSize(w->window_, 160, 120);
 #if !defined(_WIN32) && !defined(__ANDROID__) && SDL_VERSION_ATLEAST(3, 4, 0)
     // The kit's icon (Windows: in the program): the launcher names it, else
@@ -338,7 +360,13 @@ Window::~Window() {
 #elif defined(__ANDROID__)
     SDL_RemoveEventWatch(on_android_app_event, this);
 #endif
+#if defined(__APPLE__) && !defined(QILIN_IOS)
+    if (metal_view_) SDL_Metal_DestroyView(static_cast<SDL_MetalView>(metal_view_));
+#endif
     if (window_) SDL_DestroyWindow(window_);
+#if defined(__APPLE__) && !defined(QILIN_IOS)
+    if (vulkan_held_) SDL_Vulkan_UnloadLibrary();
+#endif
 }
 
 std::vector<const char*> Window::vulkan_instance_extensions() const {
@@ -361,12 +389,28 @@ uint64_t Window::create_surface(void* instance, std::string* error) const {
 #if defined(QILIN_IOS)
     return ios::create_metal_surface(SDL_Metal_GetLayer(static_cast<SDL_MetalView>(metal_view_)), instance, error);
 #else
+#if defined(__APPLE__) && !defined(QILIN_IOS)
+    // Any thread: the view is there already (create).
+    const auto find = reinterpret_cast<PFN_vkGetInstanceProcAddr>(SDL_Vulkan_GetVkGetInstanceProcAddr());
+    const auto make = find ? reinterpret_cast<PFN_vkCreateMetalSurfaceEXT>(find(static_cast<VkInstance>(instance), "vkCreateMetalSurfaceEXT")) : nullptr;
+    VkMetalSurfaceCreateInfoEXT ci{};
+    ci.sType = VK_STRUCTURE_TYPE_METAL_SURFACE_CREATE_INFO_EXT;
+    ci.pLayer = static_cast<const CAMetalLayer*>(SDL_Metal_GetLayer(static_cast<SDL_MetalView>(metal_view_)));
+    VkSurfaceKHR surface{};
+    const VkResult made = make && ci.pLayer ? make(static_cast<VkInstance>(instance), &ci, nullptr, &surface) : VK_ERROR_EXTENSION_NOT_PRESENT;
+    if (made != VK_SUCCESS) {
+        if (error) *error = "can't make a Vulkan surface for the window (vkCreateMetalSurfaceEXT: VkResult " + std::to_string(int(made)) + ")";
+        return 0;
+    }
+    return uint64_t(surface);
+#else
     VkSurfaceKHR surface{};
     if (!SDL_Vulkan_CreateSurface(window_, static_cast<VkInstance>(instance), nullptr, &surface)) {
         if (error) *error = std::string("can't make a Vulkan surface for the window: ") + SDL_GetError();
         return 0;
     }
     return uint64_t(surface);
+#endif
 #endif
 }
 
