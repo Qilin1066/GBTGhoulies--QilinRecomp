@@ -530,10 +530,11 @@ target_include_directories(qilin_leaving_test PRIVATE recomp/runtime recomp/runt
 target_compile_definitions(qilin_leaving_test PRIVATE QILIN_VERSION="${PROJECT_VERSION}")
 target_link_libraries(qilin_leaving_test PRIVATE qilin_warnings Threads::Threads)
 add_executable(qilin_log_thread_test recomp/runtime/host/log_thread_test.cpp recomp/runtime/host/log_thread.cpp
-                                     recomp/runtime/host/threads.cpp recomp/runtime/host/crash.cpp recomp/runtime/host/kept_report.cpp)
-target_include_directories(qilin_log_thread_test PRIVATE recomp/runtime recomp/runtime/platform)
+                                     recomp/runtime/host/threads.cpp host/src/thread_priority.cpp recomp/runtime/host/crash.cpp
+                                     recomp/runtime/host/kept_report.cpp)
+target_include_directories(qilin_log_thread_test PRIVATE host/include recomp/runtime recomp/runtime/platform)
 target_compile_definitions(qilin_log_thread_test PRIVATE QILIN_VERSION="${PROJECT_VERSION}")
-target_link_libraries(qilin_log_thread_test PRIVATE qilin_warnings Threads::Threads)
+target_link_libraries(qilin_log_thread_test PRIVATE qilin_warnings Threads::Threads ${CMAKE_DL_LIBS})
 foreach(ending order files exit terminate abort crash stop stuck)
     add_test(NAME qilin_log_thread_${ending}_test COMMAND qilin_log_thread_test ${ending})
     set_tests_properties(qilin_log_thread_${ending}_test PROPERTIES TIMEOUT 60)
