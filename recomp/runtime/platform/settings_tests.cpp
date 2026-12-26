@@ -1386,7 +1386,8 @@ int main() {
             CHECK(english.insert(p.english).second);
             std::string literal;
             for (const char ch : std::string_view(p.english)) literal += ch == '"' ? "\\\"" : std::string(1, ch);
-            if (!explanations.contains(p.english) && joined.find('"' + literal + '"') == std::string::npos && !made_elsewhere(p.english)) {
+            const bool shared = &p < kPhrases + std::size(kSharedPhrases);
+            if (!shared && !explanations.contains(p.english) && joined.find('"' + literal + '"') == std::string::npos && !made_elsewhere(p.english)) {
                 std::fprintf(stderr, "not in the menu's source any more: %s\n", p.english);
                 ++failures;
             }

@@ -13,7 +13,7 @@ CI compiles with GCC 14, Clang 19, Apple's Clang and Visual Studio, warnings as 
 
 | You change | Also needed | The test |
 |---|---|---|
-| **A word in the settings menu** (`recomp/runtime/ui/menu.cpp`) | its four translations in `ui/menu_phrases.inc`, with the letters the font has (Latin-1) | `qilin_settings_tests` (each has its translations), `qilin_menu_words_test` (each fits) |
+| **A word in the settings menu** (`recomp/runtime/ui/menu.cpp`) | its four translations in `ui/menu_phrases.inc` (`ui/menu_phrases_shared.inc` has those of other projects too: change it in all of them), with the letters the font has (Latin-1) | `qilin_settings_tests` (each has its translations), `qilin_menu_words_test` (each fits) |
 | **A word in the launcher** (`tools/player-kit/launcher`) | its translations in `launcher_phrases.inc` | `qilin_launcher_test` |
 | **A setting** (`recomp/runtime/platform/settings.*`) | reading, writing and its default; a line in [settings-menu.md](settings-menu.md) | `qilin_settings_tests` |
 | **A hook on one of the game's functions** | its address in a `k…Hooks` list of `recomp/src/game.hpp`, and what it does in a `…_begin` and `…_end` in `recomp/runtime/host/`; players' next start compiles the changed files again | `qilin_hooks_check` (every place has it), and that file's own tests |

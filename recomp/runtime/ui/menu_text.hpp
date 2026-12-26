@@ -1,6 +1,7 @@
 // The settings menu's words in the player's language: a table from the
 // English in the source to German, French, Spanish and Italian
-// (menu_phrases.inc). What isn't in it is shown in English, so a new setting
+// (menu_phrases.inc, and what other projects' menus say too in
+// menu_phrases_shared.inc). What isn't in it is shown in English, so a new setting
 // works before it is translated. Header-only and without ImGui, so
 // settings_tests can check the table: every phrase in every language, the
 // same places to fill in, and only letters the menu's font has.
@@ -38,7 +39,12 @@ struct Phrase {
     const char* other[4];  // Lang's order: German, French, Spanish, Italian
 };
 inline constexpr Phrase kPhrases[] = {
+#include "menu_phrases_shared.inc"
 #include "menu_phrases.inc"
+};
+// The first of them are the ones other projects' menus say too: this one needn't say them all.
+inline constexpr Phrase kSharedPhrases[] = {
+#include "menu_phrases_shared.inc"
 };
 
 // What the menu says at its foot about the setting chosen: its label and the
@@ -97,10 +103,27 @@ inline const Phrase* find_phrase(std::string_view english) {
     return at == table.end() ? nullptr : at->second;
 }
 
+// A phrase in a language other than English. The shared ones have plain spaces before French's : ; ! and ?,
+// as not every menu's font has U+00A0; this one's does, and no line breaks at it.
+inline const char* in_language(Lang lang, const Phrase& p) {
+    const auto at = static_cast<size_t>(&p - kPhrases);
+    if (lang != Lang::French || at >= std::size(kSharedPhrases)) return p.other[size_t(lang) - 1];
+    static const auto french = [] {
+        std::vector<std::string> all;
+        for (const Phrase& each : kSharedPhrases) {
+            std::string& words = all.emplace_back(each.other[size_t(Lang::French) - 1]);
+            for (size_t i = 0; i + 1 < words.size(); ++i)
+                if (words[i] == ' ' && std::string_view(":;!?").find(words[i + 1]) != std::string_view::npos) words.replace(i, 1, "\u00a0");
+        }
+        return all;
+    }();
+    return french[at].c_str();
+}
+
 inline const char* translated(Lang lang, const char* english) {
     if (lang == Lang::English || !english) return english;
     const Phrase* p = find_phrase(english);
-    return p ? p->other[size_t(lang) - 1] : english;
+    return p ? in_language(lang, *p) : english;
 }
 
 inline const char* help_for(std::string_view label) {
@@ -178,7 +201,7 @@ inline bool matches(std::string_view text, std::string_view pattern, std::vector
 inline std::string translated_message(Lang lang, std::string_view text) {
     if (lang == Lang::English) return std::string(text);
     const auto one = [&](std::string_view part) -> std::optional<std::string> {
-        if (const Phrase* p = find_phrase(part)) return p->other[size_t(lang) - 1];
+        if (const Phrase* p = find_phrase(part)) return in_language(lang, *p);
         std::vector<std::string_view> values, best_values;
         const Phrase* best = nullptr;
         size_t most = 0;  // the phrase with the most words of its own that fit
@@ -189,7 +212,7 @@ inline std::string translated_message(Lang lang, std::string_view text) {
         }
         if (!best) return std::nullopt;
         std::string out;
-        const std::string_view pattern = best->other[size_t(lang) - 1];
+        const std::string_view pattern = in_language(lang, *best);
         for (size_t i = 0; i < pattern.size(); ++i) {
             const size_t number = pattern[i] == '{' && i + 2 < pattern.size() && pattern[i + 2] == '}' ? size_t(pattern[i + 1] - '0') : 10;
             if (number < best_values.size()) out += best_values[number], i += 2;
