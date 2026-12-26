@@ -925,7 +925,7 @@ inline void interpolate_two(const float* a, double ta, const float* b, double tb
     for (int j = 0; j < 8; ++j) {
         const __m128d w = _mm_mul_pd(_mm_mul_pd(prefix, suffix[j]), _mm_set1_pd(kScale[j]));
         const __m128 weight = _mm_cvtpd_ps(_mm_mul_pd(_mm_sub_pd(_mm_add_pd(w, whole), whole), part));
-        const __m128 x = _mm_castpd_ps(_mm_loadh_pd(_mm_load_sd(reinterpret_cast<const double*>(a + 2 * j)), reinterpret_cast<const double*>(b + 2 * j)));
+        const __m128 x = _mm_loadh_pi(_mm_loadl_pi(_mm_setzero_ps(), reinterpret_cast<const __m64*>(a + 2 * j)), reinterpret_cast<const __m64*>(b + 2 * j));
         sum = _mm_add_ps(sum, _mm_mul_ps(_mm_unpacklo_ps(weight, weight), x));
         prefix = _mm_mul_pd(prefix, from[j]);
     }
