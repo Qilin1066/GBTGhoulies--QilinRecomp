@@ -8349,8 +8349,9 @@ void VulkanRenderer::draw(const DrawCmd& c) {
         if (!views[i]) continue;
         SamplerPick& p = picked_[i];
         const float bias = in_scene() && c.samplers[i].mipmaps ? scene_.lod_bias : 0.0f;
-        if (nv2a::kShaderLodBias && lod_bias_max_ == 0 && c.samplers[i].mipmaps && std::isfinite(c.samplers[i].lod_bias))
-            shader_bias[i] = std::clamp(c.samplers[i].lod_bias + bias, -15.0f, 15.0f);
+        if constexpr (nv2a::kShaderLodBias)
+            if (lod_bias_max_ == 0 && c.samplers[i].mipmaps && std::isfinite(c.samplers[i].lod_bias))
+                shader_bias[i] = std::clamp(c.samplers[i].lod_bias + bias, -15.0f, 15.0f);
         if (!p.sampler || p.anisotropy != anisotropy_ || p.lod_bias != bias || !(p.wanted == c.samplers[i])) {
             SamplerDesc d = p.wanted = c.samplers[i];
             d.lod_bias += bias;
