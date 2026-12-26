@@ -43,7 +43,7 @@ int main(int count, char** all) {
             if (!ended) snprintf(path, sizeof path, "%s/part%d.cpp", folder, i);
             file = fopen(path, "w");
             if (!file) return 3;
-            fprintf(file, "// %s %d\n", folder + strlen(folder) - 5, i);
+            fprintf(file, "// %s %d%s\n", folder + strlen(folder) - 5, i, i || !getenv("QILIN_TEST_DISC") ? "" : getenv("QILIN_TEST_DISC"));
             fclose(file);
         }
         return ended ? 137 : 0;
@@ -188,19 +188,23 @@ def main() -> int:
                 (self.home / "files").mkdir()
                 for library in ("lift", "clang"):
                     shutil.copy(tool, self.home / f"lib/libqilin_{library}.so")
-                (self.home / "base.apk").write_text("app")
+                self.update("x")
+
+            def update(self, header, compiler="x", version="app"):
+                """Another version of the app: its compiler's files, one header's text and the compiler's id among them."""
+                (self.home / "base.apk").write_text(version)
                 with zipfile.ZipFile(self.home / "device-kit.zip", "w") as kit:
                     for name in ("runtime.a", "builtins.a", "toolchain-id", "compiler-id", "include/guest.hpp", "clang/include/a.h",
                                  "sysroot/usr/include/c++/v1/vector", "sysroot/usr/lib/aarch64-linux-android/33/crtbegin_so.o",
                                  "sysroot/usr/lib/x86_64-linux-android/33/crtbegin_so.o"):
-                        kit.writestr(name, "x")
+                        kit.writestr(name, header if name.startswith("include/") else compiler if name.endswith("-id") else version if name.endswith(".a") else "x")
 
-            def start(self, *what, kill=""):
+            def start(self, *what, kill="", disc=""):
                 """One start of the app: what it said, and the programs it started."""
                 shutil.rmtree(self.calls, ignore_errors=True)
                 self.calls.mkdir()
                 run = subprocess.run([options.java, "-Dqilin.pause=1", "-cp", str(classes), PACKAGE + ".BuildTest", str(self.home), *what],
-                                     env=os.environ | {"QILIN_TEST_CALLS": str(self.calls), "QILIN_TEST_KILL": kill},
+                                     env=os.environ | {"QILIN_TEST_CALLS": str(self.calls), "QILIN_TEST_KILL": kill, "QILIN_TEST_DISC": disc},
                                      capture_output=True, text=True, timeout=60)
                 check(run.returncode == 0, f"{what}: {run.stdout}{run.stderr}")
                 self.library = Path(re.search(r"library (.*)", run.stdout).group(1))
@@ -217,6 +221,25 @@ def main() -> int:
         phone.library.write_bytes(phone.library.read_bytes()[:100])
         said, calls = phone.start("look", "build")
         check("look: ready false" in said and "build: ready true" in said and "ld.lld" in calls, f"a library cut short is built again: {said} {calls}")
+
+        # An update of the app builds the game again, and compiles what it changed: nothing where the compiler, its
+        # headers and the recompiled code are the same; all of it for another header or compiler; one file a lift where
+        # only that one's code is another (another disc).
+        phone, all_of_it = Phone("updated"), plain.count("clang")
+        phone.start("import", "build")
+        def updated(count, what, disc=""):
+            phone.library.chmod(stat.S_IREAD | stat.S_IWRITE)  # (Windows doesn't replace a read-only file)
+            said, calls = phone.start("look", "build", disc=disc)
+            check("look: ready false" in said and "build: ready true" in said and "ld.lld" in calls and calls.count("clang") == count,
+                  f"{what}: {count} files compiled: {said} {calls}")
+        phone.update("x", version="app, the next version")
+        updated(0, "an update that changes none of it")
+        phone.update("y", version="app, the version after that")
+        updated(all_of_it, "another header")
+        phone.update("y", version="app, the one after")
+        updated(plain.count("lift"), "another disc", disc=", another disc")
+        phone.update("y", "another", "app, the fifth version")
+        updated(all_of_it, "another compiler", disc=", another disc")
 
         # Ended by Android twice, each step is started a third time, and has none of what the others began to write.
         for step in [step for step in dict.fromkeys(plain) if step not in ("clang", "identify")]:
