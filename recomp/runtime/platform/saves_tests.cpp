@@ -200,8 +200,8 @@ int main() {
         }
         files.back().bytes = "newest by a clock set back";
         CHECK(saves::back_up(back, files, 3, &made, &why) && made.filename() == "ghoulies-saves-29990104-000000.zip");
-        auto kept = saves::backups(back);
-        CHECK(kept.size() == 3 && kept.front().file == made && !kept.front().when.starts_with("2999"));
+        const auto clocked = saves::backups(back);
+        CHECK(clocked.size() == 3 && clocked.front().file == made && !clocked.front().when.starts_with("2999"));
         CHECK(!fs::exists(back / "ghoulies-saves-29990101-235959.zip"));
         write(back / "ghoulies-saves-20200101-120000.zip", read(made));
         files.back().bytes = "and another";
