@@ -11,6 +11,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+- Sounds with a place in the room take less of the processor: a few hundredths of the game's main thread, with the same sound bit for bit.
 - The launcher's download line and building time are wholly in German, French, Spanish and Italian: the time left and the seconds were in English.
 - "The image is damaged" is said only when the image is. A full drive or a folder that can't be written to is named for what it is.
 - Windows: with a very long folder path, the launcher finds the files of a disc's folder, on a network drive too.

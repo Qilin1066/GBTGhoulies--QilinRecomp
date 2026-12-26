@@ -387,6 +387,46 @@ namespace {
 bool left_side(uint32_t bin) { return bin == kFrontLeft || bin == kBackLeft || bin == kXtlkFrontLeft || bin == kXtlkBackLeft; }
 bool right_side(uint32_t bin) { return bin == kFrontRight || bin == kBackRight || bin == kXtlkFrontRight || bin == kXtlkBackRight; }
 
+// out[i] = taps[0] x[i] + taps[1] x[i-1] + ... for a block, x with count - 1
+// samples before it. Sixteen outputs at a time, their sums held in registers
+// over all the taps; each output still adds its products in the taps' order,
+// so its bits are those of the sum taken one by one.
+void convolve(const float* x, const float* taps, uint32_t count, float* out, uint32_t frames) {
+    uint32_t i = 0;
+#if defined(QILIN_AUDIO_SSE2)
+    for (; i + 16 <= frames; i += 16) {
+        __m128 a = _mm_setzero_ps(), b = a, c = a, d = a;
+        for (uint32_t k = 0; k < count; ++k) {
+            const __m128 t = _mm_set1_ps(taps[k]);
+            const float* from = x + i - k;
+            a = _mm_add_ps(a, _mm_mul_ps(t, _mm_loadu_ps(from)));
+            b = _mm_add_ps(b, _mm_mul_ps(t, _mm_loadu_ps(from + 4)));
+            c = _mm_add_ps(c, _mm_mul_ps(t, _mm_loadu_ps(from + 8)));
+            d = _mm_add_ps(d, _mm_mul_ps(t, _mm_loadu_ps(from + 12)));
+        }
+        _mm_storeu_ps(out + i, a), _mm_storeu_ps(out + i + 4, b), _mm_storeu_ps(out + i + 8, c), _mm_storeu_ps(out + i + 12, d);
+    }
+#elif defined(QILIN_AUDIO_NEON)
+    for (; i + 16 <= frames; i += 16) {
+        float32x4_t a = vdupq_n_f32(0.0f), b = a, c = a, d = a;
+        for (uint32_t k = 0; k < count; ++k) {  // (a product and a sum, each rounded: not vfmaq)
+            const float32x4_t t = vdupq_n_f32(taps[k]);
+            const float* from = x + i - k;
+            a = vaddq_f32(a, vmulq_f32(t, vld1q_f32(from)));
+            b = vaddq_f32(b, vmulq_f32(t, vld1q_f32(from + 4)));
+            c = vaddq_f32(c, vmulq_f32(t, vld1q_f32(from + 8)));
+            d = vaddq_f32(d, vmulq_f32(t, vld1q_f32(from + 12)));
+        }
+        vst1q_f32(out + i, a), vst1q_f32(out + i + 4, b), vst1q_f32(out + i + 8, c), vst1q_f32(out + i + 12, d);
+    }
+#endif
+    for (; i < frames; ++i) {
+        float sum = 0.0f;
+        for (uint32_t k = 0; k < count; ++k) sum += taps[k] * (x + i)[-std::ptrdiff_t(k)];
+        out[i] = sum;
+    }
+}
+
 }  // namespace
 
 bool Voice::process(const uint8_t* mem, size_t mem_size, uint32_t frames) {
@@ -585,24 +625,14 @@ void Voice::head_filter(uint32_t frames) {
     float taps[2][31];
     for (int e = 0; e < 2; ++e)
         for (int k = 0; k < 31; ++k) taps[e][k] = hrtf_tap(three_d.taps[e][k]);
-    hrtf_out_.assign(size_t(frames) * 2, 0.0f);
+    hrtf_out_.resize(size_t(frames) * 2);  // (all written below)
     for (int e = 0; e < 2; ++e) {
         const uint32_t delay = e == far_ear ? itd : 0;
         float* o = &hrtf_out_[size_t(e) * frames];
-        // Tap by tap over the block, which compilers vectorise: each
-        // output still adds its 31 products in the taps' order, so its
-        // bits are those of the sum taken frame by frame.
-        for (int k = 0; k < 31; ++k) {
-            const float t = taps[e][k];
-            const float* x = &ext[hist - delay - size_t(k)];
-            for (uint32_t i = 0; i < frames; ++i) o[i] += t * x[i];
-        }
-        for (uint32_t i = 0; i < fade; ++i) {
-            float was = 0.0f;
-            const float* x = &ext[hist + i];
-            for (int k = 0; k < int(kHrtfReach); ++k) was += hrtf_from_[e][k] * x[-k];
-            o[i] = was + (o[i] - was) * (float(hrtf_faded_ + i) / float(kGainRampFrames));
-        }
+        convolve(&ext[hist - delay], taps[e], 31, o, frames);
+        float was[kGainRampFrames];
+        convolve(&ext[hist], hrtf_from_[e], kHrtfReach, was, fade);
+        for (uint32_t i = 0; i < fade; ++i) o[i] = was[i] + (o[i] - was[i]) * (float(hrtf_faded_ + i) / float(kGainRampFrames));
     }
     hrtf_faded_ += fade;
     std::copy(ext.end() - long(hist), ext.end(), hrtf_history_.begin());
