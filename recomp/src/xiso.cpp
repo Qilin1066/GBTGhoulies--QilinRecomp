@@ -10,6 +10,7 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <stdexcept>
 #include <system_error>
 #include <thread>
 
@@ -83,6 +84,8 @@ std::expected<fs::path, std::string> extraction_path(std::string_view path) {
             relative /= component;
         } catch (const fs::filesystem_error& e) {
             return std::unexpected("cannot convert a disc file name: " + e.code().message());
+        } catch (const std::runtime_error&) {  // (libc++, which the downloads have, throws this; MSVC a system_error)
+            return std::unexpected("cannot convert a disc file name");
         }
         if (slash == std::string_view::npos) return relative;
         path.remove_prefix(slash + 1);
