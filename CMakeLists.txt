@@ -579,6 +579,7 @@ add_executable(qilin_host_tests recomp/runtime/host/host_tests.cpp
 target_link_libraries(qilin_host_tests PRIVATE qilin_host qilin_warnings)
 target_compile_definitions(qilin_host_tests PRIVATE QILIN_VERSION="${PROJECT_VERSION}")  # the build's line
 add_test(NAME qilin_host_tests COMMAND qilin_host_tests)
+add_test(NAME qilin_host_real_time_tests COMMAND qilin_host_tests --real-time)
 add_executable(qilin_time_world_tests recomp/runtime/host/time_world_tests.cpp
     recomp/runtime/dispatch.cpp tools/player-kit/link_check.cpp)
 target_link_libraries(qilin_time_world_tests PRIVATE qilin_host qilin_warnings)

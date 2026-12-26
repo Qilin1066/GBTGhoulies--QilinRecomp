@@ -153,9 +153,44 @@ void fake_create_file(rt::Context& c) {  // stdcall, two arguments: returns thei
     g_seen = host::arg(c, 0) + host::arg(c, 1);
     host::ret(c, g_seen, 8);
 }
+
+// The scheduler by the host's clock (the tests below run it on virtual time): a process of its own.
+int real_time_tests() {
+    host::use_test_build_tables();
+    host::register_kernel();
+    Guest g;
+    const host::MemoryMap map{uint32_t(g.c.mem_size)};
+    host::set_memory_map(map);
+    host::vm().init(g.ram.get(), 0x10000, 0x80000);
+    host::init_main_thread(g.c, map.kpcr(), map.kthread(), map.stack_top(), 0x10000, 0);
+    host::sched::init_main(g.c, map.kthread(), [](rt::Context&, uint32_t, std::initializer_list<uint32_t>) {});
+    // The clock's thread rests while no guest thread has the processor, not a
+    // look each millisecond; KeTickCount is right as soon as one has it again,
+    // and goes on.
+    {
+        const uint32_t ticks = g.alloc(4);
+        host::sched::set_data_export(156, ticks);  // KeTickCount
+        const auto now = [] { return std::chrono::steady_clock::now(); };
+        host::sched::sleep_until(now() + std::chrono::milliseconds(30));
+        const uint32_t first = g.u32(ticks);
+        const auto from = now();
+        const uint64_t looks = host::sched::clock_looks();
+        host::sched::sleep_until(from + std::chrono::milliseconds(400));
+        const uint64_t looked = host::sched::clock_looks() - looks;
+        CHECK(looked >= 1 && looked <= 30);  // (400 before)
+        CHECK(g.u32(ticks) - first >= 399);
+        const uint32_t held = g.u32(ticks);
+        for (int k = 0; k < 1000 && g.u32(ticks) - held < 20; ++k) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        CHECK(g.u32(ticks) - held >= 20);  // this thread has the processor: the ticks go on by themselves
+    }
+    if (!failures) std::printf("real-time scheduler tests passed\n");
+    std::fflush(stdout);
+    std::_Exit(failures != 0);  // (the clock's thread is still running)
+}
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc > 1 && std::string_view(argv[1]) == "--real-time") return real_time_tests();
     // No lifted build here: the replacements find made-up addresses for what they look up.
     host::set_build_tables({}, {}, true);
     CHECK(host::layout_address(0x5096C0) == 0x509370);

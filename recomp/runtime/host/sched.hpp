@@ -93,6 +93,9 @@ void run_soon(void (*work)());
 // run the next time it waits alertably: as NtQueueApcThread on itself.
 void queue_apc_self(uint32_t routine, uint32_t context, uint32_t arg1, uint32_t arg2);
 
+// How often the clock's thread has woken (tests).
+uint64_t clock_looks();
+
 // The interrupt clock: 100 ns since the runtime started.
 uint64_t interrupt_time();
 
