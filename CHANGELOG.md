@@ -13,6 +13,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 - The launcher prepares the game's graphics right after building it (a few seconds). The very first start no longer has to look for them on the disc while you play, and doesn't halt for them as its first pictures appear.
 - Windows: the start after one that showed no picture leaves other programs' overlays out from the beginning, and so does `QILIN_VULKAN_LAYERS=off`. They were loaded once before.
+- Less work for a graphics card with memory of its own: it keeps the rooms' and characters' shapes there instead of fetching them from the computer's memory for every picture. The pictures are the same.
 - Music and filtered sounds are mixed in about two thirds of the time, with the same sound bit for bit.
 - Sounds with a place in the room take a little less of the processor, and sound exactly the same.
 - Sound: on a Bluetooth headset whose microphone is in use, and other devices of a low sample rate, music and voices no longer have a harsh hiss or ringing over them. Every other device sounds exactly as before.
