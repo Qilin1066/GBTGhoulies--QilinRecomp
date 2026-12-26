@@ -402,7 +402,7 @@ public:
     void make_ahead(std::vector<PipelineRecipe> recipes) override;
     AheadCount ahead_count() override {
         std::lock_guard<std::mutex> hold(ahead_.lock);
-        return {ahead_.given, ahead_.count, ahead_.taken};
+        return {ahead_.given, ahead_.count, ahead_.taken, ahead_.running != 0};
     }
     uint32_t create_render_target(uint32_t width, uint32_t height, uint32_t scale) override;
     void set_target_scale(uint32_t id, uint32_t scale) override;

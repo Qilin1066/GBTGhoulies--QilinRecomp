@@ -85,6 +85,8 @@ public:
     // The recipes found whole since the last call, in the list's order.
     std::vector<gfx::PipelineRecipe> take();
     size_t left() const { return left_.size(); }
+    // What another found, a copy of this one that looked in another file at the same time.
+    void add_found(const Finder& other);
     size_t programs_found() const { return programs_.size(); }
     size_t combiners_found() const { return setups_.size(); }
     // (For the tool that chooses the files.) What was found since the last call, by its hash.
@@ -109,9 +111,10 @@ struct Run {
     std::filesystem::path cache;  // where what was found is kept: later starts needn't look again
     std::string list;
     std::function<void(std::vector<gfx::PipelineRecipe>)> give;  // called on the thread that looks
+    bool alone = false;  // nobody plays meanwhile (--prepare-shaders): several files at once, and nothing stood aside for
 };
 // Where to look and keep, before the device is made; empty: nothing is done.
-void set_folders(std::filesystem::path disc, std::filesystem::path cache);
+void set_folders(std::filesystem::path disc, std::filesystem::path cache, bool alone = false);
 bool wanted();  // set_folders was called, and QILIN_NO_READY_PIPELINES isn't 1
 void start(std::function<void(std::vector<gfx::PipelineRecipe>)> give);
 void start(Run run);
@@ -122,6 +125,7 @@ void note_passthrough(uint64_t key, std::span<const uint32_t> words);
 void note_definition(std::span<const uint32_t, kDefWords> def);
 void made_all();
 bool waiting();  // made_all is still to come
+bool looking();  // the thread is still at it
 void stop();     // and waits for the thread
 
 }  // namespace qilin::host::ready

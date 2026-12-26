@@ -9,6 +9,13 @@
 // own state. The same inputs in any order give the same file. Which of the
 // scenes' files a player's first start looks in is chosen here: as few bytes
 // as hold every part that can be found. docs/graphics.md says how to gather.
+//
+//   qilin_pipeline_list --order DISC LIST LIBRARY...
+//
+// LIST again, with only the order changed in which its files are looked in:
+// first those with what the LIBRARYs (of runs of the game's beginning, whose
+// pipelines are in the order first drawn with) want, the soonest first; the
+// others after them as they were.
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
@@ -53,6 +60,87 @@ std::string unquoted(std::string_view text) {
     return out;
 }
 
+int write_inc(const fs::path& out, const ready::List& list) {
+    const std::string text = ready::write_list(list);
+    std::string inc =
+        "// The game's pipelines, as hashes and the renderer's state (ready_pipelines.hpp).\n"
+        "// Made by qilin_pipeline_list; docs/graphics.md says how. Not to be edited.\n";
+    for (std::string_view rest = text; !rest.empty();) {
+        const std::string_view line = rest.substr(0, rest.find('\n'));
+        rest.remove_prefix(line.size() + 1);
+        inc += '"', inc += line, inc += "\",\n";
+    }
+    if (platform::atomic_write(out, inc)) return 0;
+    std::fprintf(stderr, "%s can't be written\n", utf8_path(out).c_str());
+    return 1;
+}
+
+std::span<const uint8_t> bytes_of(const std::string& s) { return std::span(reinterpret_cast<const uint8_t*>(s.data()), s.size()); }
+
+int order(int argc, char** argv) {
+    const fs::path disc = native_path(argv[2]), out = native_path(argv[3]);
+    std::string why;
+    auto list = ready::read_list(unquoted(read_whole(out)), &why);
+    if (!list) {
+        std::fprintf(stderr, "%s: %s\n", argv[3], why.c_str());
+        return 1;
+    }
+    std::vector<uint64_t> soonest;  // the parts, as they are wanted
+    for (int k = 4; k < argc; ++k)
+        for (const gfx::PipelineRecipe& r : gfx::read_recipes(read_whole(native_path(argv[k]))).recipes) {
+            const ready::Wanted w = ready::describe(r);
+            soonest.push_back(w.program), soonest.push_back(w.combiners);
+        }
+    ready::Finder first(*list);
+    const std::string xbe = read_whole(existing_any_case(disc / "default.xbe"));
+    if (xbe.empty() || soonest.empty()) {
+        std::fprintf(stderr, "no executable on the disc, or no pipelines in the libraries\n");
+        return 1;
+    }
+    first.look_in(bytes_of(xbe), true);
+    const auto from_xbe = first.news();
+    std::set<uint64_t> known(from_xbe.begin(), from_xbe.end());
+    struct Held {
+        uintmax_t bytes = 0;
+        std::string shown;
+        std::set<uint64_t> holds;
+    };
+    std::map<uint64_t, Held> files;
+    const fs::path root = existing_any_case(disc / "bundles");
+    std::error_code ec;
+    std::vector<uint8_t> unpacked;
+    for (fs::recursive_directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
+        const std::string shown = utf8_path(it->path().lexically_relative(root));
+        const uint64_t name = ready::file_hash(shown);
+        if (!std::ranges::contains(list->files, name)) continue;
+        const std::string data = read_whole(it->path());
+        if (data.size() <= 0x28 || !Inflater().run(bytes_of(data).subspan(0x28), unpacked, size_t(64) << 20)) continue;
+        ready::Finder finder = first;
+        finder.look_in(unpacked, false);
+        const auto news = finder.news();
+        files[name] = {data.size(), shown, {news.begin(), news.end()}};
+    }
+    std::vector<uint64_t> ordered;
+    const auto take = [&](uint64_t name) {
+        const Held& f = files[name];
+        known.insert(f.holds.begin(), f.holds.end());
+        ordered.push_back(name);
+        std::printf("looks in %s (%.1f MB)\n", f.shown.c_str(), double(f.bytes) / 1e6);
+    };
+    for (const uint64_t part : soonest) {
+        if (known.contains(part)) continue;
+        const std::pair<const uint64_t, Held>* best = nullptr;  // the smallest that has it
+        for (const auto& f : files)
+            if (f.second.holds.contains(part) && (!best || f.second.bytes < best->second.bytes)) best = &f;
+        if (best) take(best->first);
+    }
+    std::printf("the beginning is in the %zu so far\n", ordered.size());
+    for (const uint64_t name : list->files)
+        if (!std::ranges::contains(ordered, name)) take(name);
+    list->files = std::move(ordered);
+    return write_inc(out, *list);
+}
+
 struct File {
     uint64_t name = 0;
     uintmax_t bytes = 0;
@@ -63,8 +151,9 @@ struct File {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc > 4 && std::string_view(argv[1]) == "--order") return order(argc, argv);
     if (argc < 4) {
-        std::fprintf(stderr, "usage: qilin_pipeline_list DISC OUT INPUT...\n");
+        std::fprintf(stderr, "usage: qilin_pipeline_list DISC OUT INPUT...\n       qilin_pipeline_list --order DISC LIST LIBRARY...\n");
         return 2;
     }
     const fs::path disc = native_path(argv[1]), out = native_path(argv[2]);
@@ -116,7 +205,6 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "%s: not the folder of an extracted disc\n", argv[1]);
         return 1;
     }
-    const auto bytes_of = [](const std::string& s) { return std::span(reinterpret_cast<const uint8_t*>(s.data()), s.size()); };
     ready::Finder first(list);
     first.look_in(bytes_of(xbe), true);
     const auto from_xbe = first.news();
@@ -187,15 +275,5 @@ int main(int argc, char** argv) {
     std::printf("%zu pipelines; %zu found in %zu files of %.0f MB, %zu not (those of shaders the game assembles are found as it starts)\n",
                 list.wanted.size(), found, list.files.size(), double(total) / 1e6, list.wanted.size() - found);
 
-    std::string text = ready::write_list(list), inc =
-        "// The game's pipelines, as hashes and the renderer's state (ready_pipelines.hpp).\n"
-        "// Made by qilin_pipeline_list; docs/graphics.md says how. Not to be edited.\n";
-    for (std::string_view rest = text; !rest.empty();) {
-        const std::string_view line = rest.substr(0, rest.find('\n'));
-        rest.remove_prefix(line.size() + 1);
-        inc += '"', inc += line, inc += "\",\n";
-    }
-    if (platform::atomic_write(out, inc)) return 0;
-    std::fprintf(stderr, "%s can't be written\n", argv[2]);
-    return 1;
+    return write_inc(out, list);
 }

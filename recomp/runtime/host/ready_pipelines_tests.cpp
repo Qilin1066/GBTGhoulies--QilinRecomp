@@ -209,11 +209,11 @@ void searching() {
     write(dir / "disc/bundles/aid_script/ONE.bnl", bundle(data));
     write(dir / "disc/bundles/damaged.bnl", std::string(100, 'z'));
 
-    const auto run = [&](Given& given, const std::string& text) {
+    const auto run = [&](Given& given, const std::string& text, bool alone = false) {
         ready::start({dir / "disc", dir / "kept.bin", text, [&given](std::vector<gfx::PipelineRecipe> r) {
                           std::lock_guard<std::mutex> hold(given.lock);
                           given.all.insert(given.all.end(), r.begin(), r.end());
-                      }});
+                      }, alone});
     };
     const auto finish = [&] {
         ready::note_program(assembled);
@@ -246,6 +246,15 @@ void searching() {
     check(until([&] { return second.count() == 6; }), "looked for again once that file is there");
     check(until([&] { return std::filesystem::file_size(dir / "kept.bin", size_ec) > short_size && !size_ec; }), "kept once whole");
     ready::stop();
+    {
+        // With nobody playing, on several threads: the same, and kept the same.
+        std::filesystem::rename(dir / "kept.bin", dir / "kept.one");
+        Given alone;
+        run(alone, text, true), finish();
+        check(until([&] { return !ready::looking(); }) && alone.count() == 6, "several files at once: found as one after another");
+        ready::stop();
+        check(std::filesystem::file_size(dir / "kept.bin", size_ec) == std::filesystem::file_size(dir / "kept.one", size_ec) && !size_ec, "and as much kept");
+    }
     // From here nothing can be found in the disc's files.
     write(dir / "disc/bundles/aid_script/ONE.bnl", std::string(100, 'z'));
     run(third, text);

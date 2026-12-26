@@ -88,6 +88,10 @@ After the percentiles come consistency (the frame times' standard deviation, and
 
 Self test, GTX 1080 Ti, 60 fps cap, 4× resolution, 64:27 (before → after these changes): average 56.1 → 59.9 fps, 1% low 26.3 → 59.0 fps, 0.1% low 21.4 → 51.8 fps (what is left there is the save's frame, 72 ms: about 60% the game's own code, the rest new textures, shaders and pipelines for the scene after it, and scene loads of 18 to 25 ms), 99th percentile frame 32.6 → 16.69 ms, 99.9th 16.70 ms, no frame wait more than 0.04 ms late. Uncapped: 205 fps average, 1% low 67.3 → 76.0 fps, 99th percentile 14.1 → 12.6 ms.
 
+### Where a start's time goes: `QILIN_START_STEPS`
+
+`QILIN_START_STEPS=1` has the log say each step of the start as it is reached (the game's program read, the settings, window and controllers, the sound device, the disc and the hard disk, the graphics card, the first picture handed over, the first that isn't black; `start_steps.hpp`), with the milliseconds since the program began and since the step before (on Windows its loading by the system included). For the last one each picture is read back until one isn't black, which makes these few pictures slower than a player's. Unset, a step costs one test. The first start after the computer's is the slow one: the files aren't in the system's memory yet.
+
 ### The pause menu
 
 The game draws the whole room behind its pause menu, so there `limit_now` holds 60 frames a second at most (a lower limit still holds; the original rate, photo mode and virtual time are left alone).

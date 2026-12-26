@@ -276,6 +276,13 @@ void Finder::add_setup(const CombinerSetup& cs) {
             }
 }
 
+void Finder::add_found(const Finder& other) {
+    for (const auto& [key, program] : other.programs_)
+        if (!programs_.contains(key)) found_program(key, program);
+    for (const auto& [key, setup] : other.setups_)
+        if (setups_.emplace(key, setup).second) news_.push_back(key);
+}
+
 void Finder::add_definition(std::span<const uint32_t, kDefWords> def) {
     CombinerSetup cs = setup_of(def);
     add_setup(cs);
@@ -391,19 +398,20 @@ struct Looking {
     std::vector<std::array<uint32_t, kDefWords>> definitions;
 };
 Looking g_looking;
-std::atomic<bool> g_waiting{false};
+std::atomic<bool> g_waiting{false}, g_looking_on{false};
 std::filesystem::path g_disc, g_cache;
+bool g_alone = false;
 
 constexpr size_t kMostBundle = size_t(64) << 20;  // unpacked: the largest is 27 MB
 constexpr size_t kBundleHeader = 0x28;
 
-bool read_file(const std::filesystem::path& path, std::vector<uint8_t>& out, size_t most, const std::atomic<bool>& stop) {
+bool read_file(const std::filesystem::path& path, std::vector<uint8_t>& out, size_t most, const std::atomic<bool>& stop, bool alone) {
     std::unique_ptr<std::istream> in = disc_image::open(path);
     if (!in) in = std::make_unique<std::ifstream>(path, std::ios::binary);
     out.clear();
     while (*in && out.size() < most) {
         // The game's own reads first (kernel_io.cpp, warm_disc).
-        while (!stop && game_reading()) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        while (!alone && !stop && game_reading()) std::this_thread::sleep_for(std::chrono::milliseconds(2));
         if (stop) return false;
         const size_t at = out.size(), n = std::min(most - at, size_t(1) << 18);
         out.resize(at + n);
@@ -467,7 +475,7 @@ void write_kept(const std::filesystem::path& path, uint64_t of, const std::vecto
 void look() {
     Looking& g = g_looking;
     name_thread("ready pipelines");
-    helper_thread();  // (a scene that is there before it's through waits as it did without)
+    if (!g.run.alone) helper_thread();  // (a scene that is there before it's through waits as it did without)
     const bool trace = std::getenv("QILIN_TRACE_PIPELINES") != nullptr;
     const auto t0 = std::chrono::steady_clock::now();
     const auto seconds = [&] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); };
@@ -480,7 +488,7 @@ void look() {
     if (list->wanted.empty()) return;
     std::vector<uint8_t> file, unpacked;
     const std::filesystem::path xbe = disc_image::covers(g.run.disc) ? disc_image::child(g.run.disc, "default.xbe") : existing_any_case(g.run.disc / "default.xbe");
-    if (!read_file(xbe, file, size_t(32) << 20, g.stop)) return;
+    if (!read_file(xbe, file, size_t(32) << 20, g.stop, g.run.alone)) return;
     uint64_t of = hash_bytes(file.data(), std::min<size_t>(file.size(), 4096), hash_text(g.run.list));
     std::vector<gfx::PipelineRecipe> kept;
     bool known = read_kept(g.run.cache, of, kept);
@@ -526,20 +534,59 @@ void look() {
     give();
     size_t looked = 0;
     bool readable = true;
-    for (const uint64_t name : list->files) {
-        if (g.stop) return;
-        if (!finder.left()) break;
-        const auto it = at.find(name);
-        if (it == at.end()) continue;  // (another edition's)
-        if (!read_file(it->second, file, kMostBundle, g.stop) || file.size() <= kBundleHeader ||
-            !Inflater().run(std::span(file).subspan(kBundleHeader), unpacked, kMostBundle, &g.stop)) {
-            readable = false;
-            continue;
+    const auto look_in_file = [&](const std::filesystem::path& path, Finder& into, std::vector<uint8_t>& packed, std::vector<uint8_t>& plain) {
+        if (!read_file(path, packed, kMostBundle, g.stop, g.run.alone) || packed.size() <= kBundleHeader ||
+            !Inflater().run(std::span(packed).subspan(kBundleHeader), plain, kMostBundle, &g.stop))
+            return false;
+        into.look_in(plain, false, &g.stop);
+        return true;
+    };
+    std::vector<std::filesystem::path> files;
+    for (const uint64_t name : list->files)
+        if (const auto it = at.find(name); it != at.end()) files.push_back(it->second);  // (else another edition's)
+    if (g.run.alone) {
+        std::mutex lock;
+        std::atomic<size_t> next{0};
+        const Finder start = finder;
+        const auto work = [&] {
+            try {
+                Finder own = start;
+                std::vector<uint8_t> packed, plain;
+                for (size_t k; !g.stop && (k = next++) < files.size();) {
+                    const bool good = look_in_file(files[k], own, packed, plain);
+                    const std::lock_guard<std::mutex> hold(lock);
+                    if (!good) {
+                        readable = false;
+                        continue;
+                    }
+                    finder.add_found(own);
+                    give();
+                    ++looked;
+                }
+            } catch (const std::exception&) {  // no memory left: what is missing is looked for in play
+                const std::lock_guard<std::mutex> hold(lock);
+                readable = false;
+            }
+        };
+        std::vector<std::thread> others;
+        try {
+            for (uint32_t k = std::clamp(std::thread::hardware_concurrency() / 2, 1u, 6u); k > 1; --k) others.emplace_back(work);
+        } catch (const std::system_error&) {  // no more threads to be had: those there are do it
         }
-        finder.look_in(unpacked, false, &g.stop);
-        assembled(false);
-        give();
-        ++looked;
+        work();
+        for (std::thread& t : others) t.join();
+    } else {
+        for (const std::filesystem::path& path : files) {
+            if (g.stop) return;
+            if (!finder.left()) break;
+            if (!look_in_file(path, finder, file, unpacked)) {
+                readable = false;
+                continue;
+            }
+            assembled(false);
+            give();
+            ++looked;
+        }
     }
     std::vector<uint8_t>().swap(file), std::vector<uint8_t>().swap(unpacked);
     const double searched = seconds();
@@ -559,11 +606,12 @@ void look_or_leave() {
     } catch (const std::exception& e) {
         std::fprintf(stderr, "qilin: the search for the game's pipelines ended early (%s): the rest are made as they are drawn with\n", e.what());
     }
+    g_looking_on = false;
 }
 
 }  // namespace
 
-void set_folders(std::filesystem::path disc, std::filesystem::path cache) { g_disc = std::move(disc), g_cache = std::move(cache); }
+void set_folders(std::filesystem::path disc, std::filesystem::path cache, bool alone) { g_disc = std::move(disc), g_cache = std::move(cache), g_alone = alone; }
 
 bool wanted() {
     const char* e = std::getenv("QILIN_NO_READY_PIPELINES");
@@ -571,7 +619,7 @@ bool wanted() {
 }
 
 void start(std::function<void(std::vector<gfx::PipelineRecipe>)> give) {
-    Run run{g_disc, g_cache, shipped_list(), std::move(give)};
+    Run run{g_disc, g_cache, shipped_list(), std::move(give), g_alone};
     // QILIN_PIPELINE_LIST=FILE: another list, for whoever gathers one.
     if (const char* e = std::getenv("QILIN_PIPELINE_LIST"); e && *e) {
         std::ifstream in(native_path(e), std::ios::binary);
@@ -589,11 +637,11 @@ void start(Run run) {
     Looking& g = g_looking;
     g.run = std::move(run);
     g.stop = false, g.all = false;
-    g_waiting = true;
+    g_waiting = g_looking_on = true;
     try {
         g.thread = std::thread(look_or_leave);
     } catch (const std::system_error&) {  // no thread to be had: each made as it is drawn with
-        g_waiting = false;
+        g_waiting = g_looking_on = false;
     }
 }
 
@@ -621,6 +669,7 @@ void made_all() {
     g_looking.news.notify_all();
 }
 bool waiting() { return g_waiting; }
+bool looking() { return g_looking_on; }
 
 void stop() {
     Looking& g = g_looking;

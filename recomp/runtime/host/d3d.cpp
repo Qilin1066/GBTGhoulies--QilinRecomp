@@ -1,3 +1,4 @@
+#include "start_steps.hpp"
 #include "path.hpp"
 #include "../gfx/capture_archive.hpp"
 #include "../../../tools/player-kit/launcher/profile_redaction.hpp"
@@ -1214,6 +1215,23 @@ void stop_run(const Device& d) {
     std::exit(0);
 }
 
+// --prepare-shaders, at each frame: whether the game's pipelines are all
+// found on the disc and made, or the time is up. The run's end keeps them
+// (the search's own file, and the driver's cache).
+void prepared(const Device& d, uint64_t n) {
+    const bool found = !host::ready::looking(), late = std::chrono::steady_clock::now() >= *d.config.prepare_until;
+    const auto ahead = d.renderer->ahead_count();
+    if ((!found || ahead.busy) && !late) {
+        // (Once the game has given its part, the processor is the search's.)
+        if (!host::ready::waiting()) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        return;
+    }
+    std::printf("qilin_run: %u of the game's pipelines made ahead of the first start, after %llu frames (%s)\n", ahead.made, (unsigned long long)n,
+                found && !ahead.busy ? "all that were found" : "the time is up");
+    std::fflush(stdout);
+    stop_run(d);
+}
+
 // QILIN_FIND_FLASHES=DIR: each frame that is unlike the one before it and the
 // one after where those are alike is named, with what was up, and the three
 // written to DIR; a cut's first and last picture too (flash_watch.hpp).
@@ -1255,6 +1273,15 @@ struct KeepsPictures {
 void deliver_frame(rt::Context& c, Device& d) {
     host::frame_shown();  // (--press counts them)
     const uint64_t n = d.renderer->frames_presented();
+    if (qilin::start_steps()) {  // (each picture read back until one isn't black: this start is that much slower)
+        static bool seen = false, presented = false;
+        if (!std::exchange(presented, true)) qilin::start_step("the first picture handed over");
+        if (!seen) {
+            const gfx::Image im = d.renderer->read_front_buffer();
+            for (size_t k = 0; !seen && k + 4 <= im.rgba.size(); k += 4) seen = im.rgba[k] > 16 || im.rgba[k + 1] > 16 || im.rgba[k + 2] > 16;
+            if (seen) qilin::start_step(strf("the first picture that isn't black, picture %llu", (unsigned long long)n).c_str());
+        }
+    }
     if (flash_dir()) {
         const KeepsPictures timed;
         watch_for_flashes(d, n);
@@ -1324,6 +1351,7 @@ void deliver_frame(rt::Context& c, Device& d) {
             gfx::write_png_later(qilin::utf8_path(g_capture.dir) + strf("/full_%05llu.png", (unsigned long long)n), std::move(full));
         }
     }
+    if (d.config.prepare_until) prepared(d, n);
     if (d.config.max_frames && n >= d.config.max_frames && !g_stop_asked) {
         std::fflush(stderr);
         std::printf("qilin_run: %llu frames presented; stopping as asked (--frames)\n", (unsigned long long)n);
@@ -1408,7 +1436,7 @@ void create_device(rt::Context& c) {
     gc.pipeline_cache = d->config.pipeline_cache;
     gc.background_thread = [](const char* name) {
         host::name_thread(name);
-        host::helper_thread();
+        if (!host::d3d_config().prepare_until) host::helper_thread();  // (nobody plays then)
     };
     if (platform::Window* w = d->config.window) {
         gc.surface.instance_extensions = w->vulkan_instance_extensions();
@@ -1421,7 +1449,9 @@ void create_device(rt::Context& c) {
     }
     std::string error;
     gfx::DriverAhead::wait();  // (both at the loader at once would wait for each other)
+    qilin::start_step("the game asks for its picture");
     d->renderer = gfx::Renderer::create(gc, &error);
+    qilin::start_step("the graphics card");
     if (!d->renderer) {
         std::fflush(stdout);
         qilin::say_build_line(stderr);

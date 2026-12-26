@@ -1,3 +1,4 @@
+#include "start_began.hpp"
 #include "command_line.hpp"
 // qilin_run: loads default.xbe into guest memory and runs the game's lifted
 // main() until it returns or reaches something the runtime doesn't provide
@@ -97,7 +98,7 @@ std::filesystem::path default_data_dir() {
 using host::call_guest;
 
 constexpr const char* kValued[] = {"--ram-mb", "--game-dir", "--game-image-fd", "--data-dir", "--dump-frames", "--dump-every", "--dump-scene", "--virtual-rate", "--dump-audio", "--dump-heard", "--log-sounds", "--frames", "--visit", "--play", "--press", "--devices",
-                                   "--press-port", "--audio-channels", "--gpu", "--export-saves", "--import-saves", "--restore-saves"};
+                                   "--press-port", "--audio-channels", "--gpu", "--prepare-shaders", "--export-saves", "--import-saves", "--restore-saves"};
 constexpr const char* kSwitches[] = {"--headless", "--mute", "--fullscreen", "--windowed", "--virtual-time", "--any-build", "--reset-settings",
                                      "--list-saves", "--help", "--version"};
 
@@ -146,6 +147,8 @@ void usage(std::FILE* to) {
                  "                   time, however fast the host (for --press scripts and frame comparisons; implies --mute)\n"
                  "  --virtual-rate N the same with N frames a second (30 to 480) in place of the console's 30\n"
                  "  --headless       no window (frames are still drawn, for --dump-frames)\n"
+                 "  --prepare-shaders DIR  what a first start looks for and makes, done ahead of it: without a window or sound, on the empty\n"
+                 "                   folder DIR as the hard disk, for 14 seconds at the most (the launcher's, after a build)\n"
                  "  --any-build      run an executable that is not the supported build\n"
                  "  --help, --version  this text; the version\n",
                  qilin::utf8_path(default_data_dir()).c_str(), host::kRetailRamMb);
@@ -248,6 +251,7 @@ void crt_startup(rt::Context& c) {
 int qilin_game_main(int argc, char** argv) {
 #else
 int main(int argc, char** argv) {
+    qilin::start_began();
 #endif
     host::announce_build(std::string(game::kTitle).c_str());  // the log's first line (iPadOS: made already)
     host::report_crashes();
@@ -278,6 +282,7 @@ int main(int argc, char** argv) {
     host::D3dConfig d3d;
     std::string dump_audio, dump_heard, log_sounds;
     const char* visit = nullptr;  // --visit
+    const char* prepare_disk = nullptr;  // --prepare-shaders
     bool headless = false, fullscreen = false, windowed = false, mute = false, any_build = false, reset = false;
     host::SavesCommand saves_command;
     uint32_t audio_channels = 0;  // the device's own
@@ -421,6 +426,8 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "qilin_run: --devices: %s\n", why.c_str());
                 return 2;
             }
+        } else if (a == "--prepare-shaders") {
+            prepare_disk = argv[++k];
         } else if (a == "--headless") {
             headless = true;
         } else if (a == "--mute") {
@@ -478,12 +485,35 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "qilin_run: --fullscreen or --windowed, not both\n");
         return 2;
     }
+    if (prepare_disk && (visit || d3d.max_frames || !d3d.dump_dir.empty())) {
+        std::fprintf(stderr, "qilin_run: --prepare-shaders goes without --visit, --frames and --dump-frames\n");
+        return 2;
+    }
+    if (prepare_disk) {
+        headless = mute = true, reset = false;
+        if (!host::clock::is_virtual()) host::clock::use_virtual();
+        // (Of the launcher's 18 seconds, with time left to write the caches.)
+        d3d.prepare_until = std::chrono::steady_clock::now() + std::chrono::seconds(14);
+    }
     if (saves_command.what != host::SavesCommand::What::None)
         return host::run_saves_command(saves_command, data_dir ? qilin::native_path(data_dir) : default_data_dir());
     const std::filesystem::path data_folder = data_dir ? qilin::native_path(data_dir) : default_data_dir();
     // What a player can act on is shown in a box too, but for a run nobody watches.
     std::error_code selftest_ec;
     const bool selftest = std::filesystem::exists(data_folder / "selftest.txt", selftest_ec);  // (it plays on a disk of its own, below)
+    // The hard disk of --prepare-shaders: an empty folder that isn't the player's.
+    if (prepare_disk) {
+        if (selftest) {
+            std::printf("qilin_run: a test run waits in the data folder: nothing is made ready before it\n");
+            return 0;
+        }
+        std::error_code ec;
+        const std::filesystem::path disk = qilin::native_path(prepare_disk);
+        if (!std::filesystem::is_directory(disk, ec) || !std::filesystem::is_empty(disk, ec) || ec || std::filesystem::equivalent(disk, data_folder, ec)) {
+            std::fprintf(stderr, "qilin_run: --prepare-shaders takes an empty folder that isn't the data folder\n");
+            return 2;
+        }
+    }
     const bool boxes = !headless && !d3d.max_frames && !selftest;
     host::watch_start(data_folder, boxes);
     if (!path) {
@@ -498,6 +528,7 @@ int main(int argc, char** argv) {
         return 2;
     }
     auto file = load_game_executable(path);
+    qilin::start_step("the game's program read");
     if (!file) {
         std::fprintf(stderr, "qilin_run: %s\n", file.error().c_str());
         host::say_no_start(host::NoStart::Disc, file.error());
@@ -702,7 +733,8 @@ int main(int argc, char** argv) {
     // writes them, and what was read before would be written back over it.
     std::error_code first_ec;
     bool first_start = std::filesystem::symlink_status(platform::settings_file(data_folder), first_ec).type() == std::filesystem::file_type::not_found;
-    static platform::Settings settings = platform::load_settings(data_folder);
+    // (Before the first start no settings are written: that start would not be known for one, and not take the computer's language.)
+    static platform::Settings settings = prepare_disk && first_start ? platform::default_settings() : platform::load_settings(data_folder);
     if (boxes) host::set_box_language(settings, first_start);
     host::log_computer();
     host::check_data_folder(data_folder, boxes);
@@ -711,7 +743,7 @@ int main(int argc, char** argv) {
     if (const size_t stale = platform::remove_stale_temporaries(data_folder))
         std::printf("qilin_run: removed %zu unfinished temporary file%s left in the data folder by an earlier run\n", stale,
                     stale == 1 ? "" : "s");
-    if (!selftest) host::look_after_saves(data_folder, settings, boxes);
+    if (!selftest && !prepare_disk) host::look_after_saves(data_folder, settings, boxes);
     if (boxes) host::look_for_last_end(data_folder);
     if (reset) reset = host::reset_settings(data_folder);
 #if !defined(QILIN_IOS) && !defined(__ANDROID__)  // (there the system ends a start for reasons of its own)
@@ -789,6 +821,7 @@ int main(int argc, char** argv) {
     host::register_xinput(input.get());
     // Outside the partitions, so the game's disk never sees it.
     d3d.pipeline_cache = qilin::utf8_path(data_folder / "vulkan_pipelines.cache");
+    qilin::start_step("the settings, the window and the controllers");
     host::register_d3d(d3d);
     // Sound: the mixer's output to the default playback device, unless asked not to.
     std::unique_ptr<platform::AudioOut> sound;
@@ -798,6 +831,7 @@ int main(int argc, char** argv) {
     }
     if (sound && !dump_heard.empty()) std::fprintf(stderr, "qilin_run: --dump-heard is for runs without a sound device (--mute, --headless): left out\n"), dump_heard.clear();
     host::set_audio_surround(sound ? sound->surround() : !dump_heard.empty() && audio_channels == 6);
+    qilin::start_step("the sound device");
     host::register_dsound(dump_audio, sound.get());
     host::follow_sounds(log_sounds, dump_heard, audio_channels == 6 ? 6 : 2);
     struct RuntimeLifetime {
@@ -825,7 +859,10 @@ int main(int argc, char** argv) {
     // A test run (selftest.txt, which the Direct3D side plays) gets a hard
     // disk of its own, empty each time: the player's saves aren't touched,
     // and the run starts the same way every time.
-    if (std::error_code ec; std::filesystem::exists(data / "selftest.txt", ec)) {
+    if (prepare_disk) {
+        std::error_code ec;
+        data = std::filesystem::absolute(qilin::native_path(prepare_disk), ec);
+    } else if (std::error_code ec; std::filesystem::exists(data / "selftest.txt", ec)) {
         data /= "selftest-disk";
         std::filesystem::remove_all(data, ec);
         std::filesystem::create_directories(data, ec);
@@ -860,7 +897,7 @@ int main(int argc, char** argv) {
     // headless run too, with all that is read ahead of the game as with a window.)
     const int memory_mb = SDL_GetSystemRAM();
     host::register_kernel_io({disc, data, !headless || std::getenv("QILIN_WARM_DISC"), memory_mb > 0 ? uint64_t(memory_mb) * (1u << 20) / 3 : UINT64_MAX, true});
-    host::ready::set_folders(disc, data_folder / "ready_pipelines.bin");
+    host::ready::set_folders(disc, data_folder / "ready_pipelines.bin", prepare_disk != nullptr);
     std::printf("qilin_run: disc %s, hard disk %s\n", host::log_path(disc).c_str(), host::log_path(data).c_str());
     host::log_run();
 
@@ -882,6 +919,7 @@ int main(int argc, char** argv) {
     host::set_current(&c);
 
     std::printf("qilin_run: %u MB of guest RAM, %zu replacements registered; starting XAPI and the C runtime\n", ram_mb, host::hle_count());
+    qilin::start_step("the disc, the hard disk and the game's memory");
     crt_startup(c);
     const uint32_t game_main = host::build_address("game main");
     std::printf("qilin_run: calling main at %08X\n", game_main);

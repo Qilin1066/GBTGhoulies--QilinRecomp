@@ -254,6 +254,9 @@ struct D3dConfig {
     platform::Input* input = nullptr;    // controllers, whose events the window's pump passes on
     platform::Settings* settings = nullptr;  // ghoulies.ini (the settings menu changes and saves it)
     std::string settings_folder;             // where it's kept
+    // --prepare-shaders: the run ends once the game's pipelines are found and
+    // made, or at this time at the latest.
+    std::optional<std::chrono::steady_clock::time_point> prepare_until;
     uint64_t dump_scene_from = 0, dump_scene_frames = 0;  // with dump_dir, and frames not 0: only these of each scene visited (--dump-scene)
 };
 void register_d3d(const D3dConfig& config);

@@ -73,6 +73,9 @@ write_game_txt() {
         # Launcher 16's crash report, with the newest F9 capture from the
         # game's data folder (host/d3d.cpp keeps them in <data>/captures).
         printf 'crash_report=1\ncrash_captures=captures\n'
+        # After a build, what a first start would look for on the disc and make
+        # is done there and then (host/run.cpp, --prepare-shaders).
+        printf 'prepare_shaders=1\n'
         printf 'compiler=%s\n' "$3"
         if [ -n "${4:-}" ]; then printf 'compiler_args=%s\n' "$4"; fi
     } | if [ "${GAME_TXT_CRLF:-0}" = 1 ]; then sed 's/$/\r/'; else cat; fi > "$1"

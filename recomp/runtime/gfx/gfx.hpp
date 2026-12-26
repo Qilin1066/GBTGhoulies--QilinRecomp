@@ -485,6 +485,7 @@ public:
     virtual void make_ahead(std::vector<PipelineRecipe> recipes);
     struct AheadCount {
         uint32_t given = 0, made = 0, taken = 0;  // (taken: by a draw)
+        bool busy = false;  // some are still to be made
     };
     virtual AheadCount ahead_count() { return {}; }
 
