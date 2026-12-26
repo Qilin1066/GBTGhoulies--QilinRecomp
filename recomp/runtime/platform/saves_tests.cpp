@@ -5,9 +5,11 @@
 #include "saves.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <string>
 #include <system_error>
+#include <thread>
 
 #include "file_store.hpp"
 #include "path.hpp"
@@ -61,6 +63,19 @@ int main() {
             CHECK((*back)[k].name == files[k].name && (*back)[k].bytes == files[k].bytes);
             CHECK((*back)[k].time <= files[k].time && files[k].time - (*back)[k].time < 2);
         }
+    }
+    // A file's time is the same whenever it is looked at, and the same again once put back (it was a second off by turns).
+    {
+        bool same = true;
+        for (const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(1100); std::chrono::steady_clock::now() < until;) {
+            std::vector<saves::File> again;
+            same = same && saves::collect(disk, again, &why) && again.size() == files.size() && saves::restore(root / "again", files, &why);
+            std::vector<saves::File> restored;
+            same = same && saves::collect(root / "again", restored, &why) && restored.size() == files.size();
+            for (size_t k = 0; same && k < files.size(); ++k) same = again[k].time == files[k].time && restored[k].time == files[k].time;
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        CHECK(same);
     }
     // Damage anywhere is refused, never read as saves or past the end.
     {

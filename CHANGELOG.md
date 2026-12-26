@@ -26,6 +26,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 - Windows: the game no longer keeps one core of the processor busy as long as it runs. A laptop stays cooler and its battery lasts longer.
 - Android: Play pressed right after leaving the game waits up to eight seconds for the last game to end. It waited three, and a game that took longer to finish saving could take the new one with it.
 - A `gamecontrollerdb.txt` saved in Windows' Notepad as "Unicode" is read. No layout was found in it, and one saved as "UTF-8 with BOM" lost its first.
+- A saves backup keeps each file's time exactly, and putting one back gives it that time again: it could be a second or two off.
 
 ## [0.55.1] - 2026-12-25
 

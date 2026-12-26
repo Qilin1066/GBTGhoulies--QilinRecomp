@@ -34,19 +34,24 @@ void say(std::string* error, std::string why) {
 }
 
 // ---- times
+// The distance between the file clock's beginning and 1970, which differs between the libraries, always by whole
+// minutes: taken once, to the minute, so a file has the same second at every look. (By its distance from now, each
+// clock rounded on its own, it was one second or the next.) clock_cast isn't in every library.
+std::chrono::seconds file_epoch() {
+    using namespace std::chrono;
+    static const minutes at = round<minutes>(system_clock::now().time_since_epoch() - duration_cast<system_clock::duration>(fs::file_time_type::clock::now().time_since_epoch()));
+    return at;
+}
 int64_t unix_time(const fs::path& p) {
     std::error_code ec;
     const auto t = fs::last_write_time(p, ec);
     if (ec) return 0;
-    // By the distance from now on both clocks: the file clock's own epoch differs between the libraries.
-    const auto ago = std::chrono::duration_cast<std::chrono::seconds>(fs::file_time_type::clock::now() - t);
-    return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count() - ago.count();
+    return (std::chrono::floor<std::chrono::seconds>(t.time_since_epoch()) + file_epoch()).count();
 }
 void set_unix_time(const fs::path& p, int64_t time) {
     if (time <= 0) return;
-    const int64_t now = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
     std::error_code ec;
-    fs::last_write_time(p, fs::file_time_type::clock::now() - std::chrono::duration_cast<fs::file_time_type::duration>(std::chrono::seconds(now - time)), ec);
+    fs::last_write_time(p, fs::file_time_type(std::chrono::duration_cast<fs::file_time_type::duration>(std::chrono::seconds(time) - file_epoch())), ec);
 }
 std::tm local(int64_t time) {
     std::tm out{};
