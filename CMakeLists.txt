@@ -331,13 +331,12 @@ else()
     # vkGetInstanceProcAddr (recomp/runtime/platform/moltenvk.cpp); the
     # window's surface is a Metal layer's (VK_EXT_metal_surface).
     include(FetchContent)
-    FetchContent_Declare(qilin_ios_vulkan_headers
-        URL https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/vulkan-sdk-1.4.363.0.tar.gz
-        URL_HASH SHA256=4a078be12bef21cfebc09d878b77a63cff9d68f899254a0b00d0e37ef73e7f7e
+    include(cmake/fetch_file.cmake)
+    qilin_declare_archive(qilin_ios_vulkan_headers https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/vulkan-sdk-1.4.363.0.tar.gz
+        4a078be12bef21cfebc09d878b77a63cff9d68f899254a0b00d0e37ef73e7f7e
         DOWNLOAD_EXTRACT_TIMESTAMP ON SOURCE_SUBDIR no-cmake)
-    FetchContent_Declare(qilin_ios_volk
-        URL https://github.com/zeux/volk/archive/refs/tags/vulkan-sdk-1.4.363.0.tar.gz
-        URL_HASH SHA256=1547d8d74395d4048fb3f4a6313da56db626e89b55db238d0d7e8944c8a645f3
+    qilin_declare_archive(qilin_ios_volk https://github.com/zeux/volk/archive/refs/tags/vulkan-sdk-1.4.363.0.tar.gz
+        1547d8d74395d4048fb3f4a6313da56db626e89b55db238d0d7e8944c8a645f3
         DOWNLOAD_EXTRACT_TIMESTAMP ON SOURCE_SUBDIR no-cmake)
     FetchContent_MakeAvailable(qilin_ios_vulkan_headers qilin_ios_volk)
     add_library(qilin_volk STATIC ${qilin_ios_volk_SOURCE_DIR}/volk.c)
@@ -711,6 +710,9 @@ if(Python3_Interpreter_FOUND)
     add_test(NAME qilin_hooks_check COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/hooks_check.py)
     add_test(NAME qilin_shell_syntax_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/shell_syntax_test.py)
     set_tests_properties(qilin_shell_syntax_test PROPERTIES SKIP_RETURN_CODE 77)
+    # The pinned files' downloads, against a server of the test's own: refused, wrong, gone.
+    add_test(NAME qilin_fetch_file_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/fetch_file_test.py --cmake ${CMAKE_COMMAND})
+    set_tests_properties(qilin_fetch_file_test PROPERTIES TIMEOUT 300)
     add_test(NAME qilin_shader_build_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/shader_build_test.py)
     # The mod makers' script, on made-up files.
     add_test(NAME qilin_mod_files_test COMMAND Python3::Interpreter ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/mod_files_test.py)

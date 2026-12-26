@@ -133,7 +133,7 @@ jobs:
       - name: The NDK, ninja and ccache
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq ninja-build ccache
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" > /dev/null
+          sh tools/check/retry.sh "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION" > /dev/null
       - name: Cache compiled files
         uses: actions/cache@v4
         with:
@@ -167,11 +167,11 @@ jobs:
           java-version: '17'
       - name: Android's platform and SDL's Java
         run: |
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-35' 'build-tools;35.0.0' > /dev/null
+          sh tools/check/retry.sh "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-35' 'build-tools;35.0.0' > /dev/null
           # The release and checksum CMakeLists.txt pins.
           url="$(grep -oE 'https://github.com/libsdl-org/SDL/releases/download/[^ ]+\.tar\.gz' CMakeLists.txt | head -1)"
           sum="$(grep -F -A1 "$url" CMakeLists.txt | grep -oE '[0-9a-f]{64}')"
-          curl -sSfL --retry 3 --retry-all-errors -o "$RUNNER_TEMP/sdl.tar.gz" "$url"
+          curl -sSfL --retry 6 --retry-all-errors --connect-timeout 30 -o "$RUNNER_TEMP/sdl.tar.gz" "$url"
           echo "$sum  $RUNNER_TEMP/sdl.tar.gz" | sha256sum -c
           mkdir "$RUNNER_TEMP/sdl" && tar xzf "$RUNNER_TEMP/sdl.tar.gz" -C "$RUNNER_TEMP/sdl" --strip-components=1
       - name: Check the app
