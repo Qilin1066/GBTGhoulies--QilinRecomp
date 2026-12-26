@@ -3118,7 +3118,11 @@ int main(int argc, char** argv) {
         r->set_picture({});
         if (fits > 1) {
             // (1x, and what the driver rounds up: to 16 KB pages, and more beside, on Apple's processors.)
+#if defined(__APPLE__)
             const VkDeviceSize least = std::max<VkDeviceSize>(one * 3, 64 << 10);
+#else
+            const VkDeviceSize least = one * 3;
+#endif
             short_of(least);
             CHECK(r->read_presented(r->config().width * 4, r->config().height * 4).rgba.empty());
             // (And where only its way back is refused, FSR 1's images just made for it.)
