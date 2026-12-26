@@ -28,6 +28,14 @@ std::vector<uint32_t> vertex_program(const vsh::Program& program, uint32_t input
 // by this frame's; out: both clip positions (locations 0 and 1).
 std::vector<uint32_t> motion_vertex_program(const vsh::Program& program, uint32_t inputs);
 
+// Metal's samplers have no LOD bias (VK_KHR_portability_subset's samplerMipLodBias): on Apple's systems
+// the shaders add it, 0 where the sampler has it after all.
+#if defined(__APPLE__)
+inline constexpr bool kShaderLodBias = true;
+#else
+inline constexpr bool kShaderLodBias = false;
+#endif
+
 // Fragment uniforms (set 0, binding 1).
 enum FsUniform : uint32_t {
     kFsC0 = 0,         // [8] each combiner stage's C0 (stage 0's when not unique)
@@ -40,7 +48,8 @@ enum FsUniform : uint32_t {
     kFsFogParams = 24, // xy: the fog unit's two parameters (fog_mode)
     kFsBumpMat = 25,   // [4] per stage: the bump-environment matrix's four entries, in the GPU's order
     kFsBumpLum = 29,   // [4] per stage: x the luminance scale, y its offset (BUMPENVMAP_LUM)
-    kFsUniformVec4s = 33,
+    kFsLodBias = 33,   // each texture's LOD bias, the renderer's to fill (kShaderLodBias)
+    kFsUniformVec4s = 34,
 };
 
 // What a character's projected shadow is drawn with besides the game's own

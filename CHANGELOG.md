@@ -11,6 +11,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+- Mac, iPad and iPhone: textures seen from far away use the level of detail the game asks for, and FSR 3's sharper textures work. Metal ignored both. Tested with a drawing test on an Apple M1, not yet in the game.
 - The launcher's Update button finishes (launcher 43): the new version was put in place, but the launcher then stayed at "Unpacking and installing..." for good. 0.55.0 and 0.55.1 still do that when they update to this version: end the launcher (on Windows with Task Manager; restarting the computer does it too), then start it again, and the new version is there.
 - Sound on a headset whose microphone is in use (Bluetooth "hands-free", as during a call) and on other devices with a low sample rate no longer has a harsh hiss and whistling in the treble. Every other device plays exactly what it did.
 - RecompLauncher shows a whole disc image that matches Redump's record of the USA, European/Australian or Japanese/Asian disc as verified.
