@@ -17,7 +17,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 - "The image is damaged" is said only when the image is. A full drive or a folder that can't be written to is named for what it is.
 - Windows: with a very long folder path, the launcher finds the files of a disc's folder, on a network drive too.
 - Windows: when the connection breaks off during an update or another download, the launcher goes on from there. It took what had come for the whole file, refused it and began again from the start.
-- The folder of an update that was cut off (over 1 GB, beside the game's) goes at a later start, once the game's own files are whole. It stayed for good.
+- An update that was cut off is finished at a later start, once the new version's own files are seen to be whole, and its folder (over 1 GB, beside the game's) goes. The old launcher stayed with the new version, and the folder stayed for good.
 - An update that is cut off (the power, Task Manager) always leaves a "Play ..." file to start. In one short moment there was none.
 - The launcher's Update button finishes (launcher 43): the new version was put in place, but the launcher then stayed at "Unpacking and installing..." for good. 0.55.0 and 0.55.1 still do that when they update to this version: end the launcher (on Windows with Task Manager; restarting the computer does it too), then start it again, and the new version is there.
 - Sound on a headset whose microphone is in use (Bluetooth "hands-free", as during a call) and on other devices with a low sample rate no longer has a harsh hiss and whistling in the treble. Every other device plays exactly what it did.
