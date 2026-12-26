@@ -100,4 +100,10 @@ void run_above_background() {
 #endif
 }
 
+void run_on_time() {
+#if defined(_WIN32)
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+#endif
+}
+
 }  // namespace qilin::host::sched

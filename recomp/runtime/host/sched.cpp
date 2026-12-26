@@ -555,7 +555,9 @@ void process_time(std::unique_lock<std::mutex>& lk, Clock::time_point now) {
     // KeTickCount: milliseconds since the runtime started, less the time the
     // game stood still under the settings menu (it stays put meanwhile).
     if (now >= s().next_ms + std::chrono::milliseconds(1)) {
-        s().next_ms = now;
+        // From one whole millisecond to the next: counted from a tick that came
+        // late, the next was later still, and a third of them were never made.
+        s().next_ms = clock::is_virtual() ? now : now - (now - s().next_ms) % std::chrono::milliseconds(1);
         game_clock_look(now);
         write_tick_count(now);
         // A thread that gave way to one below it (NtYieldExecution) has the
@@ -726,6 +728,7 @@ void watch_play() {
 void clock_thread() {
     name_thread("guest clock");
     game_thread();
+    run_on_time();
     std::unique_lock lk(s().mu);
     for (;;) {
         s().clock_until = next_clock_deadline();

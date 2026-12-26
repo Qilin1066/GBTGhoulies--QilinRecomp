@@ -39,6 +39,10 @@ Handles& handles() {
 }
 }  // namespace
 
+void FineCondition::pause() noexcept {
+    for (int k = 0; k < 64; ++k) YieldProcessor();
+}
+
 void FineCondition::add(Waiter& w) {
     w.event = handles().event;
     if (!w.event) throw std::system_error(int(GetLastError()), std::system_category(), "CreateEvent");

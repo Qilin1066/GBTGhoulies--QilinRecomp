@@ -17,7 +17,6 @@
 #include <atomic>
 #include <cstdint>
 #include <mutex>
-#include <thread>
 #endif
 
 namespace qilin::host {
@@ -53,9 +52,11 @@ private:
         Waiter* next = nullptr;
         bool listed = false;
     };
-    // Below this a timer comes later than asked for: the thread only lets others go first.
+    // Below this a timer comes later than asked for, and a thread that gives way comes back after a whole turn of
+    // another's on a busy computer (some 10 ms): the thread waits awake.
     static constexpr std::chrono::microseconds kShort{250};
 
+    static void pause() noexcept;  // a few microseconds
     void notify(bool all) noexcept;
     void add(Waiter& w);          // to the end of the list
     bool take_out(Waiter& w);     // false: a notify has already
@@ -69,7 +70,7 @@ private:
             if (left <= Clock::duration::zero()) return false;
             if (left < kShort) {
                 lock.unlock();
-                std::this_thread::yield();
+                pause();
                 lock.lock();
                 return true;  // (as an early wake: the caller looks again)
             }
