@@ -8341,6 +8341,7 @@ void VulkanRenderer::draw(const DrawCmd& c) {
 
     const VkDeviceSize fs_bytes = nv2a::kFsUniformVec4s * 16;
 
+    float shader_bias[4] = {};  // (nv2a::kShaderLodBias)
     // The texture set: the four views and samplers (set 1, texture_set),
     // the same set for the same ones from frame to frame.
     DescriptorKey key{};
@@ -8348,6 +8349,8 @@ void VulkanRenderer::draw(const DrawCmd& c) {
         if (!views[i]) continue;
         SamplerPick& p = picked_[i];
         const float bias = in_scene() && c.samplers[i].mipmaps ? scene_.lod_bias : 0.0f;
+        if (nv2a::kShaderLodBias && lod_bias_max_ == 0 && c.samplers[i].mipmaps && std::isfinite(c.samplers[i].lod_bias))
+            shader_bias[i] = std::clamp(c.samplers[i].lod_bias + bias, -15.0f, 15.0f);
         if (!p.sampler || p.anisotropy != anisotropy_ || p.lod_bias != bias || !(p.wanted == c.samplers[i])) {
             SamplerDesc d = p.wanted = c.samplers[i];
             d.lod_bias += bias;
@@ -8412,7 +8415,14 @@ void VulkanRenderer::draw(const DrawCmd& c) {
     // The two uniform blocks (set 0), each copied only when it differs from
     // the last draw's where it matters: the vertex block (3 KB) in a vec4
     // its program reads, the combiners' (half a kilobyte) in any byte.
-    const uint32_t uniform_offsets[2] = {put_vertex_uniforms(c), put_uniforms(1, c.fs_uniforms, fs_bytes, c.fs_uniforms_id)};
+    const float* fs_uniforms = c.fs_uniforms;
+    float with_bias[nv2a::kFsUniformVec4s * 4];
+    if (std::any_of(std::begin(shader_bias), std::end(shader_bias), [](float v) { return v != 0; })) {
+        std::memcpy(with_bias, c.fs_uniforms, sizeof with_bias);
+        std::memcpy(with_bias + nv2a::kFsLodBias * 4, shader_bias, sizeof shader_bias);
+        fs_uniforms = with_bias;
+    }
+    const uint32_t uniform_offsets[2] = {put_vertex_uniforms(c), put_uniforms(1, fs_uniforms, fs_bytes, fs_uniforms == c.fs_uniforms ? c.fs_uniforms_id : 0)};
     // FSR 3: last frame's uniforms of a thing that moved on its own (the vec4s its program reads).
     const bool moved = c.vs_uniforms_before && c.vs_program && in_scene() && fsr3_ready_ == 1 && !motion_off_ && c.depth_test &&
                        target_has_depth() && topology_class(c.primitive) == uint8_t(Primitive::Triangles);

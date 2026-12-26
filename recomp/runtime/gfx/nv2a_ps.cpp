@@ -67,6 +67,12 @@ struct Ps {
         return b.load(v4, v);
     }
     Id comp(Id v, uint32_t k) { return b.extract(f, v, k); }
+    // A texel of stage i's texture, with its LOD bias where the sampler can't have it.
+    template <class Op> Id sample(Op how, Id sampler, Id at, uint32_t i) {
+        if constexpr (!kShaderLodBias) return b.op(how, v4, {sampler, at});
+        constexpr uint32_t kBias = 1;  // the image operand
+        return b.op(how, v4, {sampler, at, kBias, comp(uniform(kFsLodBias), i)});
+    }
     Id clamp01(Id v) { return b.ext(glsl::FClamp, v4, {v, zero4, one4}); }
 
     // An input: register, channel (rgb, or alpha replicated; for the alpha
@@ -353,7 +359,7 @@ std::vector<uint32_t> combiners(const CombinerSetup& s) {
             const Id scale = p.uniform(kFsTexScale + i);
             coords = b.op(op::FMul, p.v3, {coords, b.shuffle(p.v3, scale, scale, {0, 1, 2})});
         }
-        return b.op(op::ImageSampleImplicitLod, p.v4, {smp, coords});
+        return p.sample(op::ImageSampleImplicitLod, smp, coords, i);
     };
     auto earlier = [&](uint32_t i) { const Id r = p.regs[kT0 + input_of(s, i)]; return r ? r : p.zero4; };
     auto dot_of = [&](uint32_t i) {
@@ -436,7 +442,7 @@ std::vector<uint32_t> combiners(const CombinerSetup& s) {
             const Id sampler = b.sampler(sampler_type, 1, i);
             const Id smp = b.load(sampler_type, sampler);
             if (m == kCubemap) {
-                result = b.op(op::ImageSampleImplicitLod, p.v4, {smp, b.shuffle(p.v3, t[i], t[i], {0, 1, 2})});
+                result = p.sample(op::ImageSampleImplicitLod, smp, b.shuffle(p.v3, t[i], t[i], {0, 1, 2}), i);
             } else {
                 // Projected: (s, t[, r]) / q, times the stage's scale (texels for linear textures).
                 const Id q = p.comp(t[i], 3);
@@ -444,11 +450,11 @@ std::vector<uint32_t> combiners(const CombinerSetup& s) {
                 const Id coords = b.vec4(p.comp(scaled, 0), p.comp(scaled, 1), dims == 3 ? p.comp(scaled, 2) : q, q);
                 if (dims == 3) {
                     const Id div = b.op(op::FDiv, p.v3, {b.shuffle(p.v3, coords, coords, {0, 1, 2}), b.splat(q, 3)});
-                    result = b.op(op::ImageSampleImplicitLod, p.v4, {smp, div});
+                    result = p.sample(op::ImageSampleImplicitLod, smp, div, i);
                 } else if (i == 0 && s.shadow == kShadowSoft) {
                     result = soft_shadow(p, smp, t[i], scale, p.comp(p.uniform(kFsAlphaRef), 2), d0);
                 } else {
-                    result = b.op(op::ImageSampleProjImplicitLod, p.v4, {smp, b.shuffle(p.v3, coords, coords, {0, 1, 3})});
+                    result = p.sample(op::ImageSampleProjImplicitLod, smp, b.shuffle(p.v3, coords, coords, {0, 1, 3}), i);
                     if (i == 0 && s.shadow == kFlatSmooth)
                         result = smooth_picture(p, smp, b.op(op::FDiv, b.t_vec(2), {b.shuffle(b.t_vec(2), coords, coords, {0, 1}), b.splat(q, 2)}), result);
                 }

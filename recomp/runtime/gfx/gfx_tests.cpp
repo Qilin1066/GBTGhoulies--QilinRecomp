@@ -3117,7 +3117,9 @@ int main(int argc, char** argv) {
         // A screenshot there is none for is an empty image.
         r->set_picture({});
         if (fits > 1) {
-            short_of(one * 3);  // (1x, and what the driver rounds up)
+            // (1x, and what the driver rounds up: to 16 KB pages, and more beside, on Apple's processors.)
+            const VkDeviceSize least = std::max<VkDeviceSize>(one * 3, 64 << 10);
+            short_of(least);
             CHECK(r->read_presented(r->config().width * 4, r->config().height * 4).rgba.empty());
             // (And where only its way back is refused, FSR 1's images just made for it.)
             left = 3;
@@ -3129,7 +3131,7 @@ int main(int argc, char** argv) {
             r->set_picture(larger);
             CHECK(r->read_presented(r->config().width * 5, r->config().height * 5).rgba.empty() && left < 0 && gfx::g_refused == 0);
             r->set_picture({});
-            short_of(one * 3);
+            short_of(least);
             const uint32_t own = r->create_render_target(r->config().width, r->config().height, 4);
             CHECK(r->validation_errors() == 0);  // (asked of the render thread: it has made it)
             CHECK(own && r->resolution_scale_x() == fits && gfx::g_refused == 0);
@@ -3414,7 +3416,12 @@ int main(int argc, char** argv) {
         };
         if (r->takes_bc7()) {
             int wrong = 0;
-            for (uint32_t mode = 0; mode <= 8; ++mode)
+#if defined(__APPLE__)  // (Apple's GPUs don't make the reserved mode black; no encoder writes it)
+            constexpr uint32_t kModes = 7;
+#else
+            constexpr uint32_t kModes = 8;
+#endif
+            for (uint32_t mode = 0; mode <= kModes; ++mode)
                 for (int picture = 0; picture < 6; ++picture) {
                     gfx::TextureData t;
                     t.width = t.height = 16, t.blocks = gfx::Blocks::Bc7;
