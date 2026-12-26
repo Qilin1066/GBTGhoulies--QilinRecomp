@@ -990,7 +990,7 @@ public:
     }
     void flush() {
         if (!waiting_) return;
-        float s[2];
+        float s[2] = {};
         interpolate(window_.at(at_), t_, s);
         put_(i_, s);
         waiting_ = false;
@@ -1076,7 +1076,7 @@ void Voice::render(const uint8_t* mem, size_t mem_size, float* out, uint32_t fra
         if (native_rate) {
             // No interpolation at the source rate: read only the current
             // frame, without staging eight samples or decoding lookahead.
-            float s[2];
+            float s[2] = {};
             frame_at(int64_t(f0), s);
             put(i, s);
             pos_ += 1.0;
@@ -1213,7 +1213,7 @@ void Voice::render_stream(const uint8_t* mem, size_t mem_size, float* out, uint3
         const uint64_t f0 = uint64_t(pos_);
         const double t = pos_ - double(f0);
         if (t == 0.0) {
-            float s[2];
+            float s[2] = {};
             frame_at(int64_t(f0), s);
             put(i, s);
         } else {
