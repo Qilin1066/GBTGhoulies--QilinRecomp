@@ -12,8 +12,9 @@ void background_thread();
 // meanwhile (a graphics driver's locks): a little behind them, never so far
 // that it stands still with one.
 void helper_thread();
-// The calling thread runs the game: macOS and iPadOS keep it on the
-// performance cores (elsewhere they are what a busy thread gets).
+// The calling thread runs the game: ahead of other programs' (and on macOS
+// and iPadOS on the performance cores), as thread_priority.hpp has it. On
+// Windows the whole process is (run_above_background).
 void game_thread();
 // Windows 11 stops honouring the millisecond timer (SDL asks for it) in a
 // process whose windows are all covered or minimised: the guest's waits of

@@ -312,9 +312,9 @@ add_executable(qilin_x87_consistency tools/check/x87/consistency.cpp)
 target_link_libraries(qilin_x87_consistency PRIVATE qilin_runtime qilin_warnings)
 add_test(NAME qilin_x87_consistency COMMAND qilin_x87_consistency 200000)
 
-add_library(qilin_file_store STATIC recomp/runtime/platform/file_store.cpp recomp/runtime/platform/saves.cpp)
-target_include_directories(qilin_file_store PUBLIC recomp/runtime/platform PRIVATE recomp/runtime)  # recomp/runtime: path.hpp
-target_link_libraries(qilin_file_store PRIVATE qilin_warnings)
+add_library(qilin_file_store STATIC host/src/thread_priority.cpp recomp/runtime/platform/file_store.cpp recomp/runtime/platform/saves.cpp)
+target_include_directories(qilin_file_store PUBLIC host/include recomp/runtime/platform PRIVATE recomp/runtime)  # recomp/runtime: path.hpp
+target_link_libraries(qilin_file_store PRIVATE qilin_warnings ${CMAKE_DL_LIBS})
 
 # ---- Renderer: Vulkan 1.3, loaded at run time through volk (no SDK or link-time Vulkan needed) ----
 if(NOT QILIN_IOS)
@@ -427,7 +427,7 @@ if(NOT TARGET SDL3::SDL3)
     endif()
 endif()
 find_package(Threads REQUIRED)
-add_library(qilin_platform STATIC recomp/runtime/platform/window.cpp recomp/runtime/platform/window_sight.cpp recomp/runtime/platform/input.cpp recomp/runtime/platform/settings.cpp
+add_library(qilin_platform STATIC host/src/thread_priority_desktop.cpp recomp/runtime/platform/window.cpp recomp/runtime/platform/window_sight.cpp recomp/runtime/platform/input.cpp recomp/runtime/platform/settings.cpp
     recomp/runtime/platform/audio_out.cpp recomp/runtime/platform/phone.cpp recomp/runtime/platform/speech.cpp)
 target_include_directories(qilin_platform PUBLIC recomp/runtime/platform)
 if (APPLE AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")  # window.cpp makes its Vulkan surface itself there
@@ -557,9 +557,16 @@ set_tests_properties(qilin_leaving_test qilin_leaving_exception_test qilin_leavi
 add_executable(qilin_precise_wait_test recomp/runtime/host/precise_wait_test.cpp
                recomp/runtime/host/precise_wait.cpp recomp/runtime/host/clock.cpp)
 target_include_directories(qilin_precise_wait_test PRIVATE recomp/runtime)
-target_link_libraries(qilin_precise_wait_test PRIVATE qilin_warnings)
+target_link_libraries(qilin_precise_wait_test PRIVATE qilin_file_store qilin_warnings)
 add_test(NAME qilin_precise_wait_test COMMAND qilin_precise_wait_test)
 set_tests_properties(qilin_precise_wait_test PROPERTIES TIMEOUT 60)
+# The threads a picture waits for, ahead of the rest (host/include/qilin/host/thread_priority.hpp).
+add_executable(qilin_thread_priority_test host/tests/thread_priority_test.cpp host/src/thread_priority.cpp)
+target_include_directories(qilin_thread_priority_test PRIVATE host/include)
+target_link_libraries(qilin_thread_priority_test PRIVATE qilin_warnings Threads::Threads ${CMAKE_DL_LIBS})
+add_test(NAME qilin_thread_priority_test COMMAND qilin_thread_priority_test)
+add_test(NAME qilin_thread_priority_off_test COMMAND qilin_thread_priority_test off)
+set_tests_properties(qilin_thread_priority_off_test PROPERTIES ENVIRONMENT "QILIN_PRIORITY=normal")
 add_executable(qilin_fine_condition_test recomp/runtime/host/fine_condition_test.cpp recomp/runtime/host/fine_condition.cpp)
 target_link_libraries(qilin_fine_condition_test PRIVATE qilin_warnings Threads::Threads)
 add_test(NAME qilin_fine_condition_test COMMAND qilin_fine_condition_test)

@@ -1,4 +1,5 @@
 #include "audio_out.hpp"
+#include "qilin/host/thread_priority.hpp"
 
 #include <SDL3/SDL.h>
 
@@ -13,6 +14,12 @@
 #include <thread>
 #include <utility>
 #include <vector>
+
+#if defined(__ANDROID__)
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 
 namespace qilin::platform {
 
@@ -444,7 +451,14 @@ void AudioOut::select_cushion(uint32_t ms) {
 }
 void AudioOut::set_target() { target_frames_ = std::max(uint32_t(uint64_t(rate_) * (cushion_ms_ + grown_.ms()) / 1000), 1u); }
 
-void AudioOut::raise_thread_priority() { SDL_SetCurrentThreadPriority(SDL_THREAD_PRIORITY_HIGH); }
+void AudioOut::raise_thread_priority() {
+#if defined(__ANDROID__)
+    // SDL leaves the priority alone here: above the game's own threads (thread_priority.hpp), as the system's sound is.
+    if (host::priorities_raised()) setpriority(PRIO_PROCESS, static_cast<id_t>(syscall(SYS_gettid)), -16);
+#else
+    SDL_SetCurrentThreadPriority(SDL_THREAD_PRIORITY_HIGH);
+#endif
+}
 
 bool GrownCushion::dry(uint64_t now, uint32_t base_ms) {
     frames_ = 0;

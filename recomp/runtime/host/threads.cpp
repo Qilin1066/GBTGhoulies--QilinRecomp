@@ -1,6 +1,7 @@
 // The runtime's host threads as the system sees them (threads.hpp).
 #include "threads.hpp"
 #include "trouble.hpp"
+#include "qilin/host/thread_priority.hpp"
 
 #include <cstdint>
 #include <string>
@@ -81,8 +82,8 @@ void helper_thread() {
 }
 
 void game_thread() {
-#if defined(__APPLE__)
-    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#if !defined(_WIN32)
+    raise_this_thread(ThreadRole::game);
 #endif
 }
 

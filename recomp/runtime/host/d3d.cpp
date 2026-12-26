@@ -72,6 +72,7 @@
 #include "scene_motion.hpp"
 #include "screen_place.hpp"
 #include "profiler.hpp"
+#include "qilin/host/thread_priority.hpp"
 #include "sched.hpp"
 #include "session_end.hpp"
 #include "spoken_text.hpp"
@@ -1135,6 +1136,7 @@ void frame_pacing(rt::Context& c, Device& d) {
     if (d.frame_rate == Rate::Original) {
         host::sched::spare_processor(false);
         const uint32_t target = std::max(d.vblanks + d.interval, vblanks_elapsed(d) + 1);
+        host::report_game_work(int64_t(1e9 * std::max(d.interval, 1u) / kVblankHz));
         // The thread blocks until then, as on the console: other guest threads run.
         pace_to(d.epoch + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(double(target) / kVblankHz)));
         mirror_device(c, d);
@@ -1158,6 +1160,7 @@ void frame_pacing(rt::Context& c, Device& d) {
     const float kept = host::clock::is_virtual() ? float(host::clock::virtual_rate()) : clock_rate(d.frame_rate, display_paces, hz, limit);
     if (kept > 0) hz = kept;
     const auto period = std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(1.0 / hz));
+    host::report_game_work(std::chrono::nanoseconds(period).count());  // (Android: what this frame took of its time)
     const auto now = host::clock::now();
     bool by_display = false;
     // A frame with time to spare waits for its time, the guest's other

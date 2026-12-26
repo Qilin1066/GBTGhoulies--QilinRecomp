@@ -1,3 +1,4 @@
+#include "qilin/host/thread_priority.hpp"
 #include "start_began.hpp"
 #include "command_line.hpp"
 // qilin_run: loads default.xbe into guest memory and runs the game's lifted
@@ -273,6 +274,7 @@ int main(int argc, char** argv) {
     for (std::string& word : words) pointers.push_back(word.data());
     argc = int(pointers.size());
     argv = pointers.data();
+    host::raise_through_desktop();  // (Linux: where the player has no right to one)
     host::sched::run_above_background();
     host::keep_timer_resolution();
     const char* path = nullptr;

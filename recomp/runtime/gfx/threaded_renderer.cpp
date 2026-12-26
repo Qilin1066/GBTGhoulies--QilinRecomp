@@ -25,6 +25,7 @@
 #include "spare_batches.hpp"
 #include "texture.hpp"
 #include "vsh.hpp"
+#include "qilin/host/thread_priority.hpp"
 
 #include <algorithm>
 #include <array>
@@ -790,6 +791,8 @@ private:
         // GPU is done its next frame shouldn't wait behind a busy machine's
         // other programs (as a yielding thread waited seconds: precise_wait.cpp).
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+#else
+        host::raise_this_thread(host::ThreadRole::game);  // (a picture waits for it as for the game's own)
 #endif
         std::vector<std::unique_ptr<Batch>> gone;
         const Catching with(Catches::Loss);

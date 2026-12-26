@@ -7,10 +7,10 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
 #include <thread>
 
 #include "clock.hpp"
+#include "qilin/host/thread_priority.hpp"
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
@@ -93,16 +93,19 @@ void precise_wait_until(Clock::time_point t) {
 
 void run_above_background() {
 #if defined(_WIN32)
-    const char* e = std::getenv("QILIN_PRIORITY");
-    if (e && std::strcmp(e, "normal") == 0) return;
+    if (!priorities_raised()) return;
     if (!SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS))
         std::fprintf(stderr, "qilin: the process's priority stays normal (error %lu)\n", (unsigned long)GetLastError());
+#else
+    raise_this_thread(ThreadRole::game);
 #endif
 }
 
 void run_on_time() {
 #if defined(_WIN32)
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+#else
+    raise_this_thread(ThreadRole::clock);
 #endif
 }
 

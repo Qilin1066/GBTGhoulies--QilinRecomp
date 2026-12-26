@@ -749,7 +749,6 @@ void watch_play() {
 
 void clock_thread() {
     name_thread("guest clock");
-    game_thread();
     run_on_time();
     std::unique_lock lk(s().mu);
     for (;;) {
