@@ -539,6 +539,7 @@ public:
         uint32_t arena_peak = 0, planes = 0;
         uint32_t own_in_arena = 0, room_submissions = 0;
         uint64_t passes = 0, early_passes = 0;  // render passes, and those of them run before the frame's others
+        uint64_t arena_copies = 0;  // stretches of an attribute's vertices copied into the GPU's own memory (none where the arena is there itself)
         uint64_t part_passes = 0;  // and those into a part of a texture (DrawCmd::covers)
     };
     virtual Counts counts() const = 0;

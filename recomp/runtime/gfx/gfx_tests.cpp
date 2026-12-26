@@ -276,6 +276,158 @@ bool read_png_back(const std::string& file, gfx::Image& out, std::array<uint32_t
     return true;
 }
 
+// Kept vertices are drawn from a copy in the graphics card's own memory, and
+// uniforms are written there: the same pictures, to the byte, as with both in
+// the computer's (QILIN_CARD_MEMORY=0), or with no memory for the copies. Runs
+// are drawn again for several frames, drawn in part first, given back and their
+// places taken by others while earlier frames are in flight; the uniforms
+// outgrow their room. Some draws are of a part from its middle, as the parts
+// of a whole vertex buffer are, and some have a floor shadow's state.
+void kept_on_the_card(bool threaded) {
+    enum class Card { Used, Off, Full };
+    const auto use_card = [](bool on) {
+#if defined(_WIN32)
+        _putenv_s("QILIN_CARD_MEMORY", on ? "" : "0");
+#else
+        if (on) unsetenv("QILIN_CARD_MEMORY");
+        else setenv("QILIN_CARD_MEMORY", "0", 1);
+#endif
+    };
+    uint64_t copies = 0;
+    static PFN_vkAllocateMemory allocate;
+    static uint32_t local;
+    const auto pictures = [&](Card card) {
+        std::vector<gfx::Image> seen;
+        gfx::Config cfg;
+        cfg.validation = true;
+        std::string error;
+        use_card(card != Card::Off);
+        auto r = gfx::Renderer::create(cfg, &error);
+        use_card(true);
+        CHECK(r != nullptr);
+        if (!r) return seen;
+        allocate = vkAllocateMemory;
+        local = UINT32_MAX;
+        uint32_t devices = 1;
+        VkPhysicalDevice device = VK_NULL_HANDLE;
+        vkEnumeratePhysicalDevices(volkGetLoadedInstance(), &devices, &device);
+        VkPhysicalDeviceMemoryProperties memory{};
+        if (device) vkGetPhysicalDeviceMemoryProperties(device, &memory);
+        for (uint32_t i = 0; i < memory.memoryTypeCount; ++i)
+            if (memory.memoryTypes[i].propertyFlags == VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) local = std::min(local, i);
+        if (card == Card::Full)  // (the copies' memory: four segments of 2 MB)
+            vkAllocateMemory = [](VkDevice on, const VkMemoryAllocateInfo* info, const VkAllocationCallbacks* with, VkDeviceMemory* made) {
+                return info->memoryTypeIndex == local && info->allocationSize == VkDeviceSize(8) << 20 ? VK_ERROR_OUT_OF_DEVICE_MEMORY : allocate(on, info, with, made);
+            };
+        // Past the arena's segments made with the renderer: those the runs are in are made as they are filled.
+        for (uint32_t at = 0, k = 0; k < 2; ++k) CHECK(r->arena_alloc(1u << 17, &at));
+        if (threaded) r = gfx::make_threaded(std::move(r));
+        gfx::vsh::Program program;
+        for (const auto& [input, output] : {std::pair{0u, gfx::vsh::kPos}, {3u, gfx::vsh::kD0}}) {
+            gfx::vsh::Instruction add{};  // the input and constant 90 or 93, which each draw has of its own
+            add.mac = gfx::vsh::Mac::Add, add.a.kind = gfx::vsh::Src::Input, add.a.index = uint8_t(input);
+            add.c.kind = gfx::vsh::Src::Const, add.constant = uint8_t(90 + input);
+            add.out_mask = 0xF, add.out_address = uint8_t(output);
+            program.code.push_back(add);
+        }
+        program.code.back().final = true;
+        constexpr uint32_t inputs = 1u | 1u << 3;
+        const auto vs = gfx::nv2a::vertex_program(program, inputs);
+        gfx::nv2a::CombinerSetup setup{};
+        setup.combiner_count = 1, setup.final_abcd = 4, setup.final_efgh = 0x1400;  // the diffuse colour
+        const auto fs = gfx::nv2a::combiners(setup);
+        std::vector<float> vsu(gfx::nv2a::kVsUniformVec4s * 4, 0), fsu(gfx::nv2a::kFsUniformVec4s * 4, 0);
+        vsu[gfx::nv2a::kVsPixels * 4] = vsu[gfx::nv2a::kVsPixels * 4 + 1] = 1;
+        vsu[gfx::nv2a::kVsScreen * 4] = 2.0f / float(cfg.width), vsu[gfx::nv2a::kVsScreen * 4 + 1] = 2.0f / float(cfg.height);
+        vsu[gfx::nv2a::kVsScreen * 4 + 2] = 1;
+        gfx::DrawCmd d;
+        d.vs_key = 20000, d.vs_code = &vs, d.vs_program = &program, d.fs_key = 20001, d.fs_code = &fs;
+        d.inputs = inputs, d.vs_uniforms = vsu.data(), d.fs_uniforms = fsu.data(), d.scissor = {0, 0, cfg.width, cfg.height};
+        // A texture in a shared block, then a target made and drawn into with all buffers there: it has memory of its own.
+        gfx::TextureData t;
+        t.width = t.height = 2, t.rgba.assign(16, 200);
+        const uint32_t texture = r->create_texture(t);
+        uint32_t target = 0;
+        uint32_t seed = 1;
+        const auto random = [&](uint32_t below) { return (seed = seed * 1664525 + 1013904223) / 65536 % below; };
+        struct Run { uint32_t at = 0, vertices = 0; };
+        std::vector<Run> runs(60);
+        const auto fill = [&](Run& run) {
+            run.vertices = 3 * (6 + random(40));
+            CHECK(r->arena_alloc(run.vertices, &run.at));
+            float* const position = r->arena_attribute(0, run.at);
+            float* const colour = r->arena_attribute(3, run.at);
+            for (uint32_t v = 0; v < run.vertices; ++v) {
+                const float at[4] = {float(random(200)), float(random(150)), .5f, 1};
+                const float in[4] = {float(random(256)) / 255, float(random(256)) / 255, float(random(256)) / 255, 1};
+                std::copy_n(at, 4, position + 4 * v), std::copy_n(in, 4, colour + 4 * v);
+            }
+        };
+        for (Run& run : runs) fill(run);
+        vkAllocateMemory = allocate;
+        const float black[4] = {};
+        for (uint32_t frame = 0; frame < 8; ++frame) {
+            if (frame == 2) target = r->create_render_target(256, 256);
+            if (frame >= 2 && frame & 1) r->set_render_target(target, 0);
+            r->clear(nullptr, 0, gfx::kClearColor, black, 1, 0);
+            for (uint32_t k = 0; k < (frame == 6 ? 3000u : 200u); ++k) {
+                const Run& run = runs[k % runs.size()];
+                const uint32_t from = k % 4 == 1 ? run.vertices / 9 * 3 : 0;  // a part
+                d.arena[0] = d.arena[3] = run.at + from;
+                d.vertex_count = frame == 0 && k % 3 == 0 ? (run.vertices - from) / 6 * 3 : run.vertices - from;
+                const bool shadow = k % 5 == 2;
+                d.floor_projection = d.depth_test = d.blend = shadow, d.depth_bias = shadow ? -8.0f : 0.0f, d.depth_slope = shadow ? -1.0f : 0.0f;
+                d.src_color = shadow ? gfx::BlendFactor::Zero : gfx::BlendFactor::One, d.dst_color = shadow ? gfx::BlendFactor::SrcColor : gfx::BlendFactor::Zero;
+                vsu[90 * 4] = float(random(440)), vsu[90 * 4 + 1] = float(random(330));
+                vsu[93 * 4] = -float(random(4)) / 8, vsu[93 * 4 + 2] = float(random(4)) / 8;
+                r->draw(d);
+            }
+            seen.push_back(frame >= 2 && frame & 1 ? r->read_render_target(target) : r->read_back_buffer());
+            if (frame >= 2 && frame & 1) r->set_render_target(0, gfx::Renderer::kDeviceDepth);
+            for (uint32_t k = 0; k < 12; ++k) {  // some change: into new vertices
+                Run& run = runs[random(uint32_t(runs.size()))];
+                r->arena_free(run.at, run.vertices), fill(run);
+            }
+            r->present();
+        }
+        // FSR 3 with things that moved on their own: their uniforms of now and of the frame before.
+        gfx::Picture upscaled;
+        upscaled.fsr3 = true, upscaled.fsr3_ratio = 1.5f;
+        r->set_picture(upscaled);
+        std::vector<float> before = vsu;
+        gfx::Renderer::SceneEnd end;
+        end.camera = true, end.reproject[0] = end.reproject[5] = end.reproject[10] = end.reproject[15] = 1;
+        d.depth_test = d.depth_write = true, d.floor_projection = d.blend = false, d.depth_bias = d.depth_slope = 0;
+        d.vs_uniforms_before = before.data();
+        for (uint32_t frame = 0; frame < 8; ++frame) {
+            r->clear(nullptr, 0, gfx::kClearColor | gfx::kClearDepth, black, 1, 0);
+            for (uint32_t k = 0; k < (frame == 5 ? 1800u : 200u); ++k) {
+                const Run& run = runs[k % runs.size()];
+                d.arena[0] = d.arena[3] = run.at, d.vertex_count = run.vertices;
+                vsu[90 * 4] = float(random(440)), vsu[90 * 4 + 1] = float(random(330));
+                before[90 * 4] = vsu[90 * 4] - float(random(9)), before[90 * 4 + 1] = vsu[90 * 4 + 1] + float(random(9));
+                r->draw(d);
+            }
+            r->end_scene(end);
+            r->present();
+            seen.push_back(r->read_front_buffer());
+        }
+        CHECK(r->validation_errors() == 0);
+        if (card == Card::Used) copies = r->counts().arena_copies;
+        else CHECK(r->counts().arena_copies == 0);
+        r->destroy_texture(texture);
+        return seen;
+    };
+    const auto here = pictures(Card::Used), there = pictures(Card::Off), full = pictures(Card::Full);
+    CHECK(here.size() == 16 && there.size() == 16 && full.size() == 16);
+    for (size_t i = 0; i < std::min({here.size(), there.size(), full.size()}); ++i) {
+        CHECK(here[i].rgba == there[i].rgba && here[i].rgba == full[i].rgba);
+        CHECK(std::ranges::count_if(here[i].rgba, [](uint8_t v) { return v != 0 && v != 255; }) > 10000);  // (something is drawn)
+    }
+    if (copies) std::printf("kept vertices and uniforms in the graphics card's own memory, %llu stretches of them copied: the same pictures as without\n", static_cast<unsigned long long>(copies));
+    else std::puts("the kept vertices are in the graphics card's own memory already: no copies to check");
+}
+
 // Synthetic readback regressions: lighting, transparent effects, temporary
 // depth attachments, texture detail and submission rollover, without a disc.
 void graphics_regressions(gfx::Renderer& r, const gfx::Config& cfg) {
@@ -3784,6 +3936,8 @@ int main(int argc, char** argv) {
         std::filesystem::remove_all(dir, ec);
         std::puts("pipeline library: a damaged entry is left out and made again");
     }
+
+    kept_on_the_card(threaded);
 
     if (failures) std::fprintf(stderr, "%d check(s) failed\n", failures);
     else std::printf("all renderer tests passed\n");
