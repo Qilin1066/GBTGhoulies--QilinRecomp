@@ -249,9 +249,8 @@ public:
     size_t packets_queued() const { return packets_.size(); }
 
 private:
-    // Renders frames into out (`dst` channels interleaved), channel c of the
-    // voice scaled by to[c][d] into channel d.
-    void render(const uint8_t* mem, size_t mem_size, float* out, uint32_t dst, const float to[2][2], uint32_t frames);
+    // The source's frames, resampled, added to out (the voice's channels interleaved).
+    void render(const uint8_t* mem, size_t mem_size, float* out, uint32_t frames);
     // The voice's own signal for the block, one row a channel, through the
     // envelope and the filter, in scratch_; false if it's silent.
     bool process(const uint8_t* mem, size_t mem_size, uint32_t frames);
@@ -377,7 +376,7 @@ private:
     std::deque<Packet> packets_;
     uint64_t queued_end_ = 0;  // the frame after the last one queued
     std::vector<Done> completed_;
-    void render_stream(const uint8_t* mem, size_t mem_size, float* out, uint32_t dst, const float to[2][2], uint32_t frames);
+    void render_stream(const uint8_t* mem, size_t mem_size, float* out, uint32_t frames);
     void retire_played();
 };
 

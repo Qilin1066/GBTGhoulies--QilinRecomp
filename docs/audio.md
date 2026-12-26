@@ -91,6 +91,8 @@ With nothing sounding, a submix (XACT keeps one for each of the game's 48 source
 
 The queue starts with 60 ms of silence (the `delay` setting), so the device never runs dry, and is held there by trimming the playback rate a little (at most 0.5%, inaudible), which absorbs the drift between the sound card's clock and the host's. After a stall, frames older than the queue's limit (four times the cushion) are dropped, as they'd have played already on the console; the jump in the wave there is taken back over 5 ms (`Splice`). The device buffer is asked to be 512 frames for each 48 kHz of the device's rate, about 10 ms.
 
+The voice filters (the same bits: a battery of voices hashed in `qilin_audio_tests`, and 6,000 random voices against the old code): the filters' 28-bit registers are counted in whole steps of 1/2^27, which a float holds as exactly, so that rounding up is one conversion instead of a multiplication, a `ceil` and a division; a stereo voice's two sides go through the low-pass side by side; the envelope's loop runs only for a voice that has one; a stream's source frames go into a window kept from block to block. A stereo stream at 44.1 kHz went from 50 to 32 ns an output frame, with the low-pass from 102 to 50; a 3D voice at 22 kHz from 62 to 39.
+
 ## Not applied, and not modelled
 
 Named once at run time when the game first uses them: LFOs (`SetLFO`; the game doesn't use them), the multi envelope, effect sends past the reverb's (the image has no other effect), mix-bin headroom other than 0 (the game sets 0 on every bin).
