@@ -11,6 +11,7 @@
 
 #include "build_line.hpp"
 #include "fatal.hpp"
+#include "file_time.hpp"
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -125,15 +126,12 @@ bool stopped(const std::filesystem::path& to, std::string_view report) {
 }
 
 std::optional<int64_t> take(const std::filesystem::path& file, const std::filesystem::path& to) {
-    using std::chrono::duration_cast, std::chrono::seconds;
     std::error_code ec;
     const auto written = std::filesystem::last_write_time(file, ec);
     if (ec) return std::nullopt;
-    // (By the distance from now: the file clock's epoch differs between the libraries.)
-    const auto ago = duration_cast<seconds>(std::filesystem::file_time_type::clock::now() - written);
     std::filesystem::rename(file, to, ec);
     if (ec) return std::nullopt;
-    return duration_cast<seconds>(std::chrono::system_clock::now().time_since_epoch()).count() - ago.count();
+    return std::chrono::floor<std::chrono::seconds>(qilin::unix_time(written)).count();
 }
 
 }  // namespace qilin::host::kept_report

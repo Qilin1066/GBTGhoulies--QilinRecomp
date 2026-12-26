@@ -190,6 +190,25 @@ int main() {
         CHECK(saves::back_up(ahead, files, 5, &made, &why) && !made.empty());
         CHECK(saves::back_up(ahead, files, 5, &made, &why) && made.empty() && saves::backups(ahead).size() == 2);
     }
+    // The clock set back after several backups: a new one is the first in the list, under its own date, and stays;
+    // an older one with the same saves as now doesn't stand in for it.
+    {
+        const fs::path back = root / "back";
+        for (const char* day : {"01", "02", "03"}) {
+            const fs::path file = back / ("ghoulies-saves-299901" + std::string(day) + "-235959.zip");
+            write(file, archive);
+        }
+        files.back().bytes = "newest by a clock set back";
+        CHECK(saves::back_up(back, files, 3, &made, &why) && made.filename() == "ghoulies-saves-29990104-000000.zip");
+        auto kept = saves::backups(back);
+        CHECK(kept.size() == 3 && kept.front().file == made && !kept.front().when.starts_with("2999"));
+        CHECK(!fs::exists(back / "ghoulies-saves-29990101-235959.zip"));
+        write(back / "ghoulies-saves-20200101-120000.zip", read(made));
+        files.back().bytes = "and another";
+        CHECK(saves::back_up(back, files, 5, &made, &why) && !made.empty());
+        files.back().bytes = "newest by a clock set back";
+        CHECK(saves::back_up(back, files, 5, &made, &why) && !made.empty() && saves::backups(back).front().file == made);
+    }
     // A restore begun and not ended is done again at the next start, and not a third time.
     CHECK(saves::ask_restore(data, folder / "one.zip"));
     CHECK(saves::begin_restore(data) == folder / "one.zip" && !saves::restore_asked(data));

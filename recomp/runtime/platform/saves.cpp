@@ -12,6 +12,7 @@
 #include <utility>
 
 #include "file_store.hpp"
+#include "file_time.hpp"
 #include "path.hpp"
 
 namespace qilin::platform::saves {
@@ -34,24 +35,17 @@ void say(std::string* error, std::string why) {
 }
 
 // ---- times
-// The distance between the file clock's beginning and 1970, which differs between the libraries, always by whole
-// minutes: taken once, to the minute, so a file has the same second at every look. (By its distance from now, each
-// clock rounded on its own, it was one second or the next.) clock_cast isn't in every library.
-std::chrono::seconds file_epoch() {
-    using namespace std::chrono;
-    static const minutes at = round<minutes>(system_clock::now().time_since_epoch() - duration_cast<system_clock::duration>(fs::file_time_type::clock::now().time_since_epoch()));
-    return at;
-}
 int64_t unix_time(const fs::path& p) {
     std::error_code ec;
     const auto t = fs::last_write_time(p, ec);
     if (ec) return 0;
-    return (std::chrono::floor<std::chrono::seconds>(t.time_since_epoch()) + file_epoch()).count();
+    return std::chrono::floor<std::chrono::seconds>(qilin::unix_time(t)).count();
 }
 void set_unix_time(const fs::path& p, int64_t time) {
     if (time <= 0) return;
     std::error_code ec;
-    fs::last_write_time(p, fs::file_time_type(std::chrono::duration_cast<fs::file_time_type::duration>(std::chrono::seconds(time) - file_epoch())), ec);
+    const std::chrono::microseconds began = qilin::unix_time(fs::file_time_type{});  // (the file clock's beginning)
+    fs::last_write_time(p, fs::file_time_type(std::chrono::duration_cast<fs::file_time_type::duration>(std::chrono::seconds(time) - began)), ec);
 }
 std::tm local(int64_t time) {
     std::tm out{};
@@ -461,6 +455,28 @@ static bool made_here(const fs::path& file) {
     return after.empty() || (after.size() == 3 && after[0] == '_' && after.find_first_not_of("0123456789", 1) == std::string::npos);
 }
 
+static int64_t now() { return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count(); }
+static std::string stamp(int64_t time) {  // "20261222-142530", local
+    const std::tm t = local(time);
+    char text[32];
+    return std::strftime(text, sizeof text, "%Y%m%d-%H%M%S", &t) ? text : "";
+}
+// The stamp a second after that one, "" for one that is no date.
+static std::string second_after(const std::string& text) {
+    int year = 0, hour = 0, minute = 0, second = 0;
+    unsigned month = 0, date = 0;
+    if (std::sscanf(text.c_str(), "%4d%2u%2u-%2d%2d%2d", &year, &month, &date, &hour, &minute, &second) != 6) return {};
+    const std::chrono::year_month_day whole{std::chrono::year(year), std::chrono::month(month), std::chrono::day(date)};
+    if (!whole.ok() || hour > 23 || minute > 59 || second > 59) return {};
+    const auto next = std::chrono::sys_days(whole) + std::chrono::seconds(hour * 3600 + minute * 60 + second + 1);
+    const std::chrono::year_month_day on{std::chrono::floor<std::chrono::days>(next)};
+    const auto left = int((next - std::chrono::sys_days(on)).count());
+    if (int(on.year()) > 9999) return {};
+    char out[32];
+    std::snprintf(out, sizeof out, "%04d%02u%02u-%02d%02d%02d", int(on.year()), unsigned(on.month()), unsigned(on.day()), left / 3600, left / 60 % 60, left % 60);
+    return out;
+}
+
 std::vector<Backup> backups(const fs::path& folder) {
     std::vector<Backup> out;
     std::error_code ec;
@@ -470,7 +486,12 @@ std::vector<Backup> backups(const fs::path& folder) {
         if (!name.starts_with(kPrefix) || !name.ends_with(kSuffix) || name.size() < kPrefix.size() + 15 + kSuffix.size()) continue;
         const std::string t = name.substr(kPrefix.size(), 15);
         if (t[8] != '-' || std::ranges::count_if(t, [](char ch) { return ch >= '0' && ch <= '9'; }) != 14) continue;
-        out.push_back({it->path(), t.substr(0, 4) + "-" + t.substr(4, 2) + "-" + t.substr(6, 2) + " " + t.substr(9, 2) + ":" + t.substr(11, 2)});
+        std::string when = t;
+        // One named by a clock that ran ahead (or after such a one: back_up) is dated by when it was written.
+        if (const auto written = it->last_write_time(ec); !ec && t > stamp(now() + 60))
+            when = std::min(t, stamp(std::chrono::floor<std::chrono::seconds>(qilin::unix_time(written)).count()));
+        ec.clear();
+        out.push_back({it->path(), when.substr(0, 4) + "-" + when.substr(4, 2) + "-" + when.substr(6, 2) + " " + when.substr(9, 2) + ":" + when.substr(11, 2)});
     }
     std::ranges::sort(out, [](const Backup& a, const Backup& b) { return a.file.filename().native() > b.file.filename().native(); });
     return out;
@@ -480,9 +501,7 @@ bool back_up(const fs::path& folder, const std::vector<File>& files, size_t keep
     if (made) made->clear();
     if (list(files).empty()) return true;
     std::vector<Backup> before = backups(folder);
-    const std::tm t = local(std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count());
-    char when[32];
-    std::strftime(when, sizeof when, "%Y%m%d-%H%M%S", &t);
+    std::string when = stamp(now());
     const auto has_these = [&](const Backup& b) {
         std::string bytes;
         if (!read_file(b.file, bytes)) return false;
@@ -490,10 +509,12 @@ bool back_up(const fs::path& folder, const std::vector<File>& files, size_t keep
         return its && same(*its, files);
     };
     if (!before.empty() && has_these(before.front())) return true;
-    // One made while the clock was ahead stays the first by name: every start
-    // made another copy of the same saves, until those of other days were gone.
-    const auto last = std::ranges::find_if(before, [&](const Backup& b) { return utf8_path(b.file.filename()).substr(kPrefix.size(), 15) <= when; });
-    if (last != before.end() && last != before.begin() && has_these(*last)) return true;
+    // The names give the order, and are in local time: in the hour that comes twice as summer time ends, or after a
+    // clock set back, a new one named by the clock came behind the older ones, was offered as older, and went first.
+    // It is named after the newest instead (which stands at its own date: backups).
+    if (!before.empty())
+        if (const std::string first = utf8_path(before.front().file.filename()).substr(kPrefix.size(), 15); first > when)
+            if (const std::string next = second_after(first); !next.empty()) when = next;
     std::error_code ec;
     fs::create_directories(folder, ec);
     const std::string archive = pack(files);
