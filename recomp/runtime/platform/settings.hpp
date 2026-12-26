@@ -18,6 +18,8 @@
 #include <vector>
 
 namespace qilin::platform {
+// A text file of the player's as UTF-8: Notepad's "Unicode" (UTF-16, either order) converted, a UTF-8 mark dropped, every line ended by \n.
+std::string normalized_text(const std::string& text);
 
 // The Xbox controller's controls the keyboard can press, in the menu's order.
 enum Control : uint32_t {

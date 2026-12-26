@@ -25,6 +25,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 - Windows: the game plays from a disc image very deep inside other folders (paths of more than 260 characters), and saves can be restored from a folder there. It looked in the wrong place.
 - Windows: the game no longer keeps one core of the processor busy as long as it runs. A laptop stays cooler and its battery lasts longer.
 - Android: Play pressed right after leaving the game waits up to eight seconds for the last game to end. It waited three, and a game that took longer to finish saving could take the new one with it.
+- A `gamecontrollerdb.txt` saved in Windows' Notepad as "Unicode" is read. No layout was found in it, and one saved as "UTF-8 with BOM" lost its first.
 
 ## [0.55.1] - 2026-12-25
 

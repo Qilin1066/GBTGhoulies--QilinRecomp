@@ -155,6 +155,8 @@ bool same_key(std::string_view a, std::string_view b) {
     return std::ranges::equal(a, b, [&](char x, char y) { return lower(x) == lower(y); });
 }
 
+}  // namespace
+
 // The file's text as UTF-8 with one '\n' a line: a file saved as UTF-16
 // (Windows Notepad's "Unicode" and "Unicode big endian", told by their
 // byte-order mark) converted, a UTF-8 byte-order mark dropped, and lines
@@ -201,6 +203,8 @@ std::string normalized_text(const std::string& text) {
     }
     return lines;
 }
+
+namespace {
 
 bool read_bool(const std::string& v, bool* out) {
     if (v == "on" || v == "true" || v == "yes" || v == "1") return *out = true, true;

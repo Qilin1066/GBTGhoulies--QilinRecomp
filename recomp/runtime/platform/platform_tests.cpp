@@ -725,7 +725,10 @@ int main() {
         CHECK(atomic_write(file, std::string("# a comment\n") + guid + ",Ghoulies odd pad,a:b1,start:b0,platform:" + SDL_GetPlatform() + ",\n"));
         input.add_mappings(file.parent_path() / "ghoulies-no-such-file.txt");  // none: nothing changes
         CHECK(!input.uses(uint32_t(odd_id)));
-        input.add_mappings(file);
+        // Saved by Notepad as "Unicode" (UTF-16), which SDL finds no layout in: read as the text it is.
+        std::string wide = "\xFF\xFE";
+        for (const char ch : std::string(guid) + ",Ghoulies odd pad,a:b1,start:b0,platform:" + SDL_GetPlatform() + ",\r\n") (wide += ch) += '\0';
+        CHECK(atomic_write(file, wide) && input.add_mappings(file) == 1);
         SDL_Event e;
         while (SDL_PollEvent(&e)) input.on_event(e);
         CHECK(input.uses(uint32_t(odd_id)));
