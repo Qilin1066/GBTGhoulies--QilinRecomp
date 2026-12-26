@@ -1351,7 +1351,13 @@ int main() {
                 CHECK(output.start(48000, 2));
                 std::vector<float> tone(960);
                 size_t sent = 0;
-                for (const Uint64 from = SDL_GetTicks(); SDL_GetTicks() - from < 400; SDL_Delay(5))
+                // (400 ms, and on a busy computer until a fifth of a second of it has been played.)
+                const auto short_of_it = [&] {
+                    std::error_code none;
+                    const auto size = std::filesystem::file_size(file, none);
+                    return none || size < 48000 / 5 * 2 * sizeof(float);
+                };
+                for (const Uint64 from = SDL_GetTicks(); SDL_GetTicks() - from < 400 || (short_of_it() && SDL_GetTicks() - from < 10000); SDL_Delay(5))
                     for (; sent < (SDL_GetTicks() - from) * 48 + 480; sent += 480) {
                         for (size_t i = 0; i < 480; ++i)
                             tone[2 * i] = tone[2 * i + 1] = float(0.5 * std::sin(2 * std::numbers::pi * hz * double(sent + i) / 48000));
