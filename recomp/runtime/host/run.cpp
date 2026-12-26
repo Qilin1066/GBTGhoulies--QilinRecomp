@@ -491,8 +491,6 @@ int main(int argc, char** argv) {
         host::say_no_start(host::NoStart::NoGame, {});
         return 2;
     }
-    // The graphics driver takes its time to load: meanwhile, on a thread.
-    const gfx::DriverAhead driver;
     // The executable, and that it is the one the lifted code was made from.
     const bool image = is_disc_image(path);
     if (game_dir && (image || image_fd >= 0)) {
@@ -719,6 +717,9 @@ int main(int argc, char** argv) {
 #if !defined(QILIN_IOS) && !defined(__ANDROID__)  // (there the system ends a start for reasons of its own)
     if (boxes && host::note_start(data_folder, !reset)) reset = true;
 #endif
+    // The graphics driver takes its time to load: from here on, on a thread, while the window is made. Not before the start is
+    // noted: that decides whether other programs' overlays are left out, and counts a start one of them ended as it loaded.
+    const gfx::DriverAhead driver;
     if (reset) settings = platform::load_settings(data_folder), first_start = true;
     host::log_settings(settings);
     fullscreen = (fullscreen || settings.fullscreen) && !windowed;

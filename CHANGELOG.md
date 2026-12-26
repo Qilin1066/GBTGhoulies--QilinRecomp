@@ -11,6 +11,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+- Windows: the start after one that showed no picture leaves other programs' overlays out from the beginning, and so does `QILIN_VULKAN_LAYERS=off`. They were loaded once before.
 - Music and filtered sounds are mixed in about two thirds of the time, with the same sound bit for bit.
 - Sounds with a place in the room take a little less of the processor, and sound exactly the same.
 - Sound: on a Bluetooth headset whose microphone is in use, and other devices of a low sample rate, music and voices no longer have a harsh hiss or ringing over them. Every other device sounds exactly as before.

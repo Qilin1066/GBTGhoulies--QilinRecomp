@@ -6,9 +6,12 @@
 #include <windows.h>
 
 #include <cstdint>
+#include <cstdlib>
+#include <string_view>
 #include <system_error>
 #include <vector>
 
+#include "vulkan_layers.hpp"
 #include "volk.h"
 
 namespace qilin::gfx {
@@ -62,6 +65,8 @@ void scale_ourselves() {
 }  // namespace
 
 DriverAhead::DriverAhead() {
+    // (The renderer does it for its own instance: too late for this one, which would have the overlays in.)
+    if (const char* const asked = std::getenv("QILIN_VULKAN_LAYERS"); asked && std::string_view(asked) == "off") leave_out_overlays();
     scale_ourselves();
     try {
         if (!worker().joinable()) worker() = std::thread(load);
