@@ -11,6 +11,8 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+## [0.56.0] - 2026-12-27
+
 - Laptops and handhelds: while the game waits for its next picture the processor can rest. A clock woke it a thousand times a second.
 - Mac: the game's picture is shown in its window. The window could stay black, with the game running and heard behind it.
 - The launcher prepares the game's graphics right after building it (a few seconds). The very first start no longer has to look for them on the disc while you play, and doesn't halt for them as its first pictures appear.
@@ -1555,7 +1557,8 @@ Recompiler core foundations.
 ### Fixed
 - **CI:** use `macos-latest` (the `macos-14` image was retired).
 
-[Unreleased]: https://github.com/Qilin1066/GBTGhoulies--QilinRecomp/compare/v0.55.1...HEAD
+[Unreleased]: https://github.com/Qilin1066/GBTGhoulies--QilinRecomp/compare/v0.56.0...HEAD
+[0.56.0]: https://github.com/Qilin1066/GBTGhoulies--QilinRecomp/compare/v0.55.1...v0.56.0
 [0.55.1]: https://github.com/Qilin1066/GBTGhoulies--QilinRecomp/compare/v0.55.0...v0.55.1
 [0.55.0]: https://github.com/Qilin1066/GBTGhoulies--QilinRecomp/compare/v0.54.0...v0.55.0
 [0.54.0]: https://github.com/Qilin1066/GBTGhoulies--QilinRecomp/compare/v0.53.2...v0.54.0
