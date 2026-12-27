@@ -11,6 +11,8 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+- Texture packs can load PNG files from long Windows paths.
+
 - Mute: a switch on the Game page, and a key or a spare controller button of your choice for it.
 - The full screen takes the refresh rate of the monitor it is on, also after it was moved to another one.
 - The frame rate counter (F3) says what holds the picture rate back when it falls behind: the graphics card or the processor.
