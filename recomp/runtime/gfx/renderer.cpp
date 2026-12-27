@@ -56,6 +56,7 @@
 #include "pipeline_recipe.hpp"
 #include "sealed.hpp"
 #include "short_queue.hpp"
+#include "save_moment.hpp"
 #include "show_watch.hpp"
 #include "spirv.hpp"
 #include "state_guard.hpp"
@@ -248,6 +249,17 @@ void check(VkResult r, const char* what) {
 void overlay_failed(int result) {
     if (t_catches == Catches::Loss && (result == VK_ERROR_DEVICE_LOST || on_lost_device())) fatal("a call of the settings menu's", VkResult(result));
 }
+
+// An instance done with. It stays until the next one is: NVIDIA's driver is
+// unloaded with the last instance, also while a thread of its own is still
+// busy with a device just ended, which can crash there.
+static void let_go_of_instance(VkInstance instance) {
+    static std::mutex lock;
+    static VkInstance kept = VK_NULL_HANDLE;
+    const std::lock_guard l(lock);
+    if (const VkInstance before = std::exchange(kept, instance)) vkDestroyInstance(before, nullptr);
+}
+
 namespace {
 
 // How far off a thing takes a surface's light, for the ambient occlusion: the
@@ -440,6 +452,7 @@ public:
         out.device = device_;
         out.queue_family = queue_family_;
         out.queue = queue_;
+        out.pipeline_cache = pipeline_cache_;
         out.format = uint32_t(swap_format_);
         out.software = software_;
         // The overlay's buffers are a ring of `images`, rewritten (or grown,
@@ -925,6 +938,8 @@ public:
 private:
     uint32_t unsaved_pipelines_ = 0;
     std::chrono::steady_clock::time_point last_pipeline_{};
+    std::optional<std::chrono::steady_clock::time_point> unsaved_since_;  // the oldest of them
+    void save_when_due(bool resting);
     void load_pipeline_cache();
     void save_pipeline_cache();  // now, on this thread (at the end)
     bool write_pipeline_cache();
@@ -2549,7 +2564,7 @@ void VulkanRenderer::destroy() {
     if (surface_) vkDestroySurfaceKHR(instance_, surface_, nullptr);
     surface_ = VK_NULL_HANDLE;
     if (messenger_) vkDestroyDebugUtilsMessengerEXT(instance_, messenger_, nullptr);
-    if (instance_ && !keep_device) vkDestroyInstance(instance_, nullptr);
+    if (instance_ && !keep_device) let_go_of_instance(instance_);
     instance_ = VK_NULL_HANDLE;
 }
 
@@ -3219,6 +3234,7 @@ void VulkanRenderer::stop_saver() {
 }
 
 void VulkanRenderer::present_again() {
+    save_when_due(true);  // (the settings menu's: the game waits under it)
     if (!surface_ && !surface_lost_) return;
     end_pass(EndWhy::Show);
     fg_pair_ = false;
@@ -3401,27 +3417,33 @@ bool VulkanRenderer::acquire_early() {
     return true;
 }
 
-void VulkanRenderer::flip(bool seen) {
-    if (pretend_loss()) fatal("QILIN_LOSE_DEVICE", VK_ERROR_DEVICE_LOST);
+// The shaders made since the last time, written to the disk at a moment when
+// that isn't felt (save_moment.hpp).
+void VulkanRenderer::save_when_due(bool resting) {
     if (saver_.failed.exchange(false)) {
-        // Again in a minute (or five seconds after the next new pipeline):
-        // on a full disk the whole cache was written again without a pause.
+        // Again in a minute: on a full disk the whole cache was written
+        // again every 5 s.
         ++unsaved_pipelines_;
         last_pipeline_ = std::chrono::steady_clock::now() + std::chrono::seconds(55);
     }
     note_library_cache();
-    if (unsaved_pipelines_ && std::chrono::steady_clock::now() - last_pipeline_ > std::chrono::seconds(5)) {
-        if (saver_.worker.joinable()) {  // on the saver's thread
-            {
-                std::lock_guard<std::mutex> hold(saver_.lock);
-                saver_.wanted = true;
-            }
-            saver_.wake.notify_one();
-            unsaved_pipelines_ = 0;
-        } else {
-            save_pipeline_cache();
-        }
+    if (!unsaved_pipelines_) return unsaved_since_.reset();
+    const auto now = std::chrono::steady_clock::now();
+    if (!unsaved_since_) unsaved_since_ = now;
+    if (!shaders_due(resting, now - last_pipeline_, now - *unsaved_since_)) return;
+    unsaved_since_.reset();
+    if (!saver_.worker.joinable()) return save_pipeline_cache();
+    {
+        std::lock_guard<std::mutex> hold(saver_.lock);
+        saver_.wanted = true;
     }
+    saver_.wake.notify_one();  // on the saver's thread
+    unsaved_pipelines_ = 0;
+}
+
+void VulkanRenderer::flip(bool seen) {
+    if (pretend_loss()) fatal("QILIN_LOSE_DEVICE", VK_ERROR_DEVICE_LOST);
+    save_when_due(false);
     if (scene_.active && !scene_.ended) finish_scene(nullptr);  // the game's side said nothing: no motion known
     end_pass(EndWhy::Present);
     fg_pair_ = false;

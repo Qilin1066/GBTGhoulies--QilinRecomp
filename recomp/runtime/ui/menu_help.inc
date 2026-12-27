@@ -371,3 +371,5 @@
  "A reason to play the story again: in 19 of its rooms imps, ninja imps, skeletons and zombies take each other's places, chosen by the mansion's number. What a room asks changes with them. Some rooms get harder: if one is too hard, untick this and start the game again. All other rooms, bosses, the challenges and your save stay as they are. In a room with other ghouls goals that ask for skill don't count, and best times and runs are marked."},
 {"Number of the mansion",
  "The same number puts the same ghouls into the same rooms, for everybody: tell a friend yours to play the same mansion. A new number begins with the room after the next, which is chosen already. With a keyboard, Ctrl and a click let you type it."},
+{"Mute", "Turns the sound off and keeps the volume for when you turn it on again."},
+{"Mute with a controller button", "Choose a button to switch the sound off or on while playing."},

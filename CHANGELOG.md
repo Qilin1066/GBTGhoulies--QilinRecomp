@@ -11,6 +11,14 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+- Mute: a switch on the Game page, and a key or a spare controller button of your choice for it.
+- The full screen takes the refresh rate of the monitor it is on, also after it was moved to another one.
+- The frame rate counter (F3) says what holds the picture rate back when it falls behind: the graphics card or the processor.
+- The game no longer writes the graphics driver's compiled shaders in the middle of play, but while the settings menu is open, or when you quit; the window closes at once.
+- A stick or a button that hangs as the settings menu is closed no longer holds back the other controls.
+- NVIDIA cards: a crash that could follow when the graphics card stopped and was started again is mended.
+- Texture packs: PNG textures load faster.
+
 ## [0.56.0] - 2026-12-27
 
 - Laptops and handhelds: while the game waits for its next picture the processor can rest. A clock woke it a thousand times a second.

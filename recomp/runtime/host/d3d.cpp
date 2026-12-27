@@ -79,6 +79,7 @@
 #include "window.hpp"
 #include "input.hpp"
 #include "phone.hpp"
+#include "held_back.hpp"
 #include "menu.hpp"
 #include "menu_text.hpp"
 #include "settings.hpp"
@@ -701,6 +702,8 @@ struct Device {
     } run_candidates;
     uint64_t runs_admitted = 0, runs_turned_away = 0;
     bool muted = false;  // the sound off while the window lacks the focus (apply_volume)
+    ui::HeldBackWatch held_back;  // what holds the frame rate back, for the counter (note_long_frame)
+    double paced_ms = 0, rate_wanted = 0;  // the last frame's wait for its time, and the frames a second asked for, 0: all there can be (frame_pacing)
     uint32_t arena_full = 0;  // runs converted for their draw only, for want of room in the arena
     uint32_t vertex_pressure_sweep = UINT32_MAX;  // the last swap swept for lack of arena space
     uint64_t vertex_pressure_sweeps = 0;
@@ -938,6 +941,7 @@ void leave_out(Device& d, std::chrono::steady_clock::duration away) {
     d.rate_from += away;  // (after an hour under the menu no swap a second had been shown: a second long all counted in them was over at once)
     d.last_shown = {};
     if (d.menu) d.menu->restart_frame_times();
+    d.held_back.restart();
     d.frame_began = {};
 }
 
@@ -1135,6 +1139,7 @@ void frame_pacing(rt::Context& c, Device& d) {
     using Clock = std::chrono::steady_clock;
     if (d.frame_rate == Rate::Original) {
         host::sched::spare_processor(false);
+        d.rate_wanted = double(kVblankHz) / std::max(d.interval, 1u);
         const uint32_t target = std::max(d.vblanks + d.interval, vblanks_elapsed(d) + 1);
         host::report_game_work(int64_t(1e9 * std::max(d.interval, 1u) / kVblankHz));
         // The thread blocks until then, as on the console: other guest threads run.
@@ -1158,6 +1163,7 @@ void frame_pacing(rt::Context& c, Device& d) {
     }
     const bool display_paces = d.picture.vsync && d.config.window && d.frame_rate != Rate::Sixty;
     const float kept = host::clock::is_virtual() ? float(host::clock::virtual_rate()) : clock_rate(d.frame_rate, display_paces, hz, limit);
+    d.rate_wanted = kept > 0 ? double(kept) : display_paces ? double(hz) : 0.0;
     if (kept > 0) hz = kept;
     const auto period = std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(1.0 / hz));
     host::report_game_work(std::chrono::nanoseconds(period).count());  // (Android: what this frame took of its time)
@@ -2060,7 +2066,7 @@ void clear(rt::Context& c) {
 // mute_unfocused on (followed at each Swap: mute_follows_focus).
 void apply_volume(Device& d, const platform::Settings& s) {
     d.muted = s.mute_unfocused && d.config.window && d.config.input && !d.config.input->focused();
-    set_output_volume(d.muted ? 0.0f : float(s.volume) / 100.0f);
+    set_output_volume(d.muted || s.muted ? 0.0f : float(s.volume) / 100.0f);
 }
 void mute_follows_focus(Device& d) {
     const platform::Settings* s = d.config.settings;
@@ -2370,6 +2376,7 @@ void pump_window(Device& d) {
         // The window closed with the menu open: its changes are saved as
         // its own close saves them (they were lost).
         if (d.menu && d.menu->open()) d.menu->close_and_save();
+        w->hide();  // (gone at once: what is still to be saved or written follows)
         std::fflush(stderr);
         host::keep_goals();
         host::keep_runs();
@@ -2439,6 +2446,8 @@ void note_long_frame(Device& d, std::chrono::steady_clock::time_point present_fr
         const long_frames::Frame frame{total,           ms(present_from - d.frame_began), read_ms, pictures_ms, costs.pipeline_ms, costs.texture_ms,
                                        costs.gpu_wait_ms, costs.display_wait_ms,           worked - worked_before};
         const double usually = usual.frame().total;
+        // What held the frames back, for the frame rate counter.
+        if (d.config.window) d.held_back.frame(total, costs.gpu_wait_ms + costs.display_wait_ms, d.paced_ms, d.rate_wanted);
         if (long_frames::is_long(total, usually)) {
             const long_frames::Cause cause = long_frames::cause(frame, usual);
             const char* const mostly = long_frames::kNames[size_t(cause)];
@@ -2943,6 +2952,7 @@ void swap(rt::Context& c) {
                                                                : "unlimited";
             const float hz = d.config.window ? d.config.window->refresh_rate() : 0.0f;
             std::vector<std::string> details;
+            if (const auto held = d.held_back.answer(); held != ui::HeldBack::Nothing) details.push_back(ui::held_back_text(held));
             details.push_back(hz > 0 ? strf("target: %s  (display %.0f Hz)", rate, double(hz)) : strf("target: %s", rate));
             if (s.frame_limit && (d.frame_rate == Rate::Display || d.frame_rate == Rate::Unlimited))
                 details.push_back(strf("limited to %u", s.frame_limit));
@@ -3073,7 +3083,9 @@ void swap(rt::Context& c) {
         host::call_guest(c, host::layout_address(0x175B90), {old_back});
         st(c, g_device_storage + host::device_offset(kDevRenderTarget), now);
     }
+    const auto pacing_from = std::chrono::steady_clock::now();
     frame_pacing(c, d);
+    d.paced_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pacing_from).count();
     note_long_frame(d, present_from);
     // QILIN_FPS=1: frames per second, and the game's time step, once a second.
     static const bool fps = std::getenv("QILIN_FPS") != nullptr;

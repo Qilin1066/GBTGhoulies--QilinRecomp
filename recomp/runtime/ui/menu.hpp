@@ -280,6 +280,9 @@ private:
     static const char* key_row(uint32_t c);  // what the row is called
     std::vector<std::string>& key_list(uint32_t c) { return c < platform::kControlCount ? s_.keys[c] : c == platform::kControlCount ? s_.walk_keys : s_.fight_keys; }
     void bind_key(const std::string& name);  // to capture_
+    static constexpr int kMuteCapture = 1000;  // capture_ while the mute's key is awaited (past every row of keys)
+    bool mute_pressed(const SDL_Event& e) const;
+    void mute_settings();
     // The controller layout the page shows and changes: that of controller
     // 1's kind where it has its own, else everyone's.
     platform::PadMap& pad_map();
@@ -362,6 +365,7 @@ private:
     std::vector<std::string> frame_details_;
     int capture_ = -1;            // the control waiting for a key, or -1
     int capture_pad_ = -1;        // the control waiting for a controller's button, trigger or stick, or -1
+    uint64_t settling_from_ = 0, unarmed_from_ = 0;  // since when pad_settling_, and a capture not yet armed, wait (one that hangs isn't waited for)
     bool pad_settling_ = false;   // a controller's input was just taken: the menu ignores controllers until it's let go
     bool pad_armed_ = false;      // capture_pad_ waits: what was held when it began (a stick still pushed) has been let go
     std::array<platform::StickReach, 2> reach_{};  // the sticks turned round, being measured

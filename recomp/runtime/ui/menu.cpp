@@ -31,6 +31,7 @@
 #include "medal_reach.hpp"
 #include "menu_scale.hpp"
 #include "menu_widgets.hpp"
+#include "mute_button.hpp"
 #include "phone.hpp"
 #include "scene_clock.hpp"
 #include "speech.hpp"
@@ -435,6 +436,7 @@ bool Menu::start_drawing(const gfx::Overlay& o) {
     info.Device = static_cast<VkDevice>(o.device);
     info.QueueFamily = o.queue_family;
     info.Queue = static_cast<VkQueue>(o.queue);
+    info.PipelineCache = static_cast<VkPipelineCache>(o.pipeline_cache);  // (the game's own, on disk: the menu's shaders are compiled once)
     info.DescriptorPoolSize = IMGUI_IMPL_VULKAN_MINIMUM_SAMPLED_IMAGE_POOL_SIZE;
     info.MinImageCount = std::max<uint32_t>(2, o.min_images);
     info.ImageCount = std::max(info.MinImageCount, o.images);
@@ -649,6 +651,13 @@ bool Menu::handle(const SDL_Event& e) {
         bind_key(platform::mouse_button_name((e.wheel.y > 0) != (e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED) ? platform::kWheelUp : platform::kWheelDown));
         return true;
     }
+    if (mute_pressed(e)) {
+        s_.muted = !s_.muted;
+        changed();
+        platform::save_settings_later(folder_, s_);
+        banner(s_.muted ? "Sound off" : "Sound on");
+        return true;
+    }
     switch (e.type) {
         case SDL_EVENT_KEY_DOWN:
             // The pages from the keyboard, as a browser's, and the search.
@@ -737,6 +746,9 @@ const char* Menu::key_row(uint32_t c) {
 }
 
 void Menu::bind_key(const std::string& key) {
+    // (The mouse's buttons are the game's and the menu's: none of them mutes.)
+    const bool mute_key = capture_ == kMuteCapture;
+    if (mute_key && SDL_GetScancodeFromName(key.c_str()) == SDL_SCANCODE_UNKNOWN) return;
     note_.clear();
     // In any case, as the keys are read ("a = space" written by
     // hand was left on A, and Space then pressed both).
@@ -747,9 +759,51 @@ void Menu::bind_key(const std::string& key) {
         if (std::erase_if(key_list(c), same) && int(c) != capture_)
             note_ = fill(T("{0} moved here from {1}."),
                          {key_label(key), T(key_row(c))});
-    key_list(uint32_t(capture_)).push_back(key);
+    if (mute_key) {
+        s_.mute_key = key;
+    } else {
+        if (same(s_.mute_key)) s_.mute_key.clear(), note_ = fill(T("{0} moved here from {1}."), {key_label(key), T("Mute")});
+        key_list(uint32_t(capture_)).push_back(key);
+    }
     capture_ = -1;
     changed();
+}
+
+// The sound off and on in play, by the player's own key or button (with the
+// menu up they are the menu's). The volume stays as it is set.
+bool Menu::mute_pressed(const SDL_Event& e) const {
+    if (open_ || capture_ >= 0 || capture_pad_ >= 0) return false;
+    if (e.type == SDL_EVENT_KEY_DOWN)
+        return !e.key.repeat && !s_.mute_key.empty() && e.key.scancode == SDL_GetScancodeFromName(s_.mute_key.c_str());
+    if (e.type != SDL_EVENT_GAMEPAD_BUTTON_DOWN || (input_ && !input_->focused())) return false;
+    const MuteButton* const b = mute_button(std::string_view(s_.mute_button));
+    return b && int(b->button) == int(e.gbutton.button);
+}
+
+void Menu::mute_settings() {
+    if (ImGui::Checkbox("Mute", &s_.muted)) changed();
+#if !defined(QILIN_IOS) && !defined(__ANDROID__)
+    ImGui::PushID(kMuteCapture);
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted(T("Mute with a key:"));
+    ImGui::SameLine();
+    if (capture_ == kMuteCapture) {
+        ImGui::TextColored(ImVec4(1, 0.85f, 0.4f, 1), "Press a key (Esc: cancel)");
+    } else {
+        if (ImGui::Button(((s_.mute_key.empty() ? std::string(T("Choose")) : key_label(s_.mute_key)) + "##key").c_str()))
+            capture_ = kMuteCapture, capture_pad_ = -1, capture_until_ = SDL_GetTicks() + reading_ms(5000), note_.clear();
+        if (!s_.mute_key.empty()) {
+            ImGui::SameLine();
+            if (ImGui::Button("No key")) s_.mute_key.clear(), changed();
+        }
+    }
+    ImGui::PopID();
+#endif
+    std::vector<std::pair<std::string, std::string>> buttons = {{"", "No button"}};
+    for (const MuteButton& b : kMuteButtons) buttons.emplace_back(b.name, b.label);
+    const MuteButton* const now = mute_button(std::string_view(s_.mute_button));
+    if (pick("Mute with a controller button", &s_.mute_button, buttons, now ? now->label : "No button")) changed();
+    if (now && (now->button == SDL_GAMEPAD_BUTTON_LEFT_STICK || now->button == SDL_GAMEPAD_BUTTON_RIGHT_STICK)) aside("(the game sees this button too)");
 }
 
 bool Menu::touch_wanted() const { return !open_ && touch_there(); }
@@ -1088,11 +1142,15 @@ void Menu::tick() {
         capture_ = capture_pad_ = -1, note_ = T("Nothing was pressed: unchanged.");
     direct_pads();
     if (s_.menu_hold && !open_ && shortcut().back_held(now, 1000)) toggle();
-    if (pad_settling_ && capture_pad_ < 0 && !pad_held()) pad_settling_ = false;
+    // (Three seconds at most: a stick or button that hangs kept every controller out of the menu.)
+    if (!pad_settling_ || capture_pad_ >= 0) settling_from_ = now;
+    if (pad_settling_ && capture_pad_ < 0 && (!pad_held() || now - settling_from_ >= 3000)) pad_settling_ = false;
     // A capture takes what's pressed after everything held as it began is
     // let go (as Barbie's): a stick still pushed from moving to the button
     // was taken at once, as that stick's direction.
-    if (capture_pad_ >= 0 && !pad_armed_ && !pad_held()) pad_armed_ = true, capture_until_ = now + reading_ms(5000);
+    // (Or after a second and a half: one that hangs is never let go.)
+    if (capture_pad_ < 0 || pad_armed_) unarmed_from_ = now;
+    if (capture_pad_ >= 0 && !pad_armed_ && (!pad_held() || now - unarmed_from_ >= 1500)) pad_armed_ = true, capture_until_ = now + reading_ms(5000);
     const bool hint = !open_ && (now < hint_until_ || now < banner_until_);
     const bool counter = !open_ && s_.performance_overlay;
     const bool prompt = !open_ && skip_prompt_;
@@ -2992,6 +3050,7 @@ void Menu::game_page() {
     int volume = int(s_.volume);
     if (ImGui::SliderInt("Volume", &volume, 0, 200, "%d%%", ImGuiSliderFlags_AlwaysClamp)) s_.volume = uint32_t(volume), changed();
     if (s_.volume > 100) remark("Louder than the console: the loudest moments are held back so they don't distort.");
+    mute_settings();
     for (const auto& [label, value] : {std::pair{"Music", &s_.music_volume}, {"Effects", &s_.effects_volume}, {"Voices", &s_.speech_volume},
                                       {"Movies and cutscenes", &s_.movie_volume}}) {
         int part = int(*value);

@@ -70,6 +70,7 @@ public:
     // and then the hook. The hook can consume keys and buttons. Closing
     // this window or quitting the process always requests runtime shutdown.
     // On desktop, F11 and Alt+Enter toggle fullscreen.
+    void hide();  // the end: gone from the screen at once, while saving goes on. The window's thread.
     void pump(Input* input = nullptr, const std::function<bool(const SDL_Event&)>& hook = {});
     // The mouse pointer is hidden over the window once the mouse has rested
     // a few seconds (it lay over the picture for the whole game, in full
@@ -142,6 +143,8 @@ private:
     uint32_t screens_changed_ = 0;
     uint64_t pointer_until_ = 0;  // SDL's milliseconds: the pointer shows until then
     bool even_refresh_ = false;  // set_even_refresh
+    bool take_full_mode();       // the refresh rate for full screen on the screen it's on
+    uint32_t mode_screen_ = 0;   // the screen (SDL_DisplayID) that was chosen for
     bool fullscreen_switched_ = false, fullscreen_asked_ = false;  // (take_fullscreen_switch)
     std::function<void(bool)> on_held_;
     bool held_ = false;

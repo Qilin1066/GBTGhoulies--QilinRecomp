@@ -307,6 +307,8 @@ struct Settings {
     bool headphones = false;           // the speakers' part of the sound as from speakers in a room
     uint32_t sound_delay = 60;         // milliseconds of sound kept ahead of the device, 20-200
     bool mute_unfocused = false;       // silent while another window has the focus
+    bool muted = false;                // no sound, the volume kept
+    std::string mute_key, mute_button; // what turns it off and on in play: a key by SDL's name, a button by ui/mute_button.hpp's; empty: none
     uint32_t channels = 0;             // 0 the device's own (5.1 where it has six speakers), 2 stereo, 6 5.1
     std::string sound_device;          // the playback device by its name; empty: the system's default, followed when it changes
     // [console]: what the game reads as the Xbox's own settings

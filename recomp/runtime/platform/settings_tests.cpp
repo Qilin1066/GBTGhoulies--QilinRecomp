@@ -574,7 +574,7 @@ int main() {
         s.keys[kCtlA] = {"Z", "Return"};
         s.keys[kCtlBlack].clear();
         s.volume = 5;
-        s.mute_unfocused = true;
+        s.mute_unfocused = s.muted = true, s.mute_key = "M", s.mute_button = "misc1";
         s.music_volume = 40, s.effects_volume = 90, s.speech_volume = 95, s.movie_volume = 70;
         s.show_sounds = true;
         s.balance = -35;
@@ -617,6 +617,7 @@ int main() {
         CHECK(!b.rumble && b.rumble_strength == 35 && b.stick_deadzone == 12);
         CHECK(b.keys[kCtlA] == std::vector<std::string>({"Z", "Return"}) && b.keys[kCtlBlack].empty());
         CHECK(b.music_volume == 40 && b.effects_volume == 90 && b.speech_volume == 95 && b.show_sounds && b.movie_volume == 70 && b.balance == -35);
+        CHECK(b.muted && b.mute_key == "M" && b.mute_button == "misc1" && !Settings{}.muted);
         CHECK(b.mono && b.night_mode && b.headphones && b.sound_delay == 120);
         CHECK(parse_settings("[sound]\nvolume = 200\nbalance = 100\n", warnings).volume == 200 && warnings.empty());
         // A file from before the voices had their own: they were with the effects. Either order otherwise.
@@ -956,7 +957,7 @@ int main() {
             R"(name_sounds = on|rumble_sounds = on|read_menu = on|read_messages = on|reading_speed = 160|skip_cutscenes = on|)"
             R"(quick_transitions = on|skip_intro = on|)"
             R"([sound]|volume = 150|music_volume = 60|effects_volume = 90|speech_volume = 95|movie_volume = 70|balance = -20|)"
-            R"(mono = on|night_mode = on|headphones = on|delay = 100|mute_unfocused = on|channels = 6|)"
+            R"(mono = on|night_mode = on|headphones = on|delay = 100|mute_unfocused = on|muted = on|mute_key = M|mute_button = misc1|channels = 6|)"
             R"(device = Speakers (Realtek; 'HD')|)"
             R"([console]|language = 3|)"
             R"([saves]|backup = off|folder = "D:\\Saves # 1; old"|)";

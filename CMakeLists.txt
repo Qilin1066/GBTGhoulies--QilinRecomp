@@ -498,7 +498,7 @@ add_library(qilin_host STATIC recomp/runtime/host/host.cpp recomp/runtime/host/r
                               recomp/runtime/host/clock.cpp recomp/runtime/host/tsc.cpp
                               recomp/runtime/host/kernel_io.cpp recomp/runtime/host/xinput.cpp recomp/runtime/host/input_script.cpp recomp/runtime/host/device_script.cpp
                               recomp/runtime/host/call_guest.cpp recomp/runtime/host/d3d.cpp
-                              recomp/runtime/host/dsound.cpp recomp/runtime/host/sound_log.cpp recomp/runtime/host/guest_ram.cpp recomp/runtime/host/crash.cpp recomp/runtime/host/kept_report.cpp recomp/runtime/host/aspect.cpp recomp/runtime/host/texture_packs.cpp recomp/runtime/host/sharp_textures.cpp
+                              recomp/runtime/host/dsound.cpp recomp/runtime/host/sound_log.cpp recomp/runtime/host/guest_ram.cpp recomp/runtime/host/crash.cpp recomp/runtime/host/kept_report.cpp recomp/runtime/host/aspect.cpp recomp/runtime/host/texture_packs.cpp recomp/runtime/host/png_read.cpp recomp/runtime/host/sharp_textures.cpp
                               recomp/runtime/host/profiler.cpp recomp/runtime/host/precise_wait.cpp recomp/runtime/host/fine_condition.cpp
                               recomp/runtime/host/start_up.cpp recomp/runtime/host/session_end.cpp recomp/runtime/host/threads.cpp recomp/runtime/host/trouble.cpp
                               recomp/runtime/host/ready_pipelines.cpp
@@ -582,6 +582,10 @@ target_include_directories(qilin_capture_archive_test PRIVATE recomp/runtime)
 target_link_libraries(qilin_capture_archive_test PRIVATE qilin_file_store qilin_warnings)
 add_test(NAME qilin_capture_archive_test COMMAND qilin_capture_archive_test)
 set_tests_properties(qilin_capture_archive_test PROPERTIES TIMEOUT 60)
+# The fast PNG reader against SDL's.
+add_executable(qilin_png_read_test recomp/runtime/host/png_read_test.cpp recomp/runtime/host/png_read.cpp)
+target_link_libraries(qilin_png_read_test PRIVATE SDL3::SDL3 qilin_warnings)
+add_test(NAME qilin_png_read_test COMMAND qilin_png_read_test)
 add_executable(qilin_host_tests recomp/runtime/host/host_tests.cpp
     recomp/runtime/dispatch.cpp tools/player-kit/link_check.cpp)
 target_link_libraries(qilin_host_tests PRIVATE qilin_host qilin_warnings)

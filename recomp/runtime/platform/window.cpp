@@ -481,13 +481,18 @@ static const SDL_DisplayMode* full_mode(SDL_Window* window, bool even) {
     else std::printf("qilin_run: the screen has no refresh rate at its size that is a multiple of 60 Hz: full screen stays at %.2f Hz\n", double(desktop->refresh_rate));
     return found ? &chosen : nullptr;
 }
+// Whether the system took it.
+bool Window::take_full_mode() {
+    mode_screen_ = SDL_GetDisplayForWindow(window_);
+    return SDL_SetWindowFullscreenMode(window_, full_mode(window_, even_refresh_));
+}
 void Window::set_even_refresh(bool on) {
     if (std::exchange(even_refresh_, on) == on || !fullscreen()) return;
-    if (!SDL_SetWindowFullscreenMode(window_, full_mode(window_, on))) std::printf("qilin_run: can't change the screen's refresh rate (SDL: %s)\n", SDL_GetError());
+    if (!take_full_mode()) std::printf("qilin_run: can't change the screen's refresh rate (SDL: %s)\n", SDL_GetError());
 }
 bool Window::set_fullscreen(bool on) {
     if (on == fullscreen()) return true;
-    if (on) SDL_SetWindowFullscreenMode(window_, full_mode(window_, even_refresh_));  // (refused: borderless, as without)
+    if (on) take_full_mode();  // (refused: borderless, as without)
     if (SDL_SetWindowFullscreen(window_, on)) return true;
     std::printf("qilin_run: can't switch full screen %s (SDL: %s)\n", on ? "on" : "off", SDL_GetError());
     std::fflush(stdout);
@@ -711,6 +716,10 @@ void Window::mind_screen() {
         std::printf("qilin_run: the screen \"%s\" is back: the window %s\n", all[size_t(back)].name.c_str(), moved ? "goes back to it" : "couldn't be moved to it");
         (void)home_.look(all, SDL_GetDisplayForWindow(window_), true);
     }
+    // Full screen taken to another screen (the system's own keys do that): the
+    // mode chosen was the first one's, and its refresh rate went along.
+    if (even_refresh_ && fullscreen() && SDL_GetDisplayForWindow(window_) != mode_screen_ && !take_full_mode())
+        std::printf("qilin_run: can't change the screen's refresh rate (SDL: %s)\n", SDL_GetError());
 #if defined(_WIN32)
     // Full screen, but not the size of its screen (another resolution or
     // scaling since): made to cover it again. (SDL does so only as the window
@@ -764,6 +773,12 @@ bool Window::on_battery() {
         battery = SDL_GetPowerInfo(nullptr, nullptr) == SDL_POWERSTATE_ON_BATTERY;
     }
     return battery;
+}
+
+void Window::hide() {
+#if !defined(__ANDROID__) && !defined(QILIN_IOS)
+    SDL_HideWindow(window_);
+#endif
 }
 
 void Window::pump(Input* input, const std::function<bool(const SDL_Event&)>& hook) {

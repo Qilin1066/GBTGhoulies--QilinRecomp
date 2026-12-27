@@ -2,6 +2,8 @@
 // files read and written by SDL 3.4's own coder (as Ridge Racer 7's
 // host/image.cpp does).
 #include "texture_packs.hpp"
+
+#include "png_read.hpp"
 #include "sharp_textures.hpp"
 
 #include <SDL3/SDL.h>
@@ -20,6 +22,7 @@
 #include <memory>
 #include <optional>
 #include <new>
+#include <span>
 #include <string_view>
 #include <system_error>
 
@@ -153,6 +156,20 @@ bool load_png(const std::filesystem::path& file, bool levels, uint32_t& width, u
     if (w > static_cast<uint32_t>(std::numeric_limits<int>::max() / 4) ||
         h > static_cast<uint32_t>(std::numeric_limits<int>::max()) || uint64_t{w} * h > rgba.max_size())
         return error = "PNG dimensions exceed the pixel buffer limits", false;
+    // The usual kinds, read whole and unpacked at once, faster than by SDL.
+    try {
+        std::vector<uint8_t> whole(static_cast<size_t>(size) + kPngPadding);
+        if (SDL_SeekIO(stream.get(), 0, SDL_IO_SEEK_SET) == 0 && SDL_ReadIO(stream.get(), whole.data(), static_cast<size_t>(size)) == static_cast<size_t>(size) &&
+            png_pixels(std::span<const uint8_t>(whole).first(static_cast<size_t>(size)), w, h, rgba,
+                       levels ? chain_texels(w, h, static_cast<uint32_t>(std::bit_width(std::max(w, h)))) : 0)) {
+            width = w;
+            height = h;
+            error.clear();
+            return true;
+        }
+    } catch (const std::bad_alloc&) {
+        return error = "Cannot allocate PNG pixels", false;
+    }
     // (A row's bytes, by the bits of a channel and the channels of the picture's kind, and one before each.)
     const uint32_t channels = header[25] == 2 ? 3 : header[25] == 4 ? 2 : header[25] == 6 ? 4 : 1;
     if (!png_unpacks(stream.get(), static_cast<uint64_t>(size), h * ((uint64_t{w} * channels * std::min<uint32_t>(header[24], 16) + 7) / 8 + 1)))

@@ -171,6 +171,7 @@ struct Overlay {
     void* queue = nullptr;            // VkQueue
     uint32_t format = 0;              // the window images' VkFormat
     uint32_t min_images = 2, images = 2;
+    void* pipeline_cache = nullptr;   // VkPipelineCache: what is drawn over the window keeps its shaders with the game's
     bool software = false;            // drawn by the processor (llvmpipe): there is no graphics card, or no driver for it
 };
 

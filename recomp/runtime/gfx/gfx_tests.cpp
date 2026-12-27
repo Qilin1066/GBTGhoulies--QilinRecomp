@@ -34,6 +34,7 @@
 #include "gfx.hpp"
 #include "nv2a_shaders.hpp"
 #include "pipeline_recipe.hpp"
+#include "save_moment.hpp"
 #include "short_queue.hpp"
 #include "spare_batches.hpp"
 #include "spirv.hpp"
@@ -2372,6 +2373,13 @@ mad oPos.xyz, oPos.xyzz, r1.x, c-37.xyzz
 // `--no-gpu`: only the checks that need none; `--gpu`: only the others, which
 // are skipped (exit 77) where there is no Vulkan device; neither: all. Another
 // argument: a file the front buffer is written to as a PNG.
+// When the compiled shaders are saved: at rest a second after the last, in play only once they have waited long.
+static_assert(qilin::gfx::shaders_due(true, std::chrono::seconds(2), std::chrono::seconds(3)));
+static_assert(!qilin::gfx::shaders_due(true, std::chrono::milliseconds(500), std::chrono::hours(1)));
+static_assert(!qilin::gfx::shaders_due(false, std::chrono::seconds(6), qilin::gfx::kMostUnsaved));
+static_assert(qilin::gfx::shaders_due(false, std::chrono::seconds(6), qilin::gfx::kMostUnsaved + std::chrono::seconds(1)));
+static_assert(!qilin::gfx::shaders_due(false, std::chrono::seconds(4), std::chrono::hours(1)));
+
 int main(int argc, char** argv) {
     // The direct and threaded test processes run at the same time in CTest.
 #if defined(_WIN32)

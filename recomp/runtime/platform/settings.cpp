@@ -1273,6 +1273,13 @@ static std::string text_of(const Settings& s, bool for_older) {
          "delay = " << s.sound_delay << "\n"
          "# Silent while another window has the focus: on or off.\n"
          "mute_unfocused = " << on(s.mute_unfocused) << "\n"
+         "# No sound at all, the volume staying as it is: on or off.\n"
+         "muted = " << on(s.muted) << "\n"
+         "# What turns that on and off in play: a key, by its name (\"M\"), and a button only\n"
+         "# some controllers have: misc1 (share), touchpad, paddle1 to paddle4, or leftstick\n"
+         "# or rightstick (the sticks pressed in). Empty: none.\n"
+         "mute_key = " << write_string(s.mute_key) << "\n"
+         "mute_button = " << s.mute_button << "\n"
          "# 0: the device's own (5.1 where it has six speakers), 2: stereo, 6: 5.1.\n"
          "channels = " << s.channels << "\n"
          "# The playback device, by its name as the settings menu lists it; empty: the\n"
@@ -1744,6 +1751,9 @@ Settings parse_settings(const std::string& text, std::vector<std::string>& warni
             else if (key == "headphones") ok = flag(&s.headphones);
             else if (key == "delay") ok = number(20, 200, &s.sound_delay);
             else if (key == "mute_unfocused") ok = flag(&s.mute_unfocused);
+            else if (key == "muted") ok = flag(&s.muted);
+            else if (key == "mute_key") ok = read_string(v, s.mute_key);
+            else if (key == "mute_button") s.mute_button = lv, ok = true;
             else if (key == "channels") {
                 // Read aside: a value refused (4, say) leaves the setting as it was, as the warning says.
                 uint32_t ch = 0;
