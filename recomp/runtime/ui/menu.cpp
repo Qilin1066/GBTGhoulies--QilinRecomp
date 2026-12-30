@@ -525,7 +525,7 @@ void Menu::phone(int32_t what) {
 
 bool Menu::handle(const SDL_Event& e) {
     if (!ok_) return false;
-    used_at_ = SDL_GetTicks();
+    if (stirs(e, page_ == kControlsPage)) used_at_ = SDL_GetTicks();
     if (e.type == platform::phone_event_type()) return phone(e.user.code), true;
     see_player(e);
 #if defined(__ANDROID__)
@@ -2386,6 +2386,10 @@ void Menu::frame_rate_settings() {
         ImGui::Checkbox("Full screen at a multiple of 60 Hz", &s_.match_refresh)) changed();
 #endif
     if (ImGui::Checkbox("Low latency (with vsync: at most one frame waiting)", &s_.low_latency)) changed();
+    // No picture waits for the screen, and none is held for one made in between.
+    ImGui::BeginDisabled(!s_.vsync && s_.low_latency && !s_.fsr3_fg);
+    if (ImGui::Button("Least delay")) s_.vsync = false, s_.low_latency = true, s_.fsr3_fg = false, changed();
+    ImGui::EndDisabled();
     if (ImGui::offered(s_.frame_rate != Rate::Original, "Shortest delay (sooner on the screen, may stutter more)", "Frame rate") &&
         ImGui::Checkbox("Shortest delay (sooner on the screen, may stutter more)", &s_.shortest_delay)) changed();
     // `under`: a rate a little below the display's, for one that follows
