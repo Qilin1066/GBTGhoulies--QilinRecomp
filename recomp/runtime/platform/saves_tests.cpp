@@ -54,6 +54,7 @@ bool while_unreadable(const fs::path& file, Then then) {
     return unreadable;
 #endif
 }
+std::string utf8(const fs::path& p) { return qilin::utf8_path(p); }
 std::string utf16(std::u16string_view text) {
     std::string out = "\xFF\xFE";
     for (const char16_t ch : text) out += char(ch & 0xFF), out += char(ch >> 8);
@@ -331,6 +332,31 @@ int main() {
         fs::create_directories(history, ec);
         CHECK(saves::note_change(history, "the whole one", false) && saves::noted_before(history) == "the whole one");
         CHECK(saves::mend_cut_off(deep).size() == 1 && saves::collect(there, files, &why) && files.size() == 1 && files[0].bytes == "the whole one");
+        // The backups too, in the data folder and in a folder the player chose, by the names they were given.
+        const auto shown = [](const fs::path& p) { return utf8(p).find("\\\\?\\") == std::string::npos; };
+        for (const std::string& setting : {std::string(), utf8(deep) + "/my copies"}) {
+            const fs::path to = saves::backup_folder(deep, setting), real = qilin::long_folder(fs::absolute(to));
+            for (const char* state : {"one", "two", "three", "four"}) {
+                files[0].bytes = state;
+                CHECK(saves::back_up(to, files, 3, &made, &why) && made.parent_path() == to && shown(made));
+            }
+            CHECK(saves::back_up(to, files, 3, &made, &why) && made.empty());  // (the newest has these)
+            const auto there_now = saves::backups(to);
+            CHECK(there_now.size() == 3 && there_now.front().file.parent_path() == to && shown(there_now.front().file));
+            if (there_now.size() != 3) continue;
+            const auto oldest = saves::open(there_now.back().file, &why);
+            CHECK(oldest && oldest->size() == 1 && oldest->front().bytes == "two");
+            CHECK(saves::ask_restore(deep, there_now.back().file) && saves::restore_asked(deep) == there_now.back().file);
+            CHECK(saves::begin_restore(deep) == there_now.back().file && saves::restore(there, *oldest, &why));
+            saves::end_restore(deep);
+            CHECK(!saves::begin_restore(deep));
+            const auto folder_of = saves::open(deep, &why);
+            CHECK(folder_of && folder_of->front().bytes == "two");
+            const fs::path stale = real / ".qilin.tmp.write.123.7";
+            write(stale, "half");
+            fs::last_write_time(stale, fs::file_time_type::clock::now() - std::chrono::hours(48), ec);
+            CHECK(!ec && saves::remove_unfinished(deep, to) == 1 && !fs::exists(stale));
+        }
         fs::remove_all(qilin::long_folder(fs::absolute(deep)).parent_path(), ec);
     }
     CHECK(saves::collect(disk, files, &why));

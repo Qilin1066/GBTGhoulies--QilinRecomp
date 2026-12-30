@@ -65,6 +65,10 @@ bool restore(const std::filesystem::path& partition, const std::vector<File>& fi
 // written; none is kept of a file past 1 MB (a save's largest is far smaller).
 bool note_change(const std::filesystem::path& history, std::string_view bytes, bool written);
 void forget_change(const std::filesystem::path& history);
+// A change begins with `now` in the save. True if that is only a piece, cut off
+// in an earlier run and not put back since: the note there is stays, as the one
+// from before.
+bool keep_change(const std::filesystem::path& history, std::string_view now);
 // The save's bytes from before the change under way, if its note holds them.
 std::optional<std::string> noted_before(const std::filesystem::path& history);
 

@@ -14,7 +14,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 - Load PNG images with short repeating patterns faster.
 - Texture packs can load PNG files from long Windows paths.
 - FSR 3 and its frame generation: the first pictures after turning them on show the game alone, nothing left over from what the graphics card's memory held before.
-- Windows: the game saves in a data folder with a very long path too, and its saves are backed up from there.
+- Windows: the game saves in a data folder with a very long path too, and its saves are backed up and put back there.
 - A save cut off in its middle, by a crash or a power cut as the game saved, is put back whole at the next start. Only one left empty was before.
 - A PC or phone short of memory no longer loses the game when the graphics driver's compiled shaders are saved.
 - Least delay (Display page): one button for the settings with which a press is seen soonest.

@@ -9,6 +9,7 @@
 #include <cstring>
 #include <ctime>
 #include <system_error>
+#include <thread>
 #include <utility>
 
 #include "file_store.hpp"
@@ -161,8 +162,16 @@ bool same(const std::vector<File>& a, const std::vector<File>& b) {
 }
 void sort(std::vector<File>& files) { std::ranges::sort(files, {}, &File::name); }
 
-fs::path asked_file(const fs::path& data) { return data / "restore-saves.txt"; }
-fs::path begun_file(const fs::path& data) { return data / "restore-saves-begun.txt"; }
+// (Windows: the files of the saves and the backups pass its 260 characters in a
+// long data folder. For the system alone: what is shown and kept in a file is
+// the path as it was given.)
+fs::path long_form(const fs::path& folder) {
+    std::error_code ec;
+    const fs::path whole = fs::absolute(folder, ec);
+    return ec ? folder : long_folder(whole);
+}
+fs::path asked_file(const fs::path& data) { return long_form(data) / "restore-saves.txt"; }
+fs::path begun_file(const fs::path& data) { return long_form(data) / "restore-saves-begun.txt"; }
 std::optional<fs::path> named_in(const fs::path& file) {
     std::string text;
     if (!read_file(file, text)) return std::nullopt;
@@ -179,13 +188,6 @@ bool blank(std::string_view bytes) { return bytes.find_first_not_of('\0') == std
 bool never_zeros(const fs::path& file) {
     const std::string name = lower(utf8_path(file.filename()));
     return name == "progress.xsv" || name == "savemeta.xbx";
-}
-
-// (Windows: a save's files pass its 260 characters in a long data folder.)
-fs::path long_form(const fs::path& folder) {
-    std::error_code ec;
-    const fs::path whole = fs::absolute(folder, ec);
-    return ec ? folder : long_folder(whole);
 }
 
 // ---- the note of a change under way (note_change): a line, "qilin change",
@@ -272,8 +274,20 @@ bool note_change(const fs::path& history, std::string_view bytes, bool written) 
     return atomic_write(history / kChangeNote, line + std::string(bytes));
 }
 void forget_change(const fs::path& history) {
-    std::error_code ec;
-    fs::remove(history / kChangeNote, ec);
+    // (Tried again for half a second: an antivirus may hold a note just written, and one left could undo a later save.)
+    for (int tries = 0; tries < 50; ++tries) {
+        std::error_code ec;
+        fs::remove(history / kChangeNote, ec);
+        if (!ec) return;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+}
+bool keep_change(const fs::path& history, std::string_view now) {
+    std::string text;
+    if (!read_file(history / kChangeNote, text)) return false;
+    const auto noted = parse_note(text);
+    if (!noted || !cut_off(now, *noted)) return false;
+    return !noted->written || note_change(history, noted->bytes, false);
 }
 
 std::optional<std::string> noted_before(const fs::path& history) {
@@ -411,7 +425,8 @@ std::optional<std::vector<File>> unpack(std::string_view in, std::string* error)
     return files;
 }
 
-std::optional<std::vector<File>> open(const fs::path& source, std::string* error) {
+std::optional<std::vector<File>> open(const fs::path& given, std::string* error) {
+    const fs::path source = long_form(given);
     std::error_code ec;
     if (!fs::is_directory(source, ec)) {
         std::string bytes;
@@ -522,7 +537,8 @@ std::vector<std::string> mend_cut_off(const fs::path& given) {
     return mended;
 }
 
-size_t remove_unfinished(const fs::path& data, const fs::path& backup_folder) {
+size_t remove_unfinished(const fs::path& given, const fs::path& backup_folder) {
+    const fs::path data = long_form(given);
     std::vector<fs::path> found;
     const auto look = [&](auto it, std::error_code& ec, bool old_only) {
         for (const decltype(it) end; !ec && it != end; it.increment(ec)) {
@@ -538,7 +554,7 @@ size_t remove_unfinished(const fs::path& data, const fs::path& backup_folder) {
         look(std::move(it), ec, false);
     }
     std::error_code ec;
-    fs::directory_iterator it(backup_folder, ec);
+    fs::directory_iterator it(long_form(backup_folder), ec);
     look(std::move(it), ec, true);
     return size_t(std::ranges::count_if(found, [](const fs::path& p) {
         std::error_code gone;
@@ -585,7 +601,7 @@ static std::string second_after(const std::string& text) {
 std::vector<Backup> backups(const fs::path& folder) {
     std::vector<Backup> out;
     std::error_code ec;
-    for (fs::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec)) {
+    for (fs::directory_iterator it(long_form(folder), ec), end; !ec && it != end; it.increment(ec)) {
         const std::string name = utf8_path(it->path().filename());
         // "ghoulies-saves-20261222-142530.zip", with "_02" after the time for a second one within the second.
         if (!name.starts_with(kPrefix) || !name.ends_with(kSuffix) || name.size() < kPrefix.size() + 15 + kSuffix.size()) continue;
@@ -596,7 +612,7 @@ std::vector<Backup> backups(const fs::path& folder) {
         if (const auto written = it->last_write_time(ec); !ec && t > stamp(now() + 60))
             when = std::min(t, stamp(std::chrono::floor<std::chrono::seconds>(qilin::unix_time(written)).count()));
         ec.clear();
-        out.push_back({it->path(), when.substr(0, 4) + "-" + when.substr(4, 2) + "-" + when.substr(6, 2) + " " + when.substr(9, 2) + ":" + when.substr(11, 2)});
+        out.push_back({folder / it->path().filename(), when.substr(0, 4) + "-" + when.substr(4, 2) + "-" + when.substr(6, 2) + " " + when.substr(9, 2) + ":" + when.substr(11, 2)});
     }
     std::ranges::sort(out, [](const Backup& a, const Backup& b) { return a.file.filename().native() > b.file.filename().native(); });
     return out;
@@ -609,7 +625,7 @@ bool back_up(const fs::path& folder, const std::vector<File>& files, size_t keep
     std::string when = stamp(now());
     const auto has_these = [&](const Backup& b) {
         std::string bytes;
-        if (!read_file(b.file, bytes)) return false;
+        if (!read_file(long_form(b.file), bytes)) return false;
         const auto its = unpack(bytes, nullptr);
         return its && same(*its, files);
     };
@@ -621,7 +637,7 @@ bool back_up(const fs::path& folder, const std::vector<File>& files, size_t keep
         if (const std::string first = utf8_path(before.front().file.filename()).substr(kPrefix.size(), 15); first > when)
             if (const std::string next = second_after(first); !next.empty()) when = next;
     std::error_code ec;
-    fs::create_directories(folder, ec);
+    fs::create_directories(long_form(folder), ec);
     const std::string archive = pack(files);
     fs::path file;
     bool ok = false;
@@ -632,8 +648,8 @@ bool back_up(const fs::path& folder, const std::vector<File>& files, size_t keep
         char again[8] = "";
         if (n > 1) std::snprintf(again, sizeof again, "_%02d", n);
         file = folder / (stem + again + std::string(kSuffix));
-        if (fs::exists(file, ec)) continue;
-        ok = atomic_create(file, archive);
+        if (fs::exists(long_form(file), ec)) continue;
+        ok = atomic_create(long_form(file), archive);
         if (!ok) break;
     }
     if (!ok) {
@@ -649,7 +665,7 @@ bool back_up(const fs::path& folder, const std::vector<File>& files, size_t keep
     const auto drop = [&](size_t k) {
         if (!many || gone[k] || before[k].file == spare) return;
         gone[k] = true, --many;
-        fs::remove(before[k].file, ec);
+        fs::remove(long_form(before[k].file), ec);
     };
     for (size_t k = before.size(); k-- > std::max<size_t>(1, keep * 2 / 3);)
         if (before[k].when.substr(0, 10) == before[k - 1].when.substr(0, 10)) drop(k);

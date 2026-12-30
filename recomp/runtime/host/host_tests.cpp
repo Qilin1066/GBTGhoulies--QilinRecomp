@@ -950,6 +950,22 @@ int main(int argc, char** argv) {
         write("the fourth save, whole");
         CHECK(next_start() == 0 && bytes_of(save) == "the fourth save, whole" && !fs::exists(note));
         CHECK(closed(write("short")) && next_start() == 0 && bytes_of(save) == "short");
+        // A piece the start couldn't put back, and the game saving over it: the note of the
+        // whole one before stays while it does, and goes once the new one is on the disk.
+        for (const bool noted_written : {false, true}) {
+            for (const std::string_view piece : {"the who", ""}) {
+                const auto left = [&] {
+                    std::ofstream(save, std::ios::binary | std::ios::trunc) << piece;
+                    CHECK(qilin::platform::saves::note_change(history, "the whole one before", noted_written));
+                    host::register_kernel_io({root, hdd});  // (no mending)
+                };
+                left();
+                write("new");
+                CHECK(fs::exists(note) && next_start() == 1 && bytes_of(save) == "the whole one before" && !fs::exists(note));
+                left();
+                CHECK(closed(write("a new one")) && next_start() == 0 && bytes_of(save) == "a new one");
+            }
+        }
         // Open through two handles: the note from before stays until the last of them is closed.
         CHECK(closed(write("a longer save")));
         const uint32_t one = write("one"), offset = g.alloc(8);

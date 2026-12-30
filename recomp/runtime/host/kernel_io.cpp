@@ -819,11 +819,16 @@ bool sync_file(const fs::path& path) {
 class SaveNotes {
 public:
     // Before a change: `bytes` as they were. A change begun and never finished
-    // (a save cut off, and not put back) keeps the note it has: what is there
-    // now is a piece.
+    // (a save cut off, and not put back), in this run or an earlier one, keeps
+    // the note it has: what is there now is a piece.
     void begin(const fs::path& folder, const std::string& bytes) {
         std::lock_guard lock(mutex_);
-        if (changing_.contains(folder) || bytes.find_first_not_of('\0') == std::string::npos) return;
+        if (changing_.contains(folder)) return;
+        if (platform::saves::keep_change(folder, bytes)) {
+            changing_.insert(folder);
+            return;
+        }
+        if (bytes.find_first_not_of('\0') == std::string::npos) return;
         if (platform::saves::note_change(folder, bytes, false)) changing_.insert(folder);
     }
     // Closed by the game with these bytes, not yet synced.
@@ -839,6 +844,14 @@ public:
     }
     void forget(const fs::path& folder) {
         std::lock_guard lock(mutex_);
+        changing_.erase(folder);
+        platform::saves::forget_change(folder);
+    }
+    // The change begun came to nothing: `path` is as it was.
+    void not_changed(const fs::path& folder, const fs::path& path) {
+        std::lock_guard lock(mutex_);
+        std::string bytes;
+        if (!platform::read_file(path, bytes) || platform::saves::keep_change(folder, bytes)) return;  // (a piece from before is still one)
         changing_.erase(folder);
         platform::saves::forget_change(folder);
     }
@@ -1816,7 +1829,10 @@ uint32_t create_file(const rt::Context& c, uint32_t phandle, uint32_t access, ui
             return create_file(c, phandle, access, oa, iosb, disposition, options);
         }
         if (truncate || writable) note_save_failure(*r->device, r->object, "opening for writing", reason(why));
-        if (truncate) forget_note(*r->device, r->host);  // (it wasn't changed)
+        if (truncate && r->device->partition == 1) {
+            const fs::path folder = history_folder(*r->device, r->host);
+            closer().later(folder, [folder, path = r->host] { save_notes().not_changed(folder, path); });
+        }
         if (remakes) return in_memory({});
         if (!truncate && !writable) note_failure(r->object, "opening", reason(why));
         return why == ENOSPC ? kDiskFull : kAccessDenied;
