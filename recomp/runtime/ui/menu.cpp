@@ -29,6 +29,7 @@
 #include "imgui_impl_vulkan.h"
 #include "input.hpp"
 #include "medal_reach.hpp"
+#include "menu_rest.hpp"
 #include "menu_scale.hpp"
 #include "menu_widgets.hpp"
 #include "mute_button.hpp"

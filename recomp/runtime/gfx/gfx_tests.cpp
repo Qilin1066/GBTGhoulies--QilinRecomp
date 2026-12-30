@@ -474,7 +474,7 @@ void kept_on_the_card(bool threaded) {
         CHECK(r->read_front_buffer().rgba.size() == size_t(cfg.width) * cfg.height * 4);
         if (left_overs) {
             r->flush();
-            if (r->refusals().fsr3 == gfx::Renderer::Refusals::Why::No) CHECK(left_overs->filled > 0);
+            if (gfx::fsr3_upscale_available()) CHECK(left_overs->filled > 0);
             left_overs.reset();
         }
         CHECK(r->validation_errors() == 0);
