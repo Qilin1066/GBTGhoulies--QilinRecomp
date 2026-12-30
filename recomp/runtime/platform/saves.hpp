@@ -57,12 +57,23 @@ std::optional<std::vector<File>> open(const std::filesystem::path& source, std::
 // written, those already written go back to what they were.
 bool restore(const std::filesystem::path& partition, const std::vector<File>& files, std::string* error);
 
+// The note of a change to a save under way, in the save's folder of the
+// history: a whole state of it, for mend_cut_off to go back to if the run ends
+// before the change is on the disk itself. `written` false: as it was before
+// (the game empties a save, then writes it). True: as the game has written it
+// and closed it, the disk not having it for certain yet. False if it can't be
+// written; none is kept of a file past 1 MB (a save's largest is far smaller).
+bool note_change(const std::filesystem::path& history, std::string_view bytes, bool written);
+void forget_change(const std::filesystem::path& history);
+
 // A save the last run was stopped in the middle of writing (the task
-// manager, a power cut): the game empties a file, then writes it whole, so
-// what is left is an empty one, which it shows as a damaged save (or, after a
-// power cut, one of the right size with nothing but zeros in it). Each gets
-// its newest state in the save history (save-history in `data`); the names
-// of those mended.
+// manager, a power cut), empty or with only a part in it, which the game shows
+// as a damaged save. One with a note (note_change) goes back to the state in
+// it if it is cut off, and is left alone if it is whole, shorter than before
+// or not; what there was of it is kept as cut-off.bin in its history. A note
+// or a save that can't be read now is left for the next start. One without a
+// note that is empty, or nothing but zeros, gets its newest state in the save
+// history (save-history in `data`). The names of those mended.
 std::vector<std::string> mend_cut_off(const std::filesystem::path& data);
 
 // The unfinished temporary files (file_store.cpp) a stopped run left among

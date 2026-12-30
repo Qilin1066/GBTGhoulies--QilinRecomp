@@ -2,6 +2,7 @@
 
 #include "audio_out.hpp"
 #include "sched.hpp"
+#include "saves.hpp"
 #include "start_up.hpp"
 #include "clock.hpp"
 #include "disc_image.hpp"
@@ -896,6 +897,66 @@ int main(int argc, char** argv) {
         };
         const fs::path history = hdd / "save-history" / "partition1" / "long.dat";
         CHECK(bytes_of(hdd / "partition1" / "long.dat") == "third" && bytes_of(history / "1.bin") == "second" && bytes_of(history / "2.bin") == "first");
+        host::register_kernel_io({root, root / "elsewhere"});
+        fs::remove_all(hdd.parent_path(), ec);
+        fs::remove_all(root, ec);
+    }
+
+    // A run that ends in the middle of a save (its handles dropped, as a crash
+    // drops them): the next start puts the save back from the note kept while
+    // it was changed, and no note outlives a save that is on the disk.
+    {
+        namespace fs = std::filesystem;
+        const fs::path root = (fs::temp_directory_path() / "qilin_host_tests_cut").concat("-" + std::to_string(std::random_device{}()));
+        const fs::path hdd = qilin::long_folder(root / std::string(90, 'a') / std::string(90, 'b'));
+        const fs::path rest = fs::path("UDATA") / "4d530053" / "one" / "progress.xsv";
+        const fs::path save = hdd / "partition1" / rest, history = hdd / "save-history" / "partition1" / rest, note = history / ".changing";
+        std::error_code ec;
+        fs::create_directories(save.parent_path(), ec);
+        CHECK(!ec);
+        host::register_kernel_io({root, hdd});
+        Guest g;
+        const uint32_t handle = g.alloc(4), iosb = g.alloc(8);
+        const uint32_t name = g.attributes("\\Device\\Harddisk0\\Partition1\\UDATA\\4d530053\\one\\progress.xsv");
+        const auto bytes_of = [](const fs::path& p) {
+            std::ifstream in(p, std::ios::binary);
+            return std::string(std::istreambuf_iterator<char>(in), {});
+        };
+        const auto write = [&](std::string_view bytes, uint32_t access = 0xC0100000) {  // opened over the old save, and not closed
+            CHECK(g.call("NtCreateFile", {handle, access, name, iosb, 0, 0x80, 0, 5, 0x60}) == 0);
+            const uint32_t out = g.u32(handle);
+            if (!bytes.empty()) CHECK(g.call("NtWriteFile", {out, 0, 0, 0, iosb, g.bytes(bytes.data(), uint32_t(bytes.size())), uint32_t(bytes.size()), 0}) == 0);
+            host::finish_file_work();
+            return out;
+        };
+        const auto closed = [&](uint32_t out) {
+            const bool told = g.call("NtClose", {out}) == 0;
+            host::finish_file_work();
+            return told && !fs::exists(note);
+        };
+        const auto next_start = [&] {
+            host::register_kernel_io({root, hdd});
+            return qilin::platform::saves::mend_cut_off(hdd).size();
+        };
+        CHECK(closed(write("the first save")));
+        const uint32_t second = write("the second save");
+        CHECK(fs::exists(note));
+        CHECK(closed(second) && bytes_of(save) == "the second save");
+        for (const std::string_view part : {"the th", ""}) {
+            write(part);
+            CHECK(next_start() == 1 && bytes_of(save) == "the second save" && !fs::exists(note));
+        }
+        // Written whole but not closed; then a shorter one, closed: both stay.
+        write("the fourth save, whole");
+        CHECK(next_start() == 0 && bytes_of(save) == "the fourth save, whole" && !fs::exists(note));
+        CHECK(closed(write("short")) && next_start() == 0 && bytes_of(save) == "short");
+        // Deleted while it was changed, and made anew: no note of the one before.
+        const uint32_t doomed = write("shorter", 0xC0110000), yes = g.alloc(4);
+        g.ram[yes] = 1;
+        CHECK(g.call("NtSetInformationFile", {doomed, iosb, yes, 1, 13}) == 0);
+        CHECK(closed(doomed) && !fs::exists(save));
+        write("n");
+        CHECK(next_start() == 0 && bytes_of(save) == "n");
         host::register_kernel_io({root, root / "elsewhere"});
         fs::remove_all(hdd.parent_path(), ec);
         fs::remove_all(root, ec);

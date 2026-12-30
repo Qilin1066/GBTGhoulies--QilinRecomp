@@ -10,6 +10,12 @@
 #include <string>
 #include <system_error>
 #include <thread>
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 #include "file_store.hpp"
 #include "path.hpp"
@@ -29,6 +35,24 @@ void write(const fs::path& p, const std::string& bytes) {
 std::string read(const fs::path& p) {
     std::string bytes;
     return read_file(p, bytes) ? bytes : "(none)";
+}
+// `then` while `file` can't be read. False where that can't be had (root reads everything).
+template <class Then>
+bool while_unreadable(const fs::path& file, Then then) {
+#if defined(_WIN32)
+    const HANDLE hold = CreateFileW(file.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    CHECK(hold != INVALID_HANDLE_VALUE);
+    then();
+    CloseHandle(hold);
+    return true;
+#else
+    std::string bytes;
+    fs::permissions(file, fs::perms::none);
+    const bool unreadable = !read_file(file, bytes);
+    if (unreadable) then();
+    fs::permissions(file, fs::perms::owner_read | fs::perms::owner_write);
+    return unreadable;
+#endif
 }
 std::string utf16(std::u16string_view text) {
     std::string out = "\xFF\xFE";
@@ -241,6 +265,62 @@ int main() {
     write(save / "progress.xsv", "");
     write(data / "save-history" / "partition1" / "UDATA" / "4d530053" / "0000006D0065" / "progress.xsv" / ".history-5-0" / "incoming.bin", "newest");
     CHECK(saves::mend_cut_off(data).size() == 1 && read(save / "progress.xsv") == "newest");
+    // With the note of a change under way, as the last run left it.
+    {
+        const fs::path file = save / "progress.xsv", history = data / "save-history" / "partition1" / "UDATA" / "4d530053" / "0000006D0065" / "progress.xsv";
+        const fs::path note = history / ".changing";
+        const std::string before(1024, 'b'), after = std::string(600, 'n') + std::string(300, 'e');  // (shorter than before, and whole)
+        const auto left = [&](const std::string& now, const std::string& noted, bool written) {
+            write(file, now);
+            CHECK(saves::note_change(history, noted, written) && fs::exists(note));
+        };
+        const auto mended = [&](const std::string& to) { return saves::mend_cut_off(data).size() == 1 && read(file) == to && !fs::exists(note); };
+        const auto left_alone = [&](const std::string& as) { return saves::mend_cut_off(data).empty() && read(file) == as && !fs::exists(note); };
+        // Being written: cut in its middle, at its start, and with its size but none of its bytes.
+        left(after.substr(0, 512), before, false);
+        CHECK(mended(before) && read(history / "cut-off.bin") == after.substr(0, 512));
+        left("", before, false);
+        CHECK(mended(before));
+        left(std::string(1024, '\0'), before, false);
+        CHECK(mended(before));
+        // All of it written, or nothing yet.
+        left(std::string(1024, 'n'), before, false);
+        CHECK(left_alone(std::string(1024, 'n')));
+        left(before, before, false);
+        CHECK(left_alone(before));
+        // Closed by the game, shorter than the one before: whole, so it stays.
+        left(after, after, true);
+        CHECK(left_alone(after));
+        // Closed, and the power cut before the disk had it: the new one is back, from any part of it.
+        for (const std::string& part : {after.substr(0, 512), std::string(), std::string(900, '\0'), after.substr(0, 512) + std::string(388, '\0')}) {
+            left(part, after, true);
+            CHECK(mended(after));
+        }
+        // Another save there by now (the one before, or put there by hand): not touched.
+        for (const std::string& other : {before, std::string("another")}) {
+            left(other, after, true);
+            CHECK(left_alone(other));
+        }
+        // The note, then the save, can't be read just now: all stays for the next start.
+        left(after.substr(0, 512), before, false);
+        const auto nothing_done = [&] { CHECK(saves::mend_cut_off(data).empty()); };
+        (void)while_unreadable(note, nothing_done);
+        CHECK(fs::exists(note) && read(file) == after.substr(0, 512));
+        (void)while_unreadable(file, nothing_done);
+        CHECK(fs::exists(note) && mended(before));
+        // A damaged note: nothing is put back from it.
+        left(after.substr(0, 512), before, false);
+        std::string damaged = read(note);
+        damaged.back() = 'x';
+        write(note, damaged);
+        CHECK(left_alone(after.substr(0, 512)));
+        // Deleted since: not brought back. What a stop left of a note goes.
+        left("", before, false);
+        fs::remove(file, ec);
+        write(history / ".qilin.tmp.write.123.6", "half a no");
+        CHECK(saves::mend_cut_off(data).empty() && !fs::exists(file) && !fs::exists(note) && !fs::exists(history / ".qilin.tmp.write.123.6"));
+        write(file, before);
+    }
     CHECK(saves::collect(disk, files, &why));
     CHECK(std::ranges::count_if(saves::list(files), [](const saves::Save& s) { return !s.trouble.empty(); }) == 1);
     fs::remove_all(root, ec);

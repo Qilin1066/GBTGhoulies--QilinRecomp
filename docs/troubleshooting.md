@@ -93,7 +93,7 @@ Tick **Original** in the settings menu. If the fault goes, one of the display se
 - "the saves are backed up in …": all is well. 30 copies are kept: the newest 20, then the last of each day before those. **Game** page, **At the next start**, goes back to one.
 - "no backup of the saves: …", "the hard disk's folder … can't be made", "the save history's copy of … couldn't be written": the disk is full, or the folder can't be written to. Make room, and check that no antivirus guards the data folder.
 - "opening for writing …progress.xsv failed" or "writing …progress.xsv failed": the disk is full, its drive is gone, or another program holds the file. The save is kept in memory and tried again while the game runs; "… is written now" says that it is on the disk. Don't end the game before that.
-- "… was left empty (the game was stopped as it saved): its last state is back": repaired. Nothing to do.
+- "… was cut off (the game was stopped as it saved): its last whole state is back": repaired. Nothing to do. If a part of the new save had been written, it is `cut-off.bin` in the save's folder of `save-history`.
 
 ## Reporting a problem
 

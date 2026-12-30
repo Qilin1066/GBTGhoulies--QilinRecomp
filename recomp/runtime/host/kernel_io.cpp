@@ -62,6 +62,7 @@
 #include "mods.hpp"
 #include "other_ghouls.hpp"
 #include "path.hpp"
+#include "saves.hpp"
 #include "scene_files.hpp"
 #include "sched.hpp"
 #include "settings.hpp"
@@ -811,6 +812,48 @@ bool sync_file(const fs::path& path) {
 #endif
 }
 
+// The notes of changes to saves under way (saves::note_change), by the save's
+// folder in the history. On the closer's thread, but for a copy made on the
+// game's (preserve_save), when the closer rests.
+class SaveNotes {
+public:
+    // Before a change: `bytes` as they were. A change begun and never finished
+    // (a save cut off, and not put back) keeps the note it has: what is there
+    // now is a piece.
+    void begin(const fs::path& folder, const std::string& bytes) {
+        std::lock_guard lock(mutex_);
+        if (changing_.contains(folder) || bytes.find_first_not_of('\0') == std::string::npos) return;
+        if (platform::saves::note_change(folder, bytes, false)) changing_.insert(folder);
+    }
+    // Closed by the game with these bytes, not yet synced.
+    void written(const fs::path& folder, const std::string& bytes) {
+        std::lock_guard lock(mutex_);
+        changing_.erase(folder);
+        if (bytes.empty()) platform::saves::forget_change(folder);
+        else (void)platform::saves::note_change(folder, bytes, true);
+    }
+    void synced(const fs::path& folder) {
+        std::lock_guard lock(mutex_);
+        if (!changing_.contains(folder)) platform::saves::forget_change(folder);
+    }
+    void forget(const fs::path& folder) {
+        std::lock_guard lock(mutex_);
+        changing_.erase(folder);
+        platform::saves::forget_change(folder);
+    }
+    void new_run() {
+        std::lock_guard lock(mutex_);
+        changing_.clear();
+    }
+private:
+    std::mutex mutex_;
+    std::set<fs::path> changing_;
+};
+SaveNotes& save_notes() {
+    static SaveNotes* const s = new SaveNotes;  // (never destroyed: the closer's thread may outlast the statics)
+    return *s;
+}
+
 // The closer's work asked for and not yet done, for settle_file_work.
 std::atomic<int> g_file_work{0};
 
@@ -830,13 +873,19 @@ std::atomic<int> g_file_work{0};
 // empty or half old. The game waits for none of that but to delete the file.
 class Closer {
 public:
-    void close_later(fs::path path, std::unique_ptr<std::fstream> file, bool sync) {
+    // `history`: the folder of a save that was changed, whose note goes with the sync.
+    void close_later(fs::path path, std::unique_ptr<std::fstream> file, bool sync, fs::path history = {}) {
         auto shared = std::shared_ptr<std::fstream>(std::move(file));
-        later(path, [this, path, shared, sync] {
+        later(path, [this, path, shared, sync, history] {
             shared->close();
+            // (Read now, before the game can open it again, which waits for this; the note is written after, which it doesn't wait for.)
+            if (std::string bytes; !history.empty() && platform::read_file(path, bytes))
+                later(history, [history, bytes = std::move(bytes)] { save_notes().written(history, bytes); });
             if (sync) {
                 std::lock_guard lock(mutex_);
-                if (std::ranges::none_of(syncs_, [&](const fs::path& p) { return same_host_path(p, path); })) syncs_.push_back(path), ++g_file_work;
+                const auto waiting = std::ranges::find_if(syncs_, [&](const Sync& s) { return same_host_path(s.path, path); });
+                if (waiting == syncs_.end()) syncs_.push_back({path, history}), ++g_file_work;
+                else if (!history.empty()) waiting->history = history;
             }
             if (shared->fail()) std::fprintf(stderr, "qilin: closing %s failed after its bytes were written\n", log_path(path).c_str());
         });
@@ -857,7 +906,7 @@ public:
         done_.wait(lock, [&] {
             if (path.empty()) return queue_.empty() && !working_ && syncs_.empty() && syncing_.empty();
             if (deleting) {
-                if (const int dropped = int(std::erase_if(syncs_, [&](const fs::path& p) { return same_host_path(p, path); }))) {
+                if (const int dropped = int(std::erase_if(syncs_, [&](const Sync& s) { return same_host_path(s.path, path); }))) {
                     g_file_work -= dropped;
                     done_.notify_all();  // another thread may wait for the last of them
                 }
@@ -877,19 +926,30 @@ public:
     }
 
 private:
+    struct Sync {
+        fs::path path, history;
+    };
     void run() {
         std::unique_lock lock(mutex_);
         for (;;) {
             wake_.wait(lock, [&] { return stop_ || !queue_.empty() || !syncs_.empty(); });
             if (queue_.empty()) {
                 if (syncs_.empty()) return;  // stopping, everything closed
-                syncing_ = std::move(syncs_.front());
+                const fs::path history = std::move(syncs_.front().history);
+                syncing_ = std::move(syncs_.front().path);
                 syncs_.pop_front();
                 lock.unlock();
-                if (!sync_file(syncing_))
+                const bool synced = sync_file(syncing_);
+                if (!synced)
                     std::fprintf(stderr, "qilin: %s couldn't be synced to the disk (%s)\n", qilin::utf8_path(syncing_.filename()).c_str(),
                                  reason(errno).c_str());
                 lock.lock();
+                // (Its next change begun meanwhile: that one's note takes this one's place.)
+                if (synced && !history.empty() && std::ranges::none_of(queue_, [&](const auto& q) { return q.first == history; })) {
+                    lock.unlock();
+                    save_notes().synced(history);
+                    lock.lock();
+                }
                 syncing_.clear();
                 --g_file_work;
                 done_.notify_all();
@@ -912,7 +972,7 @@ private:
     std::deque<std::pair<fs::path, std::function<void()>>> queue_;
     fs::path closing_;      // the file of the work being done, where it has one
     bool working_ = false;
-    std::deque<fs::path> syncs_;  // saves closed and not yet synced
+    std::deque<Sync> syncs_;  // saves closed and not yet synced
     fs::path syncing_;
     bool stop_ = false;
     std::thread thread_;
@@ -943,6 +1003,9 @@ Closer& closer() {
 // that is said on stderr, and until a copy is published again each later
 // save's copy is made on the game thread, before its change, which is
 // refused if the copy can't be made.
+//
+// Beside the copies a note is kept while a change is under way (SaveNotes),
+// from which the next start puts back a save this run left cut off.
 constexpr int kSaveHistory = 5;
 constexpr uint64_t kMostWhole = 1u << 20;  // of the player's progress held in memory: it is 1 KB
 constexpr uint64_t kTightRoom = 8u << 20;
@@ -1079,18 +1142,29 @@ bool publish_history(const fs::path& folder, const std::string& bytes) {
     return publish_copy(folder, bytes);
 }
 
-bool preserve_save(const Device& device, const fs::path& path) {
+fs::path history_folder(const Device& device, const fs::path& path) {
+    return device.root.parent_path() / "save-history" / "partition1" / path.lexically_relative(device.root);
+}
+// The save is as it was, whole anew or deleted: nothing for the next start to mend.
+void forget_note(const Device& device, const fs::path& path) {
+    if (device.partition != 1) return;
+    const fs::path folder = history_folder(device, path);
+    closer().later(folder, [folder] { save_notes().forget(folder); });
+}
+
+bool preserve_save(const Device& device, const fs::path& path, bool deleting = false) {
     if (device.partition != 1) return true;
     const IoTime measured;
     std::error_code ec;
     const bool exists = fs::exists(path, ec);
     if (ec) return false;
-    const fs::path folder = device.root.parent_path() / "save-history" / "partition1" / path.lexically_relative(device.root);
+    const fs::path folder = history_folder(device, path);
     if (!exists) {
         // A new save: its folder is made now, off this thread, for the first change to it.
         closer().later(folder, [folder] {
             std::error_code made;
             fs::create_directories(folder, made);  // (one that can't be is made, or refused, at that change)
+            save_notes().forget(folder);           // (one of the same name, deleted before)
         });
         return true;
     }
@@ -1119,9 +1193,11 @@ bool preserve_save(const Device& device, const fs::path& path) {
         }
         g_history_failed.store(false);
         stale_histories().set(folder, false);
+        if (!deleting) save_notes().begin(folder, bytes);
         return true;
     }
-    closer().later(folder, [folder, path, bytes = std::move(bytes)] {
+    closer().later(folder, [folder, path, deleting, bytes = std::move(bytes)] {
+        if (!deleting) save_notes().begin(folder, bytes);
         const bool kept = publish_history(folder, bytes);
         stale_histories().set(folder, !kept);
         if (kept) return;
@@ -1133,9 +1209,9 @@ bool preserve_save(const Device& device, const fs::path& path) {
     });
     return true;
 }
-bool preserve_save(Handle& h) {
+bool preserve_save(Handle& h, bool deleting = false) {
     if (h.history_saved) return true;
-    if (!preserve_save(*h.device, h.host)) return false;
+    if (!preserve_save(*h.device, h.host, deleting)) return false;
     std::error_code ec;
     h.had_content = h.device->partition == 1 && fs::file_size(h.host, ec) > 0 && !ec;
     h.history_saved = true;
@@ -1148,7 +1224,7 @@ bool preserve_save(Handle& h) {
 // old save nor the new one.
 void put_back_save(const Handle& h) {
     if (!h.had_content || h.delete_on_close) return;
-    const fs::path folder = h.device->root.parent_path() / "save-history" / "partition1" / h.host.lexically_relative(h.device->root);
+    const fs::path folder = history_folder(*h.device, h.host);
     closer().wait_closed(folder);
     std::string bytes;
     if (stale_histories().has(folder) || !platform::read_file(folder / "1.bin", bytes) || bytes.empty()) return;
@@ -1158,6 +1234,7 @@ void put_back_save(const Handle& h) {
         fs::resize_file(h.host, 0, ec);
         back = platform::atomic_write(h.host, bytes);
     }
+    if (back) forget_note(*h.device, h.host);  // (else the next start tries)
     std::fprintf(stderr, back ? "qilin: %s is back as it was before the save that failed\n" : "qilin: %s can't be put back; the save history has it\n", h.object.c_str());
     note_event(back ? "a failed save undone" : "a failed save left", h.object);
 }
@@ -1239,11 +1316,14 @@ private:
             if (!platform::atomic_write(s.file, s.bytes)) continue;
             std::fprintf(stderr, "qilin: %s is written now\n", s.object.c_str());
             note_event("a save that had to wait written", s.object);
-            if (const fs::path folder = history_folder(s.file); had && before != s.bytes && !folder.empty())
-                closer().later(folder, [folder, before] {
-                    std::error_code made;
-                    fs::create_directories(folder, made);
-                    stale_histories().set(folder, !publish_history(folder, before));
+            if (const fs::path folder = history_of(s.file); !folder.empty())
+                closer().later(folder, [folder, before = had && before != s.bytes ? before : std::string()] {
+                    if (!before.empty()) {
+                        std::error_code made;
+                        fs::create_directories(folder, made);
+                        stale_histories().set(folder, !publish_history(folder, before));
+                    }
+                    save_notes().forget(folder);
                 });
             std::lock_guard lock(mutex_);
             std::erase_if(saves_, [&](const Save& k) { return same_host_path(k.file, s.file); });
@@ -1252,10 +1332,9 @@ private:
         }
         return !waiting_;
     }
-    static fs::path history_folder(const fs::path& file) {
+    static fs::path history_of(const fs::path& file) {
         for (const Device& d : devices())
-            if (const fs::path rest = file.lexically_relative(d.root); d.partition == 1 && !rest.empty())
-                return d.root.parent_path() / "save-history" / "partition1" / rest;
+            if (d.partition == 1 && !file.lexically_relative(d.root).empty()) return history_folder(d, file);
         return {};
     }
     void run() {
@@ -1704,6 +1783,7 @@ uint32_t create_file(const rt::Context& c, uint32_t phandle, uint32_t access, ui
             return create_file(c, phandle, access, oa, iosb, disposition, options);
         }
         if (truncate || writable) note_save_failure(*r->device, r->object, "opening for writing", reason(why));
+        if (truncate) forget_note(*r->device, r->host);  // (it wasn't changed)
         if (remakes) return in_memory({});
         if (!truncate && !writable) note_failure(r->object, "opening", reason(why));
         return why == ENOSPC ? kDiskFull : kAccessDenied;
@@ -1787,7 +1867,7 @@ void nt_close(rt::Context& c) {
             if (status != kSuccess && !h.write_failed) note_save_failure(*h.device, h.object, "writing", "its last bytes couldn't be written (a full disk?)");
             if (status != kSuccess && keep_late(h)) status = kSuccess;
             else if (status != kSuccess) h.file->close(), put_back_save(h);
-            else closer().close_later(h.host, std::move(h.file), h.device->partition == 1);
+            else closer().close_later(h.host, std::move(h.file), h.device->partition == 1, h.device->partition == 1 && h.history_saved ? history_folder(*h.device, h.host) : fs::path());
         } else {
             h.file->close();
             if (h.device->writable && h.file->fail() && !kept_files::in_memory(*h.file)) status = kAccessDenied;  // (a file in the disc's image has nothing to close)
@@ -1805,7 +1885,7 @@ void nt_close(rt::Context& c) {
             next->second.delete_on_close = true;
             next->second.delete_requested = true;
             next->second.history_saved = next->second.history_saved || h.history_saved;
-        } else if (h.kind == Handle::Kind::File && !preserve_save(h)) {
+        } else if (h.kind == Handle::Kind::File && !preserve_save(h, true)) {
             status = kAccessDenied;
         } else {
             std::error_code ec;
@@ -1816,6 +1896,7 @@ void nt_close(rt::Context& c) {
             });
             if (ec) note_failure(h.object, "deleting", ec.message());
             if (ec) status = filesystem_status(ec, kNameNotFound);
+            else if (h.kind == Handle::Kind::File) forget_note(*h.device, h.host);
         }
     }
     handles().erase(it);
@@ -3528,6 +3609,7 @@ void register_kernel_io(const IoConfig& cfg) {
     links().clear();
     for (auto& [value, h] : handles()) settle(h), end_stream(h);
     handles().clear();
+    save_notes().new_run();
     know_disc(cfg.know_disc ? cfg.disc : fs::path());
     // (Behind the line above, which forgets an earlier disc's names.)
     if (cfg.warm_disc && disc_ahead() && quick_files()) scene_files_ahead().start(cfg.disc);

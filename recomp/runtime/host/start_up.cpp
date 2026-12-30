@@ -527,8 +527,11 @@ void look_after_saves(const fs::path& data, const platform::Settings& settings, 
     const fs::path folder = saves::backup_folder(data, settings.backup_folder);
     if (const size_t n = saves::remove_unfinished(data, folder))
         std::printf("qilin_run: removed %zu unfinished file%s an earlier run left among the saves\n", n, n == 1 ? "" : "s");
-    for (const std::string& name : saves::mend_cut_off(data))
-        std::printf("qilin_run: %s was left empty (the game was stopped as it saved): its last state is back, from the save history\n", name.c_str());
+    // (Its files, the history's above all, pass Windows' 260 characters in a long data folder.)
+    std::error_code ec;
+    const fs::path whole = fs::absolute(data, ec), disk = ec ? data : long_folder(whole);
+    for (const std::string& name : saves::mend_cut_off(disk))
+        std::printf("qilin_run: %s was cut off (the game was stopped as it saved): its last whole state is back, from the save history\n", name.c_str());
     if (const auto asked = saves::begin_restore(data)) {
         std::string why;
         const auto files = saves::open(*asked, &why);
@@ -540,7 +543,7 @@ void look_after_saves(const fs::path& data, const platform::Settings& settings, 
     if (!settings.backup_saves) return;
     std::vector<saves::File> files;
     std::string why;
-    if (!saves::collect(data / "partition1", files, &why)) {
+    if (!saves::collect(disk / "partition1", files, &why)) {
         std::fprintf(stderr, "qilin_run: no backup of the saves: %s\n", why.c_str());
         return;
     }

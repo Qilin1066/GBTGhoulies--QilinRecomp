@@ -665,7 +665,7 @@ void failed_save(const fs::path& root) {
     CloseHandle(hold);
     CHECK(nt("NtClose", {h}) != 0);  // the game is told all the same
     host::finish_file_work();
-    CHECK(text_of(save) == "the old save");
+    CHECK(text_of(save) == "the old save" && !fs::exists(root / "hdd" / "save-history" / "partition1" / "save.dat" / ".changing"));
     // One written whole is the new one.
     CHECK(created("\\Device\\Harddisk0\\Partition1\\save.dat") == 0);
     CHECK(nt("NtWriteFile", {word(kHandle), 0, 0, 0, kIosb, bytes, 3, 0}) == 0 && nt("NtClose", {word(kHandle)}) == 0);
@@ -748,6 +748,7 @@ void late_save(const fs::path& root, bool held) {
     host::finish_file_work();
     CHECK(!host::save_waits_for_disk() && text_of(save) == "new");
     CloseHandle(hold);
+    CHECK(!fs::exists(hdd / "save-history" / "partition1" / "UDATA" / "one" / "progress.xsv" / ".changing"));
 #endif
 }
 

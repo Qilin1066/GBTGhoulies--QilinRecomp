@@ -181,7 +181,93 @@ bool never_zeros(const fs::path& file) {
     return name == "progress.xsv" || name == "savemeta.xbx";
 }
 
+// ---- the note of a change under way (note_change): a line, "qilin change",
+// before or written, the size and the checksum of the bytes after it.
+constexpr const char* kChangeNote = ".changing";
+constexpr uint64_t kMostNoted = uint64_t(1) << 20;
+
+struct Noted {
+    bool written = false;
+    std::string bytes;
+};
+std::optional<Noted> parse_note(std::string_view text) {
+    const size_t line = text.find('\n');
+    if (line == std::string_view::npos || line > 80) return std::nullopt;
+    char what[9] = "";
+    unsigned long long size = 0;
+    unsigned crc = 0;
+    if (std::sscanf(std::string(text.substr(0, line)).c_str(), "qilin change %8s %llu %x", what, &size, &crc) != 3) return std::nullopt;
+    const std::string_view state = what, bytes = text.substr(line + 1);
+    if ((state != "before" && state != "written") || bytes.size() != size || crc32(bytes) != crc) return std::nullopt;
+    return Noted{state == "written", std::string(bytes)};
+}
+
+// Whether `now` is what a stop left of a save. Of one the game had closed, its
+// bytes are known: a part of them, zeros where the disk didn't get them.
+// (Anything else is a save from elsewhere, or the one before.) Of one it was
+// still writing, only the one before: shorter than that, or nothing in it.
+bool cut_off(std::string_view now, const Noted& noted) {
+    if (now == noted.bytes) return false;
+    if (!noted.written) return now.size() < noted.bytes.size() || blank(now);
+    return now.size() <= noted.bytes.size() && std::ranges::equal(now, noted.bytes.substr(0, now.size()), [](char is, char was) { return is == was || is == 0; });
+}
+
+// The saves with a note put back where they are cut off.
+void mend_noted(const fs::path& data, const fs::path& top, std::vector<std::string>& mended) {
+    const fs::path partition = data / "partition1", histories = data / "save-history" / "partition1";
+    std::vector<fs::path> folders, left_over;
+    std::error_code ec;
+    for (fs::recursive_directory_iterator it(histories, ec), end; !ec && it != end; it.increment(ec)) {
+        std::error_code entry;
+        if (!it->is_regular_file(entry)) continue;
+        if (it->path().filename() == kChangeNote) folders.push_back(it->path().parent_path());
+        else if (unfinished(utf8_path(it->path().filename()))) left_over.push_back(it->path());  // (a stop in the middle of a note)
+    }
+    for (const fs::path& file : left_over) fs::remove(file, ec);
+    for (const fs::path& folder : folders) {
+        const fs::path rest = folder.lexically_relative(histories), save = partition / rest;
+        const std::string name = utf8_path(rest);
+        std::string text, now;
+        std::error_code there;
+        const auto status = fs::status(save, there);
+        if (status.type() == fs::file_type::not_found) {  // deleted: it isn't brought back
+            forget_change(folder);
+            continue;
+        }
+        if (!read_file(folder / kChangeNote, text) || !read_file(save, now)) {
+            std::fprintf(stderr, "qilin: %s was being saved when the last run ended, and it or its copy can't be read now; looked at again at the next start\n", name.c_str());
+            continue;
+        }
+        const auto noted = parse_note(text);
+        if (noted && cut_off(now, *noted)) {
+            if (!blank(now)) (void)atomic_write(folder / "cut-off.bin", now);
+            if (!atomic_write(save, noted->bytes)) {
+                std::fprintf(stderr, "qilin: %s was cut off when the last run ended and can't be put back now; tried again at the next start\n", name.c_str());
+                continue;
+            }
+            const fs::path short_name = save.lexically_relative(top);
+            mended.push_back(short_name.empty() || *short_name.begin() == ".." ? name : utf8_path(short_name));
+        }
+        forget_change(folder);
+    }
+}
+
 }  // namespace
+
+bool note_change(const fs::path& history, std::string_view bytes, bool written) {
+    if (bytes.size() > kMostNoted) {
+        forget_change(history);
+        return false;
+    }
+    char line[80];
+    std::snprintf(line, sizeof line, "qilin change %s %llu %08x\n", written ? "written" : "before", static_cast<unsigned long long>(bytes.size()),
+                  static_cast<unsigned>(crc32(bytes)));
+    return atomic_write(history / kChangeNote, line + std::string(bytes));
+}
+void forget_change(const fs::path& history) {
+    std::error_code ec;
+    fs::remove(history / kChangeNote, ec);
+}
 
 bool collect(const fs::path& partition, std::vector<File>& files, std::string* error) {
     files.clear();
@@ -388,6 +474,7 @@ std::vector<std::string> mend_cut_off(const fs::path& data) {
     std::vector<std::string> mended;
     std::error_code ec;
     const fs::path partition = data / "partition1", top = place(partition, "UDATA/" + std::string(kTitle));
+    mend_noted(data, top, mended);
     std::vector<fs::path> empty;
     for (fs::recursive_directory_iterator it(top, ec), end; !ec && it != end; it.increment(ec)) {
         std::error_code entry;
