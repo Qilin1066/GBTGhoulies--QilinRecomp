@@ -60,6 +60,22 @@ inline std::FILE* open_file(const std::filesystem::path& path, const char* mode)
 #endif
 }
 
+// A whole path to a folder whose files' names may pass Windows' limit of 260
+// characters: once the folder's own is long, in the form without the limit
+// (with \\?\ before it). The save history's names add well over a hundred, so
+// in a long data folder no copy could be made, and each later save is refused
+// for want of one. Shorter paths, and other systems', stay as they are.
+inline std::filesystem::path long_folder(const std::filesystem::path& folder) {
+#if defined(_WIN32)
+    const std::wstring text = normal_path(folder).make_preferred().native();
+    if (text.size() < 100 || !folder.is_absolute() || text.starts_with(L"\\\\?\\") || text.starts_with(L"\\\\.\\")) return folder;
+    if (text.starts_with(L"\\\\")) return std::filesystem::path(L"\\\\?\\UNC" + text.substr(1));
+    return std::filesystem::path(L"\\\\?\\" + text);
+#else
+    return folder;
+#endif
+}
+
 // An environment variable's value as UTF-8 (empty when unset): on Windows
 // read in UTF-16 (_wgetenv), so a folder named outside the code page in it
 // survives; elsewhere as it is. For the debugging variables naming files.

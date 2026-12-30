@@ -873,6 +873,7 @@ int main(int argc, char** argv) {
         std::filesystem::remove_all(data, ec);
         std::filesystem::create_directories(data, ec);
     }
+    data = qilin::long_folder(data);  // (the save history's names add well over a hundred characters)
     if (std::string why; visit && !host::set_scene_tour(visit, disc, &why)) {
         std::fprintf(stderr, "qilin_run: --visit: %s\n", why.c_str());
         return 2;

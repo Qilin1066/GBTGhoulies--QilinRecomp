@@ -870,6 +870,37 @@ int main(int argc, char** argv) {
         fs::remove_all(top, ec);
     }
 
+    // In a data folder so long that the save history's files pass Windows' 260
+    // characters, a save is made, kept and made again.
+    {
+        namespace fs = std::filesystem;
+        const fs::path root = (fs::temp_directory_path() / "qilin_host_tests_long").concat("-" + std::to_string(std::random_device{}()));
+        const fs::path hdd = qilin::long_folder(root / std::string(90, 'a') / std::string(90, 'b'));
+        std::error_code ec;
+        fs::create_directories(hdd, ec);
+        CHECK(!ec);
+        host::register_kernel_io({root, hdd});
+        Guest g;
+        const uint32_t handle = g.alloc(4), iosb = g.alloc(8);
+        const uint32_t name = g.attributes("\\Device\\Harddisk0\\Partition1\\long.dat");
+        for (const std::string_view words : {"first", "second", "third"}) {
+            CHECK(g.call("NtCreateFile", {handle, 0xC0100000, name, iosb, 0, 0x80, 0, 5, 0x60}) == 0);
+            const uint32_t out = g.u32(handle);
+            CHECK(g.call("NtWriteFile", {out, 0, 0, 0, iosb, g.bytes(words.data(), uint32_t(words.size())), uint32_t(words.size()), 0}) == 0);
+            CHECK(g.call("NtClose", {out}) == 0);
+            host::finish_file_work();
+        }
+        const auto bytes_of = [](const fs::path& p) {
+            std::ifstream in(p, std::ios::binary);
+            return std::string(std::istreambuf_iterator<char>(in), {});
+        };
+        const fs::path history = hdd / "save-history" / "partition1" / "long.dat";
+        CHECK(bytes_of(hdd / "partition1" / "long.dat") == "third" && bytes_of(history / "1.bin") == "second" && bytes_of(history / "2.bin") == "first");
+        host::register_kernel_io({root, root / "elsewhere"});
+        fs::remove_all(hdd.parent_path(), ec);
+        fs::remove_all(root, ec);
+    }
+
     // The I/O manager, over a disc and a hard disk in a scratch directory.
     {
         namespace fs = std::filesystem;
