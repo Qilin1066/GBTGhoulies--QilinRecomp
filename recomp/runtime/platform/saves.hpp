@@ -65,6 +65,8 @@ bool restore(const std::filesystem::path& partition, const std::vector<File>& fi
 // written; none is kept of a file past 1 MB (a save's largest is far smaller).
 bool note_change(const std::filesystem::path& history, std::string_view bytes, bool written);
 void forget_change(const std::filesystem::path& history);
+// The save's bytes from before the change under way, if its note holds them.
+std::optional<std::string> noted_before(const std::filesystem::path& history);
 
 // A save the last run was stopped in the middle of writing (the task
 // manager, a power cut), empty or with only a part in it, which the game shows

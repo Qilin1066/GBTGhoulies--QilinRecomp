@@ -181,6 +181,13 @@ bool never_zeros(const fs::path& file) {
     return name == "progress.xsv" || name == "savemeta.xbx";
 }
 
+// (Windows: a save's files pass its 260 characters in a long data folder.)
+fs::path long_form(const fs::path& folder) {
+    std::error_code ec;
+    const fs::path whole = fs::absolute(folder, ec);
+    return ec ? folder : long_folder(whole);
+}
+
 // ---- the note of a change under way (note_change): a line, "qilin change",
 // before or written, the size and the checksum of the bytes after it.
 constexpr const char* kChangeNote = ".changing";
@@ -269,7 +276,16 @@ void forget_change(const fs::path& history) {
     fs::remove(history / kChangeNote, ec);
 }
 
-bool collect(const fs::path& partition, std::vector<File>& files, std::string* error) {
+std::optional<std::string> noted_before(const fs::path& history) {
+    std::string text;
+    if (!read_file(history / kChangeNote, text)) return std::nullopt;
+    auto noted = parse_note(text);
+    if (!noted || noted->written) return std::nullopt;
+    return std::move(noted->bytes);
+}
+
+bool collect(const fs::path& given, std::vector<File>& files, std::string* error) {
+    const fs::path partition = long_form(given);
     files.clear();
     uint64_t total = 0;
     for (const char* top : {"UDATA", "TDATA"}) {
@@ -421,7 +437,8 @@ std::optional<std::vector<File>> open(const fs::path& source, std::string* error
     return std::nullopt;
 }
 
-bool restore(const fs::path& partition, const std::vector<File>& files, std::string* error) {
+bool restore(const fs::path& given, const std::vector<File>& files, std::string* error) {
+    const fs::path partition = long_form(given);
     struct Before {
         fs::path path;
         std::optional<std::string> bytes;  // none: it wasn't there
@@ -470,7 +487,8 @@ bool restore(const fs::path& partition, const std::vector<File>& files, std::str
     return true;
 }
 
-std::vector<std::string> mend_cut_off(const fs::path& data) {
+std::vector<std::string> mend_cut_off(const fs::path& given) {
+    const fs::path data = long_form(given);
     std::vector<std::string> mended;
     std::error_code ec;
     const fs::path partition = data / "partition1", top = place(partition, "UDATA/" + std::string(kTitle));

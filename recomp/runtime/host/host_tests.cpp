@@ -950,6 +950,13 @@ int main(int argc, char** argv) {
         write("the fourth save, whole");
         CHECK(next_start() == 0 && bytes_of(save) == "the fourth save, whole" && !fs::exists(note));
         CHECK(closed(write("short")) && next_start() == 0 && bytes_of(save) == "short");
+        // Open through two handles: the note from before stays until the last of them is closed.
+        CHECK(closed(write("a longer save")));
+        const uint32_t one = write("one"), offset = g.alloc(8);
+        CHECK(g.call("NtOpenFile", {handle, 0xC0100000, name, iosb, 0, 0x60}) == 0);
+        const uint32_t two = g.u32(handle);
+        CHECK(g.call("NtWriteFile", {two, 0, 0, 0, iosb, g.bytes("two!", 4), 4, offset}) == 0);
+        CHECK(!closed(one) && fs::exists(note) && closed(two) && bytes_of(save) == "two!" && next_start() == 0);
         // Deleted while it was changed, and made anew: no note of the one before.
         const uint32_t doomed = write("shorter", 0xC0110000), yes = g.alloc(4);
         g.ram[yes] = 1;

@@ -321,6 +321,18 @@ int main() {
         CHECK(saves::mend_cut_off(data).empty() && !fs::exists(file) && !fs::exists(note) && !fs::exists(history / ".qilin.tmp.write.123.6"));
         write(file, before);
     }
+    // In a folder so long that the saves' files pass Windows' 260 characters: put in place, read and mended.
+    {
+        const fs::path deep = root / std::string(90, 'a') / std::string(90, 'b'), there = deep / "partition1";
+        const std::string name = "UDATA/4d530053/0000006D0065/progress.xsv";
+        fs::create_directories(qilin::long_folder(fs::absolute(there)), ec);
+        CHECK(!ec && saves::restore(there, {{name, "whole", 0}}, &why) && saves::collect(there, files, &why) && files.size() == 1 && files[0].bytes == "whole");
+        const fs::path history = qilin::long_folder(fs::absolute(deep)) / "save-history" / "partition1" / "UDATA" / "4d530053" / "0000006D0065" / "progress.xsv";
+        fs::create_directories(history, ec);
+        CHECK(saves::note_change(history, "the whole one", false) && saves::noted_before(history) == "the whole one");
+        CHECK(saves::mend_cut_off(deep).size() == 1 && saves::collect(there, files, &why) && files.size() == 1 && files[0].bytes == "the whole one");
+        fs::remove_all(qilin::long_folder(fs::absolute(deep)).parent_path(), ec);
+    }
     CHECK(saves::collect(disk, files, &why));
     CHECK(std::ranges::count_if(saves::list(files), [](const saves::Save& s) { return !s.trouble.empty(); }) == 1);
     fs::remove_all(root, ec);

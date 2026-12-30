@@ -579,6 +579,7 @@ struct Handle {
     // its copy from before this handle changed it (preserve_save).
     bool write_failed = false, history_saved = false;
     bool had_content = false;  // a save that was there before this handle changed it
+    uint64_t change = 0;       // the number of its change to a save (begin_change)
     // A save of the player's progress, made anew: all its bytes so far, and
     // whether they are kept here because the disk doesn't take them (LateSaves).
     std::optional<std::string> whole;
@@ -829,8 +830,8 @@ public:
     void written(const fs::path& folder, const std::string& bytes) {
         std::lock_guard lock(mutex_);
         changing_.erase(folder);
-        if (bytes.empty()) platform::saves::forget_change(folder);
-        else (void)platform::saves::note_change(folder, bytes, true);
+        // (The one from before must not come back over it.)
+        if (bytes.empty() || !platform::saves::note_change(folder, bytes, true)) platform::saves::forget_change(folder);
     }
     void synced(const fs::path& folder) {
         std::lock_guard lock(mutex_);
@@ -879,8 +880,15 @@ public:
         later(path, [this, path, shared, sync, history] {
             shared->close();
             // (Read now, before the game can open it again, which waits for this; the note is written after, which it doesn't wait for.)
-            if (std::string bytes; !history.empty() && platform::read_file(path, bytes))
-                later(history, [history, bytes = std::move(bytes)] { save_notes().written(history, bytes); });
+            if (!history.empty()) {
+                std::string bytes;
+                bool read = false;
+                while_held(path, [&] { return read = platform::read_file(path, bytes); });
+                later(history, [history, read, bytes = std::move(bytes)] {
+                    if (read) save_notes().written(history, bytes);
+                    else save_notes().forget(history);  // (whole, and the one before must not come back over it)
+                });
+            }
             if (sync) {
                 std::lock_guard lock(mutex_);
                 const auto waiting = std::ranges::find_if(syncs_, [&](const Sync& s) { return same_host_path(s.path, path); });
@@ -1209,25 +1217,50 @@ bool preserve_save(const Device& device, const fs::path& path, bool deleting = f
     });
     return true;
 }
+// Each save's last change, by its path: a save can be open twice, and only the
+// handle that began to change it last may put it back.
+std::map<std::string, uint64_t>& last_changes() {
+    static auto* const m = new std::map<std::string, uint64_t>;
+    return *m;
+}
+std::string change_key(const fs::path& path) { return lower(utf8_path(path)); }
+void begin_change(Handle& h) {
+    static uint64_t number = 0;
+    if (h.device->partition == 1) h.change = last_changes()[change_key(h.host)] = ++number;
+}
+// Whether another handle still open changes `h`'s save too.
+bool changed_by_another(const Handle& h) {
+    return std::ranges::any_of(handles(), [&](const auto& item) {
+        const Handle& o = item.second;
+        return &o != &h && o.change && o.file && same_host_path(o.host, h.host);
+    });
+}
 bool preserve_save(Handle& h, bool deleting = false) {
     if (h.history_saved) return true;
     if (!preserve_save(*h.device, h.host, deleting)) return false;
     std::error_code ec;
     h.had_content = h.device->partition == 1 && fs::file_size(h.host, ec) > 0 && !ec;
     h.history_saved = true;
+    if (!deleting) begin_change(h);
     return true;
 }
 
 // A save the game couldn't write whole (a full disk, a drive gone for a
 // moment), as it's closed: back as it was before, from the copy just kept.
 // The game cuts the file as it opens it, so what lay there was neither the
-// old save nor the new one.
+// old save nor the new one. Not where another handle changed the file since:
+// what is there now isn't this one's.
 void put_back_save(const Handle& h) {
     if (!h.had_content || h.delete_on_close) return;
+    if (last_changes()[change_key(h.host)] != h.change) {
+        if (!changed_by_another(h)) forget_note(*h.device, h.host);
+        return;
+    }
     const fs::path folder = history_folder(*h.device, h.host);
     closer().wait_closed(folder);
     std::string bytes;
-    if (stale_histories().has(folder) || !platform::read_file(folder / "1.bin", bytes) || bytes.empty()) return;
+    if (auto noted = platform::saves::noted_before(folder)) bytes = std::move(*noted);
+    else if (stale_histories().has(folder) || !platform::read_file(folder / "1.bin", bytes) || bytes.empty()) return;
     bool back = platform::atomic_write(h.host, bytes);
     if (!back) {  // no room beside what was written of the new one, which is of no use
         std::error_code ec;
@@ -1803,6 +1836,7 @@ uint32_t create_file(const rt::Context& c, uint32_t phandle, uint32_t access, ui
     if (!r->device->writable) h.archive_read_ahead.emplace();  // tiny reads of the disc's files served from 32 KB windows
     h.history_saved = truncate;  // kept just now, or nothing to keep
     h.had_content = had_content;
+    if (truncate) begin_change(h);
     if (remakes) h.whole.emplace();
     if (progress) progress_seen().insert(r->host);
     h.writable = writable;
@@ -1867,7 +1901,11 @@ void nt_close(rt::Context& c) {
             if (status != kSuccess && !h.write_failed) note_save_failure(*h.device, h.object, "writing", "its last bytes couldn't be written (a full disk?)");
             if (status != kSuccess && keep_late(h)) status = kSuccess;
             else if (status != kSuccess) h.file->close(), put_back_save(h);
-            else closer().close_later(h.host, std::move(h.file), h.device->partition == 1, h.device->partition == 1 && h.history_saved ? history_folder(*h.device, h.host) : fs::path());
+            else {
+                // (With another handle still changing it, the note from before stays for that one's close.)
+                const bool whole = h.change && !changed_by_another(h);
+                closer().close_later(h.host, std::move(h.file), h.device->partition == 1, whole ? history_folder(*h.device, h.host) : fs::path());
+            }
         } else {
             h.file->close();
             if (h.device->writable && h.file->fail() && !kept_files::in_memory(*h.file)) status = kAccessDenied;  // (a file in the disc's image has nothing to close)

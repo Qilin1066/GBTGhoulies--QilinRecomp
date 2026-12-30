@@ -671,6 +671,49 @@ void failed_save(const fs::path& root) {
     CHECK(nt("NtWriteFile", {word(kHandle), 0, 0, 0, kIosb, bytes, 3, 0}) == 0 && nt("NtClose", {word(kHandle)}) == 0);
     host::finish_file_work();
     CHECK(text_of(save) == "new");
+    const std::string name = "\\Device\\Harddisk0\\Partition1\\save.dat";
+    const fs::path note = root / "hdd" / "save-history" / "partition1" / "save.dat" / ".changing";
+    const auto held = [&](DWORD share) {
+        const HANDLE by = CreateFileW(save.c_str(), GENERIC_READ, share, nullptr, OPEN_EXISTING, 0, nullptr);
+        CHECK(by != INVALID_HANDLE_VALUE && LockFile(by, 0, 0, 100, 0));
+        return by;
+    };
+    constexpr DWORD kReadWrite = FILE_SHARE_READ | FILE_SHARE_WRITE;
+    // Written whole and shorter, and not to be read as it is closed: no note of the one before stays.
+    const uint32_t longer = put("a longer save", 13);
+    CHECK(created(name) == 0 && nt("NtWriteFile", {word(kHandle), 0, 0, 0, kIosb, longer, 13, 0}) == 0 && nt("NtClose", {word(kHandle)}) == 0);
+    host::finish_file_work();
+    CHECK(created(name) == 0 && nt("NtWriteFile", {word(kHandle), 0, 0, 0, kIosb, bytes, 3, 0}) == 0);
+    CHECK(nt("NtFlushBuffersFile", {word(kHandle), kIosb}) == 0);
+    HANDLE by = held(kReadWrite);
+    CHECK(nt("NtClose", {word(kHandle)}) == 0);
+    host::finish_file_work();
+    CloseHandle(by);
+    CHECK(text_of(save) == "new" && !fs::exists(note));
+    // One that can't be put back keeps its note; the next one, written whole and shorter, takes it away.
+    CHECK(created(name) == 0 && nt("NtWriteFile", {word(kHandle), 0, 0, 0, kIosb, longer, 13, 0}) == 0 && nt("NtClose", {word(kHandle)}) == 0);
+    host::finish_file_work();
+    CHECK(created(name) == 0);
+    by = held(kReadWrite);
+    CHECK(nt("NtWriteFile", {word(kHandle), 0, 0, 0, kIosb, bytes, 3, 0}) != 0 && nt("NtClose", {word(kHandle)}) != 0);
+    host::finish_file_work();
+    CloseHandle(by);
+    CHECK(text_of(save).empty() && fs::exists(note));
+    CHECK(created(name) == 0 && nt("NtWriteFile", {word(kHandle), 0, 0, 0, kIosb, bytes, 3, 0}) == 0 && nt("NtClose", {word(kHandle)}) == 0);
+    host::finish_file_work();
+    CHECK(text_of(save) == "new" && !fs::exists(note));
+    // Changed through another handle since: a failed one's close leaves that.
+    CHECK(created(name) == 0);
+    const uint32_t failing = word(kHandle);
+    CHECK(opened(name, 0xC0100000) == 0);
+    const uint32_t other = word(kHandle);
+    CHECK(nt("NtWriteFile", {other, 0, 0, 0, kIosb, put("2nd", 3), 3, 0}) == 0 && nt("NtFlushBuffersFile", {other, kIosb}) == 0);
+    by = held(kReadWrite);
+    CHECK(nt("NtWriteFile", {failing, 0, 0, 0, kIosb, bytes, 3, 0}) != 0);
+    CloseHandle(by);
+    CHECK(nt("NtClose", {other}) == 0 && nt("NtClose", {failing}) != 0);
+    host::finish_file_work();
+    CHECK(text_of(save) == "2nd" && !fs::exists(note));
 #else
     (void)root;  // (no way to make one write fail without a full disk)
 #endif
