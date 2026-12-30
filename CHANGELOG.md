@@ -11,21 +11,19 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
-- Load PNG images with short repeating patterns faster.
-- Texture packs can load PNG files from long Windows paths.
-- FSR 3 and its frame generation: the first pictures after turning them on show the game alone, nothing left over from what the graphics card's memory held before.
-- Windows: the game saves in a data folder with a very long path too, and its saves are backed up and put back there.
+- Windows: in a data folder with a very long path (some 145 characters and more) saves are written at once and with their earlier copies, and are backed up and put back. Your progress was only written late there, and other changes to a save were refused.
 - A save cut off in its middle, by a crash or a power cut as the game saved, is put back whole at the next start. Only one left empty was before.
-- A PC or phone short of memory no longer loses the game when the graphics driver's compiled shaders are saved.
-- Least delay (Display page): one button for the settings with which a press is seen soonest.
-- The settings menu, standing open, also rests while a controller is connected.
-
-- Mute: a switch on the Game page, and a key or a spare controller button of your choice for it.
-- The full screen takes the refresh rate of the monitor it is on, also after it was moved to another one.
-- The frame rate counter (F3) says what holds the picture rate back when it falls behind: the graphics card or the processor.
-- The game no longer writes the graphics driver's compiled shaders in the middle of play, but while the settings menu is open, or when you quit; the window closes at once.
-- A stick or a button that hangs as the settings menu is closed no longer holds back the other controls.
+- A short lack of memory while the compiled shaders are saved no longer ends the game.
 - NVIDIA cards: a crash that could follow when the graphics card stopped and was started again is mended.
+- FSR 3 and its frame generation: the first pictures after turning them on show the game alone, nothing left over from what the graphics card's memory held before.
+- A stick or a button that hangs as the settings menu is closed no longer holds back the other controls.
+- The full screen takes the refresh rate of the monitor it is on, also after it was moved to another one.
+- Windows: texture packs can load PNG files from folders with very long paths.
+- Mute: a switch on the Game page, and a key or a spare controller button of your choice for it.
+- Least delay (Display page): one button for the settings with which a press is seen soonest.
+- The frame rate counter (F3) says what holds the picture rate back when it falls behind: the graphics card or the processor.
+- The settings menu, left open, takes less of the computer while a controller is connected too.
+- The game no longer writes the graphics driver's compiled shaders in the middle of play, but while the settings menu is open, or when you quit; the window closes at once.
 - Texture packs: PNG textures load faster.
 
 ## [0.56.0] - 2026-12-27
