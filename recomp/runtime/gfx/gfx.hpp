@@ -606,6 +606,7 @@ public:
         bool cut = false;  // the camera cut away: no history
         // The camera's vertical field of view (radians) and planes.
         float fov_y = 1.0f, near_plane = 0.1f, far_plane = 1000.0f;
+        float elapsed_ms = 0.0f;  // Zero lets the renderer measure the scene interval.
         // The picture is what was drawn since the depth was last cleared: what
         // moved before that (a mirror's room, turned over) isn't in the depth.
         bool after_clear = false;

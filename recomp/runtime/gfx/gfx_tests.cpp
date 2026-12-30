@@ -15,6 +15,8 @@
 #include <fstream>
 #include <iterator>
 #include <stdexcept>
+#include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -277,6 +279,56 @@ bool read_png_back(const std::string& file, gfx::Image& out, std::array<uint32_t
     return true;
 }
 
+// New images hold whatever their memory was used for before, which differs from
+// run to run and from card to card: here something none of them should show.
+// (Those the graphics card also computes into, FSR 3's, filled as they are first used.)
+struct LeftOvers {
+    LeftOvers() : create(vkCreateImage), barrier(vkCmdPipelineBarrier2) {
+        now = this;
+        vkCreateImage = [](VkDevice device, const VkImageCreateInfo* info, const VkAllocationCallbacks* with, VkImage* image) {
+            const VkResult made = now->create(device, info, with, image);
+            constexpr VkImageUsageFlags kFilled = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+            const std::lock_guard hold(now->lock);
+            std::erase_if(now->images, [&](const auto& known) { return known.first == *image; });
+            if (made == VK_SUCCESS && (info->usage & kFilled) == kFilled) now->images.emplace_back(*image, info->mipLevels);
+            return made;
+        };
+        vkCmdPipelineBarrier2 = [](VkCommandBuffer cmd, const VkDependencyInfo* info) {
+            now->barrier(cmd, info);
+            const std::lock_guard hold(now->lock);
+            bool any = false;
+            for (uint32_t i = 0; i < info->imageMemoryBarrierCount; ++i) {
+                const VkImageMemoryBarrier2& b = info->pImageMemoryBarriers[i];
+                const auto known = std::ranges::find(now->images, b.image, &std::pair<VkImage, uint32_t>::first);
+                if (known == now->images.end() || b.oldLayout != VK_IMAGE_LAYOUT_UNDEFINED || b.newLayout != VK_IMAGE_LAYOUT_GENERAL) continue;
+                VkClearColorValue left{};
+                std::ranges::fill(left.float32, 7.5f);
+                const VkImageSubresourceRange whole{VK_IMAGE_ASPECT_COLOR_BIT, 0, known->second, 0, 1};
+                vkCmdClearColorImage(cmd, b.image, VK_IMAGE_LAYOUT_GENERAL, &left, 1, &whole);
+                any = true, ++now->filled;
+            }
+            if (!any) return;
+            VkMemoryBarrier2 after{};
+            after.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+            after.srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, after.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+            after.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, after.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+            VkDependencyInfo all{};
+            all.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+            all.memoryBarrierCount = 1, all.pMemoryBarriers = &after;
+            now->barrier(cmd, &all);
+        };
+    }
+    LeftOvers(const LeftOvers&) = delete;
+    LeftOvers& operator=(const LeftOvers&) = delete;
+    ~LeftOvers() { vkCreateImage = create, vkCmdPipelineBarrier2 = barrier, now = nullptr; }
+    static inline LeftOvers* now = nullptr;
+    PFN_vkCreateImage create;
+    PFN_vkCmdPipelineBarrier2 barrier;
+    std::mutex lock;
+    std::vector<std::pair<VkImage, uint32_t>> images;  // and their levels
+    uint32_t filled = 0;
+};
+
 // Kept vertices are drawn from a copy in the graphics card's own memory: the
 // same pictures, to the byte, as from the computer's (QILIN_CARD_MEMORY=0), or
 // with no memory for the copies. Runs are drawn again for several frames, drawn
@@ -284,7 +336,7 @@ bool read_png_back(const std::string& file, gfx::Image& out, std::array<uint32_t
 // frames are in flight. Some draws are of a part from its middle, as the
 // parts of a whole vertex buffer are, and some have a floor shadow's state.
 void kept_on_the_card(bool threaded) {
-    enum class Card { Used, Off, Full };
+    enum class Card { Used, Off, Full, LeftOver };  // LeftOver: used, and new images hold what their memory did before
     const auto use_card = [](bool on) {
 #if defined(_WIN32)
         _putenv_s("QILIN_CARD_MEMORY", on ? "" : "0");
@@ -390,12 +442,15 @@ void kept_on_the_card(bool threaded) {
             }
             r->present();
         }
+        std::optional<LeftOvers> left_overs;
+        if (card == Card::LeftOver) r->flush(), left_overs.emplace();  // (the render thread at rest)
         // FSR 3 with things that moved on their own: their uniforms of now and of the frame before.
         gfx::Picture upscaled;
         upscaled.fsr3 = true, upscaled.fsr3_ratio = 1.5f;
         r->set_picture(upscaled);
         std::vector<float> before = vsu;
         gfx::Renderer::SceneEnd end;
+        end.elapsed_ms = 1000.0f / 60.0f;  // Compare the same temporal history even when draws take longer.
         end.camera = true, end.reproject[0] = end.reproject[5] = end.reproject[10] = end.reproject[15] = 1;
         d.depth_test = d.depth_write = true, d.floor_projection = d.blend = false, d.depth_bias = d.depth_slope = 0;
         d.vs_uniforms_before = before.data();
@@ -412,16 +467,32 @@ void kept_on_the_card(bool threaded) {
             r->present();
             seen.push_back(r->read_front_buffer());
         }
+        // A frame whose end nobody told (a menu, a film): shown without its motion.
+        r->clear(nullptr, 0, gfx::kClearColor | gfx::kClearDepth, black, 1, 0);
+        r->draw(d);
+        r->present();
+        CHECK(r->read_front_buffer().rgba.size() == size_t(cfg.width) * cfg.height * 4);
+        if (left_overs) {
+            r->flush();
+            if (r->refusals().fsr3 == gfx::Renderer::Refusals::Why::No) CHECK(left_overs->filled > 0);
+            left_overs.reset();
+        }
         CHECK(r->validation_errors() == 0);
         if (card == Card::Used) copies = r->counts().arena_copies;
-        else CHECK(r->counts().arena_copies == 0);
+        else if (card != Card::LeftOver) CHECK(r->counts().arena_copies == 0);
         r->destroy_texture(texture);
         return seen;
     };
-    const auto here = pictures(Card::Used), there = pictures(Card::Off), full = pictures(Card::Full);
-    CHECK(here.size() == 16 && there.size() == 16 && full.size() == 16);
-    for (size_t i = 0; i < std::min({here.size(), there.size(), full.size()}); ++i) {
-        CHECK(here[i].rgba == there[i].rgba && here[i].rgba == full[i].rgba);
+    const auto here = pictures(Card::Used), there = pictures(Card::Off), full = pictures(Card::Full), left_over = pictures(Card::LeftOver);
+    CHECK(here.size() == 16 && there.size() == 16 && full.size() == 16 && left_over.size() == 16);
+    for (size_t i = 0; i < std::min({here.size(), there.size(), full.size(), left_over.size()}); ++i) {
+        const bool same = here[i].rgba == there[i].rgba && here[i].rgba == full[i].rgba;
+        if (!same) std::fprintf(stderr, "kept vertices: frame %zu differs (copies off: %d, copies full: %d)\n",
+                                i, int(here[i].rgba != there[i].rgba), int(here[i].rgba != full[i].rgba));
+        CHECK(same);
+        const bool clean = here[i].rgba == left_over[i].rgba;
+        if (!clean) std::fprintf(stderr, "kept vertices: frame %zu shows what the memory of new images held before\n", i);
+        CHECK(clean);
         CHECK(std::ranges::count_if(here[i].rgba, [](uint8_t v) { return v != 0 && v != 255; }) > 10000);  // (something is drawn)
     }
     if (copies) std::printf("kept vertices in the graphics card's own memory, %llu stretches of them copied: the same pictures as without\n", static_cast<unsigned long long>(copies));

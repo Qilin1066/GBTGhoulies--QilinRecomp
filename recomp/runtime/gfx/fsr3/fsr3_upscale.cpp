@@ -675,7 +675,7 @@ void clear(VkCommandBuffer cmd, const Image& r, float value0, float value1 = 0.0
     vkCmdClearColorImage(cmd, r.image, VK_IMAGE_LAYOUT_GENERAL, &c, 1, &range);
 }
 
-// New images: to GENERAL, the Lanczos table copied in, the defaults cleared.
+// New images: to GENERAL, the Lanczos table copied in, the others cleared.
 void first_use(VkCommandBuffer cmd) {
     std::vector<VkImageMemoryBarrier2> to_general;
     for (const Image& r : g.images.res) {
@@ -699,9 +699,25 @@ void first_use(VkCommandBuffer cmd) {
     copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     copy.imageExtent = {kLutWidth, 1, 1};
     vkCmdCopyBufferToImage(cmd, g.host, g.images.res[kLanczosLut].image, VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
-    clear(cmd, g.images.res[kDefaultReactivity], 0.0f);
-    clear(cmd, g.images.res[kDefaultExposure], 0.0f);  // an exposure of 0 is read as 1
-    clear(cmd, g.images.res[kDummy], 0.0f);
+    // Every other one to zeros: some are read before a pass writes them (the
+    // luminance of the frames before, the new locks), and held whatever the
+    // memory had been used for, so the first pictures could differ from run to
+    // run. (An exposure of 0 is read as 1.) Those left out are cleared by the
+    // same frame's own clears, which nothing orders after these.
+    for (uint32_t i = 0; i < kResCount; ++i) {
+        switch (i) {
+            case kLanczosLut:
+            case kAccumulation1:
+            case kAccumulation2:
+            case kLuma1:
+            case kLuma2:
+            case kFrameInfo:
+            case kReconstructedDepth:
+            case kSpdAtomic:
+            case kSpdMips: break;
+            default: clear(cmd, g.images.res[i], 0.0f);
+        }
+    }
     g.images.fresh = false;
 }
 

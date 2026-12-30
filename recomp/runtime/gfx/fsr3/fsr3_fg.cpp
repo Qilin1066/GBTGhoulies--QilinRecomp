@@ -956,8 +956,8 @@ bool fsr3_fg_record(VkCommandBuffer cmd, const Fsr3FgInput& in) {
     // The caller's images, written by its passes, are read from here on.
     barrier(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT);
     if (g.fresh) {
-        // New images: from UNDEFINED to GENERAL, the counters and the
-        // default distortion field zero.
+        // New images: from UNDEFINED to GENERAL, all of them
+        // and the counters zero.
         std::vector<VkImageMemoryBarrier2> to_general;
         auto add = [&](const Image& im) {
             VkImageMemoryBarrier2 b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
@@ -978,8 +978,7 @@ bool fsr3_fg_record(VkCommandBuffer cmd, const Fsr3FgInput& in) {
         dep.pImageMemoryBarriers = to_general.data();
         vkCmdPipelineBarrier2(cmd, &dep);
         vkCmdFillBuffer(cmd, g.counters, 0, VK_WHOLE_SIZE, 0);
-        clear(kDefaultDistortionField, 0);
-        clear(kPreviousInterpolationSource, 0);
+        for (uint32_t id = 0; id < uint32_t(std::size(g.images)); ++id) clear(ImageId(id), 0);  // (none with what its memory held before)
         {
             VkClearColorValue zero{};
             const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};

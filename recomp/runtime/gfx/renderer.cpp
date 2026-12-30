@@ -5353,8 +5353,13 @@ void VulkanRenderer::finish_scene(const SceneEnd* s) {
     in.render_w = scene_.width, in.render_h = scene_.height, in.out_w = back.width, in.out_h = back.height;
     in.jitter_x = scene_.jitter_x, in.jitter_y = scene_.jitter_y;
     const auto now = std::chrono::steady_clock::now();
-    in.dt_ms = scene_.last.time_since_epoch().count() ? std::clamp(float(std::chrono::duration<double, std::milli>(now - scene_.last).count()), 1.0f, 100.0f)
-                                                    : 16.7f;
+    float elapsed_ms = s ? s->elapsed_ms : 0.0f;
+    if (!(elapsed_ms > 0.0f)) {
+        elapsed_ms = scene_.last.time_since_epoch().count()
+                         ? float(std::chrono::duration<double, std::milli>(now - scene_.last).count())
+                         : 16.7f;
+    }
+    in.dt_ms = std::clamp(elapsed_ms, 1.0f, 100.0f);
     scene_.last = now;
     in.near_z = camera ? s->near_plane : 0.1f, in.far_z = camera ? s->far_plane : 1000.0f, in.fov_y = camera ? s->fov_y : 1.0f;
     in.reset = scene_.reset || !camera || s->cut;
