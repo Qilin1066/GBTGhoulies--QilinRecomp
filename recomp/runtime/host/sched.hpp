@@ -97,6 +97,8 @@ void queue_apc_self(uint32_t routine, uint32_t context, uint32_t arg1, uint32_t 
 
 // How often the clock's thread has woken (tests).
 uint64_t clock_looks();
+// Tests: another call for the guest threads started from here on.
+void init_main_call_for_tests(GuestCall call);
 
 // The interrupt clock: 100 ns since the runtime started.
 uint64_t interrupt_time();

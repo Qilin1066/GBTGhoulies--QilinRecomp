@@ -14,7 +14,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 - Android: with another window over or beside the game (a floating panel, a chat bubble, a split screen), touching the game puts it in front again. The controls stayed dead for as long as that window had the focus. While the game is still loading it isn't paused for such a window any more: the menu stood on a black screen.
 - Android: back from another app, the picture goes to the window's new surface at once, also on phones whose driver doesn't say that the old one is gone.
 - Android and iPadOS: when the system runs short of memory the game lets go of the texture packs' pictures it holds ready. It was never told.
-- Windows: the game no longer stands still for good when the graphics driver asks something of the window while the game waits for the picture, as a switch to full screen can bring about.
+- Windows: the game no longer stands still for good when the graphics driver asks something of the window while the game waits for the picture or for another of its threads, as a switch to full screen can bring about.
 - Android: a window surface that is lost again as soon as it is made (the app left just as it came back) no longer ends the game.
 - The settings menu keeps saying why it paused the game when another message comes meanwhile.
 - A scene with more models than the graphics memory set aside for them holds no longer costs the processor time for each model that finds no room (#2).

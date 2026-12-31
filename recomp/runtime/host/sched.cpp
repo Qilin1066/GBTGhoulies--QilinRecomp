@@ -47,6 +47,7 @@
 #include "fine_condition.hpp"
 #include "host.hpp"
 #include "kept_report.hpp"
+#include "sent_messages.hpp"
 #include "short_memory.hpp"
 #include "strf.hpp"
 #include "threads.hpp"
@@ -311,6 +312,15 @@ void make_ready(Thread* t) {
 
 void idle_advance(std::unique_lock<std::mutex>& lk);
 
+// Until it is `me`'s turn. The first thread has the window: while another
+// guest thread has the processor and stands in the graphics driver or the
+// system, what those send the window is answered (sent_messages.hpp).
+void wait_for_turn(Thread* me, std::unique_lock<std::mutex>& lk) {
+    const auto ready = [me] { return me->running; };
+    if (me == s().threads.front().get()) wait_answering(me->cv, lk, ready);
+    else me->cv.wait(lk, ready);
+}
+
 // The running thread gives up the processor; returns when it has it again.
 void switch_out(Thread* me, std::unique_lock<std::mutex>& lk) {
     me->exception_list = ld(mc(), kpcr());
@@ -322,7 +332,7 @@ void switch_out(Thread* me, std::unique_lock<std::mutex>& lk) {
     }
     if (clock::is_virtual() && !s().current) idle_advance(lk);
     wake_clock(me->waiting ? me->deadline : Clock::time_point::max());
-    me->cv.wait(lk, [&] { return me->running; });
+    wait_for_turn(me, lk);
     set_current(&(me == s().threads.front().get() ? mc() : me->ctx));
 }
 
@@ -1515,7 +1525,7 @@ uint32_t yield(bool any_priority) {
     if (r->priority < me->priority && !s().dpc_running) run(r);  // (dispatch would pick the caller again)
     else dispatch();
     wake_clock();
-    me->cv.wait(lk, [&] { return me->running; });
+    wait_for_turn(me, lk);
     set_current(&(me == s().threads.front().get() ? mc() : me->ctx));
     return kStatusSuccess;
 }
@@ -1767,6 +1777,8 @@ bool started() { return s().main != nullptr; }
 void run_ends() { g_run_ends = true; }
 bool on_main_thread() { return !started() || std::this_thread::get_id() == s().main_host; }
 
+void init_main_call_for_tests(GuestCall call) { s().call = call; }
+
 uint64_t clock_looks() { return s().clock_looks.load(std::memory_order_relaxed); }
 
 void sleep_until(Clock::time_point t) {
@@ -2000,7 +2012,7 @@ void preempt() {
     me->exception_list = ld(mc(), kpcr());
     me->irql = irql();
     dispatch();
-    me->cv.wait(lk, [&] { return me->running; });
+    wait_for_turn(me, lk);
     host::set_current(&(me == S.threads.front().get() ? mc() : me->ctx));
 }
 }  // namespace qilin::rt

@@ -32,6 +32,14 @@
 #include <csignal>
 #include <sys/wait.h>
 #include <unistd.h>
+#else
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
 #endif
 
 #include "crypto.hpp"
@@ -184,6 +192,36 @@ int real_time_tests() {
         for (int k = 0; k < 1000 && g.u32(ticks) - held < 20; ++k) std::this_thread::sleep_for(std::chrono::milliseconds(5));
         CHECK(g.u32(ticks) - held >= 20);  // this thread has the processor: the ticks go on by themselves
     }
+#if defined(_WIN32)
+    // A graphics driver sends the window a message from the render thread and
+    // waits for its answer, the game's thread keeps the processor waiting for
+    // that thread, and the window's thread waits for the processor: it answers
+    // from there.
+    {
+        static HWND window = nullptr;
+        static std::atomic<int> answered{-1};
+        window = CreateWindowExW(0, L"STATIC", L"window", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, nullptr, nullptr);
+        CHECK(window != nullptr);
+        host::sched::init_main_call_for_tests([](rt::Context&, uint32_t, std::initializer_list<uint32_t>) {
+            std::thread([] {
+                int length = 0;
+                for (int k = 0; k < 3; ++k) {
+                    DWORD_PTR said = 0;
+                    if (SendMessageTimeoutW(window, WM_GETTEXTLENGTH, 0, 0, SMTO_NORMAL, 3000, &said)) length += int(said);
+                }
+                answered = length;
+            }).join();
+        });
+        CHECK(g.call("PsCreateSystemThreadEx", {g.alloc(4), 0, 0, 0, 0, 0x12340000, 0, 0, 0, 0}) == 0);
+        const auto from = std::chrono::steady_clock::now();
+        while (answered < 0 && std::chrono::steady_clock::now() - from < std::chrono::seconds(20))
+            host::sched::sleep_until(std::chrono::steady_clock::now() + std::chrono::milliseconds(10));
+        const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - from).count();
+        if (answered != 18 || took >= 2000) std::printf("the window's messages: %d answered in %lld ms\n", answered / 6, static_cast<long long>(took));
+        CHECK(answered == 18 && took < 2000);
+        DestroyWindow(window);
+    }
+#endif
     if (!failures) std::printf("real-time scheduler tests passed\n");
     std::fflush(stdout);
     std::_Exit(failures != 0);  // (the clock's thread is still running)
