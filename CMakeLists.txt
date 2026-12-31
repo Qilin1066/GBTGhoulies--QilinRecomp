@@ -852,6 +852,7 @@ if(QILIN_PLAYER_KIT)
             DEPENDS ${kit_libraries} "${kit_dir}/ghoulies_kit.mri"
             COMMENT "Merging the player kit's libraries" VERBATIM)
         add_custom_target(ghoulies_kit ALL DEPENDS "${kit_archive}")
+        set(kit_target "")
         if(WIN32)
             # The system libraries SDL3 and the runtime need (MinGW names).
             # Lifted calls nest as deeply as the guest's: a 16 MB main stack.
@@ -874,11 +875,27 @@ if(QILIN_PLAYER_KIT)
             set(kit_ldflags "-O2")
             set(kit_link_options)
             set(kit_icon "")
-            # For the player's processor: x86-64's -march, ARM's -mcpu.
+            # x86-64: for the player's processor. ARM64: for any.
+            # Portable, as the packaged runtime is: -mcpu=native can turn on SVE on ARM cores (Snapdragon's) whose
+            # firmware or kernel doesn't provide it. zig builds its C++ libraries at link time, so the link gets the
+            # same target (MetropolisStreetRacer--QilinRecomp#4).
             if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
-                set(kit_native "native = -mcpu=native\n")
+                set(kit_native "native = -mcpu=generic\n")
+                string(APPEND kit_ldflags " -mcpu=generic")
             else()
                 set(kit_native "native = -march=native\n")
+            endif()
+            # The system the game is compiled for, named: the C library this kit was built on, not the player's. Left
+            # out, zig looks at the player's system (/usr/bin/env, its libc, /usr/include) at each call, and the game
+            # asks for that C library's newest parts: it then stops starting where another one is in place (a Flatpak's
+            # or Steam's container, Bazzite and Silverblue gone back to an earlier image).
+            if(CMAKE_CXX_COMPILER MATCHES "zig")
+                execute_process(COMMAND getconf GNU_LIBC_VERSION OUTPUT_VARIABLE kit_glibc ERROR_QUIET)
+                if(NOT kit_glibc MATCHES "^glibc ([0-9]+\\.[0-9]+)")
+                    message(FATAL_ERROR "getconf names no glibc version (${kit_glibc}): the player kit's compiler needs it")
+                endif()
+                string(REPLACE arm64 aarch64 kit_target "-target ${CMAKE_SYSTEM_PROCESSOR}-linux-gnu.${CMAKE_MATCH_1}")
+                string(PREPEND kit_ldflags "${kit_target} ")
             endif()
         else()
             message(FATAL_ERROR "no player kit for ${CMAKE_SYSTEM_NAME}")
@@ -891,6 +908,9 @@ if(QILIN_PLAYER_KIT)
         # or zig's Clang for Windows, zig's for Linux): on x86-64, Clang's
         # byte-load pass off, as here (QILIN_CLANG_X86_64_FLAGS).
         set(kit_cxxflags "${QILIN_KIT_CXXFLAGS}")
+        if(kit_target)  # (Linux: the system it is compiled for, above)
+            string(PREPEND kit_cxxflags "${kit_target} ")
+        endif()
         if(QILIN_CLANG_X86_64_FLAGS)
             string(APPEND kit_cxxflags " ${QILIN_CLANG_X86_64_FLAGS}")
         endif()
