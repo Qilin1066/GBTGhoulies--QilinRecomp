@@ -167,7 +167,7 @@ The one library to have is **SDL3**: an installed SDL3 3.2 or later, or else CMa
 sudo apt install git cmake g++-14 python3 \
     libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev libxtst-dev \
     libwayland-dev libxkbcommon-dev wayland-protocols libdecor-0-dev libegl-dev \
-    libasound2-dev libpulse-dev libpipewire-0.3-dev libudev-dev libdbus-1-dev
+    libasound2-dev libpulse-dev libpipewire-0.3-dev libudev-dev libdbus-1-dev libusb-1.0-0-dev
 ```
 
 Windows needs nothing more; macOS CMake (`brew install cmake`) and Apple's command line tools (`xcode-select --install`). Where `c++` is an older GCC (Ubuntu 24.04's is 13), add `-DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14` to the first command below.
