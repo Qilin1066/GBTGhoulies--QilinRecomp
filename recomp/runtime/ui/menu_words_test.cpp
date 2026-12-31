@@ -11,6 +11,7 @@
 #include <utility>
 #include <vector>
 
+#include "foot_note.hpp"
 #include "imgui.h"
 #include "menu_scale.hpp"
 #include "menu_widgets.hpp"
@@ -244,6 +245,18 @@ int main(int argc, char** argv) {
         frame(1280, 720, 200, false);
     }
     worked_with_keys();
+    {   // Why the game is paused, and what else is said meanwhile: neither takes the other away.
+        FootNote note;
+        note = "read-only";
+        note.paused("Paused.");
+        CHECK(note.shown() == "Paused.\nread-only");
+        note = "hot";
+        CHECK(note.shown() == "Paused.\nhot");
+        note.clear();
+        CHECK(note.shown() == "Paused.");
+        note.clear_all(), note = "hot";
+        CHECK(note.shown() == "hot");
+    }
     ImFont* font = io.Fonts->Fonts[0];
     const auto drawable = [&](const Phrase& p) {
         for (const char* text : p.other)

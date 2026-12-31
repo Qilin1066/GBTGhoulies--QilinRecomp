@@ -21,6 +21,7 @@
 #include <string>
 
 #include "bonus_books.hpp"
+#include "foot_note.hpp"
 #include "room_rules.hpp"
 #include "button_pictures.hpp"
 #include "goals.hpp"
@@ -375,7 +376,7 @@ private:
     void stop_waiting() { capture_ = capture_pad_ = -1, reach_until_ = 0, profile_asked_ = 0, run_asked_ = RunAsked::None, times_forgotten_ = false; }
     uint64_t reach_seen_ = 0;     // ... last looked at
     uint64_t capture_until_ = 0;  // when waiting gives up
-    std::string note_;            // said at the menu's foot, in view whatever the page is scrolled to
+    FootNote note_;               // said at the menu's foot, in view whatever the page is scrolled to
     platform::Settings before_;     // as the menu was opened, for undoing
     bool before_full_ = false;
     bool busy_ = false;             // at the last frame's end an item or a list was being worked: B is its

@@ -1095,7 +1095,7 @@ void Menu::toggle() {
 void Menu::pause_for(const char* why) {
     if (!ok_ || open_) return;
     toggle();
-    note_ = why;
+    note_.paused(why);
 }
 
 void Menu::computer_slept() {
@@ -1116,7 +1116,7 @@ void Menu::close() {
     preview_input_.clear();
     stop_waiting();
     pad_settling_ = false;
-    note_.clear();
+    note_.clear_all();
 }
 
 void Menu::keep() {
@@ -1854,8 +1854,9 @@ void Menu::draw_menu() {
     const int want = std::exchange(want_page_, -1);
     // The note's room, at the foot: beside the settings' top it was out of
     // view from the rows it's about, and one line, cut off at the side.
+    const std::string note = note_.shown();
     const float note_height =
-        note_.empty() ? 0.0f : ImGui::CalcTextSize(note_.c_str(), nullptr, false, ImGui::GetContentRegionAvail().x).y + 2 * st.ItemSpacing.y;
+        note.empty() ? 0.0f : ImGui::CalcTextSize(note.c_str(), nullptr, false, ImGui::GetContentRegionAvail().x).y + 2 * st.ItemSpacing.y;
     // Under it, always the same room (so the page doesn't jump), what the
     // setting chosen does. Not in a window too low to spare it.
     const float line = ImGui::GetTextLineHeight();
@@ -1880,7 +1881,7 @@ void Menu::draw_menu() {
                 // What was said or waited for was the last page's: a key set
                 // from there was taken unseen by the next one pressed here.
                 page_ = k;
-                note_.clear();
+                note_.clear_all();
                 stop_waiting();
                 help_lines_ = 0.0f;
             }
@@ -1918,9 +1919,9 @@ void Menu::draw_menu() {
         }
         ImGui::EndTabBar();
     }
-    if (!note_.empty()) {
+    if (const std::string said = note_.shown(); !said.empty()) {
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1, 0.85f, 0.4f, 1));
-        ImGui::TextWrapped("%s", note_.c_str());
+        ImGui::TextWrapped("%s", said.c_str());
         ImGui::PopStyleColor();
     }
     if (help_height > 0) {
@@ -2003,9 +2004,9 @@ void Menu::read_aloud() {
     }
     const bool quitting = ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId) && state.words == T("Keep playing");
     if (std::exchange(said_quitting_, quitting) != quitting && quitting) add(T("Quit Grabbed by the Ghoulies? Progress since the game last saved is lost."));
-    if (note_ != said_note_) {
-        add(note_);
-        said_note_ = note_;
+    if (const std::string note = note_.shown(); note != said_note_) {
+        add(note);
+        said_note_ = note;
     }
     if (!state.words.empty() && state.words != said_words_) {
         add(state.words);
