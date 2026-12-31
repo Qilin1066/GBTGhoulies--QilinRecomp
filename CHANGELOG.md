@@ -11,6 +11,19 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+- This update builds the whole game once more, as at the first start; your saves and settings stay as they are.
+- The launcher says where the unpacked disc and the compiled files go as you choose your disc, and lets you pick another folder there.
+- Linux and Steam Deck: the downloads read Nintendo's Switch 2 controllers by USB cable (they need the system's libusb).
+- Setting the game up in Recomp Launcher, or with `--setup`, says before the disc is unpacked, not minutes later, that Vulkan 1.3 or room on the drive is missing. A folder with too long a path is named as the reason when a build fails.
+- Recomp Launcher no longer asks for another disc when the drive is too full to unpack the one you chose: it says so.
+- Linux: started by a program that is an AppImage, the launcher no longer takes that program's libraries for a missing graphics driver.
+- Reports leave out your account name in Windows' short form (`ALICES~1`), where the home folder is reached by a link, and where the name has accents, too.
+- When the game froze and Windows closed it, the launcher says so.
+- "This download is incomplete" is said only when a file is gone. A file that an antivirus holds for a moment is waited for.
+- The launcher starts faster from FAT and exFAT drives (many USB sticks and cards): the game's files are no longer read whole each time.
+- Files that Finder or Explorer leave in the download's folder no longer have the game built again.
+- Linux: the game is compiled for one C library version (2.35) instead of your system's own. It keeps starting after Bazzite, Silverblue or SteamOS go back to an earlier image, and inside a Flatpak's or Steam's container.
+- Linux on ARM: the game is compiled for every 64-bit ARM processor, no longer for what the compiler takes yours to be. On some, such as the Snapdragon 8 Gen 2, that could end a game with "illegal instruction".
 - Android: with another window over or beside the game (a floating panel, a chat bubble, a split screen), touching the game puts it in front again. The controls stayed dead for as long as that window had the focus. While the game is still loading it isn't paused for such a window any more: the menu stood on a black screen.
 - Android: back from another app, the picture goes to the window's new surface at once, also on phones whose driver doesn't say that the old one is gone.
 - Android and iPadOS: when the system runs short of memory the game lets go of the texture packs' pictures it holds ready. It was never told.
