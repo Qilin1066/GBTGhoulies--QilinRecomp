@@ -13,7 +13,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 - This update builds the whole game once more, as at the first start; your saves and settings stay as they are.
 - The launcher says where the unpacked disc and the compiled files go as you choose your disc, and lets you pick another folder there.
-- Linux and Steam Deck: the downloads read Nintendo's Switch 2 controllers by USB cable (they need the system's libusb).
+- Linux and Steam Deck: the downloads read Nintendo's Switch 2 controllers by USB cable (they need the system's libusb, and leave to open the controller, which the `steam-devices` rules give).
 - Setting the game up in Recomp Launcher, or with `--setup`, says before the disc is unpacked, not minutes later, that Vulkan 1.3 or room on the drive is missing. A folder with too long a path is named as the reason when a build fails.
 - Recomp Launcher no longer asks for another disc when the drive is too full to unpack the one you chose: it says so.
 - Linux: started by a program that is an AppImage, the launcher no longer takes that program's libraries for a missing graphics driver.
