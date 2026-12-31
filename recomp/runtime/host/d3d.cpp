@@ -1455,6 +1455,7 @@ void create_device(rt::Context& c) {
             if (w->minimized()) *pw = *ph = 0;
             else w->pixel_size(pw, ph);
         };
+        gc.surface.renewed = [w] { return w->take_new_surface(); };
     }
     std::string error;
     gfx::DriverAhead::wait();  // (both at the loader at once would wait for each other)

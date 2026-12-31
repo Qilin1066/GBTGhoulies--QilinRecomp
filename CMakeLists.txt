@@ -357,6 +357,9 @@ add_test(NAME qilin_gfx_tests COMMAND qilin_gfx_tests --gpu)
 set_tests_properties(qilin_gfx_tests PROPERTIES SKIP_RETURN_CODE 77)
 add_test(NAME qilin_gfx_tests_threaded COMMAND qilin_gfx_tests --gpu)
 set_tests_properties(qilin_gfx_tests_threaded PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT QILIN_TEST_THREADED=1)
+# With the depth format AMD's and Apple's GPUs have, on a card that has both.
+add_test(NAME qilin_gfx_tests_float_depth COMMAND qilin_gfx_tests --gpu)
+set_tests_properties(qilin_gfx_tests_float_depth PROPERTIES SKIP_RETURN_CODE 77 ENVIRONMENT QILIN_DEPTH_FORMAT=d32)
 
 # ---- Audio engine: voices and the software mixer ----
 add_library(qilin_audio STATIC recomp/runtime/audio/voice.cpp recomp/runtime/audio/reverb.cpp recomp/runtime/audio/output.cpp

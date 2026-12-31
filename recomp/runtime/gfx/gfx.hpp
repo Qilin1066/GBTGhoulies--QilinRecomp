@@ -52,6 +52,7 @@ struct Config {
         void* loader = nullptr;                        // PFN_vkGetInstanceProcAddr to load Vulkan through, or null
         std::function<uint64_t(void* instance, std::string* error)> create;  // a VkSurfaceKHR, 0 on failure
         std::function<void(uint32_t* width, uint32_t* height)> size;        // the drawable size in pixels now
+        std::function<bool()> renewed;                 // true once after the window got another surface (may be null)
     } surface;
 
     // A renderer made in a lost one's place (Renderer::renew): only on the

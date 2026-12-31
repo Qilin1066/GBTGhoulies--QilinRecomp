@@ -185,6 +185,11 @@ std::string present_answer(VkResult r) {
     }
 }
 
+// What a driver says of a surface that is no longer the window's: lost, or on some phones one of the other two.
+bool surface_gone(VkResult said) {
+    return said == VK_ERROR_SURFACE_LOST_KHR || said == VK_ERROR_NATIVE_WINDOW_IN_USE_KHR || said == VK_ERROR_INITIALIZATION_FAILED;
+}
+
 // VK_EXT_full_screen_exclusive's, whose header (vulkan_win32.h) wants all of
 // Windows': said to the driver, it leaves the screen to the desktop.
 constexpr char kFullScreenExclusive[] = "VK_EXT_full_screen_exclusive";
@@ -889,6 +894,7 @@ private:
     // waits for the device to idle, a stall every frame on a compositor
     // that always says so.
     bool surface_lost_ = false;
+    bool renewed_ = false;                          // not lost: the window has another (show)
     std::chrono::steady_clock::time_point surface_gone_since_, surface_asked_;  // recreate_surface, while the window has none
     VkResult lost_as_ = VK_ERROR_SURFACE_LOST_KHR;  // what said so (make_swapchain)
     uint32_t surface_losses_ = 0;        // in a row
@@ -1597,6 +1603,7 @@ private:
     // recording, which retires the recording slot too, keeps them.
     std::vector<std::pair<uint32_t, uint32_t>> arena_freed_;
     uint32_t arena_used_ = 0;
+    uint32_t arena_no_room_ = UINT32_MAX;  // the fewest vertices refused since arena_free_ last grew
     // arena_free_, arena_used_ and the arena's peak: arena_alloc may come from
     // another thread than the rest (the game's).
     std::mutex arena_lock_;
@@ -2002,8 +2009,13 @@ bool VulkanRenderer::pick_device(std::string* error) {
     portability_subset_ = has(extensions, "VK_KHR_portability_subset");  // must be enabled where it's offered (MoltenVK)
     parts_ = !portability_subset_;
 
-    // 24-bit depth with stencil, as the Xbox's D24S8; Apple GPUs only have the 32-bit float one.
+    // 24-bit depth with stencil, as the Xbox's D24S8; AMD's and Apple's GPUs only have the 32-bit float
+    // one. QILIN_DEPTH_FORMAT=d32 takes that one where both are, so that what depends on it (the
+    // projected shadows' depth bias) is tried on any card.
+    const char* const depth_asked = std::getenv("QILIN_DEPTH_FORMAT");
+    const bool float_depth = depth_asked && std::strcmp(depth_asked, "d32") == 0;
     for (const VkFormat f : {VK_FORMAT_D24_UNORM_S8_UINT, VK_FORMAT_D32_SFLOAT_S8_UINT}) {
+        if (float_depth && f == VK_FORMAT_D24_UNORM_S8_UINT) continue;
         VkFormatProperties fp{};
         vkGetPhysicalDeviceFormatProperties(gpu_, f, &fp);
         if (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) {
@@ -3303,8 +3315,8 @@ void VulkanRenderer::presented(VkResult shown) {
         not_shown("a present was answered " + present_answer(shown));
     }
     if (shown != VK_SUCCESS) swap_why_ = present_answer(shown);
-    if (shown == VK_ERROR_SURFACE_LOST_KHR) {
-        surface_lost_ = swap_stale_ = true;
+    if (surface_gone(shown)) {
+        surface_lost_ = swap_stale_ = true, lost_as_ = shown;
     } else if (shown == VK_ERROR_OUT_OF_DATE_KHR) {
         swap_stale_ = true;
     } else if (shown == VK_SUBOPTIMAL_KHR) {
@@ -3338,7 +3350,7 @@ void VulkanRenderer::suboptimal() {
 // frames meanwhile aren't shown, and each asks again; ten seconds of asking
 // ends the run.
 bool VulkanRenderer::recreate_surface() {
-    if (surface_) {
+    if (const bool renewed = std::exchange(renewed_, false); surface_ && !renewed) {
         const auto now = std::chrono::steady_clock::now();
         // Seconds since the last try: the window was minimized or the computer
         // slept in between, and that time isn't of trying (a computer put to
@@ -3407,10 +3419,10 @@ bool VulkanRenderer::acquire_early() {
     const VkResult got = vkAcquireNextImageKHR(device_, swapchain_, acquire_wait_ns(), sem, VK_NULL_HANDLE, &index);
     acquire_stuck_ = got == VK_TIMEOUT || got == VK_NOT_READY;
     waited(costs_.display_wait_ms, stats_.display_wait_ms, t0);
-    if (got == VK_ERROR_OUT_OF_DATE_KHR || got == VK_ERROR_SURFACE_LOST_KHR || got == VK_TIMEOUT || got == VK_NOT_READY) {
+    if (got == VK_ERROR_OUT_OF_DATE_KHR || surface_gone(got) || got == VK_TIMEOUT || got == VK_NOT_READY) {
         acquire_free_.push_back(sem);  // nothing was acquired: it won't be signalled
-        if (got == VK_ERROR_SURFACE_LOST_KHR) surface_lost_ = true;
-        if (got == VK_ERROR_OUT_OF_DATE_KHR || got == VK_ERROR_SURFACE_LOST_KHR) swap_stale_ = true;
+        if (surface_gone(got)) surface_lost_ = true, lost_as_ = got;
+        if (got == VK_ERROR_OUT_OF_DATE_KHR || surface_gone(got)) swap_stale_ = true;
         return false;  // (no image in time: the present asks again)
     }
     acquired_suboptimal_ = got == VK_SUBOPTIMAL_KHR;
@@ -3508,8 +3520,8 @@ void VulkanRenderer::choose_format(const std::vector<VkSurfaceFormatKHR>& format
 bool VulkanRenderer::make_swapchain(uint32_t width, uint32_t height) {
     if (surface_lost_ && !recreate_surface()) return false;
     VkSurfaceCapabilitiesKHR caps{};
-    if (const VkResult asked = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(gpu_, surface_, &caps); asked == VK_ERROR_SURFACE_LOST_KHR) {
-        surface_lost_ = true;  // made again at the next frame; this one isn't shown
+    if (const VkResult asked = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(gpu_, surface_, &caps); surface_gone(asked)) {
+        surface_lost_ = true, lost_as_ = asked;  // made again at the next frame; this one isn't shown
         return false;
     } else {
         check(asked, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR");
@@ -3544,8 +3556,8 @@ bool VulkanRenderer::make_swapchain(uint32_t width, uint32_t height) {
         VkResult asked = vkGetPhysicalDeviceSurfaceFormatsKHR(gpu_, surface_, &n, nullptr);
         std::vector<VkSurfaceFormatKHR> formats(n);
         if (asked == VK_SUCCESS) asked = vkGetPhysicalDeviceSurfaceFormatsKHR(gpu_, surface_, &n, formats.data());
-        if (asked == VK_ERROR_SURFACE_LOST_KHR) {  // lost since its capabilities were asked: not a window without formats
-            surface_lost_ = true;
+        if (surface_gone(asked)) {  // lost since its capabilities were asked: not a window without formats
+            surface_lost_ = true, lost_as_ = asked;
             return false;
         }
         if (asked != VK_INCOMPLETE) check(asked, "vkGetPhysicalDeviceSurfaceFormatsKHR");
@@ -3609,7 +3621,7 @@ bool VulkanRenderer::make_swapchain(uint32_t width, uint32_t height) {
     // again (for as long as a lost one is tried). Out of memory: the old
     // swapchain's images are given back first that way.
     if (const VkResult created = vkCreateSwapchainKHR(device_, &info, nullptr, &made);
-        created == VK_ERROR_SURFACE_LOST_KHR || created == VK_ERROR_INITIALIZATION_FAILED || created == VK_ERROR_NATIVE_WINDOW_IN_USE_KHR || ran_out(created)) {
+        surface_gone(created) || ran_out(created)) {
         surface_lost_ = true, lost_as_ = created;  // (the old swapchain is retired either way: recreate_surface destroys it)
         return false;
     } else {
@@ -3708,6 +3720,9 @@ void VulkanRenderer::show(Target& frame) {
     uint32_t w = 0, h = 0;
     if (config_.surface.size) config_.surface.size(&w, &h);
     if (w == 0 || h == 0) return show_watch_.idle(), submit();  // minimised: nothing to show
+    // The app back in front: Android gave the window another surface, and what a maker's driver says of the old one is
+    // not always that it is lost.
+    if (config_.surface.renewed && config_.surface.renewed() && surface_) surface_lost_ = swap_stale_ = renewed_ = true;
     const bool resized = w != swap_asked_.width || h != swap_asked_.height;
     if (resized) suboptimal_remakes_ = 0;  // a new size: a new count
     if (!swapchain_ || swap_stale_ || surface_lost_ || resized)
@@ -3744,10 +3759,10 @@ void VulkanRenderer::show(Target& frame) {
         }
         acquire_stuck_ = got == VK_TIMEOUT || got == VK_NOT_READY;
         waited(costs_.display_wait_ms, stats_.display_wait_ms, t0);
-        if (got == VK_ERROR_OUT_OF_DATE_KHR || got == VK_ERROR_SURFACE_LOST_KHR || got == VK_TIMEOUT || got == VK_NOT_READY) {
+        if (got == VK_ERROR_OUT_OF_DATE_KHR || surface_gone(got) || got == VK_TIMEOUT || got == VK_NOT_READY) {
             acquire_free_.push_back(sem);
-            if (got == VK_ERROR_SURFACE_LOST_KHR) surface_lost_ = true;
-            if (got == VK_ERROR_OUT_OF_DATE_KHR || got == VK_ERROR_SURFACE_LOST_KHR) swap_stale_ = true;
+            if (surface_gone(got)) surface_lost_ = true, lost_as_ = got;
+            if (got == VK_ERROR_OUT_OF_DATE_KHR || surface_gone(got)) swap_stale_ = true;
             swap_why_ = present_answer(got);
             not_shown("asked for an image, the display answered " + swap_why_);
 #if defined(_WIN32)
@@ -6184,6 +6199,7 @@ void VulkanRenderer::create_draw_objects() {
                       : device_memory >= kLargeArenaMemory ? kArenaVerticesLarge
                                                            : kArenaVerticesSmall;
     arena_free_ = {{0u, arena_vertices_}};
+    arena_no_room_ = UINT32_MAX;
     // (Room is taken from the lowest vertices up, and a scene of the mansion fills half the largest arena's
     // segments: those past that are drawn from the computer's memory, so no more of the card's goes on them.)
     if (card_memory_) card_vertices_.resize(arena_vertices_ / 2);
@@ -6489,6 +6505,9 @@ void VulkanRenderer::print_memory() const {
 bool VulkanRenderer::arena_alloc(uint32_t vertices, uint32_t* first) {
     if (!vertices || vertices > kSegment) return false;
     std::lock_guard<std::mutex> hold(arena_lock_);
+    // No room for fewer since the last was given back: none for this many. (A full arena is asked by
+    // every draw it has no room for, and each looked through all the pieces left between the runs.)
+    if (vertices >= arena_no_room_) return false;
     for (auto it = arena_free_.begin(); it != arena_free_.end(); ++it) {
         const uint32_t from = it->first, end = it->first + it->second;
         const uint32_t at = from % kSegment + vertices > kSegment ? (from / kSegment + 1) * kSegment : from;  // within one segment
@@ -6502,6 +6521,7 @@ bool VulkanRenderer::arena_alloc(uint32_t vertices, uint32_t* first) {
         counts_.arena_peak = std::max(counts_.arena_peak, arena_used_);
         return true;
     }
+    arena_no_room_ = vertices;
     return false;
 }
 
@@ -6521,6 +6541,7 @@ void VulkanRenderer::arena_free(uint32_t first, uint32_t vertices) {
 
 void VulkanRenderer::arena_release(uint32_t first, uint32_t vertices) {
     arena_used_ -= vertices;
+    arena_no_room_ = UINT32_MAX;
     auto next = arena_free_.lower_bound(first);
     if (next != arena_free_.begin()) {
         auto prev = std::prev(next);

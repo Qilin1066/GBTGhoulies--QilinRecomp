@@ -11,6 +11,9 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 
 ## [Unreleased]
 
+- Android: with another window over or beside the game (a floating panel, a chat bubble, a split screen), touching the game puts it in front again. The controls stayed dead for as long as that window had the focus. While the game is still loading it isn't paused for such a window any more: the menu stood on a black screen.
+- Android: back from another app, the picture goes to the window's new surface at once, also on phones whose driver doesn't say that the old one is gone.
+- A scene with more models than the graphics memory set aside for them holds no longer costs the processor time for each model that finds no room (#2).
 - Windows: in a data folder with a very long path (some 145 characters and more) saves are written at once and with their earlier copies, and are backed up and put back. Your progress was only written late there, and other changes to a save were refused.
 - A save cut off in its middle, by a crash or a power cut as the game saved, is put back whole at the next start. Only one left empty was before.
 - A short lack of memory while the compiled shaders are saved no longer ends the game.

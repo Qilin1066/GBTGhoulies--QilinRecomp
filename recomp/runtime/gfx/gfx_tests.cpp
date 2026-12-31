@@ -941,6 +941,12 @@ void graphics_regressions(gfx::Renderer& r, const gfx::Config& cfg) {
         for (auto [at, size] : taken) r.arena_free(at, size);
         r.arena_free(runs[0], 3), r.arena_free(runs[1], 10);
         (void)r.read_back_buffer();  // (the arena's vertices back once that's done)
+        // A full arena that said no has room again for as much as it had.
+        uint32_t again = 0;
+        const bool room = r.arena_alloc(1u << 16, &again);
+        CHECK(room);
+        if (room) r.arena_free(again, 1u << 16);
+        (void)r.read_back_buffer();
         // 192 draws of 3,000 vertices in one submission, each a triangle in a
         // cell of its own in its own colour: the draw's own vertices (more
         // than a slot has, the rest in the arena), or an arena run given back

@@ -129,7 +129,7 @@ void watch_screen_dark() {
 // again (its sound devices paused meanwhile). Called from inside the pump.
 bool SDLCALL on_android_app_event(void* user, SDL_Event* e) {
     if (e->type == SDL_EVENT_DID_ENTER_BACKGROUND) static_cast<Window*>(user)->held(true);
-    if (e->type == SDL_EVENT_DID_ENTER_FOREGROUND) static_cast<Window*>(user)->held(false);
+    if (e->type == SDL_EVENT_DID_ENTER_FOREGROUND) static_cast<Window*>(user)->surface_renewed(), static_cast<Window*>(user)->held(false);
     return true;
 }
 #endif

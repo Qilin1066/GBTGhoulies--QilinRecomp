@@ -7,6 +7,7 @@
 // thread, and the runtime runs the game there.
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -109,6 +110,9 @@ public:
     // the window's frame on Windows, the app out of the front on Android.
     void set_on_held(std::function<void(bool)> on_held) { on_held_ = std::move(on_held); }
     void held(bool on);  // (the system's callbacks')
+    // True once after the app came back in front (Android), which gives the window another surface. (Asked by the thread that draws.)
+    bool take_new_surface() { return new_surface_.exchange(false); }
+    void surface_renewed() { new_surface_ = true; }
     ::SDL_Window* sdl() const { return window_; }
     bool quit_requested() const { return quit_; }
     void stay_open() { quit_ = false; }  // the request isn't followed
@@ -147,6 +151,7 @@ private:
     uint32_t mode_screen_ = 0;   // the screen (SDL_DisplayID) that was chosen for
     bool fullscreen_switched_ = false, fullscreen_asked_ = false;  // (take_fullscreen_switch)
     std::function<void(bool)> on_held_;
+    std::atomic<bool> new_surface_{false};
     bool held_ = false;
     bool focus_checked_ = false;
     // The window's place as kept (note_place), and whether it's the player's
