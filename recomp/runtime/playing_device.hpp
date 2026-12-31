@@ -31,8 +31,10 @@ private:
     std::atomic<uint64_t> packed_{0};
 };
 
-// How long a full queue may stay full before the device counts as stopped: on one chosen by name a second; on the system's
-// default longer, as SDL moves its streams to a new default itself and takes nothing while that one opens.
+// How long a device may take nothing before it counts as stopped: one chosen by name a second; the system's default
+// longer, as SDL moves its streams to a new default itself and takes nothing while that one opens.
 inline constexpr uint64_t kStoppedMs = 1000, kStoppedOnDefaultMs = 3000;
+// How long before it counts as held, and only the newest sound is kept for when it goes on.
+inline constexpr uint64_t kHeldMs = 250;
 
 }  // namespace qilin

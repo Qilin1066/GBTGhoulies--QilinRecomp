@@ -155,7 +155,10 @@ private:
     void failed();
     void note_dry(uint64_t now);
     void set_target();  // the cushion in frames, by the settings and what it has grown
-    uint64_t retry_at_ = 0, full_since_ = 0;
+    uint64_t retry_at_ = 0;
+    // When sound was last pushed, since when the device has taken none, and the frames then queued.
+    uint64_t pushed_at_ = 0, still_since_ = 0;
+    uint32_t left_ = 0;
     uint64_t next_device_check_ = 0;
     uint32_t selected_device_id_ = 0;
     uint32_t rejected_device_id_ = 0;

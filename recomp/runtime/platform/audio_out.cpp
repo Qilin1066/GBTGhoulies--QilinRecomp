@@ -283,7 +283,7 @@ bool AudioOut::take_opening() {
     retrying_quietly_ = false;
     channels_ = o->channels;
     ratio_ = 1.0f;
-    full_since_ = 0;
+    pushed_at_ = 0;
     flowing_ = false;
     fade_in_ = kFade;
     last_.clear(), splice_.forget();
@@ -519,7 +519,7 @@ void AudioOut::prepare_catch_up(uint64_t frames) {
     if (!SDL_ClearAudioStream(stream_) || !SDL_SetAudioStreamFrequencyRatio(stream_, 1.0f)) { failed(); return; }
     dropped_ += uint32_t(queued) / (channels_ * uint32_t(sizeof(float)));
     ratio_ = 1.0f;
-    full_since_ = 0;
+    pushed_at_ = 0;
 }
 
 void AudioOut::push(const float* frames, uint32_t count) {
@@ -555,18 +555,29 @@ void AudioOut::push(const float* frames, uint32_t count) {
         }
     }
     coming_ -= std::min<uint64_t>(coming_, count);
-    const uint32_t queued_frames = before > 0 ? uint32_t(before) / (channels_ * uint32_t(sizeof(float))) : 0;
-    const uint32_t limit = target_frames_ * 4, room = queued_frames < limit ? limit - queued_frames : 0;
-    if (!room) {
-        if (!full_since_) full_since_ = now;
-        else if (now - full_since_ >= (selected_device_id_ ? kStoppedMs : kStoppedOnDefaultMs)) {
-            dropped_ += count;
-            SDL_SetError("playback device stopped consuming samples"); failed(); return;
+    uint32_t queued_frames = before > 0 ? uint32_t(before) / (channels_ * uint32_t(sizeof(float))) : 0;
+    if (now - pushed_at_ > kHeldMs || queued_frames < left_) still_since_ = now;
+    pushed_at_ = now;
+    if (now - still_since_ >= (selected_device_id_ ? kStoppedMs : kStoppedOnDefaultMs)) {
+        dropped_ += count;
+        SDL_SetError("playback device stopped consuming samples"); failed(); return;
+    }
+    // The device takes nothing (SDL holds it while a new default one opens). Kept as it filled, the queue had the sound
+    // late by four cushions once it went on, and the trim took half a minute over it: only the newest is kept.
+    if (now - still_since_ >= kHeldMs && queued_frames > target_frames_) {
+        const std::vector<float> silence(size_t(target_frames_) * channels_, 0.0f);
+        if (!SDL_ClearAudioStream(stream_) || !SDL_PutAudioStreamData(stream_, silence.data(), int(silence.size() * sizeof(float)))) {
+            dropped_ += count; failed(); return;
         }
-    } else full_since_ = 0;
+        dropped_ += queued_frames;
+        queued_frames = target_frames_;
+        fade_in_ = kFade;
+    }
+    const uint32_t limit = target_frames_ * 4, room = queued_frames < limit ? limit - queued_frames : 0;
     if (count > room) splice_.cut();
     if (count > room) dropped_ += count - room, frames += size_t(count - room) * channels_, count = room;
     if (!count) return;
+    left_ = queued_frames + count;
     if (fade_in_ == kFade) band_limit_.restart();
     if (fade_in_ || splice_.working()) {
         faded_.assign(frames, frames + size_t(count) * channels_);
