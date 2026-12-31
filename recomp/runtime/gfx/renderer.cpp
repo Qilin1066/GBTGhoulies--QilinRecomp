@@ -6508,6 +6508,7 @@ bool VulkanRenderer::arena_alloc(uint32_t vertices, uint32_t* first) {
     // No room for fewer since the last was given back: none for this many. (A full arena is asked by
     // every draw it has no room for, and each looked through all the pieces left between the runs.)
     if (vertices >= arena_no_room_) return false;
+    ++counts_.arena_searches;
     for (auto it = arena_free_.begin(); it != arena_free_.end(); ++it) {
         const uint32_t from = it->first, end = it->first + it->second;
         const uint32_t at = from % kSegment + vertices > kSegment ? (from / kSegment + 1) * kSegment : from;  // within one segment

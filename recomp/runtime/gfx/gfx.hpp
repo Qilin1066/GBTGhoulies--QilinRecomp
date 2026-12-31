@@ -539,6 +539,7 @@ public:
     struct Counts {
         uint64_t draws = 0, pipeline_binds = 0, set_binds = 0, vertex_binds = 0, vertex_bind_draws = 0;
         uint32_t arena_peak = 0, planes = 0;
+        uint64_t arena_searches = 0;  // times arena_alloc looked through the free pieces (not for a run it knows has no room)
         uint32_t own_in_arena = 0, room_submissions = 0;
         uint64_t passes = 0, early_passes = 0;  // render passes, and those of them run before the frame's others
         uint64_t arena_copies = 0;  // stretches of an attribute's vertices copied into the GPU's own memory (none where the arena is there itself)

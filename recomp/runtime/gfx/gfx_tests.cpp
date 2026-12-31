@@ -933,6 +933,16 @@ void graphics_regressions(gfx::Renderer& r, const gfx::Config& cfg) {
         for (uint32_t size = 1u << 16, at = 0; size; size /= 2)
             while (r.arena_alloc(size, &at)) taken.push_back({at, size});
         CHECK(r.counts().arena_peak >= 1u << 19);  // (all of it, within its pieces)
+        // Each later draw without room is told so at once, a run given back and not yet free among them.
+        if (!taken.empty()) {
+            const auto [back_at, back_size] = taken.back();
+            taken.pop_back();
+            r.arena_free(back_at, back_size);
+            const uint64_t searches = r.counts().arena_searches;
+            uint32_t none = 0;
+            for (uint32_t k = 0; k < 1000; ++k) CHECK(!r.arena_alloc(1 + k, &none));
+            CHECK(r.counts().arena_searches == searches);
+        }
         if (r.counts().arena_peak > 1u << 20 && !std::getenv("QILIN_SYNC_PIPELINES")) CHECK(made >= 14 * (8 + 2 * 2));
         d.vertex_count = 120000;
         r.clear(nullptr, 0, gfx::kClearColor, black, 1, 0);
