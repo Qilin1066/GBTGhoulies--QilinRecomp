@@ -283,6 +283,28 @@ def program(name: str):
     return (shutil.which(name, path=str(Path(home) / "bin")) if home else None) or shutil.which(name)
 
 
+FOCUS_TEST = r'''package io.github.qilin1066.ghoulies;
+
+public final class FocusCheck {
+    private static void check(boolean is, String what) { if (!is) throw new AssertionError(what); }
+
+    public static void main(String[] args) {
+        Focus focus = new Focus();
+        check(!focus.input(), "in front: nothing to tell");
+        focus.system(false);
+        check(focus.input(), "touched under another window's focus: the game is told");
+        check(!focus.input(), "told once");
+        focus.system(false);
+        check(focus.input(), "and again when another window takes the focus again");
+        focus.system(false);
+        focus.system(true);
+        check(!focus.input(), "the system gave it back itself");
+        System.out.println("Focus: a touch or a press puts the game in front again");
+    }
+}
+'''
+
+
 def runs(tool) -> bool:
     """The SDK's tools are x86-64 programs: a Linux on ARM64 has them and can't start them."""
     try:
@@ -357,6 +379,12 @@ def main() -> int:
             print((said.stdout + said.stderr).strip())
             if said.returncode != 0:
                 errors.append("Trouble: " + said.stdout + said.stderr)
+            (generated / "FocusCheck.java").write_text(FOCUS_TEST, encoding="utf-8")
+            built = run(javac, "-encoding", "UTF-8", "-d", work / "focus", package / "Focus.java", generated / "FocusCheck.java")
+            said = run(java, "-cp", work / "focus", PACKAGE + ".FocusCheck") if built.returncode == 0 else built
+            print((said.stdout + said.stderr).strip())
+            if said.returncode != 0:
+                errors.append("Focus: " + said.stdout + said.stderr)
             (generated / "OutsideCheck.java").write_text(OUTSIDE_TEST, encoding="utf-8")
             built = run(javac, "-encoding", "UTF-8", "-d", work / "outside", package / "DiscSource.java", package / "Outside.java", package / "Trouble.java",
                         generated / "OutsideCheck.java")

@@ -570,7 +570,8 @@ bool Menu::handle(const SDL_Event& e) {
     if (e.type == SDL_EVENT_GAMEPAD_REMOVED || e.type == SDL_EVENT_GAMEPAD_REMAPPED)
         shortcut().remove(e.gdevice.which);
     if (e.type == SDL_EVENT_WINDOW_FOCUS_GAINED) take_edited_file();
-    if (e.type == SDL_EVENT_WINDOW_FOCUS_LOST && s_.pause_unfocused) pause_for(T("Paused: another window took the focus."));
+    // (Before the first picture there is nothing to pause, and the menu would stand on a black screen: tick asks then.)
+    if (e.type == SDL_EVENT_WINDOW_FOCUS_LOST && s_.pause_unfocused && started_told_) pause_for(T("Paused: another window took the focus."));
     // (Input has let go of it already, as every event is its first.)
     if (e.type == SDL_EVENT_GAMEPAD_REMOVED && s_.pause_controller_lost && (!input_ || input_->was_playing(e.gdevice.which))) pause_for(T("Paused: a controller was disconnected."));
 
@@ -1123,7 +1124,10 @@ void Menu::keep() {
 
 void Menu::tick() {
     if (platform::settings_save_failed()) settings_not_saved();
-    if (!std::exchange(started_told_, true)) platform::tell_phone(platform::PhoneMessage::Started);
+    if (!std::exchange(started_told_, true)) {
+        platform::tell_phone(platform::PhoneMessage::Started);
+        if (s_.pause_unfocused && input_ && !input_->focused()) pause_for(T("Paused: another window took the focus."));
+    }
     // Full screen as last left with F11 or Alt+Enter, kept for the next
     // start (it was saved only when this menu was closed afterwards).
     if (bool full = false; window_.take_fullscreen_switch(&full) && full != s_.fullscreen) {
