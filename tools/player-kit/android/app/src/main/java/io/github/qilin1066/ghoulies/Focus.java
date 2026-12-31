@@ -2,8 +2,8 @@ package io.github.qilin1066.ghoulies;
 
 // Whether the game has been told that it is in front, decided without Android. Another window can keep Android's focus
 // while the player plays (a handheld's floating panel, a chat bubble, the other half of a split screen): the game then
-// stood still, or took no control, for as long. A touch or a press reaches a window only when it is meant for it, so one
-// that arrives puts the game in front again.
+// stood still, or took no control, for as long. A touch goes to the window it lands on, so one that arrives puts the game
+// in front again. (Android sends keys and a controller to the window that has the focus: only a touch does it, as a rule.)
 final class Focus {
     private boolean told = true;
 

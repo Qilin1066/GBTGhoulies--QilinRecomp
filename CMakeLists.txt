@@ -481,6 +481,9 @@ if(NOT QILIN_IOS)
     # puts a window on the desktop or takes the focus.
     add_test(NAME qilin_menu_preview COMMAND qilin_menu_preview --data-dir ${CMAKE_BINARY_DIR}/preview-data --frames 64 --open-menu --hidden)
     set_tests_properties(qilin_menu_preview PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+    # The window's surface replaced, and the new one lost again at once, twice: the next is asked for, and the run goes on.
+    add_test(NAME qilin_menu_preview_surfaces COMMAND qilin_menu_preview --data-dir ${CMAKE_BINARY_DIR}/preview-surfaces --frames 64 --open-menu --hidden)
+    set_tests_properties(qilin_menu_preview_surfaces PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120 ENVIRONMENT QILIN_LOSE_SURFACES=2)
 endif()
 
 # The downloads' launcher, `Play Ghoulies` (Windows: .exe; macOS: the app's
