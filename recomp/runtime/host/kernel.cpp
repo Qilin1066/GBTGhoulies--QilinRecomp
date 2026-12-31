@@ -1196,6 +1196,11 @@ void init_kernel_data(rt::Context& c, uint32_t ordinal, uint32_t addr) {
         case 40:  // HalDiskCachePartitionCount: the retail drive's three cache partitions
             st(c, addr, 3);
             break;
+        case 357:  // IdexChannelObject: its queue of waiting requests (DeviceQueue.DeviceListHead) empty, a head that points
+                   // at itself. XAPI's CancelIo walks it until it is back at the head: from zeros it never was.
+            st(c, addr + 0x28, addr + 0x28);
+            st(c, addr + 0x2C, addr + 0x28);
+            break;
         default:  // the rest start as zero: no launch data (LaunchDataPage), retail hardware flags …
             break;
     }

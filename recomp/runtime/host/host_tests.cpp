@@ -2606,6 +2606,12 @@ int main(int argc, char** argv) {
         CHECK(performance_count() > first);
         const uint32_t interrupt_low = g.call("KeQueryInterruptTime", {});
         CHECK(((uint64_t(g.c.edx) << 32) | interrupt_low) == host::sched::interrupt_time());
+        // The drive's queue of requests, as CancelIo walks it: empty, so its head points at itself.
+        const uint32_t channel = g.alloc(256), queue = channel + 0x28;
+        host::init_kernel_data(g.c, 357, channel);
+        uint32_t next = 0, last = 0;
+        std::memcpy(&next, g.c.mem + queue, 4), std::memcpy(&last, g.c.mem + queue + 4, 4);
+        CHECK(next == queue && last == queue);
     }
 
     // A virtual-time scheduler lets immediate waits exercise dispatcher state without a clock thread.
