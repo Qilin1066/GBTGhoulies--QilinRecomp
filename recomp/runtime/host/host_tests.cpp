@@ -181,13 +181,17 @@ int real_time_tests() {
         host::sched::set_data_export(156, ticks);  // KeTickCount
         const auto now = [] { return std::chrono::steady_clock::now(); };
         host::sched::sleep_until(now() + std::chrono::milliseconds(30));
-        const uint32_t first = g.u32(ticks);
-        const auto from = now();
-        const uint64_t looks = host::sched::clock_looks();
-        host::sched::sleep_until(from + std::chrono::milliseconds(400));
-        const uint64_t looked = host::sched::clock_looks() - looks;
+        uint64_t looked = 0;
+        for (int tries = 0; tries < 3 && !(looked >= 1 && looked <= 30); ++tries) {  // (a busy computer can spoil one; a clock that looks each millisecond fails them all)
+            const uint32_t first = g.u32(ticks);
+            const auto from = now();
+            const uint64_t looks = host::sched::clock_looks();
+            host::sched::sleep_until(from + std::chrono::milliseconds(400));
+            looked = host::sched::clock_looks() - looks;
+            CHECK(g.u32(ticks) - first >= 399);
+        }
+        if (!(looked >= 1 && looked <= 30)) std::printf("the clock's thread looked %llu times in 400 ms\n", static_cast<unsigned long long>(looked));
         CHECK(looked >= 1 && looked <= 30);  // (400 before)
-        CHECK(g.u32(ticks) - first >= 399);
         const uint32_t held = g.u32(ticks);
         for (int k = 0; k < 1000 && g.u32(ticks) - held < 20; ++k) std::this_thread::sleep_for(std::chrono::milliseconds(5));
         CHECK(g.u32(ticks) - held >= 20);  // this thread has the processor: the ticks go on by themselves
