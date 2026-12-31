@@ -7,7 +7,6 @@
 // thread, and the runtime runs the game there.
 #pragma once
 
-#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -104,15 +103,13 @@ public:
     // sleep, whose programs may run on for minutes (Windows; elsewhere never).
     static bool take_screen_dark();
     // The system said since the last call that it is short of memory.
-    bool take_low_memory() { return std::exchange(low_memory_, false); }
+    static bool take_low_memory();
+    static void watch_low_memory(bool on);  // (create and the end of the window do)
     // `on_held` is told (inside pump, on its thread) when the system keeps
     // that thread from returning, true, and when it's over, false: a drag of
     // the window's frame on Windows, the app out of the front on Android.
     void set_on_held(std::function<void(bool)> on_held) { on_held_ = std::move(on_held); }
     void held(bool on);  // (the system's callbacks')
-    // True once after the app came back in front (Android), which gives the window another surface. (Asked by the thread that draws.)
-    bool take_new_surface() { return new_surface_.exchange(false); }
-    void surface_renewed() { new_surface_ = true; }
     ::SDL_Window* sdl() const { return window_; }
     bool quit_requested() const { return quit_; }
     void stay_open() { quit_ = false; }  // the request isn't followed
@@ -141,7 +138,6 @@ private:
     bool vulkan_held_ = false;    // the Vulkan library, held past the view's making
 #endif
     bool quit_ = false;
-    bool low_memory_ = false;  // (take_low_memory)
     bool keep_pointer_ = false;
     bool sleep_allowed_ = false;
     uint32_t screens_changed_ = 0;
@@ -151,7 +147,6 @@ private:
     uint32_t mode_screen_ = 0;   // the screen (SDL_DisplayID) that was chosen for
     bool fullscreen_switched_ = false, fullscreen_asked_ = false;  // (take_fullscreen_switch)
     std::function<void(bool)> on_held_;
-    std::atomic<bool> new_surface_{false};
     bool held_ = false;
     bool focus_checked_ = false;
     // The window's place as kept (note_place), and whether it's the player's

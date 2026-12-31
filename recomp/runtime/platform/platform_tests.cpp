@@ -5,6 +5,8 @@
 #include "input.hpp"
 #include "who_plays.hpp"
 #include "audio_out.hpp"
+#include "phone.hpp"
+#include "window.hpp"
 #include "window_place.hpp"
 #include "window_sight.hpp"
 #include "../gfx/show_watch.hpp"
@@ -1397,6 +1399,21 @@ int main() {
         CHECK(heard(12000, 0) > 0.15);      // (0.35, less the silence it starts with)
         CHECK(heard(1000, 16000) > 0.15);
         CHECK(heard(12000, 16000) < 0.02);
+    }
+    {   // The system is short of memory: SDL tells watchers alone, so nothing taken from its queue may be what says it.
+        CHECK(SDL_Init(SDL_INIT_EVENTS));
+        Window::watch_low_memory(true);
+        (void)Window::take_low_memory();
+        SDL_Event low{};
+        low.type = SDL_EVENT_LOW_MEMORY;
+        CHECK(SDL_PushEvent(&low));
+        SDL_FlushEvent(SDL_EVENT_LOW_MEMORY);
+        CHECK(Window::take_low_memory() && !Window::take_low_memory());
+        Window::watch_low_memory(false);
+        // A new surface is told to the thread that draws, once, and isn't an event either.
+        push_phone_event(PhoneEvent::Surface);
+        CHECK(take_new_surface() && !take_new_surface() && !SDL_HasEvent(phone_event_type()));
+        SDL_QuitSubSystem(SDL_INIT_EVENTS);
     }
     CHECK(!SDL_WasInit(SDL_INIT_AUDIO)); // balanced subsystem ownership
     return failures ? 1 : 0;

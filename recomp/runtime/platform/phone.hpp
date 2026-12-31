@@ -15,11 +15,13 @@ enum class PhoneEvent : int32_t {
     Headphones = 2,  // unplugged or out of reach: the sound would go on aloud
     Hot = 3,         // the device slows itself down against heat
     Cool = 4,        // ... no longer
+    Surface = 5,     // the window has another surface to draw on (take_new_surface; not an SDL event)
 };
 // The type of the SDL event that brings one (its number in user.code), so it
 // arrives with the others, on the thread that takes them.
 uint32_t phone_event_type();
 void push_phone_event(PhoneEvent what);  // from any thread
+bool take_new_surface();                 // whether a Surface came since the last call; from any thread
 bool phone_hot();                        // the last of Hot and Cool said
 
 // By the numbers GameActivity.java takes in onUnhandledMessage.

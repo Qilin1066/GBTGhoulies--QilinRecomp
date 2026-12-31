@@ -10,7 +10,7 @@
 
 namespace qilin::platform {
 namespace {
-std::atomic<bool> g_hot{false};
+std::atomic<bool> g_hot{false}, g_new_surface{false};
 }
 
 uint32_t phone_event_type() {
@@ -19,6 +19,7 @@ uint32_t phone_event_type() {
 }
 
 void push_phone_event(PhoneEvent what) {
+    if (what == PhoneEvent::Surface) return g_new_surface.store(true);  // (the thread that draws asks, not the one that takes events)
     if (what == PhoneEvent::Hot || what == PhoneEvent::Cool) g_hot.store(what == PhoneEvent::Hot, std::memory_order_relaxed);
     SDL_Event e{};
     e.type = phone_event_type();
@@ -26,6 +27,7 @@ void push_phone_event(PhoneEvent what) {
     if (e.type) SDL_PushEvent(&e);  // (refused before SDL has started: there's no game to pause yet)
 }
 
+bool take_new_surface() { return g_new_surface.exchange(false); }
 bool phone_hot() { return g_hot.load(std::memory_order_relaxed); }
 
 void tell_phone(PhoneMessage what, int value) {
@@ -40,6 +42,6 @@ void tell_phone(PhoneMessage what, int value) {
 
 #if defined(__ANDROID__)
 extern "C" JNIEXPORT void JNICALL Java_io_github_qilin1066_ghoulies_GameActivity_nativeTell(JNIEnv*, jclass, jint what) {
-    if (what >= 0 && what <= jint(qilin::platform::PhoneEvent::Cool)) qilin::platform::push_phone_event(qilin::platform::PhoneEvent(what));
+    if (what >= 0 && what <= jint(qilin::platform::PhoneEvent::Surface)) qilin::platform::push_phone_event(qilin::platform::PhoneEvent(what));
 }
 #endif

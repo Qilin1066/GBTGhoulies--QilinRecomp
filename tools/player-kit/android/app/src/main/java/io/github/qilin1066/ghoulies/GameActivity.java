@@ -35,7 +35,7 @@ public final class GameActivity extends SDLActivity {
     static final String TOUCH = "touch";  // LauncherActivity's choice: TouchControls.AUTOMATIC...
     // What the game says and is told, by phone.hpp's numbers.
     private static final int MENU = 0x8001, FRAME_RATE = 0x8002, ARRANGE = 0x8003, STARTED = 0x8004;
-    private static final int PAUSE = 0, CALL = 1, HEADPHONES = 2, HOT = 3, COOL = 4;
+    private static final int PAUSE = 0, CALL = 1, HEADPHONES = 2, HOT = 3, COOL = 4, SURFACE = 5;
 
     private TouchControls touch;
     private TouchEditor editor;
@@ -127,7 +127,12 @@ public final class GameActivity extends SDLActivity {
         starting.setGravity(Gravity.CENTER);
         mLayout.addView(starting, whole());
         mSurface.getHolder().addCallback(new SurfaceHolder.Callback() {
-            @Override public void surfaceCreated(SurfaceHolder holder) { askFrameRate(); }  // (a new one after each time away)
+            // A new one after each time away, SDL's window on it already (its callback was there first). SDL's own events
+            // don't say it for sure: a pause and its end within one of the game's frames cancel each other out.
+            @Override public void surfaceCreated(SurfaceHolder holder) {
+                askFrameRate();
+                nativeTell(SURFACE);
+            }
             @Override public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {}
             @Override public void surfaceDestroyed(SurfaceHolder holder) {}
         });

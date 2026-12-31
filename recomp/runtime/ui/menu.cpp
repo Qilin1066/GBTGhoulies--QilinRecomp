@@ -516,6 +516,7 @@ void Menu::phone(int32_t what) {
         case platform::PhoneEvent::Headphones:
             if (s_.pause_phone) pause_for(T("Paused: the headphones were unplugged."));
             break;
+        case platform::PhoneEvent::Surface: break;  // (the renderer's: take_new_surface)
         case platform::PhoneEvent::Hot:
             tell_rate();
             banner("The device is hot and may slow the game down. A lower render resolution or frame rate (Display page) keeps it cooler.");

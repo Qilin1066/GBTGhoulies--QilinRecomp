@@ -5,6 +5,7 @@
 #include "input.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -129,10 +130,17 @@ void watch_screen_dark() {
 // again (its sound devices paused meanwhile). Called from inside the pump.
 bool SDLCALL on_android_app_event(void* user, SDL_Event* e) {
     if (e->type == SDL_EVENT_DID_ENTER_BACKGROUND) static_cast<Window*>(user)->held(true);
-    if (e->type == SDL_EVENT_DID_ENTER_FOREGROUND) static_cast<Window*>(user)->surface_renewed(), static_cast<Window*>(user)->held(false);
+    if (e->type == SDL_EVENT_DID_ENTER_FOREGROUND) static_cast<Window*>(user)->held(false);
     return true;
 }
 #endif
+
+// SDL queues this one for nobody: only watchers are told, from any thread.
+std::atomic<bool> g_low_memory{false};
+bool SDLCALL on_low_memory(void*, SDL_Event* e) {
+    if (e->type == SDL_EVENT_LOW_MEMORY) g_low_memory.store(true);
+    return true;
+}
 
 constexpr uint64_t kPointerRestMs = 3000;  // keep_pointer
 
@@ -222,6 +230,12 @@ bool SDLCALL on_app_event(void*, SDL_Event* e) {
 
 }  // namespace
 
+void Window::watch_low_memory(bool on) {
+    SDL_RemoveEventWatch(on_low_memory, nullptr);
+    if (on) SDL_AddEventWatch(on_low_memory, nullptr);
+}
+bool Window::take_low_memory() { return g_low_memory.exchange(false); }
+
 std::unique_ptr<Window> Window::create(const std::string& title, uint32_t width, uint32_t height, bool fullscreen,
                                        std::string* error, bool hidden, const std::filesystem::path& place_file) {
 #if !defined(QILIN_IOS)
@@ -231,6 +245,7 @@ std::unique_ptr<Window> Window::create(const std::string& title, uint32_t width,
     }
 #endif
     if (!start_video(error)) return nullptr;
+    watch_low_memory(true);
 #if defined(QILIN_IOS)
     // The whole screen, always: a Metal window, whose layer the Vulkan
     // surface is made from (ios.cpp), so SDL never looks for a Vulkan library.
@@ -347,6 +362,7 @@ std::unique_ptr<Window> Window::create(const std::string& title, uint32_t width,
 }
 
 Window::~Window() {
+    watch_low_memory(false);
     file_writes().wait(std::chrono::seconds(10));  // (its place, and the settings)
 #if defined(QILIN_IOS)
     if (metal_view_) {
@@ -812,7 +828,6 @@ void Window::pump(Input* input, const std::function<bool(const SDL_Event&)>& hoo
         }
         if (handled) continue;
         switch (e.type) {
-        case SDL_EVENT_LOW_MEMORY: low_memory_ = true; break;  // (Android's and iPadOS's)
         // Sound devices coming and going, for the log (a stop in the sound
         // with one of these near it is the device's doing).
         case SDL_EVENT_AUDIO_DEVICE_ADDED:
