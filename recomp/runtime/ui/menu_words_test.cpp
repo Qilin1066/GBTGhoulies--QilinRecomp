@@ -136,6 +136,49 @@ struct Page {
         if (!(cond)) std::fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #cond), ++failures; \
     } while (0)
 
+// A question's first answer takes the first press of a key or of a controller's button, though a mouse opened it.
+void test_first_press() {
+    ImGuiIO& io = ImGui::GetIO();
+    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
+    io.BackendFlags |= ImGuiBackendFlags_HasGamepad;
+    int kept = 0, gone = 0;
+    const auto frames = [&](int count, bool ask = false) {
+        for (; count; --count) {
+            io.DeltaTime = 1.0f / 60;
+            ImGui::NewFrame();
+            ImGui::SetNextWindowPos(ImVec2(0, 0));
+            ImGui::Begin("Asking", nullptr, ImGuiWindowFlags_NoDecoration);
+            ImGui::Button("Beside");
+            if (ask) menu_imgui::OpenPopup("Quit the game?");
+            if (menu_imgui::BeginPopupModal("Quit the game?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+                if (ImGui::Button("Keep")) ++kept, ImGui::CloseCurrentPopup();
+                ImGui::SetItemDefaultFocus();
+                ImGui::SameLine();
+                if (ImGui::Button("Go")) ++gone, ImGui::CloseCurrentPopup();
+                menu_imgui::EndPopup();
+            }
+            ImGui::End();
+            ImGui::Render();
+            for (ImTextureData* t : ImGui::GetPlatformIO().Textures)
+                if (t->Status != ImTextureStatus_OK && t->Status != ImTextureStatus_Destroyed)
+                    t->SetTexID(t->Status == ImTextureStatus_WantDestroy ? ImTextureID_Invalid : ImTextureID(1)), t->SetStatus(t->Status == ImTextureStatus_WantDestroy ? ImTextureStatus_Destroyed : ImTextureStatus_OK);
+        }
+    };
+    for (const ImGuiKey press : {ImGuiKey_Enter, ImGuiKey_GamepadFaceDown})
+        for (const bool beside : {false, true}) {
+            const auto click = [&](float x, float y) {
+                io.AddMousePosEvent(x, y), frames(2);
+                io.AddMouseButtonEvent(0, true), frames(2), io.AddMouseButtonEvent(0, false), frames(2);
+            };
+            click(12, 12);  // (a mouse at work: no highlight)
+            kept = gone = 0;
+            frames(1, true), frames(3);
+            if (beside) click(3, 350);
+            io.AddKeyEvent(press, true), frames(2), io.AddKeyEvent(press, false), frames(2);
+            CHECK(kept == 1 && gone == 0);
+        }
+}
+
 void worked_with_keys() {
     auto& g = menu_imgui::g_state;
     g.lang = Lang::English;
@@ -245,6 +288,7 @@ int main(int argc, char** argv) {
         frame(1280, 720, 200, false);
     }
     worked_with_keys();
+    test_first_press();
     {   // Why the game is paused, and what else is said meanwhile: neither takes the other away.
         FootNote note;
         note = "read-only";

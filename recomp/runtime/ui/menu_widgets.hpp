@@ -486,6 +486,7 @@ inline void Reading(const std::string& text) {
 inline void OpenPopup(const char* label) { ::ImGui::OpenPopup(named(label).c_str()); }
 inline bool BeginPopupModal(const char* label, bool* open, ImGuiWindowFlags flags) {
     if (!::ImGui::BeginPopupModal(named(label).c_str(), open, flags)) return false;
+    ::ImGui::SetNavCursorVisible(true);  // (the first answer is highlighted whatever opened it: a hidden highlight takes no key and no button)
     State& g = g_state;
     g.words_aside = std::exchange(g.words_wanted, {}), g.changed_aside = std::exchange(g.changed_only, false), g.shown_aside = g.shown;
     return true;

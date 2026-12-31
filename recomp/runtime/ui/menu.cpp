@@ -725,7 +725,10 @@ bool Menu::handle(const SDL_Event& e) {
         }
         default: break;
     }
-    if (!sync_backend && (open_ || e.type == SDL_EVENT_GAMEPAD_ADDED || e.type == SDL_EVENT_GAMEPAD_REMOVED))
+    // (A key held since before the menu or a question came up only repeats: ImGui would take that for a new press, and
+    // answer. It makes its own repeats of the keys it has seen pressed.)
+    const bool repeated = e.type == SDL_EVENT_KEY_DOWN && e.key.repeat;
+    if (!repeated && !sync_backend && (open_ || e.type == SDL_EVENT_GAMEPAD_ADDED || e.type == SDL_EVENT_GAMEPAD_REMOVED))
         ImGui_ImplSDL3_ProcessEvent(&e);
     if (!open_) return false;
     switch (e.type) {  // the game doesn't see input while the menu is up
@@ -1801,7 +1804,10 @@ void Menu::draw_menu() {
     // close() clears ImGui's focus, and ImGui focuses a window by itself only when it is new or missed a frame:
     // with no frames between visits the window would open unfocused, and a controller or the keyboard can't move in it
     // (ToyCommander issue 11). So it is focused at the first frame of every visit.
-    if (std::exchange(focus_next_, false)) ImGui::SetNextWindowFocus();
+    if (std::exchange(focus_next_, false)) {
+        ImGui::SetNextWindowFocus();
+        ImGui::SetNavCursorVisible(true);  // (the first press of a controller's A or Enter counts: a hidden highlight takes none)
+    }
     ImGui::Begin("Settings", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
     const bool gamepad = (ImGui::GetIO().BackendFlags & ImGuiBackendFlags_HasGamepad) != 0;
     ImGui::PushTextWrapPos(0.0f);  // (cut off at the side in a small window, or with large text)

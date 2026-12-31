@@ -50,6 +50,7 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 - A message the game writes for the console's debugger goes into the log. It ended the game.
 - When one of the game's own checks fails, the message names the check and what the game said of it.
 - A sound group let go of while one of its sounds still plays goes on until that sound is over, as on the console. It ended the game.
+- The first press of Enter, or of a controller's A, does what the menu's highlighted button says, in its questions too, and a key held since the game answers nothing. It did nothing where a mouse or the program itself had opened the question.
 
 ## [0.56.0] - 2026-12-27
 
