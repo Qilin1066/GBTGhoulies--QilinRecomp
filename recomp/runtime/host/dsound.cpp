@@ -755,6 +755,8 @@ void mixer_thread() {
 // callback called (pStreamContext, pPacketContext, dwStatus); and the
 // events of notification positions the play cursors passed. Only below
 // DISPATCH_LEVEL, as a DPC would wait for the level to drop.
+void feed(Buffer& b, uint32_t to);
+void drop_buffer(uint32_t a);
 void deliver(rt::Context& c) {
     struct Call {
         uint32_t event, callback, context, packet_context, status;
@@ -781,6 +783,7 @@ void deliver(rt::Context& c) {
             if (pk.status) st(c, pk.status, k.status);
             calls.push_back({pk.event, b.callback, b.context, pk.context, k.status});
             if (!b.refs && b.packets.empty()) {
+                feed(b, 0);
                 d.buffers.erase(it);
                 free_guest_object(k.stream);
             }
@@ -950,6 +953,26 @@ void create_sound_buffer(rt::Context& c) {
     ret(c, kDsOk, 16);
 }
 
+// A voice holds a reference to the submix buffer it feeds, as the library's does (0x1C755E: AddRef on the new one, Release
+// of the one before; its destructor, 0x1C7B6C, sends the voice back to the mix bins). So a submix the game has let go of
+// lives on until the last voice that feeds it is gone or feeds another. (The lock held.)
+void feed(Buffer& b, uint32_t to) {
+    const uint32_t before = std::exchange(b.output, to);
+    if (to) ++ds().buffers.at(to)->refs;
+    if (before && --ds().buffers.at(before)->refs == 0) drop_buffer(before);
+}
+
+// The last reference is gone. (The lock held, and the mix up to now.)
+void drop_buffer(uint32_t a) {
+    Buffer& b = *ds().buffers.at(a);
+    let_go(b);
+    feed(b, 0);
+    if (b.own) ds().spare_memory.emplace(b.own_bytes, b.own);
+    log_end(a, b, "let go of");
+    ds().buffers.erase(a);
+    free_guest_object(a);
+}
+
 void buffer_release(rt::Context& c) {
     Lock lock_(ds().m);
     const uint32_t a = arg(c, 0);
@@ -957,19 +980,7 @@ void buffer_release(rt::Context& c) {
     const uint32_t refs = --b.refs;
     if (refs == 0) {
         catch_up(c);
-        for (auto& [addr, other] : ds().buffers) {
-            if (other->output != a) continue;
-            // A stream the game has released already, kept only until its
-            // flushed packets are reported (stream_release, at a raised IRQL),
-            // plays nothing more: it lets go of the submix rather than stopping the runtime.
-            if (other->refs == 0 && other->stream && !other->voice.playing()) other->output = 0;
-            else unmodelled("IDirectSoundBuffer_Release", "releasing a submix buffer other buffers still feed");
-        }
-        let_go(b);
-        if (b.own) ds().spare_memory.emplace(b.own_bytes, b.own);
-        log_end(a, b, "let go of");
-        ds().buffers.erase(a);
-        free_guest_object(a);
+        drop_buffer(a);
     }
     ret(c, refs, 4);
 }
@@ -1251,7 +1262,7 @@ void set_output_buffer(rt::Context& c) {
         if (!target.voice.submix()) unmodelled(fn, "an output buffer that isn't a submix (DSBCAPS_MIXIN) buffer");
         if (b.voice.submix()) unmodelled(fn, "a submix feeding another submix");
     }
-    b.output = to;
+    feed(b, to);
     ret(c, kDsOk, 8);
 }
 
@@ -1484,6 +1495,7 @@ void stream_release(rt::Context& c) {
             catch_up(c);
             flush_stream(address, b);
             if (b.packets.empty()) {
+                feed(b, 0);
                 ds().buffers.erase(address);
                 free_guest_object(address);
             }

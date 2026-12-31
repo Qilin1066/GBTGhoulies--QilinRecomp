@@ -8,10 +8,12 @@
 #pragma once
 
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -88,6 +90,17 @@ public:
     // fit on its screen beside the taskbar (0: not one).
     uint32_t most_multiples(float aspect) const;
     bool size_to_picture(uint32_t multiples, float aspect);
+    // Steam's game mode (gamescope) shows every window over the whole screen, a smaller one enlarged and blurred, and only
+    // pretends to change the screen's mode: there the settings' full screen is the desktop's alone, and left as it is.
+    static bool in_game_mode() {
+#if defined(__linux__) && !defined(__ANDROID__)
+        const char* const desktop = std::getenv("XDG_CURRENT_DESKTOP");
+        const char* const gamescope = std::getenv("GAMESCOPE_WAYLAND_DISPLAY");
+        return (desktop && std::string_view(desktop) == "gamescope") || (gamescope && *gamescope);
+#else
+        return false;
+#endif
+    }
     bool fullscreen() const;
     bool set_fullscreen(bool on);  // false if the system refused (logged)
     // Full screen at a refresh that is a whole multiple of 60 Hz, where the desktop's isn't and the screen has one at its size.

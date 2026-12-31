@@ -502,13 +502,14 @@ static const SDL_DisplayMode* full_mode(SDL_Window* window, bool even) {
 // Whether the system took it.
 bool Window::take_full_mode() {
     mode_screen_ = SDL_GetDisplayForWindow(window_);
-    return SDL_SetWindowFullscreenMode(window_, full_mode(window_, even_refresh_));
+    return SDL_SetWindowFullscreenMode(window_, full_mode(window_, even_refresh_ && !in_game_mode()));
 }
 void Window::set_even_refresh(bool on) {
     if (std::exchange(even_refresh_, on) == on || !fullscreen()) return;
     if (!take_full_mode()) std::printf("qilin_run: can't change the screen's refresh rate (SDL: %s)\n", SDL_GetError());
 }
 bool Window::set_fullscreen(bool on) {
+    on = on || in_game_mode();
     if (on == fullscreen()) return true;
     if (on) take_full_mode();  // (refused: borderless, as without)
     if (SDL_SetWindowFullscreen(window_, on)) return true;
@@ -594,7 +595,7 @@ uint32_t Window::most_multiples(float aspect) const {
 
 bool Window::size_to_picture(uint32_t multiples, float aspect) {
     const float density = SDL_GetWindowPixelDensity(window_);
-    if (!multiples || aspect <= 0 || density <= 0 || !set_fullscreen(false)) return false;
+    if (!multiples || aspect <= 0 || density <= 0 || in_game_mode() || !set_fullscreen(false)) return false;
     if (SDL_GetWindowFlags(window_) & SDL_WINDOW_MAXIMIZED) SDL_RestoreWindow(window_);
     SDL_SyncWindow(window_);
     PlaceRect r;
@@ -749,7 +750,7 @@ void Window::mind_screen() {
             cover_tries_ = 0;
         } else if (++cover_tries_ <= 3) {
             std::printf("qilin_run: full screen, but the window is %dx%d on a screen of %dx%d: made to cover it again\n", w, h, r.w, r.h);
-            SDL_SetWindowFullscreenMode(window_, full_mode(window_, even_refresh_));  // (as before: only applied anew)
+            SDL_SetWindowFullscreenMode(window_, full_mode(window_, even_refresh_ && !in_game_mode()));  // (as before: only applied anew)
             mind_at_ = SDL_GetTicks() + 1000;
         }
     }
@@ -849,7 +850,7 @@ void Window::pump(Input* input, const std::function<bool(const SDL_Event&)>& hoo
         case SDL_EVENT_KEY_DOWN:
             if (!e.key.repeat && (e.key.key == SDLK_F11 || ((e.key.key == SDLK_RETURN || e.key.key == SDLK_KP_ENTER) && (e.key.mod & SDL_KMOD_ALT)))) {
                 const bool requested = !fullscreen();
-                if (set_fullscreen(requested)) {  // (refused: said in the log)
+                if (!in_game_mode() && set_fullscreen(requested)) {  // (refused: said in the log)
                     fullscreen_asked_ = requested;
                     fullscreen_switched_ = true;
                 }

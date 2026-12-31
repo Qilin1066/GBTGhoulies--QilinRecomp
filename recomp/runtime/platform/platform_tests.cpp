@@ -1326,6 +1326,37 @@ int main() {
         output.select_cushion(120);
         CHECK(primed(2881));
     }
+    // SDL opens a new default device with the old one held, for as long as that takes (a Bluetooth headset): the mixer, and
+    // the game behind it, mustn't wait for it, nor take the device for stopped. (Here a second stream on the same device
+    // whose mix takes 1.8 s: SDL holds the device meanwhile.)
+    {
+        AudioOut output;
+        CHECK(output.start(48000, 2));
+        const std::vector<float> silence(480 * 2);
+        const auto play_for = [&](Uint64 ms) {  // the longest push
+            Uint64 longest = 0;
+            for (const Uint64 end = SDL_GetTicks() + ms; SDL_GetTicks() < end; SDL_DelayPrecise(10'000'000)) {
+                const Uint64 from = SDL_GetTicks();
+                output.push(silence.data(), 480);
+                output.look_after();
+                CHECK(output.queued_frames() >= 0);
+                longest = std::max(longest, SDL_GetTicks() - from);
+            }
+            return longest;
+        };
+        play_for(400);
+        static std::atomic<bool> held{false};
+        SDL_AudioStream* other = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, nullptr, nullptr, nullptr);
+        CHECK(other != nullptr);
+        CHECK(SDL_SetAudioPostmixCallback(SDL_GetAudioStreamDevice(other), [](void*, const SDL_AudioSpec*, float*, int) {
+            if (!held.exchange(true)) SDL_Delay(1800);
+        }, nullptr));
+        CHECK(SDL_ResumeAudioStreamDevice(other));
+        const Uint64 longest = play_for(2100);
+        std::printf("a device held for 1.8 s: the longest push %d ms\n", static_cast<int>(longest));
+        CHECK(held.load() && longest <= 700);
+        SDL_DestroyAudioStream(other);
+    }
     // A device of a low rate (a headset whose microphone is in use): what it would play mirrored
     // is taken out of the sound, the rest is as it was; any other device gets the samples as they are.
     using qilin::AudioBandLimit;

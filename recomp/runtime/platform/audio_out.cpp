@@ -1,4 +1,5 @@
 #include "audio_out.hpp"
+#include "../playing_device.hpp"
 #include "qilin/host/thread_priority.hpp"
 
 #include <SDL3/SDL.h>
@@ -302,7 +303,7 @@ void AudioOut::note_device() {
     const char* name = SDL_GetAudioDeviceName(id);
     device_name_ = name && *name ? name : "the default device";
     SDL_AudioSpec dev{};
-    const bool known = SDL_GetAudioDeviceFormat(id, &dev, nullptr);
+    const bool known = SDL_GetAudioStreamFormat(stream_, nullptr, &dev);  // (as follow_device)
     device_rate_ = known ? uint32_t(dev.freq) : 0;
     device_channels_ = known ? uint32_t(dev.channels) : 0;
 }
@@ -312,7 +313,9 @@ void AudioOut::note_device() {
 // follows here.
 void AudioOut::follow_device() {
     SDL_AudioSpec dev{};
-    if (!SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(stream_), &dev, nullptr)) return;
+    // (What SDL turns the stream into is the device's own format; the device itself can't be asked while SDL opens a new
+    // default one, and the game would wait for it.)
+    if (!SDL_GetAudioStreamFormat(stream_, nullptr, &dev)) return;
     if (uint32_t(dev.channels) == device_channels_ && uint32_t(dev.freq) == device_rate_) return;
     note_device();
     const uint32_t layout = layout_for(asked_channels_, dev.channels);
@@ -556,7 +559,7 @@ void AudioOut::push(const float* frames, uint32_t count) {
     const uint32_t limit = target_frames_ * 4, room = queued_frames < limit ? limit - queued_frames : 0;
     if (!room) {
         if (!full_since_) full_since_ = now;
-        else if (now - full_since_ >= 1000) {
+        else if (now - full_since_ >= (selected_device_id_ ? kStoppedMs : kStoppedOnDefaultMs)) {
             dropped_ += count;
             SDL_SetError("playback device stopped consuming samples"); failed(); return;
         }

@@ -50,7 +50,9 @@ public:
         if (stream != stream_ || now >= next_look_) {
             stream_ = stream, next_look_ = now + 1000;
             SDL_AudioSpec device{};
-            const bool known = SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(stream), &device, nullptr) && device.freq > 0;
+            // (What SDL turns the stream into, the device's own. Asked of the device it waits for as long as SDL holds that,
+            // seconds while a new default one is opened.)
+            const bool known = SDL_GetAudioStreamFormat(stream, nullptr, &device) && device.freq > 0;
             const unsigned as_if = pretend_device_rate.load(std::memory_order_relaxed);
             seen_rate_ = as_if ? as_if : known ? unsigned(device.freq) : 0;
         }

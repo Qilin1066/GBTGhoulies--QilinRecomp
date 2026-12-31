@@ -760,11 +760,7 @@ int main(int argc, char** argv) {
 #if defined(__linux__) && !defined(__ANDROID__)
     // Steam's game mode (gamescope) shows every window over the whole screen:
     // one of three quarters of it was drawn small and enlarged, blurred.
-    if (!windowed && !headless) {
-        const char* const desktop = SDL_getenv("XDG_CURRENT_DESKTOP");
-        const char* const gamescope = SDL_getenv("GAMESCOPE_WAYLAND_DISPLAY");
-        fullscreen = fullscreen || (desktop && std::string_view(desktop) == "gamescope") || (gamescope && *gamescope);
-    }
+    if (!windowed && !headless) fullscreen = fullscreen || platform::Window::in_game_mode();
 #endif
     if (!audio_channels) audio_channels = settings.channels;
     if (std::string_view(gen::kBuildName) == "Japan")

@@ -1105,7 +1105,7 @@ void Menu::computer_slept() {
 void Menu::close() {
     // (Saved from the window as it was, a one-off --fullscreen became
     // fullscreen = on for every start after.)
-    if (const bool full = window_.fullscreen(); full != window_full_) window_full_ = full, s_.fullscreen = full;
+    if (const bool full = window_.fullscreen(); full != window_full_ && !platform::Window::in_game_mode()) window_full_ = full, s_.fullscreen = full;
     platform::save_settings_later(folder_, s_);
     if (open_) ImGui::SetWindowFocus(nullptr);
     window_.let_sleep(false);
@@ -2236,11 +2236,12 @@ void Menu::display_page() {
     }
 #if !defined(QILIN_IOS) && !defined(__ANDROID__)  // there: always the whole screen
     ImGui::SeparatorText("Window");
-    bool full = window_.fullscreen();
+    const bool game_mode = platform::Window::in_game_mode();  // (the box is the desktop's there)
+    bool full = game_mode ? s_.fullscreen : window_.fullscreen();
     if (ImGui::Checkbox("Full screen (F11 or Alt+Enter)", &full)) {
         // Saved only as the window is: a switch the system refused isn't
         // kept as full screen for the next start.
-        if (window_.set_fullscreen(full)) s_.fullscreen = full;
+        if (game_mode || window_.set_fullscreen(full)) s_.fullscreen = full;
         else note_ = T("The system refused the switch.");
     }
 #if defined(_WIN32)

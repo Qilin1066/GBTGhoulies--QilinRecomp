@@ -8,6 +8,8 @@
 #include <map>
 #include <cstdio>
 #include <cstdlib>
+#include <mutex>
+#include <atomic>
 #include <cstring>
 #include <iterator>
 #include <string>
@@ -1091,6 +1093,25 @@ void hal_return_to_firmware(rt::Context& c) {
     std::exit(code);
 }
 
+// VOID DbgBreakPoint(VOID) (5): where a program's own failed checks end, once it has printed what failed. The console
+// would wait for a debugger there, so the run stops, naming the check and what was printed last.
+void dbg_break_point(rt::Context& c) {
+    rt::trap(kernel_addr(5), failed_check_text(rt::ld32(mem(c), c.esp, 0)).c_str());
+}
+
+// ULONG __cdecl DbgPrint(PCSTR Format, ...) (8): a message for a debugger. The caller takes its arguments off the stack.
+void dbg_print(rt::Context& c) {
+    std::string text = debug_print_text(c);
+    while (!text.empty() && (text.back() == '\n' || text.back() == '\r')) text.pop_back();
+    for (char& ch : text)
+        if (static_cast<unsigned char>(ch) < 0x20) ch = ' ';
+    note_guest_message(text);
+    static std::atomic<int> said{0};  // (the first few: a game may print in every frame)
+    const int n = said.load() <= 20 ? ++said : 21;
+    if (n <= 20) std::fprintf(stderr, "[guest] %s%s\n", text.c_str(), n == 20 ? " (what it prints after this isn't kept)" : "");
+    ret(c, 0, 0);
+}
+
 // AvGetSavedDataAddress (2), AvSetSavedDataAddress (4): the display data a
 // title keeps across a reboot; AvSendTVEncoderOption (3): the analog
 // encoder's settings, which Vulkan's host display has no use for.
@@ -1107,6 +1128,8 @@ void av_send_tv_encoder_option(rt::Context& c) {
 }
 
 constexpr KernelFn kKernel[] = {
+    {"DbgBreakPoint", 0, dbg_break_point},
+    {"DbgPrint", 0, dbg_print},
     {"AvGetSavedDataAddress", 0, av_get_saved_data_address},
     {"AvSetSavedDataAddress", 4, av_set_saved_data_address},
     {"AvSendTVEncoderOption", 16, av_send_tv_encoder_option},
@@ -1204,6 +1227,66 @@ void init_kernel_data(rt::Context& c, uint32_t ordinal, uint32_t addr) {
         default:  // the rest start as zero: no launch data (LaunchDataPage), retail hardware flags …
             break;
     }
+}
+
+namespace {
+std::mutex g_message_lock;
+std::string g_message;
+}  // namespace
+void note_guest_message(const std::string& text) {
+    if (text.empty()) return;
+    const std::lock_guard l(g_message_lock);
+    g_message = text.substr(0, 400);
+}
+std::string failed_check_text(uint32_t caller) {
+    const std::lock_guard l(g_message_lock);
+    return strf("the game stopped itself at a failed check (DbgBreakPoint, called from %08X)", caller) +
+           (g_message.empty() ? std::string() : "; its last message: " + g_message);
+}
+
+// What DbgPrint (8) was given, put together: the format, with its arguments in the usual conversions. A fault here would
+// end the game over a message, so nothing is read that isn't there: RAM (at 0 and 0x80000000), and committed pages above.
+namespace {
+bool guest_byte(const rt::Context& c, uint32_t a, char& out) {
+    const uint64_t ram = std::min<uint64_t>(c.mem_size, memory_map().ram_size);
+    if (a >= rt::kRamCachedAlias && a - rt::kRamCachedAlias < ram) a -= rt::kRamCachedAlias;
+    if (a >= ram) {
+        const auto page = virtual_memory().query(a);
+        if (!page || page->state != VirtualMemory::kMemCommit || page->protect == 0 || (page->protect & 0x101)) return false;  // (no access, guard)
+    }
+    out = char(rt::ld8(rt::Mem{c.mem, c.mem_size}, a, 0));
+    return true;
+}
+std::string guest_text(const rt::Context& c, uint32_t a) {
+    std::string text;
+    for (char ch = 0; a && text.size() < 400 && guest_byte(c, a, ch) && ch; ++a) text += ch;
+    return text;
+}
+}  // namespace
+std::string debug_print_text(const rt::Context& c) {
+    const std::string format = guest_text(c, arg(c, 0));
+    std::string text;
+    int next = 1;
+    for (size_t i = 0; i < format.size() && text.size() < 400; ++i) {
+        const size_t kind = format[i] == '%' ? format.find_first_not_of("-+ #0123456789.lh", i + 1) : std::string::npos;
+        if (kind == std::string::npos) {
+            text += format[i];
+            continue;
+        }
+        const char k = format[kind];
+        if (k == '%') text += '%';
+        else if (std::string_view("diuxXpcs").find(k) == std::string_view::npos || next > 16) return text + format.substr(i);  // (how long that one is isn't known: the rest as it is)
+        else {
+            const uint32_t v = arg(c, next++);
+            if (k == 's') text += v ? guest_text(c, v) : "(null)";
+            else if (k == 'c') text += char(v);
+            else if (k == 'd' || k == 'i') text += std::to_string(int32_t(v));
+            else if (k == 'u') text += std::to_string(v);
+            else text += strf(k == 'x' ? "%x" : k == 'X' ? "%X" : "%08X", v);
+        }
+        i = kind;
+    }
+    return text;
 }
 
 void set_demand_sections(std::vector<DemandSection> sections) { demand_sections() = std::move(sections); }

@@ -45,6 +45,11 @@ Each release is a git tag (`vX.Y.Z`) with a matching GitHub release. The version
 - The settings menu, left open, takes less of the computer while a controller is connected too.
 - The game no longer writes the graphics driver's compiled shaders in the middle of play, but while the settings menu is open, or when you quit; the window closes at once.
 - Texture packs: PNG textures load faster.
+- Sound: when the system changes to another playback device (a Bluetooth headset connecting), the game no longer stands still until that one is open.
+- Steam Deck: in game mode the full screen box in the menu is the desktop's setting only, F11 leaves the game over the whole screen, and the screen's refresh rate is left to game mode.
+- A message the game writes for the console's debugger goes into the log. It ended the game.
+- When one of the game's own checks fails, the message names the check and what the game said of it.
+- A sound group let go of while one of its sounds still plays goes on until that sound is over, as on the console. It ended the game.
 
 ## [0.56.0] - 2026-12-27
 
