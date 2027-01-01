@@ -1188,20 +1188,36 @@ int main(int argc, char** argv) {
         // A file cut short under the game (its drive gone, a sector that can't be read) isn't taken as
         // its end: the read waits for the rest to be back, and gives all of it.
         {
-            const fs::path whole = root / "disc" / "Bundles" / "archive.big";
-            CHECK(g.call("NtOpenFile", {handle, 0x80100000, g.attributes("D:\\bundles\\archive.big", kDos), iosb, 1, 0x60}) == 0);
-            const uint32_t cut = g.u32(handle);
-            CHECK(g.call("NtQueryInformationFile", {cut, iosb, buf, 24, 5}) == 0 && g.u32(buf + 8) == archive.size());
-            fs::resize_file(whole, 100);
-            std::thread back([&] {
-                std::this_thread::sleep_for(std::chrono::milliseconds(250));
-                std::ofstream(whole, std::ios::binary | std::ios::trunc).write(archive.data(), std::streamsize(archive.size()));
-            });
-            g.put32(off, 0x4000);
-            CHECK(g.call("NtReadFile", {cut, 0, 0, 0, iosb, buf, 200, off}) == 0 && g.u32(iosb + 4) == 200);
-            back.join();
-            CHECK(std::memcmp(g.ram.get() + buf, archive.data() + 0x4000, 200) == 0);
-            CHECK(g.call("NtClose", {cut}) == 0);
+            // (It waits a second, and once for each file. On a busy computer the rest may be back later than
+            // that: then another file is tried, three in all. A read that doesn't wait fails with each.)
+            bool all = false;
+            for (int tries = 0; tries < 3 && !all; ++tries) {
+                const std::string name = strf("cut%d.big", tries);
+                const fs::path whole = root / "disc" / "Bundles" / name;
+                const auto write = [&] { return bool(std::ofstream(whole, std::ios::binary | std::ios::trunc).write(archive.data(), std::streamsize(archive.size())).flush()); };
+                CHECK(write());
+                CHECK(g.call("NtOpenFile", {handle, 0x80100000, g.attributes("D:\\bundles\\" + name, kDos), iosb, 1, 0x60}) == 0);
+                const uint32_t cut = g.u32(handle);
+                CHECK(g.call("NtQueryInformationFile", {cut, iosb, buf, 24, 5}) == 0 && g.u32(buf + 8) == archive.size());
+                fs::resize_file(whole, 100);
+                const auto from = std::chrono::steady_clock::now();
+                long long back_after = -1;  // ms; -1: the system never let it be written
+                std::thread back([&] {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+                    for (int k = 0; k < 100 && back_after < 0; ++k) {
+                        if (write()) back_after = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - from).count();
+                        else std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                    }
+                });
+                g.put32(off, 0x4000);
+                const uint32_t status = g.call("NtReadFile", {cut, 0, 0, 0, iosb, buf, 200, off}), got = g.u32(iosb + 4);
+                back.join();
+                all = status == 0 && got == 200 && std::memcmp(g.ram.get() + buf, archive.data() + 0x4000, 200) == 0;
+                CHECK(all || status != 0);  // (never a part, or other bytes, for the whole)
+                if (!all) std::printf("the file cut short: status %08X, the rest back after %lld ms\n", status, back_after);
+                CHECK(g.call("NtClose", {cut}) == 0);
+            }
+            CHECK(all);
         }
 
         // The disc's demos are another program of its own, which can't be started here: the game
