@@ -207,9 +207,12 @@ struct DirectSound {
     }
     // After a stop, for another run in this process (register_dsound): the
     // device, its buffers and the guest memory they play from were the last
-    // one's. Kept, they were mixed on from memory that had been freed.
-    void forget() {
-        if (!over) return;
+    // one's. Kept, they were mixed on from memory that had been freed. So were
+    // its captures' names (follow_sounds: this run's wrote over them) and what
+    // the limiters and filters held of its sound. The player's options stay
+    // (true: the finish has to be given them again).
+    bool forget() {
+        if (!over) return false;
         object = refs = 0;
         buffers.clear();
         spare_objects.clear();
@@ -223,7 +226,17 @@ struct DirectSound {
         mixed = test_at = test_frames = 0;
         unheard = paused = false;
         comes_back = 0;
+        log_path.clear(), heard_path.clear();
+        heard_channels = 2;
+        limiter = audio::Limiter();
+        quad_limiter = audio::Limiter(4);
+        room = {};
+        finish = {};
+        speakers_before = 0;
+        starved = 0;
+        peak = bins_peak = 0;
         quit = over = false;
+        return true;
     }
     ~DirectSound() { stop(); }
 };
@@ -322,7 +335,7 @@ uint64_t audio_now() {
 // standing still for a night's sleep. (The lock held.)
 void skip_sleep_locked() {
     DirectSound& d = ds();
-    if (!d.object || d.paused || host::clock::is_virtual()) return;
+    if (!d.object || d.over || d.paused || host::clock::is_virtual()) return;  // (over: the mix stays where it ended, and is no measure)
     constexpr uint64_t kSlept = 5 * audio::kOutputRate;
     const uint64_t now = audio_now();
     if (now <= d.mixed + kSlept) return;
@@ -2100,7 +2113,7 @@ void note_sound_log(const std::string& what) {
 void register_dsound(const std::string& dump_wav, platform::AudioOut* out) {
     {
         Lock lock_(ds().m);
-        ds().forget();
+        if (ds().forget()) finish_options(ds());
         ds().dump_path = dump_wav;
         ds().out = out;
     }

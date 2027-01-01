@@ -246,12 +246,15 @@ int main(int argc, char** argv) {
         std::_Exit(0);
     }
     if (argc > 1 && std::string_view(argv[1]) == "--fall") {  // (and again)
+#if defined(_WIN32)
+        SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);  // meant to fall: no box of Windows', and no wait for its report
+#endif
         const volatile uintptr_t nowhere = 16;
         CHECK(nowhere == 16);
         *reinterpret_cast<volatile int*>(nowhere) = 1;
         std::_Exit(0);
     }
-#if !defined(__SANITIZE_ADDRESS__)  // (which reports falls itself)
+#if !defined(QILIN_TEST_ASAN)  // (which reports falls itself)
     // A fall of this program names the check it had come to (test_crash.hpp).
     {
 #if defined(_WIN32)
@@ -1864,9 +1867,11 @@ int main(int argc, char** argv) {
     // and fell wherever the new guest's hadn't been given the same place.
     {
         Guest last, guest;  // (both there, so at two places)
+        const auto names = scratch() / "last-run.tsv";  // the last run's sound log
         const auto run = [&](Guest& g, uint8_t high, uint8_t low, const std::filesystem::path& wav) {
             host::vm().init(g.ram.get(), 0x10000, 0x80000);
             host::register_dsound(utf8_path(wav), nullptr);
+            if (&g == &last) host::follow_sounds(utf8_path(names), {}, 2);
             const uint32_t desc = g.alloc(24), format = g.alloc(18), result = g.alloc(4), samples = g.alloc(4096);
             for (uint32_t i = 0; i < 4096; ++i) g.ram[samples + i] = i & 32 ? high : low;
             g.put32(format, 1 | (1u << 16));  // PCM, mono, 8-bit
@@ -1883,6 +1888,11 @@ int main(int argc, char** argv) {
             CHECK(g.call_xdk("IDirectSound_Release", {device}) == 0);  // (its one reference)
             host::shutdown_dsound();
             host::pump_audio(g.c);  // nothing more is mixed
+            // ... and the clock XACT reads goes on: the mix standing still was
+            // taken for a computer that had slept, and the clock put back.
+            const uint32_t clock = rt::mmio_read32(0xFE80200C, 0);
+            host::clock::leap(std::chrono::seconds(6));
+            CHECK(rt::mmio_read32(0xFE80200C, 0) - clock >= 6 * 48000 - 1 && rt::mmio_read32(0xFE80200C, 0) - clock < 60 * 48000);
             std::ifstream in(wav, std::ios::binary);
             in.seekg(44);
             int loudest = 0;
@@ -1893,7 +1903,10 @@ int main(int argc, char** argv) {
             return loudest;
         };
         CHECK(run(last, 0x80, 0x80, scratch() / "last-run.wav") == 0);
+        std::error_code gone;
+        CHECK(std::filesystem::remove(names, gone));
         CHECK(run(guest, 0xC0, 0x40, scratch() / "this-run.wav") > 1000);
+        CHECK(!std::filesystem::exists(names, gone));  // (not the last run's log again)
     }
 
     {
