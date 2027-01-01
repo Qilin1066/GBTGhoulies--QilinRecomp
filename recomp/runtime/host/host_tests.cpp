@@ -53,6 +53,7 @@
 #include "scene_motion.hpp"
 #include "sound_log.hpp"
 #include "surface_memory.hpp"
+#include "test_crash.hpp"
 #include "input.hpp"
 #include "sharp_textures.hpp"
 #include "texture_packs.hpp"
@@ -70,6 +71,7 @@ namespace {
 int failures = 0;
 #define CHECK(cond)                                                                      \
     do {                                                                                 \
+        host::test::at_check(__LINE__, #cond);                                           \
         if (!(cond)) {                                                                   \
             std::fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #cond); \
             ++failures;                                                                  \
@@ -233,6 +235,7 @@ int real_time_tests() {
 }  // namespace
 
 int main(int argc, char** argv) {
+    host::test::tell_crashes();
     if (argc > 1 && std::string_view(argv[1]) == "--real-time") return real_time_tests();
     if (argc > 1 && std::string_view(argv[1]) == "--failed-check") {  // (this program again: see below)
         host::use_test_build_tables();
@@ -242,6 +245,32 @@ int main(int argc, char** argv) {
         g.call("DbgBreakPoint", {});
         std::_Exit(0);
     }
+    if (argc > 1 && std::string_view(argv[1]) == "--fall") {  // (and again)
+        const volatile uintptr_t nowhere = 16;
+        CHECK(nowhere == 16);
+        *reinterpret_cast<volatile int*>(nowhere) = 1;
+        std::_Exit(0);
+    }
+#if !defined(__SANITIZE_ADDRESS__)  // (which reports falls itself)
+    // A fall of this program names the check it had come to (test_crash.hpp).
+    {
+#if defined(_WIN32)
+        std::FILE* const f = _popen((std::string("\"\"") + argv[0] + "\" --fall 2>&1\"").c_str(), "r");
+#else
+        std::FILE* const f = popen((std::string("'") + argv[0] + "' --fall 2>&1").c_str(), "r");
+#endif
+        std::string said;
+        char part[256];
+        while (f && std::fgets(part, sizeof part, f)) said += part;
+#if defined(_WIN32)
+        CHECK(f && _pclose(f) != 0);
+        CHECK(said.find("exception C0000005 on the tests' own thread") != std::string::npos);
+#else
+        CHECK(f && pclose(f) != 0);
+#endif
+        CHECK(said.find("the test fell at or after its checks in lines ") != std::string::npos && said.find(": nowhere == 16") != std::string::npos);
+    }
+#endif
     // The game's own failed check (DbgBreakPoint) stops the run with its caller and its last message.
     {
 #if defined(_WIN32)

@@ -600,6 +600,12 @@ add_executable(qilin_host_tests recomp/runtime/host/host_tests.cpp
     recomp/runtime/dispatch.cpp tools/player-kit/link_check.cpp)
 target_link_libraries(qilin_host_tests PRIVATE qilin_host qilin_warnings)
 target_compile_definitions(qilin_host_tests PRIVATE QILIN_VERSION="${PROJECT_VERSION}")  # the build's line
+if(WIN32)
+    target_link_libraries(qilin_host_tests PRIVATE dbghelp)  # a fall's calls by name (host/test_crash.hpp)
+endif()
+if(MSVC)
+    target_link_options(qilin_host_tests PRIVATE /DEBUG /OPT:REF /OPT:ICF)  # the names; the code as without
+endif()
 add_test(NAME qilin_host_tests COMMAND qilin_host_tests)
 add_test(NAME qilin_host_real_time_tests COMMAND qilin_host_tests --real-time)
 add_executable(qilin_time_world_tests recomp/runtime/host/time_world_tests.cpp
