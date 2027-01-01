@@ -160,6 +160,7 @@ struct DirectSound {
     float bins_peak = 0;                      // for the log: the loudest a speaker's bin was before it saturated
     uint8_t* mem = nullptr;  // guest RAM, for the mixer thread
     size_t mem_size = 0;
+    bool over = false;       // stopped for good (stop): `mem` may be gone, and nothing is mixed any more
     audio::Bins bins;
     audio::Endings endings;  // of voices cut off (let_go)
     audio::I3dl2Reverb reverb;
@@ -191,6 +192,8 @@ struct DirectSound {
             wake.notify_all();
             mixer.join();
         }
+        const std::lock_guard lock(m);  // (a guest thread may be in a call)
+        over = true;
         // (What is queued plays while the rest of the run is put away: the
         // window closed in play, it ended in a click.)
         if (out) out->settle();
@@ -201,6 +204,26 @@ struct DirectSound {
         if (log) log->close(mixed);
         log.reset();
         out = nullptr;
+    }
+    // After a stop, for another run in this process (register_dsound): the
+    // device, its buffers and the guest memory they play from were the last
+    // one's. Kept, they were mixed on from memory that had been freed.
+    void forget() {
+        if (!over) return;
+        object = refs = 0;
+        buffers.clear();
+        spare_objects.clear();
+        spare_memory.clear();
+        completions.clear();
+        notify_events.clear();
+        mem = nullptr, mem_size = 0;
+        endings = {};
+        reverb = {};
+        pending_i3dl2.reset();
+        mixed = test_at = test_frames = 0;
+        unheard = paused = false;
+        comes_back = 0;
+        quit = over = false;
     }
     ~DirectSound() { stop(); }
 };
@@ -453,7 +476,7 @@ void with_bins(Buffer& b, uint32_t speakers, const Mix& mix) {
 // mix up to now.)
 void let_go(Buffer& b) {
     DirectSound& d = ds();
-    if (d.options.console || !b.voice.sounding()) return;
+    if (d.over || d.options.console || !b.voice.sounding()) return;
     if (const auto to = d.buffers.find(b.output); b.output && to != d.buffers.end()) return d.endings.add(b.voice, d.mem, d.mem_size, &to->second->voice);
     with_bins(b, movie_speakers(d), [&] { d.endings.add(b.voice, d.mem, d.mem_size); });
 }
@@ -687,7 +710,7 @@ void log_block(DirectSound& d, uint32_t n) {
 // cost of 32 frames, on the game's own thread.
 void catch_up_locked() {
     DirectSound& d = ds();
-    if (!d.object) return;
+    if (!d.object || d.over) return;
     skip_sleep_locked();
     const uint64_t target = audio_now() & ~uint64_t(31);
     if (d.out && !d.unheard && target > d.mixed) d.out->prepare_catch_up(target - d.mixed);
@@ -2075,8 +2098,12 @@ void note_sound_log(const std::string& what) {
 }
 
 void register_dsound(const std::string& dump_wav, platform::AudioOut* out) {
-    ds().dump_path = dump_wav;
-    ds().out = out;
+    {
+        Lock lock_(ds().m);
+        ds().forget();
+        ds().dump_path = dump_wav;
+        ds().out = out;
+    }
     add_idle_hook(pump_audio);
     register_mmio_read(0xFE80200C, "APU global sample counter", apu_global_sample_count);
     for (const DsFn& f : kDs) {
