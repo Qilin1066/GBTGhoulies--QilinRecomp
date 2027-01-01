@@ -28,6 +28,15 @@
 #include <unistd.h>
 #endif
 
+// AddressSanitizer reports falls itself (GCC and MSVC say so by a macro, Clang by a feature).
+#if defined(__SANITIZE_ADDRESS__)
+#define QILIN_TEST_ASAN 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define QILIN_TEST_ASAN 1
+#endif
+#endif
+
 namespace qilin::host::test {
 
 inline std::atomic<int> g_lines[4];                     // of the checks begun last, on any thread
@@ -60,10 +69,15 @@ inline void say_place(const char* what, uintptr_t at) {
     auto* const symbol = reinterpret_cast<SYMBOL_INFO*>(room);
     symbol->SizeOfStruct = sizeof(SYMBOL_INFO), symbol->MaxNameLen = 255;
     DWORD64 past = 0;
+    // (The place in the module as well: a file's own functions aren't among the
+    // names, and one of them shows as the nearest public one before it.)
+    HMODULE module = nullptr;
+    GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCSTR>(at), &module);
+    const unsigned long long offset = module ? at - reinterpret_cast<uintptr_t>(module) : at;
     if (SymFromAddr(GetCurrentProcess(), at, &past, symbol))
-        std::fprintf(stderr, "  %s %s +0x%llX\n", what, symbol->Name, static_cast<unsigned long long>(past));
+        std::fprintf(stderr, "  %s %s%s +0x%llX (module +0x%llX)\n", what, past >= 0x1000 ? "near " : "", symbol->Name, static_cast<unsigned long long>(past), offset);
     else
-        std::fprintf(stderr, "  %s %p\n", what, reinterpret_cast<void*>(at));
+        std::fprintf(stderr, "  %s %p (module +0x%llX)\n", what, reinterpret_cast<void*>(at), offset);
 }
 inline LONG WINAPI fell(EXCEPTION_POINTERS* e) {
     static std::atomic<bool> said{false};
@@ -72,6 +86,9 @@ inline LONG WINAPI fell(EXCEPTION_POINTERS* e) {
         const DWORD thread = GetCurrentThreadId();
         std::fprintf(stderr, "  exception %08lX on %s\n", static_cast<unsigned long>(e->ExceptionRecord->ExceptionCode),
                      thread == g_main_thread ? "the tests' own thread" : "another thread than the tests' own");
+        std::fflush(stderr);
+        // (The names need more stack than a used-up one has left: crash.cpp's line would be lost.)
+        if (e->ExceptionRecord->ExceptionCode == EXCEPTION_STACK_OVERFLOW) return g_report ? g_report(e) : EXCEPTION_CONTINUE_SEARCH;
         SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS);
         SymInitialize(GetCurrentProcess(), nullptr, TRUE);
         say_place("in", uintptr_t(e->ExceptionRecord->ExceptionAddress));
